@@ -500,6 +500,7 @@ async def test_a_refusal_without_calls_is_an_ordinary_answer(stream: bool) -> No
     response, _ = await _respond(reply)
 
     assert response.text == "I can't help with that."
+    assert response._chrys_refused
 
 
 async def test_calls_of_an_unrefused_stream_still_run() -> None:

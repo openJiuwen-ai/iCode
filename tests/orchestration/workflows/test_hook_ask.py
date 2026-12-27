@@ -31,6 +31,8 @@ from tests.orchestration.workflows._hosting import (
     make_workdir,
     patch_runtime,
     run,
+    sleep_for_child,
+    start_child,
     write_workflow,
 )
 from tests.support.event_capture import capture_events
@@ -90,10 +92,14 @@ async def test_a_node_s_tool_call_asks_where_someone_can_answer(
 ) -> None:
     _write_ask_hook()
     node_client = MockChatClient(
-        responses=[MockResponse(tool_calls=[("Child", "call-1", {"prompt": "look"})]), MockResponse(text="node done")]
+        responses=[
+            MockResponse(tool_calls=[start_child("look")]),
+            *([sleep_for_child()] if interactive else []),
+            MockResponse(text="node done"),
+        ]
     )
     child_client = MockChatClient(responses=[MockResponse(text="looked")])
-    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client], builtin_tools=True)
     _hand_out_child_client(monkeypatch, child_client)
     project = make_workdir(tmp_path)
     write_workflow(project, "delegate", _WORKFLOW)
@@ -153,7 +159,7 @@ async def test_a_tool_call_of_a_node_s_sub_agent_asks_the_same_way(
     notes = project / "notes.txt"
     notes.write_text("the build is green", encoding="utf-8")
     node_client = MockChatClient(
-        responses=[MockResponse(tool_calls=[("Child", "call-1", {"prompt": "read"})]), MockResponse(text="node done")]
+        responses=[MockResponse(tool_calls=[start_child("read")]), sleep_for_child(), MockResponse(text="node done")]
     )
     child_client = MockChatClient(
         responses=[MockResponse(tool_calls=[("read_file", "read-1", {"path": str(notes)})]), MockResponse(text="read")]
@@ -192,10 +198,10 @@ async def test_cancelling_a_run_withdraws_a_node_s_question_once(
 ) -> None:
     _write_ask_hook()
     node_client = MockChatClient(
-        responses=[MockResponse(tool_calls=[("Child", "call-1", {"prompt": "look"})]), MockResponse(text="node done")]
+        responses=[MockResponse(tool_calls=[start_child("look", "call-1", "Child")]), MockResponse(text="node done")]
     )
     child_client = MockChatClient(responses=[MockResponse(text="looked")])
-    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client], builtin_tools=True)
     _hand_out_child_client(monkeypatch, child_client)
     project = make_workdir(tmp_path)
     write_workflow(project, "delegate", _WORKFLOW)

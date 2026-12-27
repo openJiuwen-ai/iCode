@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.errors import format_exception_log_summary, is_context_overflow
 from chrys.foundation.models.history_markers import read_last_words_record
+from chrys.foundation.models.turns import sub_agent_notice
 from chrys.foundation.tool_kinds import KIND_CONTEXT, set_tool_kind
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.foundation.trajectory.envelope import ActorRole
@@ -43,6 +44,7 @@ from chrys.service.context.providers.archive_listing import (
     render_listing,
 )
 from chrys.service.context.providers.history import CompressibleHistoryProvider
+from chrys.service.context.sub_agent_reports import REPORT_LABEL
 from chrys.service.llm.one_shot import get_final_response
 from chrys.service.tools.result_metadata import tool_error
 
@@ -156,9 +158,13 @@ def _format_messages_as_text(messages: list[Any], session_dir: Path | None = Non
     """
     parts: list[str] = []
     for msg in messages:
+        notice = sub_agent_notice(msg)
+        if notice == "reminder":
+            continue
         text_parts = [rendered for content in msg.contents if (rendered := _format_recall_content(content))]
         if text_parts:
-            parts.append(f"[{msg.role}]: {''.join(text_parts)}")
+            label = REPORT_LABEL if notice == "report" else f"[{msg.role}]"
+            parts.append(f"{label}: {''.join(text_parts)}")
         record = read_last_words_record(msg.additional_properties) if msg.role == "user" else None
         if record is not None:
             parts.append(f"[progress note of this turn]: {record.text_in(session_dir)}")

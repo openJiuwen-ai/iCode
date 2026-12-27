@@ -25,6 +25,8 @@ class SubAgentsSource:
         """The tip naming the sub-agents available for delegation, or None without any."""
         if not self._sub_agent_names:
             return None
+        if isinstance(self._sub_agent_names, str):
+            return self._sub_agent_names
         names = ", ".join(f"`{n}`" for n in self._sub_agent_names)
         return (
             f"TIP: Sub-agents are available ({names}). Delegate only a scoped task whose "

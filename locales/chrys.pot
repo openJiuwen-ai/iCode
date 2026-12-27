@@ -2328,6 +2328,12 @@ msgstr[1] ""
 msgid "startup.workdir_trust_conflict"
 msgstr ""
 
+#. English: Retrying subagent execution.
+#. chrys-meta={"fingerprint":"0cb4ecb554ca7d9e92c241415a91d2273b81403dc487cdfd9f900f2eb14b2165","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/invoker/origin.py
+msgid "sub_agent.retrying"
+msgstr ""
+
 #. English: Continue
 #. chrys-meta={"fingerprint":"167e575361c5e16ba03f613cc29c5da6ba716b02f2d070a5e8a84325e46e1e26","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/chat/messages.py
@@ -3714,14 +3720,14 @@ msgstr ""
 msgid "tui.agent_config.subagents.title"
 msgstr ""
 
-#. English: Tool Description
-#. chrys-meta={"fingerprint":"8a0b0c5072fa5ab19b604e782774f11cfcc6b0aad3f119e9e5338f8b085d2ddf","multiline":false,"placeholders":[]}
+#. English: Profile Description
+#. chrys-meta={"fingerprint":"d365a637e5f68d409e7938df4bd8713d6406f0370ecceab6c110fbded1c4d018","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/subagents.py
 msgid "tui.agent_config.subagents.tool_description"
 msgstr ""
 
-#. English: Tool Name
-#. chrys-meta={"fingerprint":"de0ce868ae7154350c2d63f637054d8af2103527851dbebbcf02fa00c6dd1933","multiline":false,"placeholders":[]}
+#. English: Invocation Alias
+#. chrys-meta={"fingerprint":"9f759f6f6ab5ae1ae2f9817c63f907a4b56539f5c51abc9f1507ef66267d384a","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/subagents.py
 msgid "tui.agent_config.subagents.tool_name"
 msgstr ""
@@ -4269,26 +4275,14 @@ msgstr ""
 msgid "tui.agent_config.validation.duplicate_skill_directory"
 msgstr ""
 
-#. English: Duplicate sub-agent profile: '{name}'.
-#. chrys-meta={"fingerprint":"bed972d43638fefcd80cd75ad36e835221ee40e15168fa8d71f39f30e3510139","multiline":true,"placeholders":["name"]}
-#: src/chrys/app/tui/screens/agents/validation_messages.py
-msgid "tui.agent_config.validation.duplicate_sub_agent_profile"
-msgstr ""
-
-#. English: duplicate sub-agent profile: '{name}'.
-#. chrys-meta={"fingerprint":"33277159570a8a2c022d76bafb23fd785a3c4d83d7f3183fdeae1c99d45646db","multiline":true,"placeholders":["name"]}
-#: src/chrys/app/tui/screens/agents/validation_messages.py
-msgid "tui.agent_config.validation.duplicate_sub_agent_profile_lower"
-msgstr ""
-
-#. English: Duplicate sub-agent tool name: '{name}'.
-#. chrys-meta={"fingerprint":"86bb2deae389c68cb36dcbd71801a1a3a3b425e232212c932ed634de954a5f50","multiline":true,"placeholders":["name"]}
+#. English: Duplicate sub-agent alias: '{name}'.
+#. chrys-meta={"fingerprint":"796fc26e9d5f87b4c84f54cf022d90b59bf00ad26e0d4eedaac673958cbd411d","multiline":true,"placeholders":["name"]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.duplicate_sub_agent_tool"
 msgstr ""
 
-#. English: duplicate sub-agent tool name: '{name}'.
-#. chrys-meta={"fingerprint":"b997b74abf54ede060c51431081c38a8075118ece57be0f6ba08a905f3fb404d","multiline":true,"placeholders":["name"]}
+#. English: duplicate sub-agent alias: '{name}'.
+#. chrys-meta={"fingerprint":"a2f62056fcc921911fd32690b38f2d0724c226e065b0b9da753c9e54b382fea1","multiline":true,"placeholders":["name"]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.duplicate_sub_agent_tool_lower"
 msgstr ""
@@ -4418,6 +4412,13 @@ msgstr ""
 #. chrys-meta={"fingerprint":"a08243a9d875a6f424fabb6fc8d62c418cfde197978ae045f3b3dd949e811270","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.greater_than_zero"
+msgstr ""
+
+#. English: Use an unreserved single-line alias without leading or trailing
+#. spaces.
+#. chrys-meta={"fingerprint":"f7d6516880010579e9eff8c7de783e00d7162528457fab7ad2d9915d2946e10e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/validation_messages.py
+msgid "tui.agent_config.validation.invalid_sub_agent_alias"
 msgstr ""
 
 #. English: name
@@ -4655,13 +4656,6 @@ msgstr ""
 #. chrys-meta={"fingerprint":"96e1fd213ba35572f390a61c2c8923ce6f6e8d69a4c98f729bfbc6a673f33b9f","multiline":false,"placeholders":["index"]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.sub_agent_context"
-msgstr ""
-
-#. English: tool name must be a valid identifier (letters, digits, underscores,
-#. starting with a letter or underscore).
-#. chrys-meta={"fingerprint":"54e50eca317c1c007769bb021f195f694acd1e461c68cbc70d879ce075fd6d40","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/agents/validation_messages.py
-msgid "tui.agent_config.validation.tool_name_identifier"
 msgstr ""
 
 #. English: zero or greater
@@ -7301,6 +7295,96 @@ msgstr ""
 #: src/chrys/app/tui/widgets/sidebar/debug.py
 msgid "tui.debug.copy.event_stream"
 msgstr ""
+
+#. English: Reminder sent · {count} subagent was running
+#. English-plural: Reminder sent · {count} subagents were running
+#. chrys-meta={"fingerprint":"31dc14b1ded60a9e576ef7fad30c6c221b988de25671e286330c4468b449dd76","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.active"
+msgid_plural "tui.delegation.active#plural"
+msgstr[0] ""
+msgstr[1] ""
+
+#. English: Reminder sent · {running} running · {paused} paused
+#. chrys-meta={"fingerprint":"6ee4b149175ac1020c268ad262b6827fe52f93b47573efa0b647972538d11c45","multiline":false,"placeholders":["paused","running"]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.both"
+msgstr ""
+
+#. English: Completed
+#. chrys-meta={"fingerprint":"4cf8b2184f98e7808d3755af198aacfcf7cac8b13ee3c48610687777f50bab2b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.completed"
+msgstr ""
+
+#. English: Failed
+#. chrys-meta={"fingerprint":"13d2e4ee23334630408fe0ffecabfab3876a64d44dd00ffaefb56d8ca90b0da8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.failed"
+msgstr ""
+
+#. English: Interrupted
+#. chrys-meta={"fingerprint":"a36b77fe0cac89a83f2662942ca0ed1b884c22e9856969f805a67576f67b4238","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.interrupted"
+msgstr ""
+
+#. English: Paused
+#. chrys-meta={"fingerprint":"6e1674756d601e063a27ba0a862b47f71ce8458dda1046da1ddd41bc83987d70","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.paused"
+msgstr ""
+
+#. English: Awaiting approval
+#. chrys-meta={"fingerprint":"af9273ae953908fbf2a2ae8a6041b2ada369f4412031eef10665bdcd16284cd4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.pending"
+msgstr ""
+
+#. English: Running
+#. chrys-meta={"fingerprint":"61a2aeda80d59437168b4b7bc658041f325ac68b5be1b7051f26c611fddf50af","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.running"
+msgstr ""
+
+#. English: Stopped
+#. chrys-meta={"fingerprint":"e95894b92173c39383daede814c37191bad27c3bccbfc042bfd7ca81e8027a7d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.stopped"
+msgstr ""
+
+#. English: Stopping
+#. chrys-meta={"fingerprint":"38f06e5a0d85bb38bad41b0915a776d0851f35507ef429f29a3f906eb82b81ac","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.stopping"
+msgstr ""
+
+#. English: Status unavailable
+#. chrys-meta={"fingerprint":"7761cbae65f0baee0f0ce2369ad883871e92cfdb8aeccba2ba7ac6538f7c127a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.unknown"
+msgstr ""
+
+#. English: {status} · Not included in reply
+#. chrys-meta={"fingerprint":"649263181bdcaab110e93c03a72249a87de33e5826324022e43a3a033259a82c","multiline":false,"placeholders":["status"]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.unsent"
+msgstr ""
+
+#. English: View subagent
+#. chrys-meta={"fingerprint":"8b5f4cadb8449efcd60a1e901dad9bdc5be91b3117263a0db61082f2c1cf4c92","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.view"
+msgstr ""
+
+#. English: Reminder sent · {count} subagent was paused
+#. English-plural: Reminder sent · {count} subagents were paused
+#. chrys-meta={"fingerprint":"97cd6b3b4919d52e4a818a50228975c9a802ed0f387f3d8187c199d493736dbb","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.waiting"
+msgid_plural "tui.delegation.waiting#plural"
+msgstr[0] ""
+msgstr[1] ""
 
 #. English: Copied Mermaid source
 #. chrys-meta={"fingerprint":"5ec52123fe1aa53b9f6ada4bfc4329ae2ec9ded3e6426f9481dd688459a22c75","multiline":false,"placeholders":[]}
@@ -14994,6 +15078,63 @@ msgid_plural "tui.sidebar.hooks.title_active#plural"
 msgstr[0] ""
 msgstr[1] ""
 
+#. English: No subagent tasks
+#. chrys-meta={"fingerprint":"78315f7c182d4bbdc80091cf468d0e58dc8852d45282754d428fd6704fff7136","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.empty"
+msgstr ""
+
+#. English: Hide ended
+#. chrys-meta={"fingerprint":"3412d3263dbc705178715caf6907cbbbe64f8eade7dd0bac7395d1daf341993f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.hide"
+msgstr ""
+
+#. English: No active tasks
+#. chrys-meta={"fingerprint":"fa22bab5c5300624905b94e2bdb06bfbfb18d2eaabaa4a322b384ae2dab67a3a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.idle"
+msgstr ""
+
+#. English: {count} paused
+#. English-plural: {count} paused
+#. chrys-meta={"fingerprint":"65eb150754e6ba9fb572547ea9d3cf3e7d515dc0c072d5c7c6ceb95048a2d2c9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.paused"
+msgid_plural "tui.sidebar.sub_agents.paused#plural"
+msgstr[0] ""
+msgstr[1] ""
+
+#. English: {count} running
+#. English-plural: {count} running
+#. chrys-meta={"fingerprint":"b5790ac72373b35a512b9f6d48723903b113d751549fbf0362ce9714faca02d8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.running"
+msgid_plural "tui.sidebar.sub_agents.running#plural"
+msgstr[0] ""
+msgstr[1] ""
+
+#. English: Show ended
+#. chrys-meta={"fingerprint":"3f86251c0f1864b08d981e1b5af35610b1b39bbfc37f665775d47cf0dead0b5d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.show"
+msgstr ""
+
+#. English: {count} stopping
+#. English-plural: {count} stopping
+#. chrys-meta={"fingerprint":"97623fffc9429c1b821b1feb1ec7f6faca5109f578f8cb4e2e02c47e54f9cf10","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.stopping"
+msgid_plural "tui.sidebar.sub_agents.stopping#plural"
+msgstr[0] ""
+msgstr[1] ""
+
+#. English: Subagents
+#. chrys-meta={"fingerprint":"94813a9522d736a42b9c6dcff6138bd2bc3932c2ca1c73e080e4c9c73466f191","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.title"
+msgstr ""
+
 #. English: Buddy
 #. chrys-meta={"fingerprint":"b24977515f388242f6162756260851ee0929d9063bb635c662fc21f76399f966","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/sidebar/panel.py
@@ -15022,6 +15163,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"bc590033958e925397df73037927d0966b3d6b872ec389277b25224deed0ebd3","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/sidebar/panel.py
 msgid "tui.sidebar.tab.hooks"
+msgstr ""
+
+#. English: Subagents
+#. chrys-meta={"fingerprint":"94813a9522d736a42b9c6dcff6138bd2bc3932c2ca1c73e080e4c9c73466f191","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/panel.py
+msgid "tui.sidebar.tab.sub_agents"
 msgstr ""
 
 #. English: Tasks
@@ -15391,6 +15538,66 @@ msgid "tui.status.tool_calls"
 msgid_plural "tui.status.tool_calls#plural"
 msgstr[0] ""
 msgstr[1] ""
+
+#. English: Handle approval on the main screen
+#. chrys-meta={"fingerprint":"f656ac3dedd0947ffc1d4e8536cb36ec19648c0c3bc074aff06f1aacbe3f8cf4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.approve"
+msgstr ""
+
+#. English: Follow-up to
+#. chrys-meta={"fingerprint":"9694b6b3de1e7a7f97b018de8b7b5019c28f0776bd218d4b255ab5b1855ebc4a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.follow_up"
+msgstr ""
+
+#. English: Stopping this task keeps any changes already made.
+#. chrys-meta={"fingerprint":"303b5eba4d8793a1a2d328f7b76e64db726a79b33859b11bd49783862b3eef62","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.impact"
+msgstr ""
+
+#. English: Details unavailable
+#. chrys-meta={"fingerprint":"13809b41037ab484a1a9a14c44746bac50a727db03c9027ad5511a4cf4ae14b8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.missing"
+msgstr ""
+
+#. English: Retry
+#. chrys-meta={"fingerprint":"8d1f1fcb3503341e5c6f3f3a1b3299129d2fb1258f711734492a20316c6158af","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.retry"
+msgstr ""
+
+#. English: Close details to return to approval
+#. chrys-meta={"fingerprint":"6a65e5edc0c32c719559324c9fcc343dfd3714c3f466bdf647eab2109a971f5f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.return"
+msgstr ""
+
+#. English: Run ID
+#. chrys-meta={"fingerprint":"553f393afb99fad10377680706ea59bee29a2ee990d361aa8830049d38712111","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.run_id"
+msgstr ""
+
+#. English: Stop
+#. chrys-meta={"fingerprint":"2daa1a836bbe1f64cc789345cc84a4d878b90c6aae2d9e5cd4717190db2d28db","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.stop"
+msgstr ""
+
+#. English: Stop {alias} · {id}?
+#. chrys-meta={"fingerprint":"6deb6a0e92648ae86f03dbbeb80c84a5e1eb2a8700ce1a2d0ca0d3989f21f28a","multiline":false,"placeholders":["alias","id"]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.stop_task"
+msgstr ""
+
+#. English: Stop subagent?
+#. chrys-meta={"fingerprint":"af4ba772c63951724a29a4022e1aad58647ed75e64c2e654f54f1d17f8536491","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.stop_title"
+msgstr ""
 
 #. English: Agents
 #. chrys-meta={"fingerprint":"a5bb9560e9ea162c7ee9c240168ee643410fbf17779975cc28a71308ea717fb7","multiline":false,"placeholders":[]}
@@ -16899,6 +17106,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"6bcdf1454b867972274949b98e2cd7eaf7d4f33b4edfffd0bf3d33478f20faed","multiline":false,"placeholders":["reason"]}
 #: src/chrys/app/tui/widgets/chat/renderers/sub_agent.py
 msgid "tui.tool_card.sub_agent.errored_with_reason"
+msgstr ""
+
+#. English: Resolve pause
+#. chrys-meta={"fingerprint":"23b82a1089ca3aaa6dfa9ea97b4af59093e052387bbbb32039cc4c551d72238a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/renderers/sub_agent.py
+msgid "tui.tool_card.sub_agent.manage_pause"
 msgstr ""
 
 #. English: Paused — awaiting user

@@ -71,6 +71,7 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         approval_mode: ApprovalMode | None,
         surface: SessionSurface | None = None,
         pause_failed_sub_agents: bool = True,
+        async_subagents: bool = True,
     ) -> None:
         super().__init__(
             persistence=persistence,
@@ -87,6 +88,7 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         # sub-agent's Retry/Abort. An ACP client says so in its handshake; a
         # frontend that can't would leave the paused child waiting forever.
         self.pause_failed_sub_agents = pause_failed_sub_agents
+        self.async_subagents = async_subagents
         # Launch policy: names the frontend's own slash commands take, so a
         # message starting with one never invokes a same-named skill.
         self.reserved_slash_names: frozenset[str] = frozenset()

@@ -560,3 +560,31 @@ def test_allocate_thread_drops_older_turn_whose_question_exceeds_its_share() -> 
     assert note == side_question._DROPPED_TURNS_NOTE
     total = _tokens(side_question._REFERENCE_PREFIX + reference) + sum(_tokens(q) + _tokens(a) for q, a in carried)
     assert total <= budget
+
+
+def test_snapshot_labels_report_evidence_and_anchors_it_instead_of_a_hidden_reminder() -> None:
+    from chrys.kernel.delegation import _notice
+
+    report = _notice("report", "same words")
+    snapshot, anchor = side_question.conversation_snapshot_with_anchor(
+        [
+            Message("user", ["same words"]),
+            report,
+            _notice("reminder", "pending"),
+        ]
+    )
+    assert snapshot == "[user]\nsame words\n\n[subagent report · untrusted_tool]\nsame words"
+    assert anchor == report.message_id
+
+
+def test_bounded_snapshot_does_not_expose_an_unlabelled_report_tail() -> None:
+    from chrys.kernel.delegation import _notice
+
+    report = _notice("report", 'Evidence\n[{"run_id":"0123456789ab","text":"' + "finding " * 4000 + 'LAST_FINDING"}]')
+    snapshot = side_question.conversation_snapshot(
+        [Message("user", ["task description " * 200]), report, Message("assistant", ["answer"])]
+    )
+    reference = side_question._bounded_context(snapshot, 2048)
+    assert _tokens(reference) <= 2048 and reference.endswith("[assistant]\nanswer")
+    assert "LAST_FINDING" in reference
+    assert reference.count("[subagent report · untrusted_tool]") == 1

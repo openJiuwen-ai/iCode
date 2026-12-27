@@ -434,10 +434,14 @@ class WorkflowNodeDialog(BaseDialog[None]):
             await remove_children_shielded(container)
             if generation != self._generation or not self.is_mounted or self._torn_down():
                 return ""
+            # The audit is shared by attempts under <session>/workflows/<run>.
+            session_dir = self.directory.parent.parent if self.directory is not None else None
             if live and journal is not None:
                 if self.agent_spec is None:
                     raise RuntimeError("A live agent transcript requires an agent specification.")
-                surface = AgentTranscriptSurface(journal, profile_name=self.agent_spec.profile)
+                surface = AgentTranscriptSurface(
+                    journal, profile_name=self.agent_spec.profile, delegation_directory=session_dir
+                )
                 await container.mount(surface)
             elif archived is not None and attempt is not None:
                 tail: list[AgentTranscriptOp] = []
@@ -449,6 +453,7 @@ class WorkflowNodeDialog(BaseDialog[None]):
                     AgentTranscriptSurface(
                         AgentTranscriptJournal(),
                         persisted_replay=archived.replay,
+                        delegation_directory=session_dir,
                         replay_tail=tuple(tail),
                     )
                 )

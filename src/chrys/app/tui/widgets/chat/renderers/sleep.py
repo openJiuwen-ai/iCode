@@ -19,6 +19,7 @@ from textual.widgets import Button, Static
 from chrys.app.tui.i18n import render_str, render_text, widget_localizer
 from chrys.app.tui.util.static_update import update_static_in_place
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
+from chrys.app.tui.widgets.chat.fold_rows import duration_words
 from chrys.app.tui.widgets.chat.tool_call import (
     TOOL_CARD_COMPLETED,
     TOOL_CARD_ERRORED,
@@ -33,7 +34,7 @@ from chrys.app.tui.widgets.chat.tool_call import (
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
 from chrys.foundation.tool_kinds import KIND_SLEEP
-from chrys.service.tools.builtins.sleep import MAX_SLEEP_SECONDS, format_sleep_seconds, normalize_sleep_seconds
+from chrys.service.tools.builtins.sleep import MAX_SLEEP_SECONDS, normalize_sleep_seconds
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
@@ -174,8 +175,9 @@ class SleepToolCall(BaseToolCard):
         t.append(self.tool_name, style="bold")
         seconds = self._seconds
         if seconds is not None:
-            elapsed = int(time.monotonic() - self._start_time)
-            t.append(f" ({format_sleep_seconds(min(elapsed, seconds))}/{format_sleep_seconds(seconds)})", style="dim")
+            localizer = widget_localizer(self)
+            elapsed = min(int(time.monotonic() - self._start_time), seconds)
+            t.append(f" ({duration_words(localizer, elapsed)}/{duration_words(localizer, seconds)})", style="dim")
         return t
 
     def compose(self) -> ComposeResult:
@@ -232,10 +234,8 @@ class SleepToolCall(BaseToolCard):
             return Text(render_str(widget_localizer(self), _SLEEP_INVALID_DURATION.bind()), style="red")
         elapsed = time.monotonic() - self._start_time
         remaining = max(0, seconds - int(elapsed))
-        return render_text(
-            widget_localizer(self),
-            _SLEEP_REMAINING.bind(duration=format_sleep_seconds(remaining)),
-        )
+        localizer = widget_localizer(self)
+        return render_text(localizer, _SLEEP_REMAINING.bind(duration=duration_words(localizer, remaining)))
 
     def set_complete(self, result: str, duration_ms: int = 0, **kwargs: Any) -> None:
         """Mark the sleep as complete or skipped."""

@@ -114,6 +114,8 @@ def summarize_tool(tool_name: str, tool_kind: str, args: object, *, hosted_famil
     if tool_kind == KIND_WEB_FETCH:
         return ToolSummary("fetch", display_line(arguments.get("url")))
     if tool_kind == KIND_SUB_AGENT:
+        if tool_name == "sub_agent" and arguments.get("action") in ("list", "cancel"):
+            return ToolSummary("agent", f"{arguments['action']} {display_line(arguments.get('run_id'))}".strip())
         prompt = display_line(arguments.get("prompt"))
         return ToolSummary("agent", clamp(f"{name}: {prompt}", DETAIL_LIMIT) if prompt else name)
     if tool_kind == KIND_SKILL:

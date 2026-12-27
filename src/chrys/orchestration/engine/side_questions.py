@@ -40,6 +40,7 @@ from chrys.service.llm.side_question import (
     conversation_snapshot_with_anchor,
     side_question_call_preview,
 )
+from chrys.service.session.history import merge_consumed_injections
 from chrys.service.session.side_questions import (
     SideQuestionSessionSeed,
     entry_thread_id,
@@ -163,6 +164,7 @@ class SideQuestions:
         # input and landed exchanges in chronological order, never the response still on the wire.
         if has_active_pass:
             messages.extend(loaded.loop_recorder.live_messages())
+            merge_consumed_injections(messages, loaded.consumed_injections)
         # ``has_started_wire_call`` stays true once the active pass has entered its first wire
         # call (covering Responses store=True incremental calls and whole-run retry backoff).
         is_mid_turn = has_unclosed_turn(messages) or (has_active_pass and loaded.loop_recorder.has_started_wire_call)

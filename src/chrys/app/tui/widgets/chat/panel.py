@@ -50,7 +50,12 @@ if TYPE_CHECKING:
     from chrys.app.tui.i18n import LocaleController
     from chrys.app.tui.widgets import PromptDraft
     from chrys.app.update_check import UpdateNotice
-    from chrys.foundation.events.types import CompactionSample
+    from chrys.foundation.events.types import (
+        CompactionSample,
+        InvocationDelegationsDrained,
+        InvocationSettled,
+        InvocationStarted,
+    )
     from chrys.foundation.i18n import MessageRef
     from chrys.foundation.models.ask_user import AskUserQuestion
     from chrys.foundation.models.invocations import ContentChannel
@@ -65,6 +70,7 @@ from chrys.app.tui.widgets.chat.chrome import (
     ScrollToBottomRequested,
 )
 from chrys.app.tui.widgets.chat.context_fold import ContextFoldWidget
+from chrys.app.tui.widgets.chat.delegations import Delegation, DelegationsChanged
 from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotKey, FileSnapshotPayload
 from chrys.app.tui.widgets.chat.fold_gap import show_fold_gaps
 from chrys.app.tui.widgets.chat.guide_fold import (
@@ -172,6 +178,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         localization: TranscriptLocalizationPort | None = None,
         locale_controller: LocaleController | None = None,
         thinking_expanded: Callable[[], bool] | None = None,
+        delegation_loader: Callable[[str, str, str], Awaitable[Delegation]] | None = None,
         sub_agent_transcript_loader: Callable[[str], Awaitable[PersistedSubAgentTranscript | None]] | None = None,
         **kwargs: Any,
     ) -> None:
@@ -233,6 +240,8 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
             self,
             self._toc,
             self._tool_registry.resolve_tool_kind,
+            delegation_loader=delegation_loader,
+            remember_delegation=self._tool_registry.remember_delegation,
             default_profile=lambda: self._profile_name,
             localization=localization,
             tool_widget_configurator=self._configure_tool_widget,
@@ -2495,6 +2504,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         self._agent_running = False
         self._live_renderer.reset_for_clear()
         self._tool_registry.reset_for_clear()
+        self.post_message(DelegationsChanged())
         self._toc.clear()
         self._rollback_targets = {0}
 
@@ -2614,10 +2624,14 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         """Apply backend cleanup after replay so queued entries cannot reappear."""
         viewport = self._history_viewport
         if self._replay_mount.has_pending and (
-            not self._replay_mount.windowed or viewport is None or not viewport.tail_is_attached_to(self)
+            not self._replay_mount.windowed
+            or viewport is None
+            or not viewport.tail_is_attached_to(self)
+            or self._replay_mount.has_cold_entry(lambda w: isinstance(w, SystemMessage) and w.id in removed_item_ids)
         ):
             await self.wait_replay_complete()
         with self.app.batch_update():
+            await self._live_renderer.withdraw_reminders(removed_item_ids)
             await self._live_renderer.apply_fresh_turn_cleanup(
                 retired_previous_turn=retired_previous_turn, removed_item_ids=removed_item_ids
             )
@@ -2866,6 +2880,34 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
     def clear_ask_user_inline(self, call_id: str, request_id: str) -> bool:
         """Clear one request-matched inline ask_user prompt."""
         return self._tool_registry.clear_ask_user_inline(call_id, request_id)
+
+    @property
+    def delegations(self) -> dict[str, Delegation]:
+        return self._tool_registry.delegations
+
+    @property
+    def has_paused_delegation(self) -> bool:
+        """The terminal title polls only live routes, independent of group visibility."""
+        return any(
+            card.delegation is not None and card.delegation.status == "paused"
+            for card in self._tool_registry.sub_agent_widgets.values()
+        )
+
+    def start_delegation(self, event: InvocationStarted) -> None:
+        if self._tool_registry.start_delegation(event) is not None:
+            self.post_message(DelegationsChanged())
+
+    def update_delegation(self, run: Delegation) -> None:
+        self._tool_registry.update_delegation(run)
+        self.post_message(DelegationsChanged())
+
+    def settle_delegation(self, event: InvocationSettled) -> None:
+        self._tool_registry.settle_delegation(event)
+        self.post_message(DelegationsChanged())
+
+    def drain_delegations(self, event: InvocationDelegationsDrained) -> None:
+        self._tool_registry.drain_delegations(event)
+        self.post_message(DelegationsChanged())
 
     def link_sub_agent_invocation(
         self,
@@ -3294,12 +3336,16 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         if self._replay_mount.has_pending and (
             not self._replay_mount.windowed
             or self._replay_mount.has_cold_entry(
-                lambda widget: isinstance(widget, AgentMessage) and bool(widget.segment_ids & withdrawn)
+                lambda widget: (
+                    (isinstance(widget, AgentMessage) and bool(widget.segment_ids & withdrawn))
+                    or (isinstance(widget, SystemMessage) and widget.id in withdrawn)
+                )
             )
         ):
             await self.wait_replay_complete()
         with self.app.batch_update():
             self._live_renderer.withdraw_answer(withdrawn)
+            await self._live_renderer.withdraw_reminders(segment_ids)
             self._clear_selection_touching(
                 lambda node: (
                     isinstance(node, AgentMessage) and node.parent is self and bool(node.segment_ids & withdrawn)
@@ -3388,6 +3434,8 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
                 folds=folds,
             )
         finally:
+            if self.delegations:
+                self.post_message(DelegationsChanged())
             self._replay_process_protect_last = False
 
     def _clear_rollback_preview(self) -> None:

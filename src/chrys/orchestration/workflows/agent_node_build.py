@@ -61,6 +61,7 @@ from chrys.orchestration.invoker.runtime import (
     create_validation,
 )
 from chrys.orchestration.skill_warnings import publish_skill_warnings
+from chrys.orchestration.sub_agents.catalog import delegation_tip
 from chrys.orchestration.sub_agents.registration import (
     acp_sub_agent_depth,
     sub_agent_registration_state,
@@ -86,6 +87,8 @@ from chrys.service.llm.clients import create_client
 from chrys.service.llm.route_sessions import derive_llm_route_session_id
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mcp.thinking_warning import warn_if_tool_loading_unbinds_thinking
+from chrys.service.profiles.agents.loader import validate_sub_agents
+from chrys.service.profiles.agents.registration import validate_sub_agent_aliases
 from chrys.service.profiles.agents.schema import BoundAgentProfile
 from chrys.service.profiles.models.options import effective_chat_options, uses_responses_compact_continuation
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
@@ -223,6 +226,12 @@ class KernelNodeParts:
     hook_commit: HookCommitMiddleware | None = None
     spill_record_dir: Path | None = None
 
+    def reset_attempt_history(self) -> None:
+        """The node can reuse its tools after rollback, but not the discarded child sessions."""
+        self.history.recorder.reset()
+        if self.sub_agent_tools is not None:
+            self.sub_agent_tools.clear_follow_ups()
+
 
 @dataclass(frozen=True, slots=True)
 class AcpNodeParts:
@@ -250,6 +259,7 @@ async def build_kernel_node(
     stats: SubAgentLogStats,
     loop_scope: LoopScope | None = None,
 ) -> KernelNodeParts:
+    validate_sub_agents(binding.agent.sub_agents)
     async with initialize_dependencies(res.mcp_cache) as initialization:
         return await _build_kernel_node(
             conversation,
@@ -328,8 +338,9 @@ async def _build_kernel_node(
     turn_context = TurnContextHolder()
     turn_context.replace([res.approval_anchor])
     # Same order as the chat builder: sub-agents, then MCP (which reserves every name so far), then skills.
-    sub_agent_tools = await _register_sub_agents(
+    sub_agent_tools, sub_agent_tip = await _register_sub_agents(
         conversation,
+        taken=reserved_names_for_mcp(tools, web_tools),
         binding=binding,
         model=model,
         res=res,
@@ -338,8 +349,10 @@ async def _build_kernel_node(
         turn_context=turn_context,
         initialization=initialization,
     )
-    if sub_agent_tools is not None:
-        tools.extend(sub_agent_tools.get_tools())
+    aliases = sub_agent_tools.get_tools() if sub_agent_tools is not None else []
+    alias_names = {tool.name for tool in aliases}
+    if sub_agent_tools is not None and aliases:
+        tools.append(sub_agent_tools.async_tool())
     mcp_adapter: MCPAdapter | None = None
     if profile.tools.mcp:
         mcp_adapter = MCPAdapter(
@@ -347,7 +360,7 @@ async def _build_kernel_node(
             stdio_cwd=environment.cwd,
             workspace_roots=tuple(workspace_roots),
             session_dir=res.session_dir,
-            reserved_tool_names=reserved_names_for_mcp(tools, web_tools),
+            reserved_tool_names=reserved_names_for_mcp(tools, web_tools) | alias_names,
         )
         conversation.own(mcp_adapter.disconnect_all)
         tools.extend(await mcp_adapter.connect_all(profile.tools.mcp, acquisition_scope=initialization.mcp))
@@ -357,7 +370,7 @@ async def _build_kernel_node(
         tool_build,
         profile.extensions,
         managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
-        taken=taken_names_for_extensions(tools, web_tools, mcp_adapter),
+        taken=taken_names_for_extensions(tools, web_tools, mcp_adapter) | alias_names,
     )
     for warning in extensions.warnings:
         await res.bus.publish(warning)
@@ -438,7 +451,7 @@ async def _build_kernel_node(
         max_context_tokens=model.max_context_tokens,
         warn_threshold_pct=res.settings.warn_threshold_pct,
         automatic_compaction=profile.compaction.enabled,
-        sub_agent_names=[tool.name for tool in sub_agent_tools.get_tools()] if sub_agent_tools is not None else None,
+        sub_agent_names=sub_agent_tip,
         shell_tool_enabled=any(get_tool_kind(tool) == KIND_SHELL for tool in tools),
         tool_names=[*(tool.name for tool in tools), *context_tool_names, *skill_tool_names],
         session_root=res.session_dir,
@@ -546,13 +559,14 @@ async def _build_kernel_node(
             ),
         )
         middleware.append(ask_user)
+    approval_tools = [tool for tool in tools if tool.name != "sub_agent"] + aliases
     approval = await create_approval(
         conversation,
         ApprovalInputs(
-            approval_policy=ApprovalPolicy(profile.approval, tools=tools),
+            approval_policy=ApprovalPolicy(profile.approval, tools=approval_tools),
             event_bus=res.bus,
             session_id=session_id,
-            tool_kinds={tool.name: kind for tool in tools if (kind := get_tool_kind(tool))},
+            tool_kinds={tool.name: kind for tool in approval_tools if (kind := get_tool_kind(tool))},
             caller_name=display_name,
             workspace_roots=workspace_roots,
             approval_mode=res.approval_mode(),
@@ -726,7 +740,8 @@ async def _register_sub_agents(
     workspace_roots: list[str],
     turn_context: TurnContextHolder,
     initialization: AgentInitialization,
-) -> SubAgentTools | None:
+    taken: set[str],
+) -> tuple[SubAgentTools | None, str | None]:
     """Register the profile's sub-agents as tools of this node, as the chat builder does for its agent.
 
     The registry is owned by *conversation* from construction, so an activation that fails part-way
@@ -735,8 +750,23 @@ async def _register_sub_agents(
     profile = binding.agent
     agents = binding.agent_registry or res.agent_registry
     if not profile.sub_agents.agents or agents is None:
-        return None
+        return None, None
+    acp_depth = acp_sub_agent_depth()
+    entries: list[tuple[SubAgentRef, AgentProfile]] = []
+    for ref in profile.sub_agents.agents:
+        sub_profile = agents.get(ref.profile)
+        state = sub_agent_registration_state(sub_profile, acp_depth=acp_depth)
+        if sub_profile is None or state != "registered":
+            logger.warning(
+                "Skipping sub-agent profile %s: %s", ref.profile, sub_agent_skip_reason(state, acp_depth=acp_depth)
+            )
+            continue
+        entries.append((ref, sub_profile))
+    if not entries:
+        return None, None
+    validate_sub_agent_aliases(entries, taken)
     sub_agent_tools = SubAgentTools(
+        asynchronous=True,
         request_scope=RequestScope.WORKFLOW,
         managed_skills=binding.managed_skills,
         max_total_concurrency=profile.sub_agents.max_total_concurrency,
@@ -765,24 +795,12 @@ async def _register_sub_agents(
         max_transient_retries=res.settings.effective_max_transient_retries(),
         tool_result_ceiling_tokens=res.settings.tool_result_ceiling_tokens,
         allow_user_interaction=res.allow_user_interaction,
-        # The workflow surfaces (graph, node transcript, headless run) show no per-child card, so a
-        # failed child cannot wait for a decision: it ends, and its error reaches the node's model.
+        # The node shows the outcome but offers no child retry controls. Report any failure immediately.
         human_failure_decisions=False,
-        # Nor any of a child's text, so the text it wrote never stops a retry.
+        # Child answer deltas are not displayed while it runs.
         shows_answer_text=False,
     )
     conversation.own(sub_agent_tools.cleanup)
-    acp_depth = acp_sub_agent_depth()
-    entries: list[tuple[SubAgentRef, AgentProfile]] = []
-    for ref in profile.sub_agents.agents:
-        sub_profile = agents.get(ref.profile)
-        state = sub_agent_registration_state(sub_profile, acp_depth=acp_depth)
-        if sub_profile is None or state != "registered":
-            logger.warning(
-                "Skipping sub-agent profile %s: %s", ref.profile, sub_agent_skip_reason(state, acp_depth=acp_depth)
-            )
-            continue
-        entries.append((ref, sub_profile))
     # The node's sub-agents wait on their MCP servers together, as the chat builder's do.
     await sub_agent_tools.register_many(
         entries,
@@ -792,7 +810,9 @@ async def _register_sub_agents(
         model_registry=binding.model_registry or res.model_registry,
         initialization=initialization,
     )
-    return sub_agent_tools
+    names = sub_agent_tools.tool_names()
+    tip = delegation_tip(entries, names, profile.sub_agents.max_total_concurrency) if names else None
+    return sub_agent_tools, tip
 
 
 def build_acp_node(

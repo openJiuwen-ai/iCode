@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.models.history_markers import copy_reminder_record
-from chrys.foundation.models.turns import is_continuation_message
+from chrys.foundation.models.turns import is_human_user_message, sub_agent_notice
 from chrys.foundation.trajectory.metadata import read_analytics_item_id
 from chrys.kernel import Message, resolve_storage_mode_and_handles
 from chrys.service.session.history import SessionHistoryManager, stamp_history_item_ids
@@ -186,8 +186,9 @@ class ChildHistory:
         activation_anchor_id: str | None = None,
         pass_anchor_offset: int | None = None,
     ) -> None:
-        """Keep completed local work and the answer the pass showed; discard the failed service continuation."""
+        """Keep local work, the answer the pass showed and the input of a pending response."""
         messages = self.messages()
+        polling = self.session.response_continuation is not None
         has_work = bool(self.recorder.loop_messages) or any((content.text or "").strip() for content in partial_answer)
         found, effective_insert_index = _locate_pass_insert(
             messages,
@@ -196,7 +197,7 @@ class ChildHistory:
             pass_anchor_offset=pass_anchor_offset,
         )
         # Kept work or a kept answer needs the prompt it answers in front of it.
-        if has_work:
+        if has_work or polling:
             input_message = active_input_message(active_input)
             if activation_anchor_id is not None:
                 if found is None:
@@ -214,7 +215,8 @@ class ChildHistory:
         manager.merge_loop_messages(self.recorder, insert_index=effective_insert_index)
         manager.trim_to_last_complete_tool_results()
         manager.keep_partial_answer(partial_answer)
-        self.session.service_session_id = None
+        if not polling:
+            self.session.service_session_id = None
 
     def retry_input(
         self,
@@ -238,7 +240,9 @@ class ChildHistory:
                 return seed(), ()
         manager = SessionHistoryManager()
         manager.bind(self.state())
-        withdrawn = manager.remove_trailing_answer()
+        if self.session.response_continuation is not None:
+            return [], manager.remove_trailing_answer()
+        withdrawn = manager.prepare_local_resume()
         return self._retry_messages(seed, activation_anchor_id=activation_anchor_id), withdrawn
 
     def _retry_messages(
@@ -255,12 +259,15 @@ class ChildHistory:
         else:
             user_idx = -1
             for i in range(len(messages) - 1, -1, -1):
-                if messages[i].role == "user" and not is_continuation_message(messages[i]):
+                if is_human_user_message(messages[i]):
                     user_idx = i
                     break
             if user_idx < 0:
                 return seed()
-        if any(messages[j].role in ("assistant", "tool") for j in range(user_idx + 1, len(messages))):
+        if any(
+            message.role in ("assistant", "tool") or sub_agent_notice(message) == "report"
+            for message in messages[user_idx + 1 :]
+        ):
             return []
         anchor = messages.pop(user_idx)
         seeded = seed()

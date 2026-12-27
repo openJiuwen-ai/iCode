@@ -42,6 +42,8 @@ from typing import (
 from pydantic import BaseModel
 from typing_extensions import TypedDict
 
+from chrys.foundation.models.turns import sub_agent_notice
+
 from ._content import (
     Content,
     UsageDetails,
@@ -518,6 +520,7 @@ def _process_update(
     raw_representation_list = cast(list[Any], raw_representation_value)
     raw_representation_list.append(update.raw_representation)
     if isinstance(response, ChatResponse) and isinstance(update, ChatResponseUpdate):
+        response._chrys_refused |= update._chrys_refused
         if update.conversation_id is not None or update._chrys_tool_continuation_id is not None:
             response.conversation_id = update.conversation_id
             response._chrys_tool_continuation_id = update._chrys_tool_continuation_id
@@ -718,9 +721,18 @@ def _parse_structured_response_value(text: str, response_format: Any | None) -> 
     return None
 
 
+def answer_messages(messages: Sequence[Message]) -> Sequence[Message]:
+    """A reply followed by a parent-loop notice is progress, not the answer."""
+    for i in range(len(messages) - 1, -1, -1):
+        message = messages[i]
+        if isinstance(message, Message) and sub_agent_notice(message):
+            return messages[i + 1 :]
+    return messages
+
+
 def _last_non_empty_assistant_message_text(messages: Sequence[Message]) -> str:
     """Return structured-output text from the final substantive assistant message."""
-    for message in reversed(messages):
+    for message in reversed(answer_messages(messages)):
         if message.role != "assistant":
             continue
         text = "".join((content.text or "") for content in message.contents if content.type == "text")
@@ -851,6 +863,7 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
         self.response_id = response_id
         self.conversation_id = conversation_id
         # Live routing metadata for a stored handle. The served model can be a different alias.
+        self._chrys_refused = False
         self._chrys_conversation_model: str | None = None
         self._chrys_tool_continuation_id: str | None = None
         # None means the provider left the effective retention mode unspecified.
@@ -1050,7 +1063,7 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
         CommonMark-meaningful, so a stripped view would silently legitimize
         a code-block-indented heading.
         """
-        return "\n".join(message.text for message in self.messages if isinstance(message, Message))
+        return "\n".join(message.text for message in answer_messages(self.messages) if isinstance(message, Message))
 
     @property
     def value(self) -> ResponseModelT | None:
@@ -1187,6 +1200,7 @@ class ChatResponseUpdate(SerializationMixin):
         self.response_id = response_id
         self.message_id = message_id
         self.conversation_id = conversation_id
+        self._chrys_refused = False
         self._chrys_conversation_model: str | None = None
         self._chrys_tool_continuation_id: str | None = None
         self._chrys_retains_reasoning: bool | None = None
@@ -1366,7 +1380,7 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
     @property
     def text(self) -> str:
         """Get the concatenated text of all messages."""
-        return "".join(msg.text for msg in self.messages) if self.messages else ""
+        return "".join(msg.text for msg in answer_messages(self.messages)) if self.messages else ""
 
     @property
     def value(self) -> ResponseModelT | None:

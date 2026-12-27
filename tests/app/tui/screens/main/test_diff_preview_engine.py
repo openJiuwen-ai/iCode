@@ -133,7 +133,16 @@ async def test_engine_edit_restore_and_rollback_refresh_the_preview(
         )
         client = MockChatClient(
             responses=[
-                MockResponse(tool_calls=[("Worker", "delegate1", {"prompt": "Edit the requested file"})]),
+                MockResponse(
+                    tool_calls=[
+                        (
+                            "sub_agent",
+                            "delegate1",
+                            {"action": "start", "profile": "Worker", "prompt": "Edit the requested file"},
+                        )
+                    ]
+                ),
+                MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
                 MockResponse(text="Delegated edit complete"),
             ]
         )

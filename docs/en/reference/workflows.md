@@ -270,7 +270,7 @@ Regular iCode agent nodes apply profile settings as follows (see [Agent profile 
 | `tools.web_search`, `tools.web_fetch` | Applies web search and fetch settings |
 | `approval` | Uses standard [tool approval rules](../guides/configuration/approval.md) |
 | `compaction` | Applies context compaction settings |
-| `sub_agents` | Registers sub-agent tools; failed sub-agents return their error directly to the node model |
+| `sub_agents` | Exposes one [`sub_agent` tool](tool-kinds-and-names.md#sub-agent-tool-names). Each node attempt owns its children and receives automatic completion or failure reports. |
 | `skills` | Loads skills and provides `load_skill` |
 | `memory` | Loads configured memory files and directories |
 

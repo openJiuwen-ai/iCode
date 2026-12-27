@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.turns import sub_agent_notice
+from chrys.foundation.text.model_json import reminder_json
 from chrys.kernel import (
     EXCLUDED_KEY,
     GROUP_ANNOTATION_KEY,
@@ -23,7 +25,9 @@ from chrys.kernel import (
     estimate_message_tokens,
 )
 from chrys.kernel.compaction import GROUP_TOKEN_COUNT_KEY, _group_id, _group_kind
+from chrys.kernel.delegation import fit_report_batch
 from chrys.service.agent_middleware.system_reminder import REMINDER_TAG_CLOSE, REMINDER_TAG_OPEN
+from chrys.service.context.sub_agent_reports import REPORT_LABEL, report_rows
 
 DEGRADED_SCOPED_PREAMBLE = (
     "(This task was resumed without its original prompt. The messages that follow are the in-progress work "
@@ -68,6 +72,15 @@ class ScopedGroup:
     messages: tuple[Message, ...]
     integrity: bool
 
+    @property
+    def notice(self) -> str | None:
+        # User-role messages are individually grouped by the kernel.
+        return sub_agent_notice(self.messages[0]) if self.kind == "user" and self.messages else None
+
+    @property
+    def starts_recent_work(self) -> bool:
+        return self.kind == "tool_call" or self.notice == "report"
+
 
 @dataclass(frozen=True, slots=True)
 class ScopedTimeline:
@@ -75,6 +88,17 @@ class ScopedTimeline:
 
     groups: tuple[ScopedGroup, ...]
     degraded_opener: bool
+
+    def droppable_work(self) -> list[ScopedGroup]:
+        """Keep user input and every notice the model has yet to answer."""
+        last_response = max(
+            (i for i, group in enumerate(self.groups) if group.kind in ("assistant_text", "tool_call")), default=-1
+        )
+        return [
+            group
+            for i, group in enumerate(self.groups)
+            if group.kind in ("assistant_text", "tool_call") or (i < last_response and group.notice)
+        ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,7 +191,9 @@ def build_scoped_group_timeline(
         )
         if not included:
             continue
-        if kind == "user":
+        # Keep droppable notices on their original group, with its token counts and
+        # exclusion flags. Only the summary request needs a sanitized copy.
+        if kind == "user" and not sub_agent_notice(included[0]):
             sanitized = tuple(message for message in (_sanitize_user_message(item) for item in included) if message)
             if not sanitized:
                 if start == span_start:
@@ -204,6 +230,8 @@ def prepare_scoped_slice(
     """Clone, validate, and progressively clip a completer slice to budget."""
     cloned_groups: list[ScopedGroup] = []
     for group in scoped_groups:
+        if group.notice == "reminder":
+            continue
         if group.kind == "tool_call" and not group.integrity:
             # Omitting an invalid group here is unsafe: Phase 4 still owns the
             # original group and may exclude it after note generation, even
@@ -223,6 +251,9 @@ def prepare_scoped_slice(
         )
 
     messages = [message for group in cloned_groups for message in group.messages]
+    reports = [m for m in messages if sub_agent_notice(m) == "report"]
+    for message in reports:
+        message.contents[0].text = REPORT_LABEL + "\n" + message.text.partition("\n")[2]
     if not _valid_slice_shape(cloned_groups, messages):
         return None
 
@@ -256,6 +287,19 @@ def prepare_scoped_slice(
                 continue
             slot.set(_middle_truncate(slot.get(), tokenizer, _ASSISTANT_TEXT_CAP_TOKENS))
             clipped_assistant_texts += 1
+        estimated = _estimate_messages(messages, tokenizer)
+
+    for report in reports:
+        if estimated <= slice_budget:
+            break
+        rows = report_rows(report)
+        target = tokenizer.count_tokens(report.text) - (estimated - slice_budget)
+        text = fit_report_batch(rows, target, header=REPORT_LABEL + "\n", count=tokenizer.count_tokens)
+        if text is None:
+            # Other oversized reports may still free enough room for every ID and status.
+            text = REPORT_LABEL + "\n" + reminder_json([{**row, "text": "[...truncated...]"} for row in rows])
+        report.contents[0].text = text
+        clipped_results += 1
         estimated = _estimate_messages(messages, tokenizer)
 
     if estimated > slice_budget or not _valid_slice_shape(cloned_groups, messages):

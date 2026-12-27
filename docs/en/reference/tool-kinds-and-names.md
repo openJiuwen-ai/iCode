@@ -20,7 +20,7 @@ In the TUI, enter `/runtime` (or click the tool count on the right side of the s
 | `sleep` | No; every agent has it | Wait | `sleep` |
 | `doc_converter` | Yes | Convert PDF and Office documents | `convert_document` |
 | `todo` | Yes | Maintain to-do items | `todo_write` |
-| `sub_agent` | No | Call sub-agents | Determined by the agent profile |
+| `sub_agent` | No | Call sub-agents | `sub_agent` |
 | `mcp` | No | MCP server tools and on-demand loading controls | Determined by the MCP server and its configuration |
 | `extension.<extension id>` | No; enabled with `extensions` | Tools from a [Python extension](../guides/extensions/python-extensions.md) | Determined by the extension |
 | `skill` | No | Load skills, read resources, and run scripts | `load_skill`, `read_skill_resource`, `run_skill_script` |
@@ -40,9 +40,15 @@ When a session has additional working folders (workspace reference folders or ex
 
 ## Sub-agent tool names
 
-Each tool in `sub_agent` corresponds to a callable sub-agent. Its name comes from [`sub_agents.agents[].tool_name`](./agent-profile.md#sub_agents), or defaults to the sub-agent's profile name when omitted.
+Chat and workflow nodes with sub-agents expose one `sub_agent` tool. The previous [`tool_name`](./agent-profile.md#sub_agents) becomes the `profile` argument and defaults to the profile name. The system reminder lists available aliases, descriptions and concurrency limits. In custom instructions, replace `explore_agent(prompt="Check tests")` with `sub_agent(action="start", profile="explore_agent", prompt="Check tests")`. Existing synchronous calls still replay in saved sessions.
 
-An explicit `tool_name` must start with a letter or underscore and contain only letters, digits, and underscores. Omitting `tool_name` uses the profile name as is, which may contain hyphens or start with a digit. Tool names must be unique within a parent agent.
+`start` immediately returns a `run_id`. The parent can keep working or call `sleep` in the next batch. Completion wakes `sleep` and delivers a report automatically. If the parent tries to finish while work remains active, it receives a reminder. Interrupting the parent stops its children. CLI progress goes to stderr. Only the final answer reaches stdout or the workflow node output.
+
+Starts and follow-ups use the alias for approval and hooks. Prefer `sub_agent.<full alias>` for approval overrides, such as `sub_agent.code.review` for `code.review`. Result hooks review each child answer once before approved content reaches the parent and the audit log. The parent asks the user any questions. Children can still request tool approvals.
+
+Use `sub_agent(action="list")` to recover IDs and see running, paused and retained follow-up tasks. A paused child still occupies a slot while the parent continues. Both concurrency limits must be positive integers. Excess starts are rejected immediately.
+
+External ACP tasks are single-use. When a native task reports `can_follow_up=true`, pass `run_id` in place of `profile` with a new prompt. The accepted request replaces the old ID and keeps the child's history. The session keeps up to `max_total_concurrency` idle conversations, evicting the oldest first. Use `sub_agent(action="cancel", run_id=...)` to stop a run. Its receipt confirms cleanup. The report carries the outcome. Existing edits remain in place.
 
 ## Extension tool names
 

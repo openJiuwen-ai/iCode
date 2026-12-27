@@ -468,12 +468,14 @@ sub_agents:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `max_total_concurrency` | Positive integer | `3` | Maximum concurrent calls across all sub-agents (`<= 0` causes calls to fail). |
+| `max_total_concurrency` | Positive integer | `3` | Maximum concurrent calls across all sub-agents. |
 | `agents` | List of objects | `[]` | Callable sub-agent definitions. |
-| `agents[].profile` | String | Required | `name` of a loaded agent (no self-reference or duplicates; entries missing `profile` are ignored). |
-| `agents[].tool_name` | String | Sub-agent `name` | Exposed tool name. Explicit values must start with a letter or underscore and use only letters, digits, and underscores; must be unique within the parent. |
+| `agents[].profile` | String | Required | Use a loaded agent’s `name`. A missing `profile` causes a configuration error. A parent cannot reference itself. Give each use of the same profile a distinct alias. |
+| `agents[].tool_name` | String | Sub-agent `name` | Invocation alias for `sub_agent`. Use a single line with no surrounding whitespace and a unique alias within this parent. |
 | `agents[].tool_description` | String | Sub-agent `description` | Helps the parent decide when to invoke this sub-agent. |
-| `agents[].max_concurrency` | Positive integer | `3` | Max concurrent calls to this sub-agent (`<= 0` causes calls to fail). |
+| `agents[].max_concurrency` | Positive integer | `3` | Max concurrent calls to this sub-agent. |
+
+Keep existing `tool_name` and `tool_description` values when migrating. Aliases such as `docs-v2`, `code.review` and `代码检查` are valid. For a configuration error, check the reported entry for a missing `profile`, a concurrency limit other than a positive integer, or a duplicate or reserved alias. Built-in names, `web_search` and `web_fetch` are reserved. Update custom prompts, hooks and approval rules when renaming an alias. See [Sub-agent tool names](./tool-kinds-and-names.md#sub-agent-tool-names).
 
 Non-ACP sub-agents inherit their parent's `approval` policy (their own `approval` is ignored) and return their final reply (or all emitted text if the final reply is empty). ACP sub-agents return what [`result_mode`](#acp) specifies. See [Configure sub-agents](../guides/configuration/agents.md#configure-sub-agents-for-an-agent).
 

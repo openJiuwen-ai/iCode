@@ -149,7 +149,13 @@ async def test_a_sub_agents_tool_and_approval_hooks_are_recorded_for_it(
         _recording(agent_engine),
         monkeypatch,
         tmp_path,
-        main=[MockResponse(tool_calls=[("Explore", "call-1", {"prompt": "look"})]), MockResponse(text="done")],
+        main=[
+            MockResponse(
+                tool_calls=[("sub_agent", "call-1", {"action": "start", "profile": "Explore", "prompt": "look"})]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 1})]),
+            MockResponse(text="done"),
+        ],
         child=[MockResponse(tool_calls=[("read_file", "read-1", {"path": str(target)})]), MockResponse(text="read")],
     )
 
@@ -205,7 +211,15 @@ async def test_a_sub_agents_real_pre_compact_is_recorded_for_it(
         _recording(agent_engine),
         monkeypatch,
         tmp_path,
-        main=[MockResponse(tool_calls=[("Explore", "call-1", {"prompt": "read big.txt"})]), MockResponse(text="done")],
+        main=[
+            MockResponse(
+                tool_calls=[
+                    ("sub_agent", "call-1", {"action": "start", "profile": "Explore", "prompt": "read big.txt"})
+                ]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 1})]),
+            MockResponse(text="done"),
+        ],
         child=[
             MockResponse(tool_calls=[("read_file", "read-1", {"path": str(big)})]),
             MockResponse(text=note),
@@ -231,7 +245,13 @@ async def test_an_interrupted_hook_is_recorded_cancelled_and_told(
         _recording(agent_engine),
         monkeypatch,
         tmp_path,
-        main=[MockResponse(tool_calls=[("Explore", "call-1", {"prompt": "look"})]), MockResponse(text="done")],
+        main=[
+            MockResponse(
+                tool_calls=[("sub_agent", "call-1", {"action": "start", "profile": "Explore", "prompt": "look"})]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 1})]),
+            MockResponse(text="done"),
+        ],
         child=[MockResponse(text="looked")],
     )
     told: list[tuple[HookRunRecord, ...]] = []

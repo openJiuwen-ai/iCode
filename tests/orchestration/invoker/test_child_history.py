@@ -255,3 +255,27 @@ async def test_archive_state_when_anchor_not_yet_in_history_uses_active_input() 
     )
     assert archived["messages"] == [turn1_user, t1_call, t1_result]
     assert history.messages() == [turn0_user, turn0_answer]
+
+
+def test_poll_before_first_output_keeps_current_anchor_and_live_prefix() -> None:
+    from chrys.foundation.models.approval_evidence import RequestEvidenceSnapshot, ResponseContinuation
+
+    old, _ = _stamped_user("earlier")
+    prior = Message("assistant", ["earlier answer"])
+    history = _history(old, prior)
+    prompt, anchor = _stamped_user("follow up")
+    history.session.service_session_id = "prefix"
+    history.session.set_response_continuation(ResponseContinuation("token", RequestEvidenceSnapshot("request", ())))
+    for inputs in ([prompt], []):
+        history.repair_after_failure(inputs, len(history.messages()), activation_anchor_id=anchor)
+        assert history.retry_input(lambda: [prompt], activation_anchor_id=anchor) == ([], ())
+        assert history.messages() == [old, prior, prompt]
+        assert history.session.service_session_id == "prefix"
+
+
+def test_child_retry_keeps_a_report_after_the_active_seed():
+    seed, anchor = _stamped_user("run")
+    report = Message("user", ["result"], additional_properties={HistoryMarkerKind.SUB_AGENT_NOTICE_KEY: "report"})
+    history = _history(seed, report)
+    assert history.retry_input(lambda: [seed], activation_anchor_id=anchor) == ([], ())
+    assert history.messages() == [seed, report]

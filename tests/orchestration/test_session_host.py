@@ -24,9 +24,9 @@ from chrys.foundation.events.types import (
     AskUserResponse,
     Error,
     Event,
-    InvocationAborted,
     InvocationMessage,
     InvocationPaused,
+    InvocationSettled,
     InvocationToolCallResult,
     InvocationToolCallStart,
     QuestionToUser,
@@ -59,6 +59,7 @@ from chrys.service.profiles.agents.schema import (
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.tools.builtins.ask_user import ask_user
+from chrys.service.tools.builtins.sleep import sleep
 from tests.orchestration._session_host_helpers import (
     _make_agent_registry,
     _make_agent_registry_many,
@@ -713,12 +714,17 @@ async def test_session_host_hides_ask_user_from_noninteractive_model(monkeypatch
 async def test_session_host_hides_ask_user_from_delegated_agent(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     parent_client = MockChatClient(
         responses=[
-            MockResponse(tool_calls=[("Explore", "sub-1", {"prompt": "inspect the workspace"})]),
+            MockResponse(
+                tool_calls=[
+                    ("sub_agent", "sub-1", {"action": "start", "profile": "Explore", "prompt": "inspect the workspace"})
+                ]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
             MockResponse(text="delegation complete"),
         ]
     )
     sub_agent_client = MockChatClient(responses=[MockResponse(text="inspection complete")])
-    _patch_runtime(monkeypatch, [parent_client], [ask_user, _make_tool()])
+    _patch_runtime(monkeypatch, [parent_client], [ask_user, _make_tool(), sleep])
     monkeypatch.setattr(
         sub_agent_module,
         "create_client",
@@ -754,7 +760,7 @@ async def test_session_host_hides_ask_user_from_delegated_agent(monkeypatch: pyt
         await host.shutdown()
 
     assert result.text == "delegation complete"
-    assert [tool.name for tool in delegated_model_tools] == ["guarded_echo"]
+    assert [tool.name for tool in delegated_model_tools] == ["guarded_echo", "sleep"]
     delegated_request_tool_names = [tool.name for tool in delegated_request_tools]
     assert "guarded_echo" in delegated_request_tool_names
     assert "ask_user" not in delegated_request_tool_names
@@ -771,7 +777,12 @@ async def test_a_delegated_agents_tool_calls_reach_the_headless_stream(
     """
     parent_client = MockChatClient(
         responses=[
-            MockResponse(tool_calls=[("Explore", "sub-1", {"prompt": "inspect the workspace"})]),
+            MockResponse(
+                tool_calls=[
+                    ("sub_agent", "sub-1", {"action": "start", "profile": "Explore", "prompt": "inspect the workspace"})
+                ]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
             MockResponse(text="delegation complete"),
         ]
     )
@@ -781,7 +792,7 @@ async def test_a_delegated_agents_tool_calls_reach_the_headless_stream(
             MockResponse(text="inspection complete"),
         ]
     )
-    _patch_runtime(monkeypatch, [parent_client], [_make_tool()])
+    _patch_runtime(monkeypatch, [parent_client], [_make_tool(), sleep])
     monkeypatch.setattr(
         sub_agent_module,
         "create_client",
@@ -842,19 +853,24 @@ async def test_a_delegated_agents_tool_calls_reach_the_headless_stream(
 async def test_session_host_ends_a_failed_delegation_instead_of_pausing_it(
     monkeypatch: pytest.MonkeyPatch, tmp_path, host_options: dict[str, bool]
 ) -> None:
-    """A run with no card to pause on turns a child's failure into the parent's tool result.
+    """A run with no card to pause on turns a child's failure into a single report.
 
     A headless run has none; neither has an interactive one whose frontend can't
     answer a paused child (an ACP client that didn't declare it), which would wait forever.
     """
     parent_client = MockChatClient(
         responses=[
-            MockResponse(tool_calls=[("Explore", "sub-1", {"prompt": "inspect the workspace"})]),
+            MockResponse(
+                tool_calls=[
+                    ("sub_agent", "sub-1", {"action": "start", "profile": "Explore", "prompt": "inspect the workspace"})
+                ]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
             MockResponse(text="reported the failure"),
         ]
     )
     sub_agent_client = ErrorMockChatClient(outcomes=[FrameworkBoom("boom")])
-    _patch_runtime(monkeypatch, [parent_client], [_make_tool()])
+    _patch_runtime(monkeypatch, [parent_client], [_make_tool(), sleep])
     _hand_out_sub_agent_client(monkeypatch, sub_agent_client)
     settings, model_registry = _make_settings_and_models()
     parent_profile = _make_profile(approval_default="skip")
@@ -884,13 +900,16 @@ async def test_session_host_ends_a_failed_delegation_instead_of_pausing_it(
     assert result.text == "reported the failure"
     assert sub_agent_client.call_count == 1
     assert not any(isinstance(event, InvocationPaused) for event in result.events)
-    (ended,) = [event for event in result.events if isinstance(event, InvocationAborted)]
-    assert "boom" in ended.last_error
+    (ended,) = [event for event in result.events if isinstance(event, InvocationSettled)]
+    assert ended.status == "failed"
+    assert "boom" not in ended.card_text
     (delegated,) = [
-        event for event in result.events if isinstance(event, InvocationToolCallResult) and event.origin.kind == "turn"
+        event
+        for event in result.events
+        if isinstance(event, InvocationToolCallResult) and event.call_id == ended.parent_call_id
     ]
-    assert delegated.result.startswith("Error: sub-agent 'Explore' failed — ")
-    assert "boom" in delegated.result
+    assert delegated.metadata["sub_agent_invocation_id"] == ended.origin.invocation_id
+    assert "boom" not in delegated.result
 
 
 @pytest.mark.parametrize(

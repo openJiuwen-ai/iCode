@@ -61,6 +61,7 @@ def agent_profile_context_fingerprint(
     memory_text: str = "",
     effective_sub_agents: list[dict[str, Any]] | None = None,
     allow_user_interaction: bool = True,
+    async_subagents: bool = False,
     auto_memory: Mapping[str, Any] | None = None,
 ) -> str:
     """Return a stable fingerprint for agent and loaded-memory context sent to the model."""
@@ -72,6 +73,8 @@ def agent_profile_context_fingerprint(
         "effective_sub_agents": effective_sub_agents or [],
         "capabilities": {"user_interaction": allow_user_interaction},
     }
+    if async_subagents:
+        payload["capabilities"]["async_subagents"] = True
     if auto_memory is not None:
         payload["auto_memory"] = dict(auto_memory)
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)

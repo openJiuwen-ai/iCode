@@ -20,6 +20,45 @@ def _shown(text: str, segment: str) -> Content:
     return Content.from_text(text, additional_properties={ANSWER_SEGMENT_KEY: segment})
 
 
+def test_resume_drops_only_the_stale_reminder_after_the_last_tool_exchange() -> None:
+    def reminder(item_id: str) -> Message:
+        return Message(
+            "user",
+            ["running"],
+            additional_properties={
+                HistoryMarkerKind.SUB_AGENT_NOTICE_KEY: "reminder",
+                ANALYTICS_ITEM_ID_KEY: item_id,
+            },
+        )
+
+    def guidance() -> Message:
+        return Message("user", ["running"], additional_properties={HistoryMarkerKind.INJECTED_KEY: True})
+
+    call = Message("assistant", [Content.from_function_call(call_id="read", name="inspect", arguments="{}")])
+    result = Message("tool", [Content.from_function_result(call_id="read", result="found")])
+    history, messages = _history(
+        reminder("a" * 32),
+        guidance(),
+        call,
+        result,
+        Message("assistant", [_shown("draft", "draft")]),
+        reminder("b" * 32),
+        guidance(),
+        guidance(),
+    )
+    kept = messages[:5] + messages[-2:]
+    assert history.prepare_local_resume() == ("subagent-" + "b" * 32, "draft")
+    assert len(messages) == len(kept) and all(a is b for a, b in zip(messages, kept, strict=True))
+    assert history.prepare_local_resume() == ()
+
+    # Guidance queued after a draft must not shield the stale reminder behind it.
+    reminder_id = "c" * 32
+    late = guidance()
+    messages.extend([reminder(reminder_id), Message("assistant", [_shown("progress", "part")]), late])
+    assert history.prepare_local_resume() == ("part", "subagent-" + reminder_id)
+    assert messages == [*kept, late]
+
+
 def _hosted() -> list[Content]:
     return [
         Content.from_hosted_tool_call(

@@ -23,8 +23,8 @@ SRC = SRC_ROOT / "chrys"
 
 # These are caller/request correlation protocols, not agent execution facts.
 _INVOCATION_COMMAND_FIELDS = {
-    "InvocationRetryRequested": {"invocation_id"},
-    "InvocationAbortRequested": {"invocation_id"},
+    "InvocationRetryRequested": {"invocation_id", "pause_event_id"},
+    "InvocationAbortRequested": {"invocation_id", "pause_event_id"},
 }
 _NON_INVOCATION_CORRELATION_FIELDS = {
     "ApprovalRequest": {"call_id", "tool_name"},
@@ -54,6 +54,11 @@ def _invocation_payload_ids(name: str) -> set[str]:
     # The extension names the producer of a context key. Only origin routes the update.
     if name == "InvocationContextUpdate":
         return _INVOCATION_PAYLOAD_IDS | {"extension_id"}
+    # These identify delivered records, not an alternate owner for the fact.
+    if name == "InvocationDelegationReminder":
+        return _INVOCATION_PAYLOAD_IDS | {"item_id"}
+    if name == "InvocationDelegationsDrained":
+        return _INVOCATION_PAYLOAD_IDS | {"unsent_ids"}
     return _INVOCATION_PAYLOAD_IDS
 
 
@@ -405,7 +410,7 @@ def _check_invocation_event_family(source: str) -> None:
         if name.startswith("Invocation"):
             assert name in _INVOCATION_COMMAND_FIELDS, f"{name}: counterfeit invocation fact"
             assert _effective_event_fields(classes, name) - envelope == _INVOCATION_COMMAND_FIELDS[name], (
-                f"{name}: command fields minus Event envelope must be exactly invocation_id"
+                f"{name}: command fields must identify the invocation and optional pause ticket"
             )
     for name in family:
         node = classes[name]
@@ -633,7 +638,7 @@ def _check_runtime_invocation_event_family(module: ModuleType, classes: dict[str
         else:
             if name in _INVOCATION_COMMAND_FIELDS:
                 assert fields - envelope == _INVOCATION_COMMAND_FIELDS[name], f"{name}: runtime command fields"
-            correlation = effective & {"call_id", "invocation_id", "tool_name"}
+            correlation = effective & {"call_id", "invocation_id", "pause_event_id", "tool_name"}
             assert correlation == _NON_INVOCATION_CORRELATION_FIELDS.get(name, set()), (
                 f"{name}: runtime correlation allowlist mismatch"
             )
@@ -655,7 +660,12 @@ def _non_invocation_correlation_fields(source: str) -> dict[str, set[str]]:
     family = _event_descendants(classes, "InvocationEvent")
     fields: dict[str, set[str]] = {}
     for name in sorted(event_classes - family - {"Event"}):
-        correlation = _effective_event_fields(classes, name) & {"call_id", "invocation_id", "tool_name"}
+        correlation = _effective_event_fields(classes, name) & {
+            "call_id",
+            "invocation_id",
+            "pause_event_id",
+            "tool_name",
+        }
         if correlation:
             fields[name] = correlation
     return fields
@@ -673,7 +683,7 @@ def test_non_invocation_events_only_declare_allowlisted_correlation_fields() -> 
     )
 
 
-@pytest.mark.parametrize("field", ["call_id", "invocation_id", "tool_name"])
+@pytest.mark.parametrize("field", ["call_id", "invocation_id", "pause_event_id", "tool_name"])
 @pytest.mark.parametrize("base", ["Event", "Intermediate"])
 @pytest.mark.parametrize("annotation", ["", ": str"])
 def test_event_correlation_guard_detects_direct_and_inherited_declarations(
@@ -716,8 +726,12 @@ class ApprovalRequest(Event):
 class HookConfirmationRequest(Event): tool_name: str = ""
 class QuestionToUser(Event): call_id: str = ""
 class SleepSkip(Event): call_id: str = ""
-class InvocationRetryRequested(Event): invocation_id: str = ""
-class InvocationAbortRequested(Event): invocation_id: str = ""
+class InvocationRetryRequested(Event):
+    invocation_id: str = ""
+    pause_event_id: str = ""
+class InvocationAbortRequested(Event):
+    invocation_id: str = ""
+    pause_event_id: str = ""
 class WorkflowNodeStateChanged(Event): invocation_id: str = ""
 """
 
@@ -763,8 +777,8 @@ def test_event_correlation_guard_pins_exact_allowlist() -> None:
         "QuestionToUser": {"call_id"},
         "SleepSkip": {"call_id"},
         "WorkflowNodeStateChanged": {"invocation_id"},
-        "InvocationRetryRequested": {"invocation_id"},
-        "InvocationAbortRequested": {"invocation_id"},
+        "InvocationRetryRequested": {"invocation_id", "pause_event_id"},
+        "InvocationAbortRequested": {"invocation_id", "pause_event_id"},
     } == _NON_INVOCATION_CORRELATION_FIELDS
 
 
@@ -1150,7 +1164,8 @@ def test_event_guard_does_not_exempt_new_envelope_identity(runtime: bool, monkey
 
 
 _A3_RUNTIME_SOURCE = (
-    _RUNTIME_EVENT_SOURCE + '@dataclass\nclass InvocationRetryRequested(Event): invocation_id: str = ""\n'
+    _RUNTIME_EVENT_SOURCE
+    + '@dataclass\nclass InvocationRetryRequested(Event): invocation_id: str = ""; pause_event_id: str = ""\n'
 )
 
 _A3_CASES = [

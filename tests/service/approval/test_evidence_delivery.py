@@ -643,7 +643,16 @@ async def test_real_sub_agent_tools_kernel_delegation_delivers_parent_and_child_
     target = tmp_path / "child-output.txt"
     parent_client = ErrorMockChatClient(
         [
-            MockResponse(tool_calls=[("Worker", "call-delegate-1", {"prompt": "Write child-output.txt"})]),
+            MockResponse(
+                tool_calls=[
+                    (
+                        "sub_agent",
+                        "call-delegate-1",
+                        {"action": "start", "profile": "Worker", "prompt": "Write child-output.txt"},
+                    )
+                ]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
             MockResponse(text="Parent finished."),
         ]
     )
@@ -747,7 +756,7 @@ async def test_real_sub_agent_tools_kernel_delegation_delivers_parent_and_child_
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_real_sub_agent_tools_acp_delegation_delivers_inherited_and_bridge_evidence(
+async def test_async_acp_delegation_inherits_evidence_and_cannot_prompt_the_user(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     agent_engine: AgentEngineFactory,
@@ -755,7 +764,16 @@ async def test_real_sub_agent_tools_acp_delegation_delivers_inherited_and_bridge
     """Real AgentEngine -> SubAgentTools ACP delegation -> AcpPermissionBroker -> EvidenceApprovalJudge."""
     parent_client = ErrorMockChatClient(
         [
-            MockResponse(tool_calls=[("ExternalWorker", "call-acp-1", {"prompt": "Inspect repository safely"})]),
+            MockResponse(
+                tool_calls=[
+                    (
+                        "sub_agent",
+                        "call-acp-1",
+                        {"action": "start", "profile": "ExternalWorker", "prompt": "Inspect repository safely"},
+                    )
+                ]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
             MockResponse(text="Parent received ACP worker output."),
         ]
     )
@@ -792,7 +810,7 @@ async def test_real_sub_agent_tools_acp_delegation_delivers_inherited_and_bridge
                     ],
                 },
             )
-            assert reply["cancelled"] is False
+            assert reply["cancelled"] is True
             options = (
                 PermissionOption(optionId="allow", name="Allow", kind="allow_once"),
                 PermissionOption(optionId="deny", name="Deny", kind="reject_once"),
@@ -834,7 +852,10 @@ async def test_real_sub_agent_tools_acp_delegation_delivers_inherited_and_bridge
 
     bus = EventBus()
 
+    questions = []
+
     async def _answer_acp_question(event: QuestionToUser) -> None:
+        questions.append(event)
         await bus.publish(
             AskUserResponse(
                 request_id=event.request_id,
@@ -879,11 +900,8 @@ async def test_real_sub_agent_tools_acp_delegation_delivers_inherited_and_bridge
         for msg in ev.inherited_context.parent_evidence.request_snapshot.messages
         for part in msg.parts
     )
-    assert len(ev.acp_input_bridge) == 1
-    bridge = ev.acp_input_bridge[0]
-    assert bridge.answered is True
-    assert bridge.questions[0].multi_select is True
-    assert bridge.questions[0].options[0].description == "Inspect without editing files."
+    assert not questions
+    assert not ev.acp_input_bridge
     assert ev.remote_tool_identity is not None
     assert ev.remote_tool_identity.standard_kind == "execute"
     assert ev.remote_tool_identity.extension_tool_kind == "filesystem.read"
@@ -904,7 +922,16 @@ async def test_real_workflow_node_and_workflow_to_kernel_child_deliver_anchor_an
     node_client = ErrorMockChatClient(
         [
             MockResponse(tool_calls=[("write_file", "wf-w1", {"path": str(direct_target), "content": "from-node"})]),
-            MockResponse(tool_calls=[("ChildWorker", "wf-del1", {"prompt": "Write wf-child.txt"})]),
+            MockResponse(
+                tool_calls=[
+                    (
+                        "sub_agent",
+                        "wf-del1",
+                        {"action": "start", "profile": "ChildWorker", "prompt": "Write wf-child.txt"},
+                    )
+                ]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
             MockResponse(text="Workflow node completed."),
         ]
     )
@@ -943,7 +970,7 @@ async def test_real_workflow_node_and_workflow_to_kernel_child_deliver_anchor_an
         model=ModelConfig(profile_id="model"),
         tools=ToolsConfig(builtins=["filesystem.write"]),
         skills=SkillsConfig(auto_load_user_agents_skills=False, auto_load_cwd_agents_skills=False),
-        approval=ApprovalConfig(default="require"),
+        approval=ApprovalConfig(default="require", overrides={"sleep": "skip"}),
         compaction=CompactionConfig(enabled=False),
         sub_agents=SubAgentsConfig(agents=[SubAgentRef(profile="ChildWorker", tool_name="ChildWorker")]),
     )

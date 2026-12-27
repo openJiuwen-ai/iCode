@@ -175,6 +175,13 @@ class ApprovalPolicy:
                     _warn_shadowed_tool_name_override(key, tools, in_toolset=key in tool_kinds)
                 self._kind_overrides[key] = safe_rule
             elif split := _split_kind_tool_override(key, known_kinds):
+                if key in tool_names and (kind := self._initial_tool_kinds.get(key)):
+                    logger.warning(
+                        "Approval override %r targets the %r tool named %r. Use %r to target the full alias.",
+                        key,
+                        *split,
+                        f"{kind}.{key}",
+                    )
                 self._kind_tool_overrides[split] = safe_rule
             else:
                 self._tool_overrides[key] = safe_rule

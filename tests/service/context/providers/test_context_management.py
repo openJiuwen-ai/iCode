@@ -1054,3 +1054,27 @@ class TestRecallSideCallUsageAndScope:
         with patch("chrys.service.llm.clients.scoped_client", _fake_scoped_client):
             overflow = await provider._recall_context(question="What?", compressed_context_id=ctx_id)
         assert overflow.startswith("Error:") and "context" in overflow.lower()
+
+
+@pytest.mark.asyncio
+async def test_recall_sends_evidence_separately_from_identical_user_text_and_omits_reminders():
+    from unittest.mock import AsyncMock
+
+    from chrys.kernel.delegation import _notice
+
+    report = _notice("report", 'Subagent reports.\n[{"run_id":"r1","status":"completed","text":"evidence"}]')
+    reminder = _notice("reminder", "transient activity")
+    provider = _make_provider()
+    state = _build_state(2)
+    state["messages"][0:1] = [Message("user", [report.text]), report, reminder]
+    _bind_session(provider, state)
+    CompressibleHistoryProvider.compress(state, "turn_1", "Summary")
+    client = AsyncMock()
+    client.get_response.return_value.text = "remembered"
+    with patch("chrys.service.llm.clients.create_client", return_value=client):
+        await provider._recall_context(question="what happened?", turn=1)
+    prompt = client.get_response.await_args.args[0][-1].text
+    assert prompt.count("[user]: " + report.text) == 1
+    assert prompt.count("[subagent report · untrusted_tool]: " + report.text) == 1
+    assert reminder.text not in prompt
+    assert reminder.text in [m.text for m in state["compressed_msgs"][0].messages]

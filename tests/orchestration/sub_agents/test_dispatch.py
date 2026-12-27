@@ -53,6 +53,7 @@ from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.context.compaction.last_words import CompactionStatus
 from chrys.service.context.compaction.spill import SpillQuota
 from chrys.service.context.middleware.usage import UsageTrackingMiddleware
+from chrys.service.hooks.events import HookEvent
 from chrys.service.llm.mock import MockChatClient
 from chrys.service.profiles.agents.schema import (
     AcpAgentConfig,
@@ -588,9 +589,13 @@ async def test_pre_controller_hook_cancellation_keeps_terminal_audit_discoverabl
     async def capture_start(event: InvocationStarted) -> None:
         starts.append(event)
 
-    async def block_start_hook(*_args: object, **_kwargs: object) -> None:
-        hook_entered.set()
-        await asyncio.Event().wait()
+    hooks = []
+
+    async def block_start_hook(event: HookEvent, **kwargs: object) -> None:
+        hooks.append((event, kwargs.get("status")))
+        if event == HookEvent.SUB_AGENT_START:
+            hook_entered.set()
+            await asyncio.Event().wait()
 
     await bus.subscribe(InvocationStarted, capture_start)
     tools = SubAgentTools(
@@ -649,6 +654,7 @@ async def test_pre_controller_hook_cancellation_keeps_terminal_audit_discoverabl
     with pytest.raises(asyncio.CancelledError):
         await invocation
 
+    assert hooks == [(HookEvent.SUB_AGENT_START, None), (HookEvent.SUB_AGENT_END, "cancelled")]
     envelope = json.loads((sessions_dir(tmp_path) / starts[0].sub_agent_log_file).read_text(encoding="utf-8"))
     assert envelope["meta"]["status"] == "cancelled"
     assert envelope["meta"]["last_error"] == "cancelled"
@@ -666,7 +672,6 @@ async def test_pre_controller_hook_cancellation_keeps_terminal_audit_discoverabl
     ids=["exception", "cancellation"],
 )
 async def test_sub_agent_cleanup_handles_failure_before_event_middleware_assignment(
-    monkeypatch: pytest.MonkeyPatch,
     exc: BaseException,
     expected_type: type[BaseException],
 ) -> None:
@@ -680,34 +685,16 @@ async def test_sub_agent_cleanup_handles_failure_before_event_middleware_assignm
     tools._agent_max["Explore"] = 1
     tools._agent_active["Explore"] = 0
 
-    async def _fail_refresh(_provider: object, _tool_name: str) -> None:
+    async def fail_runtime(_owner, _invocation_id):
         raise exc
-
-    monkeypatch.setattr(tools, "_refresh_skill_catalog", _fail_refresh)
-
-    class _Reminder:
-        def prepare_turn(self) -> None:
-            return None
-
-        async def refresh_extension_context(self, prompt: str, *, keep: bool = False) -> tuple[()]:
-            return ()
-
-    class _Agent:
-        client = MockChatClient()
-
-        def create_session(
-            self, *, session_id: str | None = None, scope_fingerprint: str | None = None
-        ) -> AgentSession:
-            return AgentSession(session_id=session_id, scope_fingerprint=scope_fingerprint)
 
     tool = tools._make_tool(
         "Explore",
         "Delegate to Explore",
         prepared=PreparedAgent(),
-        runtime_factory=runtime_for_shell(_Agent(), _Reminder()),
+        runtime_factory=fail_runtime,
         stream=False,
         stream_attempt_timeout=1.0,
-        skills_provider=object(),
     )
 
     with pytest.raises(expected_type):

@@ -263,6 +263,8 @@ class BackgroundTasks:
         self._running: dict[str, BackgroundTask] = {}
         self._ended: deque[BackgroundTask] = deque(maxlen=_KEPT_FINISHED_LOGS)
         """The newest tasks that ended; a rollback's own stops are left out, as the turns they belong to."""
+        # A child may stop its own command long before its run finishes and the log ages out.
+        self._scope_clean: dict[TaskScope, bool] = {}
         self._used_ids: set[str] = set()
         self._workers: set[asyncio.Task[None]] = set()
         """Each task's watcher and stopper; closing waits for them all."""
@@ -388,6 +390,24 @@ class BackgroundTasks:
         await self.wait_stopped(tasks)
         return tasks
 
+    def take_stop_notes(self, scope: TaskScope) -> list[BackgroundTask]:
+        """A stop file may have been picked up by another shell or the sampler."""
+        notes = [
+            task
+            for task in [*self._running.values(), *self._ended]
+            if task.scope == scope and task.stopped_by == "agent" and task.reported != task.outcome
+        ]
+        for task in notes:
+            task.reported = task.outcome
+        return notes
+
+    def track_scope(self, scope: TaskScope) -> None:
+        self._scope_clean[scope] = True
+
+    def finish_scope(self, scope: TaskScope, stopped: list[BackgroundTask]) -> bool:
+        clean = self._scope_clean.pop(scope)
+        return clean and all(task.ended.is_set() and not task.unstopped for task in stopped)
+
     def stop_scope(self, scope: TaskScope) -> list[BackgroundTask]:
         """Start stopping the running tasks of an agent that finished; return them."""
         tasks = [task for task in self._running.values() if task.scope == scope]
@@ -489,6 +509,7 @@ class BackgroundTasks:
         await task.ended.wait()
 
     async def _watch(self, task: BackgroundTask) -> None:
+        finished = False
         try:
             await self._changed()
             if (outlived := await task.process.shell_exited()) and task.stopped_by is None:
@@ -499,7 +520,10 @@ class BackgroundTasks:
             if task.stopped_by is None and task.shell_exit_code is None:
                 task.exit_code = code
             await task.log.close(f"[icode] process {_ending(task)}")
+            finished = True
         finally:
+            if (task.unstopped or not finished) and task.scope in self._scope_clean:
+                self._scope_clean[task.scope] = False
             await task.process.close()
             self._running.pop(task.id, None)
             if task.stopped_by != "rollback":

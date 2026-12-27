@@ -20,7 +20,7 @@ from typing import Any, Protocol
 
 from textual.widget import Widget
 
-from chrys.app.tui.widgets.chat.tool_call import BaseToolCard, ToolCall
+from chrys.app.tui.widgets.chat.tool_call import BaseToolCard, ToolCall, _chat_tool_kind
 from chrys.foundation.hosted_tools import HostedToolFamily
 from chrys.foundation.i18n import MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
@@ -129,7 +129,8 @@ def register_dynamic_renderer(tool_name: str, cls: _ToolRendererFactory) -> None
     hijack the builtin shell renderer for the rest of the process.
     """
     _ensure_loaded()
-    _REGISTRY.setdefault(tool_name, cls)
+    if tool_name != "sub_agent":
+        _REGISTRY.setdefault(tool_name, cls)
 
 
 def resolve_tool_widget_class(
@@ -169,6 +170,8 @@ def create_tool_widget(
     Returns a specialized widget if one is registered for *tool_name*,
     falls back to *tool_kind* registry, otherwise returns the base ToolCall.
     """
+    if not provider_hosted:
+        tool_kind = _chat_tool_kind(tool_name, tool_kind, args)
     cls = resolve_tool_widget_class(tool_name, tool_kind, provider_hosted=provider_hosted, hosted_family=hosted_family)
     widget = cls(call_id, tool_name, args_summary, args=args)
     if isinstance(widget, BaseToolCard):

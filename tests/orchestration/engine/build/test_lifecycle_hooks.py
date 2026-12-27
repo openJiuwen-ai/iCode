@@ -60,6 +60,7 @@ class _FakeExecutor:
     def __init__(self) -> None:
         self.history_state: dict = {}
         self.service_session_id = ""
+        self.pending_continuation_token = None
         self.service_session_model: str | None = None
         self.service_session_storage_enabled = False
         self.service_prefix = None
@@ -831,6 +832,33 @@ async def test_soft_restart_rearms_preserved_phase4_state(
     assert state.get_last_words_manifest()[0]["record_id"] == "r1"
     assert state.get_drop_round_breaker() == breaker
     assert middleware.sources.archive_pointer.record_count_state() == 7
+
+
+@pytest.mark.asyncio
+async def test_reload_does_not_reuse_the_prefix_of_a_pending_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, engine_services
+) -> None:
+    monkeypatch.setenv("CHRYS_LOCALE", "en")
+    profile = AgentProfile(name="Code")
+    engine = assemble_agent_engine(EventBus(), settings=Settings())
+    engine.session.agent_profile = profile
+    engine.session.install_workspace(plan_workspace(Workspace(primary_cwd=str(tmp_path))))
+    install_loaded_agent(engine, bindings=_FakeExecutor())  # type: ignore[assignment]
+    engine.current.loaded.bindings.backend.service_session_id = "response-session"
+    engine.current.loaded.bindings.backend.service_session_storage_enabled = True
+    engine.current.loaded.bindings.inputs.pending_continuation_token = "pending"
+    monkeypatch.setattr("chrys.orchestration.engine.loader._can_reuse_responses_service_session", lambda **_: True)
+
+    async def _fake_build_agent(_profile: AgentProfile, staged: StagedBuild, **_kwargs: object) -> CompletedBuild:
+        candidate = _completed_build(engine, staged, engine_services=engine_services)
+        candidate = replace(candidate, loaded=replace(candidate.loaded, bindings=_FakeExecutor()))
+        return candidate
+
+    monkeypatch.setattr(engine.loader, "build", _fake_build_agent)
+
+    await engine.loader.reload(profile, operation="reload")
+
+    assert engine.current.loaded.bindings.backend.service_session_id == ""
 
 
 @pytest.mark.asyncio

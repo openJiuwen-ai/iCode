@@ -45,6 +45,7 @@ from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
+from chrys.foundation.models.invocations import InvocationOrigin
 
 logger = logging.getLogger(__name__)
 
@@ -184,9 +185,13 @@ class ApprovalQueueController:
         self,
         port: ApprovalDialogPort,
         *,
+        can_open: Callable[[], bool] = lambda: True,
+        changed: Callable[[], None] = lambda: None,
         render_message: Callable[[MessageRef], str] = format_message,
         timeout_seconds: Callable[[], float] = lambda: DEFAULT_APPROVAL_TIMEOUT_SECONDS,
     ) -> None:
+        self._can_open = can_open
+        self._changed = changed
         self._timeout_seconds = timeout_seconds
         self._timeouts: dict[str, ApprovalTimer] = {}
         self._closed = False
@@ -206,7 +211,7 @@ class ApprovalQueueController:
         # Requests that need a person: manual, or flagged by the judge. Covers
         # queued requests too — the queue shows them one at a time, and a wait
         # the user cannot see yet is still a wait.
-        self._awaiting_user: set[str] = set()
+        self._awaiting_user: dict[str, InvocationOrigin | None] = {}
 
     def _mark_terminal(self, request_id: str) -> None:
         """Record a bounded cancellation tombstone so late verdicts/callbacks cannot revive *request_id*."""
@@ -216,32 +221,28 @@ class ApprovalQueueController:
 
     @property
     def awaiting_user(self) -> bool:
-        """A request waits for the user's decision: queued or an open dialog."""
-        for request_id in self._awaiting_user:
-            dialog = self.open_dialogs.get(request_id)
-            if dialog is None:
-                # Confirmed to need the user, still behind the dialog queue.
-                return True
-            if not dialog.is_dismissed and not dialog.user_decision_submitted:
-                return True
-        return False
+        return any(self._waiting(key) for key in self._awaiting_user)
 
-    def _track_user(self, request_id: str) -> None:
-        """Register that a request will need the user, without announcing it yet.
+    def _waiting(self, request_id: str) -> bool:
+        dialog = self.open_dialogs.get(request_id)
+        return dialog is None or not (dialog.is_dismissed or dialog.user_decision_submitted)
 
-        Queued requests stay silent until their dialog opens (or the judge
-        flags an open one); ``_require_user`` does the announcing, once per
-        request.
-        """
-        self._awaiting_user.add(request_id)
+    def pending_origins(self) -> set[InvocationOrigin]:
+        return {origin for key, origin in self._awaiting_user.items() if origin and self._waiting(key)}
 
-    def _require_user(self, request_id: str) -> None:
-        # Announce that this request needs a person: when its dialog opens,
-        # or when the judge flags a dialog that is already open. Each request
-        # reaches exactly one of those points, since queueing stays silent
-        # (see _track_user).
-        self._awaiting_user.add(request_id)
+    def _track_user(self, event: ApprovalRequest | ApprovalReviewed) -> None:
+        if event.request_id not in self._awaiting_user:
+            self._awaiting_user[event.request_id] = event.origin
+            self._changed()
+
+    def _require_user(self, event: ApprovalRequest | ApprovalReviewed) -> None:
+        self._track_user(event)
         self._port.notify_approval_required()
+
+    def _untrack_user(self, request_id: str) -> None:
+        if request_id in self._awaiting_user:
+            del self._awaiting_user[request_id]
+            self._changed()
 
     def close(self) -> None:
         """Stop UI-owned timers when the main screen is removed."""
@@ -285,7 +286,7 @@ class ApprovalQueueController:
         if self._closed or dialog is None or dialog.is_dismissed or dialog.user_decision_submitted:
             return
         self.open_dialogs.pop(request_id)
-        self._awaiting_user.discard(request_id)
+        self._untrack_user(request_id)
         # Publish the rejection even if another modal covers this one. Its
         # eventual dismissal callback must not publish a second response.
         self.cancelled_requests.add(request_id)
@@ -329,7 +330,7 @@ class ApprovalQueueController:
                 # the user even while it waits behind another open dialog. A
                 # judging request waits for its verdict first. Silent until
                 # its dialog opens.
-                self._track_user(event.request_id)
+                self._track_user(event)
             if not self.dialog_open:
                 self.show_next()
 
@@ -339,6 +340,9 @@ class ApprovalQueueController:
     def show_next(self) -> None:
         """Show the next queued approval, draining cached AUTO verdicts."""
         while self.queue:
+            if not self._can_open():
+                self.dialog_open = False
+                return
             event = self.queue.popleft()
             approval_body = self.bodies.pop(event.request_id, None)
             cached = self.pending_verdicts.pop(event.request_id, None)
@@ -358,7 +362,7 @@ class ApprovalQueueController:
             ) -> None:
                 self._cancel_timeout(_req)
                 dialog = self.open_dialogs.pop(_req, None)
-                self._awaiting_user.discard(_req)
+                self._untrack_user(_req)
                 if _req in self.cancelled_requests or _req in self._terminal_requests:
                     self.cancelled_requests.discard(_req)
                     return
@@ -407,7 +411,7 @@ class ApprovalQueueController:
             if not event.judging or cached is not None:
                 self._start_timeout(event.request_id)
             if not event.judging:
-                self._require_user(event.request_id)
+                self._require_user(event)
 
             self._port.debug(
                 "ApprovalRequest",
@@ -419,7 +423,7 @@ class ApprovalQueueController:
                     "ApprovalJudge",
                     f"{event.tool_name} (flagged pre-mount: {cached.reason[:60]})",
                 )
-                self._require_user(event.request_id)
+                self._require_user(event)
             return
 
         self.dialog_open = False
@@ -436,7 +440,7 @@ class ApprovalQueueController:
             # Every path below abandons the request, including the early
             # returns; the wait must not outlive them or the tab keeps its
             # question mark forever.
-            self._awaiting_user.discard(event.request_id)
+            self._untrack_user(event.request_id)
             if self.deferred.pop(event.request_id, None) is not None:
                 self.bodies.pop(event.request_id, None)
                 self._sync_review_count()
@@ -453,7 +457,6 @@ class ApprovalQueueController:
                 return
 
             dialog = self.open_dialogs.pop(event.request_id, None)
-            self._awaiting_user.discard(event.request_id)
             if dialog is None:
                 return
             # Set the marker before dismissing. Textual normally schedules the
@@ -487,7 +490,7 @@ class ApprovalQueueController:
             self.queue.append(deferred)
             # The judge flagged it, so the user must decide — even while it
             # queues behind another open dialog. Announced when it opens.
-            self._track_user(event.request_id)
+            self._track_user(deferred)
             if not self.dialog_open:
                 self.show_next()
             return
@@ -512,7 +515,7 @@ class ApprovalQueueController:
                 self._start_timeout(event.request_id)
             self._port.debug("ApprovalJudge", f"{self._port.approval_dialog_tool_name(dialog)} ({label})")
             if not event.approved:
-                self._require_user(event.request_id)
+                self._require_user(event)
             return
 
         for queued in self.queue:
@@ -520,7 +523,7 @@ class ApprovalQueueController:
                 self.pending_verdicts[event.request_id] = event
                 if not event.approved:
                     # Flagged while queued: the user decides once it opens.
-                    self._track_user(event.request_id)
+                    self._track_user(queued)
                 self._port.debug("ApprovalJudge", f"{queued.tool_name} ({label}, cached)")
                 return
 
@@ -606,7 +609,15 @@ class HookConfirmationQueueController:
     and an interrupt's included, so there is no separate clear to keep in step.
     """
 
-    def __init__(self, port: HookConfirmationPort) -> None:
+    def __init__(
+        self,
+        port: HookConfirmationPort,
+        *,
+        can_open: Callable[[], bool] = lambda: True,
+        changed: Callable[[], None] = lambda: None,
+    ) -> None:
+        self._can_open = can_open
+        self._changed = changed
         self._port = port
         self.queue: deque[HookConfirmationRequest] = deque()
         self.open_request: HookConfirmationRequest | None = None
@@ -615,12 +626,21 @@ class HookConfirmationQueueController:
 
     @property
     def awaiting_user(self) -> bool:
-        return self.open_request is not None or bool(self.queue)
+        return (self.open_request is not None and self.open_request.request_id not in self._withdrawn) or bool(
+            self.queue
+        )
+
+    def pending_origins(self) -> set[InvocationOrigin]:
+        origins = {item.origin for item in self.queue if item.origin is not None}
+        if self.open_request and self.open_request.origin and self.open_request.request_id not in self._withdrawn:
+            origins.add(self.open_request.origin)
+        return origins
 
     def on_request(self, event: HookConfirmationRequest) -> None:
         if not event.claim.try_claim():
             return
         self.queue.append(event)
+        self._changed()
         if self.open_request is None:
             self.show_next()
 
@@ -628,10 +648,12 @@ class HookConfirmationQueueController:
         for queued in list(self.queue):
             if queued.request_id == event.request_id:
                 self.queue.remove(queued)
+                self._changed()
                 return
         if self.open_request is not None and self.open_request.request_id == event.request_id:
             # Ended without the user: close the dialog, and answer nothing when it closes.
             self._withdrawn.add(event.request_id)
+            self._changed()
             if self._open_dialog is not None:
                 self._port.dismiss_hook_confirmation(self._open_dialog)
 
@@ -640,6 +662,8 @@ class HookConfirmationQueueController:
             self.open_request = None
             self._open_dialog = None
             return
+        if not self._can_open():
+            return
         event = self.queue.popleft()
         self.open_request = event
 
@@ -647,6 +671,7 @@ class HookConfirmationQueueController:
             if self.open_request is _event:
                 self.open_request = None
                 self._open_dialog = None
+                self._changed()
             if _event.request_id in self._withdrawn:
                 self._withdrawn.discard(_event.request_id)
             else:
@@ -663,6 +688,7 @@ class HookConfirmationQueueController:
             logger.exception("Showing hook confirmation %s failed", event.request_id)
             self.open_request = None
             self._open_dialog = None
+            self._changed()
             self._port.publish_hook_confirmation_answer(event.session_id, event.request_id, "frontend_unavailable")
             self.show_next()
 
@@ -670,7 +696,8 @@ class HookConfirmationQueueController:
 class QuestionQueueController:
     """Own the ask_user modal queue and inline handoff state."""
 
-    def __init__(self, port: QuestionDialogPort) -> None:
+    def __init__(self, port: QuestionDialogPort, *, can_open: Callable[[], bool] = lambda: True) -> None:
+        self._can_open = can_open
         self._port = port
         self.queue: deque[QuestionToUser] = deque()
         self.dialog_open = False
@@ -730,6 +757,13 @@ class QuestionQueueController:
             self._port.notify_ask_user()
             self._debug_question(event)
             self.show_next()
+            return
+
+        if not self._can_open():
+            self.queue.appendleft(event)
+            if draft is not None:
+                self.drafts[event.request_id] = draft
+            self.dialog_open = False
             return
 
         def _on_result(result: object, _req: str = event.request_id, _event: QuestionToUser = event) -> None:

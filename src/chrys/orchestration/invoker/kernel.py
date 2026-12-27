@@ -315,6 +315,12 @@ class KernelConversation:
     def clear_response_continuation(self) -> None:
         self.session.clear_response_continuation()
 
+    def release_context_delivery(self) -> None:
+        """Leave the saved session free to bind the next activation's extension scope."""
+        if self.session.context_delivery is self._extension_delivery:
+            self.session.context_delivery = None
+        self._extension_delivery = None
+
     def _bind_context(self, origin: InvocationOrigin, events: ExtensionEvents | None) -> ContextDelivery | None:
         if self._emitter is None or origin.kind == "side_question":
             return None
@@ -462,6 +468,7 @@ class KernelConversation:
                                 run_kwargs["middleware"] = middleware
                             if events is not None:
                                 await events.settle_pending(self._attempts.retained_answer_segments)
+                        execution_binding.validity.require_valid()
                         await self._observer.succeeded(response)
                 except asyncio.CancelledError as exc:
                     cancellation = exc

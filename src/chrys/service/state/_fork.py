@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from chrys.foundation.guard import SANDBOX_EVENTS_FILE
 from chrys.foundation.models.session_surface import SessionSurface
+from chrys.foundation.models.turns import is_human_user_message
 from chrys.foundation.platform.files import (
     atomic_write_owner_only_bytes,
     atomic_write_owner_only_text,
@@ -691,7 +692,7 @@ class SessionForkMixin:
         for messages in groups:
             if isinstance(messages, list):
                 for message in messages:
-                    if isinstance(message, dict) and message.get("role") == "user":
+                    if isinstance(message, dict) and is_human_user_message(message):
                         yield message
 
     @classmethod

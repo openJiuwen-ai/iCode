@@ -150,6 +150,34 @@ def test_project_mount_and_revocation(installed: Path, tmp_path: Path, monkeypat
     assert resolve_effective_view(installed, project).plugins[0].status == "inactive"
 
 
+@pytest.mark.parametrize("role", ["chat", "workflow"])
+def test_child_aliases_share_one_plugin_mount(role: str, tmp_path: Path) -> None:
+    from chrys.service.plugins.runtime import Catalog, registered_sub_agent_tools
+    from chrys.service.profiles.agents.schema import AgentProfile, SubAgentRef
+
+    agents = AgentProfileRegistry()
+    agents.register(AgentProfile(name="Child"))
+    parent = AgentProfile(name="Parent")
+    parent.sub_agents.agents = [SubAgentRef("Child", "docs"), SubAgentRef("Child", "tests")]
+    server = BoundMCPServer(
+        name="git",
+        transport="stdio",
+        command="git-mcp",
+        binding="test",
+        optional=False,
+        credentials={},
+        authorization="",
+    )
+    catalog = Catalog(workflow=role == "workflow", servers={f"{role}:Parent/sub_agents:Child": [server]})
+    _, admission, bound, children, _ = prepare_profiles(
+        str(tmp_path), parent, agents, None, Settings(), catalog=catalog
+    )
+    child = children.get("Child")
+    assert child is not None and [item.name for item in child.tools.mcp] == ["git"]
+    assert admission.selection.children == ("Child",)
+    assert registered_sub_agent_tools(bound, children) == {"docs", "tests"}
+
+
 async def test_only_enabled_servers_conflict_with_plugin_mounts(installed: Path, tmp_path: Path) -> None:
     _apply(installed, plan_configure(installed, _PID, scope="user", bindings=_ATTACH))
     agents = AgentProfileRegistry()
@@ -999,7 +1027,7 @@ def test_attach_to_disabled_provider_waits_for_enable(tmp_path: Path) -> None:
     assert set(read_catalog(tmp_path).servers) == {"chat:Code"}
 
 
-@pytest.mark.parametrize("child", ["agent/code.review", "agent/sleep"])
+@pytest.mark.parametrize("child", ["agent/code.review", "agent/sleep", "agent/sub_agent", "agent/read_file"])
 def test_invalid_sub_agent_tool_name_only_blocks_the_parent(tmp_path: Path, child: str) -> None:
     manifest = _MANIFEST.replace("agent/helper", child).replace(
         "path: helper.yaml, default_enabled: false", "path: helper.yaml"

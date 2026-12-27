@@ -417,6 +417,10 @@ class FunctionTool(SerializationMixin):
         self.type: Literal["function_tool"] = "function_tool"
         self.result_parser = SKIP_PARSING if _is_skip_parsing_sentinel(result_parser) else result_parser
 
+    def bind_call(self, args: Mapping[str, Any]) -> FunctionTool:
+        """Resolve argument-dependent provenance once, before hooks and approval."""
+        return self
+
     def _discover_injected_parameters(self) -> None:
         """Inspect the wrapped function for runtime injection parameters."""
         func = self.func.func if isinstance(self.func, FunctionTool) else self.func

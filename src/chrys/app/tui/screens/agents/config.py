@@ -418,8 +418,6 @@ class AgentsConfigScreen(BaseDialog[str]):
         profile.display_name = profile.display_name.strip()
         profile.description = profile.description.strip()
         for ref in profile.sub_agents.agents:
-            ref.profile = ref.profile.strip()
-            ref.tool_name = ref.tool_name.strip()
             ref.tool_description = ref.tool_description.strip()
         profile.memory.files = [path.strip() for path in profile.memory.files if path.strip()]
         profile.memory.folders = [path.strip() for path in profile.memory.folders if path.strip()]

@@ -314,6 +314,8 @@ class ResponseContinuation:
     token: Any
     request_snapshot: RequestEvidenceSnapshot
     scope_fingerprint: str | None = None
+    # A pending last-chance response must stay tool-free across retries.
+    tail_fallback_text: str | None = None
 
 
 class AskUserEvidenceRegistry:

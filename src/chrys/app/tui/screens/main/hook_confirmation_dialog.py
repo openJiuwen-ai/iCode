@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 from rich.cells import cell_len
 from rich.text import Text
@@ -25,6 +25,7 @@ from textual.widgets import Static
 
 from chrys.app.tui.screens.dialogs import confirm as confirm_module
 from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
+from chrys.app.tui.widgets.chat.delegations import VIEW_SUB_AGENT_BINDING
 from chrys.app.tui.widgets.value_box import VALUE_DISPLAY_MAX_CHARS, shown_line, value_box
 from chrys.foundation.i18n import MessageDef, msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_block
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
 
     from chrys.app.tui.i18n import LocaleController
     from chrys.app.tui.screens.dialogs.confirm import ConfirmMessage
+    from chrys.app.tui.widgets.chat.delegations import SubAgentLink
     from chrys.foundation.events.types import HookConfirmationRequest
     from chrys.foundation.i18n import MessageRef
 
@@ -65,6 +67,8 @@ _WIDTH_SAMPLE_CHARS = 4000
 class HookConfirmationDialog(ConfirmDialog):
     """Which hook asks and why, then what it asks about in boxes; Continue or Cancel."""
 
+    BINDINGS: ClassVar[list] = [VIEW_SUB_AGENT_BINDING]
+
     # A relative path is read beside the subclass: point at the confirm dialog's own sheet.
     CSS_PATH = str(Path(confirm_module.__file__).with_name("confirm.tcss"))
 
@@ -78,6 +82,7 @@ class HookConfirmationDialog(ConfirmDialog):
 
     def __init__(self, event: HookConfirmationRequest, *, locale_controller: LocaleController | None = None) -> None:
         # Set first: the dialog renders its message while it is built.
+        self.sub_agent_link: SubAgentLink | None = None
         self._event = event
         super().__init__(
             title=_TITLE.bind(),
@@ -91,6 +96,13 @@ class HookConfirmationDialog(ConfirmDialog):
         )
         self._values = _values(event)
         """Each box's (title, value): the tool's arguments, or the user's message."""
+
+    def _dialog_subtitle(self) -> Text | None:
+        return self.sub_agent_link.subtitle() if self.sub_agent_link is not None else None
+
+    def action_view_sub_agent(self) -> None:
+        if self.sub_agent_link is not None:
+            self.sub_agent_link.activate()
 
     def compose_message(self) -> ComposeResult:
         with VerticalScroll(id="notice-scroll", classes="confirm-scroll"):

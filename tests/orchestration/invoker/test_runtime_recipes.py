@@ -186,7 +186,12 @@ async def test_real_build_preserves_main_child_model_context_approval_and_chat_i
         tmp_path,
         stream=stream,
         main=[
-            MockResponse(tool_calls=[("Explore", "parent-call", {"prompt": "child question"})]),
+            MockResponse(
+                tool_calls=[
+                    ("sub_agent", "parent-call", {"action": "start", "profile": "Explore", "prompt": "child question"})
+                ]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 1})]),
             MockResponse(text="root answer"),
         ],
         child=[
@@ -204,7 +209,7 @@ async def test_real_build_preserves_main_child_model_context_approval_and_chat_i
     try:
         await engine.event_bus.publish(UserMessage(text="root question"))
         await await_run_task_chain(engine, turn_state=engine.turns.turn_state, expect_installed=True)
-        assert main.call_count == child.call_count == 2
+        assert main.call_count == 3 and child.call_count == 2
         root_messages, root_options = main.call_history[0]
         child_messages, child_options = child.call_history[0]
         assert "ROOT-INSTRUCTION" in root_options["instructions"]
@@ -221,14 +226,14 @@ async def test_real_build_preserves_main_child_model_context_approval_and_chat_i
         assert "ROOT-MEMORY-SENTINEL" not in child_options["instructions"]
         root_names = {tool.name for tool in root_options["tools"]}
         child_names = {tool.name for tool in child_options["tools"]}
-        assert {"Explore", "compress_context", "recall_context", "list_compressed_contexts"} <= root_names
+        assert {"sub_agent", "compress_context", "recall_context", "list_compressed_contexts"} <= root_names
         assert engine.current.manifest.runtime_details.context_tools == [
             "compress_context",
             "recall_context",
             "list_compressed_contexts",
         ]
         assert "read_file" in child_names
-        assert not {"Explore", "compress_context", "recall_context", "view_image"} & child_names
+        assert not {"sub_agent", "compress_context", "recall_context", "view_image"} & child_names
         assert root_messages[-1].text.startswith("root question <system-reminder>")
         assert child_messages[-1].text.startswith("child question <system-reminder>")
         assert "ROOT-MEMORY-SENTINEL" not in child_messages[-1].text
@@ -246,7 +251,7 @@ async def test_real_build_preserves_main_child_model_context_approval_and_chat_i
         ]
         assert denied == ["Error: Tool execution was rejected by user."]
         # Usage is innermost, so it counts the response validation then rejects.
-        assert entries["ROOT"] == ["injection", "image", "reminder", "validation", "usage"] * 2
+        assert entries["ROOT"] == ["injection", "image", "reminder", "validation", "usage"] * 3
         assert entries["CHILD"] == ["image", "reminder", "validation", "usage"] * 2
         assert main.enters == child.enters == 1
         assert main.exits == child.exits == 0
@@ -313,7 +318,10 @@ async def test_real_wire_retries_fire_each_shells_pass_start_once(
         stream=stream,
         main=[
             ConnectionError("root transport"),
-            MockResponse(tool_calls=[("Explore", "c1", {"prompt": "child question"})]),
+            MockResponse(
+                tool_calls=[("sub_agent", "c1", {"action": "start", "profile": "Explore", "prompt": "child question"})]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 1})]),
             MockResponse(text="root done"),
         ],
         child=[ConnectionError("child transport"), MockResponse(text="child done")],
@@ -323,7 +331,7 @@ async def test_real_wire_retries_fire_each_shells_pass_start_once(
         await engine.event_bus.publish(UserMessage(text="root question"))
         await await_run_task_chain(engine, turn_state=engine.turns.turn_state, expect_installed=True)
         assert not engine.current.loaded.bindings.state.run_failed
-        assert main.call_count == 3
+        assert main.call_count == 4
         assert child.call_count == 2
         root_validation = engine.current.loaded.bindings._response_validation
         # A wire retry stays inside its pass: each shell's pass starts once.

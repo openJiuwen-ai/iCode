@@ -48,6 +48,15 @@ Enabling a tool only exposes the capability; operations requiring approval still
 
 Filesystem, search, and Shell tools resolve relative paths and run commands in the current [working directory](../daily-use/workspaces.md) by default, though the working directory itself does not sandbox access—effective access still depends on approval rules and your OS user permissions. For large command output, the agent receives the start and end while full output is saved to the session directory when possible; very large outputs truncate the middle.
 
+## Inspect and manage subagents
+
+After iCode accepts a delegation, open **Subagents** in the sidebar to check the status and elapsed time of each task. Use the short IDs to distinguish similar tasks. Hover over a row for the agent alias, full ID, and task summary. Select a row or its original chat card to open **Output**. Select **Input** for the approved task and run ID. A follow-up adds a row. A retry resumes the same row.
+
+- The current group of tool calls opens expanded while the task is running. Choose **Skip** on a sleep card to end just that sleep and let the subagent continue.
+- During approval or hook confirmation, click **View subagent** beside the short ID on the lower-right border to inspect the transcript. You can also press **Ctrl+O**. Press **Esc** to return to the pending request. **Completed** means the subagent reported back. Check its transcript to see whether an operation was approved.
+- Retry a paused task in its details. Choose **Stop** and confirm to end just that run. Completed edits stay in place.
+- Historical runs are read-only. **Not included in reply** means the result did not reach the parent agent. If the transcript is missing, details show only the status iCode can verify.
+
 ## Commands that keep running in the background
 
 Shell commands that exceed their time limit or leave child processes running (such as dev servers or file watchers) move to the background automatically so the agent can continue working, with access to the log path and stop controls. Up to 32 background commands can run per session, and the agent can use `sleep` to wait for them to finish.

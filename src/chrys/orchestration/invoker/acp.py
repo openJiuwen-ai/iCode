@@ -135,6 +135,7 @@ class AcpConversation:
         trajectory_context: TrajectoryContext | None = None,
         trajectory_boundary_operation_id: str | None = None,
         parent_validity: ExecutionValidity | None = None,
+        delegated: bool = False,
     ) -> None:
         self._counters = counters if counters is not None else AcpInvocationCounters()
         self._owner_validity_latch = ExecutionValidityLatch(parent_validity)
@@ -143,7 +144,8 @@ class AcpConversation:
         self.origin = origin
         # The admitted request's origin: a later workflow attempt of this invocation publishes as itself.
         self._pass_origin = origin
-        self._emitter = BoundEmitter(event_bus, self.origin)
+        self._delegated = delegated
+        self._emitter = BoundEmitter(event_bus, self.origin, delegated=delegated)
         self._conversation_id = new_analytics_id()
         self._state_generation = 0
         self._active_handle: PassHandle | None = None
@@ -424,6 +426,7 @@ class AcpConversation:
                 completed_before=self._counters.completed_calls,
                 spend_before=self._counters.spend,
                 unreported_before=self._counters.usage_unreported,
+                delegated=self._delegated,
             )
             self._translator = translator
             self._broker.set_translator(translator)
@@ -741,7 +744,7 @@ class AcpConversation:
         self._pass_stateful = False
         self._pass_cause = None
         self._pass_origin = request.origin
-        self._emitter = BoundEmitter(self._bus, request.origin)
+        self._emitter = BoundEmitter(self._bus, request.origin, delegated=self._delegated)
         self._last_exception = None
         self._last_category = FailureCategory.DEFINITIVE
         self._prompt = "\n".join(message.text for message in request.messages)

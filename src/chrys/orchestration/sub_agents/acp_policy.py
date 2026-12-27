@@ -121,6 +121,7 @@ class AcpSubAgentPolicy:
             trajectory_context=trajectory_context,
             trajectory_boundary_operation_id=trajectory_boundary_operation_id,
             parent_validity=shell.validity,
+            delegated=shell.delegated,
         )
 
     def _persist_path(self) -> Path | None:
@@ -166,6 +167,8 @@ class AcpSubAgentPolicy:
             )
 
     def _project_terminal(self, result: AcpExecutionResult) -> None:
+        if self._shell.delegated:
+            return
         self._shell.set_status(SubAgentStatus.COMPLETED)
         if result.succeeded:
             record_tool_success()
@@ -211,9 +214,10 @@ class AcpSubAgentPolicy:
             agent_name=self._agent_name,
             tool_name=self._tool_name,
             reason=SubAgentFailureReason.ACP_TRANSPORT,
-            last_error=self.backend.last_error,
+            parent_call_id=self._parent_event_call_id if self._shell.delegated else "",
+            last_error="" if self._shell.delegated else self.backend.last_error,
             retry_attempts=self.backend.retry_attempts,
-            diagnostic_path=self.backend.diagnostic_path,
+            diagnostic_path="" if self._shell.delegated else self.backend.diagnostic_path,
             session_id=self._session_id,
         )
 
@@ -264,11 +268,11 @@ class AcpSubAgentPolicy:
     async def cancel_active(self) -> None:
         await self.backend.cancel_transport(
             self._shell.owner_close_cause or AbortCause.CASCADE,
-            after_permissions=self._shell.schedule_cascade_event,
+            after_permissions=None if self._shell.delegated else self._shell.schedule_cascade_event,
         )
 
     async def finalize_cancellation(self) -> None:
-        if self._shell.cascade_requested:
+        if self._shell.cascade_requested and not self._shell.delegated:
             await self._shell.await_cascade_publish(drain_acp_task)
         elif self._shell.status not in {SubAgentStatus.COMPLETED, SubAgentStatus.ABORTED}:
             self._shell.set_status(SubAgentStatus.ABORTED)
@@ -280,7 +284,7 @@ class AcpSubAgentPolicy:
         pass
 
     async def run_cancelled(self) -> None:
-        if self._shell.cascade_requested:
+        if self._shell.cascade_requested and not self._shell.delegated:
             self._shell.set_status(SubAgentStatus.CASCADE_ABORTED)
             await self._shell.await_cascade_publish(drain_acp_task)
 

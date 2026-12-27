@@ -582,10 +582,12 @@ class AgentEngine:
         await self._bus.subscribe(BackgroundTaskStop, self._on_background_task_stop)
         await self._bus.subscribe(InvocationRetryRequested, self._on_sub_agent_retry)
         await self._bus.subscribe(InvocationAbortRequested, self._on_sub_agent_abort)
-        await self._bus.subscribe(InvocationPaused, self._on_sub_agent_paused)
-        await self._bus.subscribe(InvocationResumed, self._on_sub_agent_unpaused)
-        await self._bus.subscribe(InvocationAborted, self._on_sub_agent_unpaused)
-        await self._bus.subscribe(InvocationCascadeAborted, self._on_sub_agent_unpaused)
+        # Only synchronous delegation pauses the parent turn.
+        if not self._session.async_subagents:
+            await self._bus.subscribe(InvocationPaused, self._on_sub_agent_paused)
+            await self._bus.subscribe(InvocationResumed, self._on_sub_agent_unpaused)
+            await self._bus.subscribe(InvocationAborted, self._on_sub_agent_unpaused)
+            await self._bus.subscribe(InvocationCascadeAborted, self._on_sub_agent_unpaused)
         await self._workflows.subscribe()
         await self._side_questions.subscribe()
         if self._hook_confirmations is not None:
@@ -625,10 +627,14 @@ class AgentEngine:
         if task is None or task.done():
             task = asyncio.create_task(self._release_resources(), name="chrys.engine.release")
             self._release_task = task
-        # Shutdown drains usage publications. An inline UsageUpdate handler must return before that
-        # drain can finish; the release task retains ownership after the handler gives up its wait.
+        # Inline handlers on a usage publisher or delegated worker must
+        # return before release can drain that same task.
         if asyncio.current_task() in self._usage_publisher.tasks:
             return
+        if self._session.async_subagents and self._current.loaded is not None:
+            children = self._current.loaded.sub_agent_tools
+            if children is not None and children.in_async_worker():
+                return
         await asyncio.shield(task)
 
     async def _release_resources(self) -> None:

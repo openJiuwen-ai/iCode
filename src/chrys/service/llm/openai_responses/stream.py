@@ -264,6 +264,7 @@ class StreamState:
             additional_properties=update.metadata,
             raw_representation=event,
         )
+        result._chrys_refused = self._refused
         if update.response_id:
             bind_response_route(
                 result, event.response, self._options, model=self._model, variant=self._variant, terminal=self._ended

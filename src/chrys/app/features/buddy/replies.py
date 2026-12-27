@@ -14,6 +14,7 @@ from chrys.foundation.events.types import Warning
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.turns import is_human_user_message
 from chrys.service.profiles.models.schema import BoundModelProfile
 
 if TYPE_CHECKING:
@@ -178,7 +179,7 @@ def _recent_conversation(engine: AgentEngine | None) -> str:
     except RuntimeError:
         # No history is bound before the session starts. The buddy can still answer.
         return ""
-    spoken = [message for message in history if message.text and not _is_marker(message)]
+    spoken = [message for message in history if not _is_marker(message) and message.text]
     return "\n".join(
         f"{'User' if message.role == 'user' else 'Assistant'}: {_tail(message.text)}"
         for message in spoken[-_HISTORY_MESSAGES:]
@@ -187,7 +188,9 @@ def _recent_conversation(engine: AgentEngine | None) -> str:
 
 def _is_marker(message: Message) -> bool:
     # Turn boundaries, compaction summaries and interruptions are bookkeeping, not conversation.
-    return HistoryMarkerKind.KEY in message.additional_properties
+    return HistoryMarkerKind.KEY in message.additional_properties or (
+        message.role == "user" and not is_human_user_message(message)
+    )
 
 
 def _tail(text: str) -> str:

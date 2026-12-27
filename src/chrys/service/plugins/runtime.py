@@ -27,7 +27,7 @@ from chrys.service.plugins.resolver import (
     resolve_scope_view,
 )
 from chrys.service.plugins.state import load_state
-from chrys.service.profiles.agents.loader import parse_agent_mapping, parse_mcp_server
+from chrys.service.profiles.agents.loader import parse_agent_mapping, parse_mcp_server, validate_sub_agents
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import (
     AgentProfile,
@@ -514,6 +514,7 @@ def prepare_profiles(
         if not selected or selected.id != profile.id or selected.sub_agent_only:
             raise ValueError("The selected managed agent is unavailable. Select an authorized agent.")
         profile = selected
+    validate_sub_agents(profile.sub_agents)
     agents = copy(agents) if agents else AgentProfileRegistry()
     catalog.publish(agents, None)
     if catalog.workflow:
@@ -562,23 +563,24 @@ def prepare_profiles(
         if isinstance(active, BoundModelProfile):
             models.managed[active.id] = active
     used_models = [active.id]
-    for ref in profile.sub_agents.agents:
-        consumer = consumer_name(parent, ref.profile, role=role)
-        sub = catalog.private_agents.get(consumer) if ":agent/" in ref.profile else agents.get(ref.profile)
+    # Aliases share one plugin consumer. Keep all references on the parent for tool registration.
+    for name in dict.fromkeys(ref.profile for ref in profile.sub_agents.agents):
+        consumer = consumer_name(parent, name, role=role)
+        sub = catalog.private_agents.get(consumer) if ":agent/" in name else agents.get(name)
         if not sub:
-            if ":agent/" in ref.profile:
+            if ":agent/" in name:
                 raise ValueError("A bound sub-agent is unavailable.")
             continue
         if sub.acp is not None:
             continue
-        children.append(ref.profile)
+        children.append(name)
         if not catalog.workflow and not (
             settings.model_profile_override and settings.model_profile_override_sub_agents
         ):
             catalog.check_bound_model(sub, consumer)
         adjusted = attach(sub, consumer)
         if adjusted is not sub or consumer in catalog.private_agents:
-            agents.managed[ref.profile] = adjusted
+            agents.managed[name] = adjusted
         used_models.append(resolve_for_agent(models, settings, adjusted, fallback=active).id)
     admission = catalog.admission(Selection(parent, tuple(children), tuple(used_models), role))
     grants = dict.fromkeys(used_models, admission)
@@ -599,14 +601,9 @@ def prepare_profiles(
 
 def registered_sub_agent_tools(agent: AgentProfile, children: AgentProfileRegistry) -> set[str]:
     """Only registered children claim a tool name on the main agent."""
-    from chrys.service.profiles.agents.registration import acp_sub_agent_depth, sub_agent_registration_state
+    from chrys.service.profiles.agents.registration import registered_sub_agents
 
-    depth = acp_sub_agent_depth()
-    return {
-        ref.tool_name or child.name
-        for ref in agent.sub_agents.agents
-        if (child := children.get(ref.profile)) and sub_agent_registration_state(child, acp_depth=depth) == "registered"
-    }
+    return {ref.tool_name or child.name for ref, child in registered_sub_agents(agent, children)}
 
 
 def available_web_tool_names(agent: AgentProfile, settings: Settings, model: ModelProfile | None) -> set[str]:

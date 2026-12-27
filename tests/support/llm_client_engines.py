@@ -99,6 +99,7 @@ async def start_client_engine(
     tmp_path: Path,
     *,
     sub_agent: bool = True,
+    async_subagents: bool = True,
     base_url: str = REFUSED_BASE_URL,
     compaction: bool = False,
 ) -> ClientEngine:
@@ -117,6 +118,7 @@ async def start_client_engine(
         agent_registry=agent_registry,
         model_registry=model_registry,
         initial_workspace=Workspace.from_cwd(str(tmp_path)),
+        async_subagents=async_subagents,
     )
     await engine.start(profile)
     return ClientEngine(engine=engine, bus=bus, profile=profile)

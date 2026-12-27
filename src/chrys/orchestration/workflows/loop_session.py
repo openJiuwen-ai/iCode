@@ -474,7 +474,7 @@ class LoopActivationCheckpoint:
             return
         self.end_turn()
         self.parts.backend.restore(self.history_snapshot, discard_published_folds=True)
-        self.parts.history.recorder.reset()
+        self.parts.reset_attempt_history()
         self.parts.reminder.sources.context_warning.restore_armed(self.warning_armed)
         self.parts.reminder.clear_service_catalogs()
         if self.service_catalogs is not None:

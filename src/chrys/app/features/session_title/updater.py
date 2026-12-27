@@ -36,7 +36,7 @@ from chrys.foundation.events.types import SessionTitleUpdated, Warning
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.history_markers import HistoryMarkerKind
-from chrys.foundation.models.turns import is_continuation_message
+from chrys.foundation.models.turns import is_human_user_message
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.util.once_close import OnceClose, finish_close
 from chrys.kernel.compaction import EXCLUDED_KEY
@@ -221,12 +221,7 @@ def _conversation_text(engine: AgentEngine, *, max_tokens: int | None = None) ->
         # them; mirror the model-prompt view rather than resending them.
         if message.additional_properties.get(EXCLUDED_KEY):
             continue
-        if message.role not in ("user", "assistant"):
-            continue
-        # A synthetic ``continue`` nudge is neither a "User:" line nor
-        # grounds for the has_user_line gate — a nudge alone must not
-        # authorize a title side call.
-        if message.role == "user" and is_continuation_message(message):
+        if message.role != "assistant" and not is_human_user_message(message):
             continue
         text = (message.text or "").strip()
         if not text:

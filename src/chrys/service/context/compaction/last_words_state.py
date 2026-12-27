@@ -42,6 +42,7 @@ from chrys.service.agent_middleware.system_reminder import (
     escape_system_reminder_tags,
     wrap_system_reminder,
 )
+from chrys.service.context.sub_agent_reports import REPORT_LABEL
 
 from .spill import (
     DISPLAY_ARGUMENT_DEFAULT_MAX_CHARS,
@@ -112,7 +113,7 @@ class ManifestEntry:
     available: bool = True
     no_record_reason: str = ""
     excerpt: str = ""
-    """Both ends of the result, for a call dropped although it was the newest work: too large to keep whole."""
+    """Bounded evidence from a dropped report or the newest oversized tool result."""
 
     def to_state(self) -> dict[str, Any]:
         """Return a JSON-compatible representation (never a dataclass instance)."""
@@ -772,6 +773,8 @@ class LastWordsState:
         size = _format_manifest_size(entry.size_chars)
         if entry.assistant_text:
             body = f"r{entry.round} {entry.sequence:03d} assistant text, {size} chars"
+        elif entry.tool == REPORT_LABEL:
+            body = f"r{entry.round} {entry.sequence:03d} {REPORT_LABEL} {entry.display_argument} {entry.outcome}, {size} chars"
         else:
             argument = f"{entry.display_argument}" if entry.display_argument else "…"
             body = f"r{entry.round} {entry.sequence:03d} {entry.tool}({argument}) → {entry.outcome}, {size} chars"

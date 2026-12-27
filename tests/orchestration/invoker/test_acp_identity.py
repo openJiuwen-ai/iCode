@@ -34,6 +34,7 @@ async def test_manual_retry_preserves_invocation_and_advances_transport_identity
 ) -> None:
     wire_trace = tmp_path / "wire.jsonl"
     engine, bus, _client, _captured = await _start_acp_engine(
+        asynchronous=False,
         tmp_path=tmp_path,
         monkeypatch=monkeypatch,
         agent_engine=agent_engine,
@@ -164,6 +165,7 @@ async def test_acp_shell_preserves_hook_writer_and_parent_projection(
         "retry_reused_tool_usage" if case == "retry" else "prompt_cancelled" if case in {"abort", "cascade"} else case
     )
     engine, bus, _client, captured = await _start_acp_engine(
+        asynchronous=False,
         tmp_path=tmp_path,
         monkeypatch=monkeypatch,
         agent_engine=agent_engine,

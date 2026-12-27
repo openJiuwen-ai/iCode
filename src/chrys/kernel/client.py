@@ -607,7 +607,7 @@ def _context_window(
     client_kwargs: Mapping[str, Any],
     provider_min: int,
     *,
-    overlap: int = 0,
+    included_tokens: int,
 ) -> ContextWindow:
     thinking = _thinking_budget_tokens(options, client_kwargs) or 0
     minimum = max(provider_min, thinking + 1)
@@ -619,12 +619,8 @@ def _context_window(
         useful += _admission_safety_margin(strategy.max_context_tokens)
 
     def room(output: int) -> int:
-        return (
-            math.floor((strategy.max_context_tokens - output) / strategy.calibration_ratio)
-            - strategy.last_included_tokens
-            - overhead
-            + overlap
-        )
+        window = math.floor((strategy.max_context_tokens - output) / strategy.calibration_ratio)
+        return window - included_tokens - overhead
 
     return ContextWindow(room(minimum), room(useful))
 
@@ -1247,7 +1243,7 @@ class BaseChatClient(SerializationMixin, _PreparedRequestObserverClient, ABC):
                     options_snapshot,
                     sanitized_client_kwargs,
                     type(self).MIN_OUTPUT_CAP_TOKENS,
-                    overlap=overlap,
+                    included_tokens=strategy.last_included_tokens - overlap,
                 )
             projection, ends = plan.project(wire_messages, window)
             if isinstance(strategy, ContextProjectionSink):

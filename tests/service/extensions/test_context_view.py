@@ -355,3 +355,23 @@ async def test_incremental_request_inherits_only_confirmed_prefix_facts(tmp_path
             assert observer.requests[-1].visible_context == ContextView(incomplete_reason=None)
     finally:
         await scope.aclose()
+
+
+async def test_notification_only_request_keeps_report_provenance_on_rebuild():
+    from chrys.kernel.delegation import _notice
+    from chrys.service.state.serializers import deserialize_message, serialize_message
+
+    mw, _ = reminder_pair(runtime=None)
+    mw.prepare_turn()
+    report = _notice("report", "same evidence")
+    reminder = _notice("reminder", "work in progress")
+    messages = [deserialize_message(serialize_message(m)) for m in (report, reminder)]
+    delta = await enrich_call(mw, messages)
+    (evidence,) = _RequestSnapshot.capture(delta, None).messages
+    assert (evidence.source, evidence.text) == ("untrusted_tool", "same evidence")
+    human = Message("user", ["same evidence"])
+    stamp_message_source(human.additional_properties, "human_user")
+    assert [m.source for m in _RequestSnapshot.capture([*delta, human], None).messages] == [
+        "untrusted_tool",
+        "human_user",
+    ]

@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind, read_pending_hook_notices
+from chrys.foundation.models.turns import sub_agent_notice
 from chrys.foundation.trajectory.ids import is_valid_analytics_id
 from chrys.kernel.context_marks import InputMark
 
@@ -123,7 +124,7 @@ def append_reminders(properties: dict[str, Any], items: Sequence[ReminderItem]) 
 def find_user_message(messages: Sequence[Message]) -> tuple[Message | None, int]:
     """Return the last user ``Message`` and its index, or ``(None, -1)``."""
     for i in range(len(messages) - 1, -1, -1):
-        if messages[i].role == "user":
+        if messages[i].role == "user" and not sub_agent_notice(messages[i]):
             return messages[i], i
     return None, -1
 

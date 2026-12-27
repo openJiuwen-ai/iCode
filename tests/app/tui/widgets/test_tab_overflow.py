@@ -321,7 +321,7 @@ async def test_a_tab_cut_only_in_its_padding_shows_no_mark(monkeypatch: pytest.M
         assert left.styles.pointer != "pointer"
 
 
-_CHINESE_LABELS = ("工作区", "对话", "任务", "上下文", "钩子", "调试", "伙伴")
+_CHINESE_LABELS = ("工作区", "对话", "子智能体", "任务", "上下文", "钩子", "调试", "伙伴")
 
 
 def _shown_characters(tabs: Tabs, strip: Widget) -> set[tuple[int, int]]:
@@ -443,22 +443,25 @@ async def test_marks_follow_resize_and_language(monkeypatch: pytest.MonkeyPatch)
         left, right = _marks(sidebar)
         await wait_for(lambda: sidebar.region.width == 42 and _mark_text(right) == "\u276f", pilot=pilot)
 
+        # Eight English tabs exceed the default 60-cell maximum. Exercise
+        # the exact fit boundary without changing the production sidebar.
+        sidebar.styles.max_width = 70
         await pilot.resize_terminal(240, 30)
-        await wait_for(lambda: sidebar.region.width == 60, pilot=pilot)
+        await wait_for(lambda: sidebar.region.width == 70, pilot=pilot)
         await wait_for(lambda: strip.max_scroll_x == 0, pilot=pilot)
         await wait_for(lambda: _mark_text(left) == "" and _mark_text(right) == "", pilot=pilot)
 
         # Just wide enough for every English label: no marks, and no cells kept for them.
-        await pilot.resize_terminal(187, 30)
-        await wait_for(lambda: sidebar.region.width == 56, pilot=pilot)
+        await pilot.resize_terminal(224, 30)
+        await wait_for(lambda: sidebar.region.width == 67, pilot=pilot)
         await wait_for(lambda: _fits_without_marks(sidebar), pilot=pilot)
         # One cell narrower, only Buddy's trailing padding is cut, as on main: still no marks.
-        await pilot.resize_terminal(184, 30)
-        await wait_for(lambda: sidebar.region.width == 55, pilot=pilot)
+        await pilot.resize_terminal(220, 30)
+        await wait_for(lambda: sidebar.region.width == 66, pilot=pilot)
         await wait_for(lambda: strip.max_scroll_x == 1 and _fits_without_marks(sidebar), pilot=pilot)
 
-        await pilot.resize_terminal(160, 30)
-        await wait_for(lambda: sidebar.region.width == 48, pilot=pilot)
+        await pilot.resize_terminal(194, 30)
+        await wait_for(lambda: sidebar.region.width == 58, pilot=pilot)
         await wait_for(lambda: _mark_text(right) == "\u276f", pilot=pilot)
 
         # Wide enough for the Chinese labels but not the English ones. A scroll reflow

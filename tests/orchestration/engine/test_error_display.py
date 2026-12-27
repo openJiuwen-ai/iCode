@@ -66,13 +66,25 @@ def _answer(text: str) -> bytes:
     return _completion({"role": "assistant", "content": text}, "stop")
 
 
-def _delegate(prompt: str) -> bytes:
-    call = {
-        "id": "call-1",
-        "type": "function",
-        "function": {"name": SUB_AGENT, "arguments": json.dumps({"prompt": prompt})},
-    }
-    return _completion({"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls")
+def _delegate(prompt: str, asynchronous: bool) -> bytes:
+    args = {"action": "start", "profile": SUB_AGENT, "prompt": prompt} if asynchronous else {"prompt": prompt}
+    calls = [
+        {
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "sub_agent" if asynchronous else SUB_AGENT, "arguments": json.dumps(args)},
+        }
+    ]
+    # Keep the DNS and HTTP scripts deterministic while the child waits for the pause decision.
+    if asynchronous:
+        calls.append(
+            {
+                "id": "call-2",
+                "type": "function",
+                "function": {"name": "sleep", "arguments": json.dumps({"seconds": 10})},
+            }
+        )
+    return _completion({"role": "assistant", "content": None, "tool_calls": calls}, "tool_calls")
 
 
 # The server's window (131072) is below the loopback profiles' default of 200000.
@@ -229,12 +241,17 @@ async def test_a_retry_notice_says_what_went_wrong(agent_engine: AgentEngineFact
 
 
 @pytest.mark.usefixtures("offline")
-async def test_a_paused_sub_agent_says_what_went_wrong(agent_engine: AgentEngineFactory, tmp_path: Path) -> None:
-    async with _provider(_delegate("look around"), _answer("done without it")) as port:
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async-private", "legacy-display"])
+async def test_a_paused_sub_agent_says_what_went_wrong(
+    asynchronous: bool, agent_engine: AgentEngineFactory, tmp_path: Path
+) -> None:
+    async with _provider(_delegate("look around", asynchronous), _answer("done without it")) as port:
         with network_faults() as faults:
             # The parent's request resolves; the child's resolver then fails for good, which no retry fixes.
             _script_lookups(faults, None, socket.EAI_FAIL)
-            started = await start_client_engine(agent_engine, tmp_path, base_url=f"http://{API_HOST}:{port}/v1")
+            started = await start_client_engine(
+                agent_engine, tmp_path, async_subagents=asynchronous, base_url=f"http://{API_HOST}:{port}/v1"
+            )
             messages = await capture_events(started.bus, InvocationMessage)
             paused = await capture_events(started.bus, InvocationPaused)
 
@@ -246,7 +263,11 @@ async def test_a_paused_sub_agent_says_what_went_wrong(agent_engine: AgentEngine
             await _settle(started)
 
     assert pause.origin.kind == "sub_agent"
-    assert str(gaierror(socket.EAI_FAIL)) in pause.last_error
+    if asynchronous:
+        assert pause.last_error == "Subagent execution failed."
+        assert pause.last_error_facts is not None and pause.last_error_facts.kind == ErrorKind.DNS_FAILED
+    else:
+        assert str(gaierror(socket.EAI_FAIL)) in pause.last_error
     assert pause.last_error_display is not None
     assert (_key(pause.last_error_display), dict(pause.last_error_display.args)) == (
         "error.kind.dns_failed",
@@ -288,13 +309,16 @@ async def test_a_turn_over_a_smaller_server_window_says_which_window_to_set(
 
 
 @pytest.mark.usefixtures("direct_route")
+@pytest.mark.parametrize("asynchronous", [True, False], ids=["async-private", "legacy-display"])
 async def test_a_paused_sub_agent_over_a_smaller_server_window_says_which_window_to_set(
-    agent_engine: AgentEngineFactory, tmp_path: Path
+    asynchronous: bool, agent_engine: AgentEngineFactory, tmp_path: Path
 ) -> None:
-    async with _provider(_delegate("look around"), _OVERFLOW, _answer("done without it")) as port:
+    async with _provider(_delegate("look around", asynchronous), _OVERFLOW, _answer("done without it")) as port:
         with network_faults() as faults:
             _script_lookups(faults)
-            started = await start_client_engine(agent_engine, tmp_path, base_url=f"http://{API_HOST}:{port}/v1")
+            started = await start_client_engine(
+                agent_engine, tmp_path, async_subagents=asynchronous, base_url=f"http://{API_HOST}:{port}/v1"
+            )
             messages = await capture_events(started.bus, InvocationMessage)
             paused = await capture_events(started.bus, InvocationPaused)
 
@@ -306,6 +330,9 @@ async def test_a_paused_sub_agent_over_a_smaller_server_window_says_which_window
             await _settle(started)
 
     assert pause.origin.kind == "sub_agent"
+    if asynchronous:
+        assert pause.last_error == "Subagent execution failed."
+        assert pause.last_error_facts is not None and pause.last_error_facts.kind == ErrorKind.CONTEXT_OVERFLOW
     assert pause.last_error_display is not None
     assert (_key(pause.last_error_display), dict(pause.last_error_display.args)) == (
         "error.kind.context_overflow_config_mismatch",

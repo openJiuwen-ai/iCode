@@ -1536,18 +1536,22 @@ class AcpSessionManager:
                 if reserved:
                     session.release_turn()
 
-    async def retry_sub_agent(self, session_id: str, invocation_id: str) -> None:
+    async def retry_sub_agent(self, session_id: str, invocation_id: str, pause_event_id: str = "") -> None:
         """Request retry for a paused sub-agent invocation."""
         session = self.get(session_id)
         await session.host.event_bus.publish(
-            InvocationRetryRequested(invocation_id=invocation_id, session_id=session.host.session_id)
+            InvocationRetryRequested(
+                invocation_id=invocation_id, session_id=session.host.session_id, pause_event_id=pause_event_id
+            )
         )
 
-    async def abort_sub_agent(self, session_id: str, invocation_id: str) -> None:
+    async def abort_sub_agent(self, session_id: str, invocation_id: str, pause_event_id: str = "") -> None:
         """Request abort for a paused sub-agent invocation."""
         session = self.get(session_id)
         await session.host.event_bus.publish(
-            InvocationAbortRequested(invocation_id=invocation_id, session_id=session.host.session_id)
+            InvocationAbortRequested(
+                invocation_id=invocation_id, session_id=session.host.session_id, pause_event_id=pause_event_id
+            )
         )
 
     async def skip_sleep(self, session_id: str, call_id: str) -> None:

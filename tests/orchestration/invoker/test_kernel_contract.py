@@ -78,6 +78,18 @@ async def test_stale_ticket_is_rejected_before_hooks_and_history_writes(
     assert executor.backend.history_state == history
 
 
+async def test_pass_invalidated_as_attempt_returns_never_publishes_success(executor: TurnBindings) -> None:
+    async def attempt(input_messages, run_kwargs, *, stream, service_side):
+        executor.backend.invalidate_active("interrupted")
+        return AgentResponse(messages=[Message("assistant", ["late answer"])])
+
+    executor.backend._attempts.run = create_autospec(executor.backend._attempts.run, side_effect=attempt)
+    executor.succeeded = create_autospec(executor.succeeded)
+    outcome = await executor.backend.run(executor.inputs.fresh_request(["input"]))
+    assert isinstance(outcome, Aborted)
+    executor.succeeded.assert_not_awaited()
+
+
 async def test_overlap_and_late_abort_cannot_target_another_pass(executor: TurnBindings) -> None:
     backend = executor.backend
     entered = asyncio.Event()

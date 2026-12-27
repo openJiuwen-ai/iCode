@@ -174,7 +174,7 @@ class _LoaderFixture:
         )
         self.permits = _Permits()
         self.session = _BuildSession(
-            session_dir=None, background_tasks=None, surface=None, pause_failed_sub_agents=True
+            session_dir=None, background_tasks=None, surface=None, pause_failed_sub_agents=True, async_subagents=False
         )
         self.session.agent_profile = AgentProfile(name="Code")
         self.session.workspace = None

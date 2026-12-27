@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.side_questions import SideQuestionEntry
+from chrys.foundation.models.turns import sub_agent_notice
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.trajectory.metadata import read_analytics_item_id
 from chrys.foundation.util.chrys_headers import RequestRole
@@ -24,6 +25,7 @@ from chrys.kernel.exchanges import (
 )
 from chrys.service.context.compaction.groups import _tool_result_text
 from chrys.service.context.providers.context_management import _recall_call_arguments
+from chrys.service.context.sub_agent_reports import REPORT_LABEL
 from chrys.service.context.tool_content import tool_call_name
 from chrys.service.llm.clients import scoped_client
 from chrys.service.llm.one_shot import get_final_response
@@ -120,10 +122,12 @@ def conversation_snapshot_with_anchor(messages: Sequence[Message]) -> tuple[str,
     seen_item_ids: set[str] = set()
     names = _result_names(messages)
     for message_index, message in enumerate(messages):
+        notice = sub_agent_notice(message)
         if (
             message.additional_properties.get(EXCLUDED_KEY)
             or message.additional_properties.get(HistoryMarkerKind.KEY) in HistoryMarkerKind.SESSION_COUNT_EXCLUDED
             or message.role in {"system", "developer"}
+            or notice == "reminder"
         ):
             continue
         contents: list[str] = []
@@ -140,7 +144,8 @@ def conversation_snapshot_with_anchor(messages: Sequence[Message]) -> tuple[str,
                 name = tool_call_name(content) or "tool"
                 contents.append(f"[Tool call: {name}({_recall_call_arguments(content)})]")
         if contents:
-            parts.append(f"[{message.role}]\n" + "\n".join(contents))
+            label = REPORT_LABEL if notice == "report" else f"[{message.role}]"
+            parts.append(f"{label}\n" + "\n".join(contents))
             item_id = read_analytics_item_id(message.additional_properties)
             if item_id is not None and item_id not in seen_item_ids:
                 seen_item_ids.add(item_id)
@@ -154,17 +159,27 @@ def _bounded_context(text: str, budget: int) -> str:
     if tokenizer.count_tokens(text) <= budget:
         return text
     marker = "\n[Earlier conversation omitted to fit the context window.]\n"
+
+    def excerpt(size: int) -> str:
+        head = size // 4
+        start = len(text) - (size - head)
+        # Each report batch is one paragraph (JSON escapes embedded newlines).
+        # A clipped suffix still needs its evidence label.
+        boundary = text.rfind("\n\n", 0, start)
+        paragraph = boundary + 2 if boundary >= 0 else 0
+        label = REPORT_LABEL + "\n"
+        if text.startswith(label, paragraph):
+            return text[:head] + marker + label + text[max(start, paragraph + len(label)) :]
+        return text[:head] + marker + text[start:]
+
     low, high = 0, len(text)
     while low < high:
         size = (low + high + 1) // 2
-        head = size // 4
-        candidate = text[:head] + marker + (text[-(size - head) :] if size > head else "")
-        if tokenizer.count_tokens(candidate) <= budget:
+        if tokenizer.count_tokens(excerpt(size)) <= budget:
             low = size
         else:
             high = size - 1
-    head = low // 4
-    return text[:head] + marker + (text[-(low - head) :] if low > head else "")
+    return excerpt(low)
 
 
 def _bounded_answer(text: str, budget: int) -> str:

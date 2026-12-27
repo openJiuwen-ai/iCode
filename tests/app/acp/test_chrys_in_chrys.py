@@ -30,6 +30,7 @@ from chrys.foundation.events.types import (
     InvocationMessage,
     InvocationPaused,
     InvocationProgress,
+    InvocationSettled,
     InvocationStarted,
     InvocationToolCallResult,
     InvocationToolCallStart,
@@ -276,12 +277,14 @@ def _write_nested_profiles(config_dir: Path, *, base_url: str) -> None:
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("delegated", [True, False], ids=["async", "legacy-sync"])
 @pytest.mark.asyncio
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_chrys_acp_sub_agent_bridges_card_permission_question_result_and_usage_once(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     agent_engine: Any,
+    delegated: bool,
 ) -> None:
     chrys = shutil.which("icode", path=str(Path(sys.executable).parent))
     assert chrys is not None
@@ -307,6 +310,7 @@ async def test_chrys_acp_sub_agent_bridges_card_permission_question_result_and_u
         ApprovalRequest,
         QuestionToUser,
         InvocationStarted,
+        InvocationSettled,
         InvocationPaused,
         InvocationProgress,
         InvocationToolCallResult,
@@ -341,12 +345,18 @@ async def test_chrys_acp_sub_agent_bridges_card_permission_question_result_and_u
     await bus.subscribe(ApprovalRequest, approve_nested_tool)
     await bus.subscribe(QuestionToUser, answer_nested_question)
 
-    parent_client = MockChatClient(
-        responses=[
-            MockResponse(tool_calls=[("Explore", "delegate-1", {"prompt": "run the nested smoke"})]),
-            MockResponse(text="parent finished"),
+    prompt = "run the nested smoke"
+    calls = (
+        [
+            MockResponse(
+                tool_calls=[("sub_agent", "delegate-1", {"action": "start", "profile": "Explore", "prompt": prompt})]
+            ),
+            MockResponse(tool_calls=[("sleep", "pause", {"seconds": 30})]),
         ]
+        if delegated
+        else [MockResponse(tool_calls=[("Explore", "delegate-1", {"prompt": prompt})])]
     )
+    parent_client = MockChatClient(responses=[*calls, MockResponse(text="parent finished")])
 
     async def create_parent_client(_profile: Any = None, **kwargs: Any) -> MockChatClient:
         parent_client._on_intermediate_text = kwargs.get("on_intermediate_text")
@@ -416,6 +426,7 @@ async def test_chrys_acp_sub_agent_bridges_card_permission_question_result_and_u
     agent_registry.register(external)
     engine: AgentEngine = agent_engine(
         bus,
+        async_subagents=delegated,
         settings=Settings(model_profile="parent-mock", default_approval_mode="manual"),
         agent_registry=agent_registry,
         model_registry=model_registry,
@@ -463,13 +474,17 @@ async def test_chrys_acp_sub_agent_bridges_card_permission_question_result_and_u
                 )
 
             async def show_parent_result(event: InvocationToolCallResult) -> None:
-                if event.origin.kind == "turn" and event.tool_name == "Explore":
+                if not delegated and event.origin.kind == "turn" and event.tool_name == "Explore":
                     card.set_complete(
                         event.result,
                         event.duration_ms,
                         metadata=event.metadata,
                     )
 
+            async def show_settled(event: InvocationSettled) -> None:
+                card.set_complete(event.card_text, event.duration_ms)
+
+            await bus.subscribe(InvocationSettled, show_settled)
             await bus.subscribe(InvocationToolCallStart, show_inner_start)
             await bus.subscribe(InvocationToolCallResult, show_inner_result)
             await bus.subscribe(InvocationProgress, show_progress)
@@ -478,7 +493,7 @@ async def test_chrys_acp_sub_agent_bridges_card_permission_question_result_and_u
             await bus.publish(UserMessage(text="Delegate to nested Chrys"))
             try:
                 await wait_for(
-                    lambda: parent_client.call_count == 2 or bool(captured[InvocationPaused]),
+                    lambda: parent_client.call_count == len(calls) + 1 or bool(captured[InvocationPaused]),
                     timeout=40,
                     description="nested ACP parent completion or pause",
                 )
@@ -519,8 +534,15 @@ async def test_chrys_acp_sub_agent_bridges_card_permission_question_result_and_u
                 and event.tool_name == "Explore"
             ]
             assert len(results) == 1
-            assert results[0].result == "child result from nested Chrys"
-            assert card.result_text == results[0].result
+            expected = "child result from nested Chrys"
+            if delegated:
+                (settlement,) = captured[InvocationSettled]
+                assert settlement.status == "completed" and settlement.card_text == expected
+                assert json.loads(results[0].result) == {"run_id": settlement.origin.invocation_id}
+                assert any(expected in message.text for message in parent_client.call_history[-1][0])
+            else:
+                assert results[0].result == expected
+            assert card.result_text == expected
             assert card._total_inner_calls == 2
             assert card._completed_inner_calls == 2
             assert card._progress_total_usage_tokens == 31
@@ -531,18 +553,24 @@ async def test_chrys_acp_sub_agent_bridges_card_permission_question_result_and_u
         assert approvals[0].tool_kind == ""
         assert approvals[0].tool_name.startswith("acp:")
         assert approvals[0].args["path"] == str(write_path)
-        assert len(questions) == 1
-        assert tuple(question.question for question in questions[0].questions) == (
-            "Which color should nested Chrys use?",
-            "Which interfaces should be covered?",
-            "What rollout note should be recorded?",
-        )
-        assert [option.label for option in questions[0].questions[0].options] == ["Blue", "Green"]
+        if delegated:
+            assert not questions
+        else:
+            assert len(questions) == 1
+            assert tuple(question.question for question in questions[0].questions) == (
+                "Which color should nested Chrys use?",
+                "Which interfaces should be covered?",
+                "What rollout note should be recorded?",
+            )
+            assert [option.label for option in questions[0].questions[0].options] == ["Blue", "Green"]
 
         assert len(mock_server.main_requests) == 3
         nested_messages = json.dumps(mock_server.main_requests[2]["messages"])
-        assert "responses" in nested_messages
-        assert "Canary first" in nested_messages
+        if delegated:
+            assert "Canary first" not in nested_messages
+        else:
+            assert "responses" in nested_messages
+            assert "Canary first" in nested_messages
         assert not mock_server.errors
         assert write_path.read_text(encoding="utf-8") == "nested permission bridge"
         progress = [

@@ -32,14 +32,18 @@ async def on_sub_agent_retry(current: CurrentAgent, event: InvocationRetryReques
     """Route a user's per-card Retry click to the owning controller."""
     if current.loaded is None or current.loaded.sub_agent_tools is None:
         return
-    current.loaded.sub_agent_tools.request_retry(event.invocation_id)
+    current.loaded.sub_agent_tools.request_retry(
+        event.invocation_id, pause_event_id=event.pause_event_id, session_id=event.session_id
+    )
 
 
 async def on_sub_agent_abort(current: CurrentAgent, event: InvocationAbortRequested) -> None:
     """Route a user's per-card Abort click to the owning controller."""
     if current.loaded is None or current.loaded.sub_agent_tools is None:
         return
-    current.loaded.sub_agent_tools.request_abort(event.invocation_id)
+    current.loaded.sub_agent_tools.request_abort(
+        event.invocation_id, pause_event_id=event.pause_event_id, session_id=event.session_id
+    )
 
 
 async def on_sub_agent_paused(

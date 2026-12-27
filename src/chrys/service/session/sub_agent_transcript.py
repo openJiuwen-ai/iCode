@@ -47,6 +47,7 @@ from chrys.foundation.tool_result_metadata import (
     TOOL_RESULT_METADATA_KEY,
 )
 from chrys.foundation.trajectory.metadata import read_analytics_item_id
+from chrys.foundation.util.sub_agent_context import SubAgentProgressTotals
 from chrys.kernel import Message
 from chrys.kernel.exchanges import TOOL_CALL_CONTENT_TYPES
 from chrys.service.agent_middleware.events.hosted_tools import (
@@ -55,9 +56,14 @@ from chrys.service.agent_middleware.events.hosted_tools import (
 )
 from chrys.service.session.sub_agent_logs import (
     ACP_ANSWER_WITHDRAWN_UPDATE,
+    ASYNC_TERMINAL_STATUSES,
     MAX_SUB_AGENT_AUDIT_BYTES,
     SUB_AGENT_TRANSCRIPT_OCCURRENCE_IDENTITY,
+    audit_duration_ms,
+    audit_time,
     is_safe_sub_agent_log_basename,
+    make_sub_agent_log_file_name,
+    read_async_sub_agent_log,
     sessions_dir,
 )
 
@@ -105,8 +111,73 @@ class _AcpToolRecord:
     tool_name: str = "tool"
     tool_kind: str = ""
     args: dict[str, Any] = field(default_factory=dict)
-    result: str = ""
+    raw_output: str = ""
+    content: str = ""
     status: str = "running"
+
+
+@dataclass(frozen=True, slots=True)
+class DelegationReplay:
+    status: str
+    cancel_source: str = ""
+    card_text: str = ""
+    log_file: str = ""
+    report_unsent: bool = False
+    duration_ms: int = 0
+    ended: float = 0.0
+    parent_call_id: str = ""
+    progress: SubAgentProgressTotals = field(default_factory=SubAgentProgressTotals)
+
+
+def report_statuses(text: str) -> dict[tuple[str, str], str]:
+    """A delivered report can prove a run's status, never its display text."""
+    try:
+        rows = json.loads(text.partition("\n")[2])
+    except ValueError:
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    return {
+        (str(row.get("profile")), str(row.get("run_id"))): row["status"]
+        for row in rows
+        if isinstance(row, dict) and row.get("status") in ASYNC_TERMINAL_STATUSES
+    }
+
+
+def delegation_replay(
+    parent_session_dir: Path | None, alias: str, run_id: str, report_status: str = ""
+) -> DelegationReplay:
+    """Trust the audit for display text. A delivered report can prove only a terminal status."""
+    record = read_async_sub_agent_log(parent_session_dir, alias, run_id) if parent_session_dir is not None else None
+    meta = record["meta"] if record else {}
+    status = meta.get("status")
+    if status not in ASYNC_TERMINAL_STATUSES:
+        if report_status in ASYNC_TERMINAL_STATUSES:
+            return DelegationReplay(report_status)
+        if status in ("running", "paused", "orphaned"):
+            return DelegationReplay("cancelled", cancel_source="parent")
+        return DelegationReplay("unknown")
+
+    text = meta.get("card_text")
+    return DelegationReplay(
+        status=status,
+        cancel_source=meta.get("cancel_source", ""),
+        card_text=text if isinstance(text, str) else "",
+        log_file=make_sub_agent_log_file_name(alias, run_id),
+        report_unsent=meta.get("report_unsent") is True,
+        duration_ms=audit_duration_ms(meta),
+        ended=audit_time(meta.get("ended_at")),
+        parent_call_id=meta.get("parent_event_call_id", ""),
+        progress=SubAgentProgressTotals.from_metadata(
+            {
+                "tool_calls": meta.get("tool_call_count"),
+                "context_tokens": meta.get("total_tokens"),
+                "usage_tokens": meta.get("total_usage_tokens"),
+                "unreported_attempts": meta.get("usage_unreported_attempts"),
+                "compactions": meta.get("compactions"),
+            }
+        ),
+    )
 
 
 async def load_persisted_sub_agent_transcript(
@@ -155,7 +226,8 @@ def project_agent_transcript(envelope: dict[str, Any]) -> PersistedSubAgentTrans
     profile_name = _profile_name(meta)
     status = meta.get("status")
     terminal_audit = isinstance(status, str) and status in _TERMINAL_AUDIT_STATUSES
-    completed_successfully = status == "completed"
+    asynchronous = meta.get("sub_agent_async") is True
+    completed_successfully = status == "completed" and not asynchronous
     runner = meta.get("runner")
     if runner == "kernel":
         state = envelope.get("state")
@@ -545,13 +617,12 @@ def _acp_messages(raw_updates: Any, *, terminal_audit: bool = False) -> list[dic
         tool_kind = update.get("kind")
         if isinstance(tool_kind, str):
             record.tool_kind = _acp_tool_kind(tool_kind)
-        if "rawInput" in update:
-            record.args = _acp_args(update.get("rawInput"))
-        if "rawOutput" in update:
-            record.result = _acp_value_text(update.get("rawOutput"))
-        content_result = _acp_tool_content_text(update.get("content"))
-        if content_result:
-            record.result = content_result
+        if update.get("rawInput") is not None:
+            record.args = _acp_args(update["rawInput"])
+        if update.get("rawOutput") is not None:
+            record.raw_output = _acp_value_text(update["rawOutput"])
+        if update.get("content") is not None:
+            record.content = _acp_tool_content_text(update["content"])
         if isinstance(status, str):
             record.status = status
 
@@ -610,7 +681,7 @@ def _append_acp_result(messages: list[dict[str, Any]], record: _AcpToolRecord) -
     result: dict[str, Any] = {
         "type": "function_result",
         "call_id": record.call_id,
-        "result": "(interrupted)" if record.status == "interrupted" else record.result,
+        "result": "(interrupted)" if record.status == "interrupted" else record.content or record.raw_output,
     }
     if record.status == "interrupted":
         result["additional_properties"] = {

@@ -20,8 +20,9 @@ from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.types import (
     ApprovalRequest,
     ApprovalResponse,
-    InvocationAborted,
+    InvocationDelegationsDrained,
     InvocationPaused,
+    InvocationSettled,
     InvocationStarted,
     InvocationToolCallResult,
     InvocationToolCallStart,
@@ -65,6 +66,8 @@ from tests.orchestration.workflows._hosting import (
     make_workdir,
     patch_runtime,
     run,
+    sleep_for_child,
+    start_child,
     write_workflow,
 )
 from tests.orchestration.workflows._transcript_support import ArchiveClient
@@ -126,7 +129,7 @@ def _hand_out_child_client(
 
 
 def _delegate(prompt: str) -> MockResponse:
-    return MockResponse(tool_calls=[("Child", "call-1", {"prompt": prompt})])
+    return MockResponse(tool_calls=[start_child(prompt)])
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
@@ -171,12 +174,16 @@ async def test_workflow_git_write_preference_changes_without_rebuilding(
             MockResponse(text="written"),
         ]
     )
-    node = MockChatClient(responses=[_delegate("write twice"), MockResponse(text="done")]) if delegate else writer
+    node = (
+        MockChatClient(responses=[_delegate("write twice"), sleep_for_child(), MockResponse(text="done")])
+        if delegate
+        else writer
+    )
     patch_runtime(monkeypatch, [MockChatClient(responses=[]), node], builtin_tools=True)
     profile = _delegating_profile() if delegate else make_profile(builtins=["filesystem.write"])
     profiles = [profile]
     if delegate:
-        profile.approval.overrides["sub_agent"] = "auto"
+        profile.approval.overrides.update({"sub_agent": "auto", "sleep": "auto"})
         child = _child_profile()
         child.tools = ToolsConfig(builtins=["filesystem.write"])
         profiles.append(child)
@@ -229,7 +236,11 @@ async def test_workflow_write_without_a_preview_writes_and_tracks_nothing(
     writer = MockChatClient(
         responses=[MockResponse(tool_calls=[("edit_file", "edit", args)]), MockResponse(text="writer done")]
     )
-    node = MockChatClient(responses=[_delegate("edit"), MockResponse(text="done")]) if delegate else writer
+    node = (
+        MockChatClient(responses=[_delegate("edit"), sleep_for_child(), MockResponse(text="done")])
+        if delegate
+        else writer
+    )
     patch_runtime(monkeypatch, [MockChatClient(responses=[]), node], builtin_tools=True)
     builtins = ["filesystem.write", "filesystem.read"]
     profile = _delegating_profile() if delegate else make_profile(builtins=builtins)
@@ -272,9 +283,11 @@ async def test_workflow_write_without_a_preview_writes_and_tracks_nothing(
 
 
 async def test_a_node_delegates_to_its_profile_sub_agents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    node_client = MockChatClient(responses=[_delegate("inspect the tree"), MockResponse(text="node done")])
+    node_client = MockChatClient(
+        responses=[_delegate("inspect the tree"), sleep_for_child(), MockResponse(text="node done")]
+    )
     child_client = MockChatClient(responses=[MockResponse(text="child says the tree is fine")])
-    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client], builtin_tools=True)
     scopes: list[RequestScope | None] = []
     _hand_out_child_client(monkeypatch, child_client, scopes=scopes)
     project = make_workdir(tmp_path)
@@ -283,6 +296,8 @@ async def test_a_node_delegates_to_its_profile_sub_agents(tmp_path: Path, monkey
     starts = await capture_events(host.event_bus, InvocationStarted)
     tool_starts = await capture_events(host.event_bus, InvocationToolCallStart)
     tool_results = await capture_events(host.event_bus, InvocationToolCallResult)
+    settlements = await capture_events(host.event_bus, InvocationSettled)
+    drains = await capture_events(host.event_bus, InvocationDelegationsDrained)
     try:
         await confirm(host, "delegate")
         result, _events = await run(host, "delegate", input_text="Go")
@@ -299,13 +314,25 @@ async def test_a_node_delegates_to_its_profile_sub_agents(tmp_path: Path, monkey
     assert child_start.origin.kind == "sub_agent"
     assert child_start.origin.parent == node_start.origin
     # The delegation is bound to the node's tool call exactly as a chat turn's would be.
-    (delegation,) = [event for event in tool_starts if event.origin == node_start.origin]
+    (delegation,) = [event for event in tool_starts if event.origin == node_start.origin and event.tool_name == "Child"]
     assert delegation.tool_name == "Child"
     assert child_start.parent_call_id == delegation.call_id
-    (delegated,) = [event for event in tool_results if event.origin == node_start.origin]
-    assert "child says the tree is fine" in delegated.result
+    (delegated,) = [event for event in tool_results if event.origin == node_start.origin and event.tool_name == "Child"]
+    assert "child says the tree is fine" not in delegated.result
     assert delegated.metadata["sub_agent_invocation_id"] == child_start.origin.invocation_id
-    assert delegated.metadata["sub_agent_audit_complete"] is True
+    assert delegated.metadata["sub_agent_async"] is True
+    assert delegated.metadata["sub_agent_alias"] == "Child"
+    initial, options = node_client.call_history[0]
+    assert '"Child": Inspects on the node' in "\n".join(message.text for message in initial)
+    names = {tool.name for tool in options["tools"]}
+    assert "sub_agent" in names and "Child" not in names
+    (settled,) = settlements
+    assert settled.origin == child_start.origin
+    assert settled.parent_call_id == delegation.call_id
+    assert settled.status == "completed" and "child says the tree is fine" in settled.card_text
+    (drained,) = drains
+    assert drained.origin == node_start.origin and drained.settlements == (settled,) and not drained.unsent_ids
+    assert result.outputs[0].value.text == "node done"
     # The child's identity persists in the node's transcript, where the audit reader resolves it.
     transcript = read_node_transcript(run_dir(session_dir, result.run_id), "node@iter#1", 1)
     assert transcript is not None
@@ -313,7 +340,7 @@ async def test_a_node_delegates_to_its_profile_sub_agents(tmp_path: Path, monkey
         content
         for message in transcript.replay.messages
         for content in message["contents"]
-        if content["type"] == "function_result"
+        if content["type"] == "function_result" and content["call_id"] == "call-1"
     ]
     persisted_metadata = persisted["additional_properties"][TOOL_RESULT_METADATA_KEY]
     assert persisted_metadata["sub_agent_invocation_id"] == child_start.origin.invocation_id
@@ -503,9 +530,12 @@ async def after(call, result):
         responses=[
             owner_call("main"),
             MockResponse(
-                tool_calls=[("Child", "call-1", {"prompt": "First"}), ("Child", "call-2", {"prompt": "Second"})]
+                tool_calls=[start_child("First", "call-1", "Child"), start_child("Second", "call-2", "Child")]
             ),
-            MockResponse(tool_calls=[("Inspect", "call-3", {"prompt": "Third"})]),
+            sleep_for_child("await-first"),
+            MockResponse(tool_calls=[start_child("Third", "call-3", "Inspect")]),
+            sleep_for_child("await-second", seconds=1),
+            sleep_for_child("await-third", seconds=1),
             MockResponse(text="Done"),
         ]
     )
@@ -519,7 +549,7 @@ async def after(call, result):
             MockResponse(text="Done"),
         ]
     )
-    patch_runtime(monkeypatch, [main_client])
+    patch_runtime(monkeypatch, [main_client], builtin_tools=True)
     _hand_out_child_client(monkeypatch, child_client)
     host = make_host(tmp_path, project=make_workdir(tmp_path), profiles=[profile, child])
     starts = await capture_events(host.event_bus, InvocationStarted)
@@ -711,7 +741,7 @@ async def test_tool_names_and_order_across_chat_child_and_workflow_node(
         ]
         profile.extensions = ["deferred", "hosted", "delegate", "available"]
 
-    main = MockChatClient(responses=[_delegate("inspect"), MockResponse(text="done")])
+    main = MockChatClient(responses=[_delegate("inspect"), sleep_for_child(), MockResponse(text="done")])
     child = MockChatClient(responses=[MockResponse(text="done")])
     node = MockChatClient(responses=[MockResponse(text="done")])
     patch_runtime(monkeypatch, [main, node], builtin_tools=True)
@@ -733,7 +763,7 @@ async def test_tool_names_and_order_across_chat_child_and_workflow_node(
         return names[: names.index("last_a") + 1]
 
     controls = ["mcp_srv_list_mcp_tools", "mcp_srv_load_tool", "mcp_srv_unload_tool"]
-    assert assembled_names(main) == assembled_names(node) == ["sleep", "Child", *controls, "last_b", "last_a"]
+    assert assembled_names(main) == assembled_names(node) == ["sleep", "sub_agent", *controls, "last_b", "last_a"]
     assert assembled_names(child) == ["sleep", *controls, "Child", "child_only", "last_b", "last_a"]
 
 
@@ -741,10 +771,12 @@ async def test_tool_names_and_order_across_chat_child_and_workflow_node(
 async def test_project_skills_reach_every_agent_only_when_the_user_turns_them_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
 ) -> None:
-    main_client = MockChatClient(responses=[_delegate("inspect the tree"), MockResponse(text="chat done")])
+    main_client = MockChatClient(
+        responses=[_delegate("inspect the tree"), sleep_for_child(), MockResponse(text="chat done")]
+    )
     child_client = MockChatClient(responses=[MockResponse(text="child done")])
     node_client = MockChatClient(responses=[MockResponse(text="node done")])
-    patch_runtime(monkeypatch, [main_client, node_client])
+    patch_runtime(monkeypatch, [main_client, node_client], builtin_tools=True)
     _hand_out_child_client(monkeypatch, child_client)
     project = make_workdir(tmp_path)
     skill_dir = project / ".agents" / "skills" / "review"
@@ -831,16 +863,15 @@ async def test_invalid_managed_skill_warns_once_in_kernel_node_run(
 async def test_a_failed_node_child_ends_without_a_pause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """No workflow surface shows a paused child card, so a failure ends the child at once and the node's
     model reads the error, as a headless chat run's would."""
-    node_client = MockChatClient(responses=[_delegate("try hard"), MockResponse(text="node done")])
+    node_client = MockChatClient(responses=[_delegate("try hard"), sleep_for_child(), MockResponse(text="node done")])
     child_client = ErrorMockChatClient(outcomes=[FrameworkBoom("boom")])
-    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client], builtin_tools=True)
     _hand_out_child_client(monkeypatch, child_client)
     project = make_workdir(tmp_path)
     write_workflow(project, "failing", _WORKFLOW)
     host = make_host(tmp_path, project=project, profiles=[_delegating_profile(), _child_profile()])
     paused = await capture_events(host.event_bus, InvocationPaused)
-    aborted = await capture_events(host.event_bus, InvocationAborted)
-    tool_results = await capture_events(host.event_bus, InvocationToolCallResult)
+    settlements = await capture_events(host.event_bus, InvocationSettled)
     try:
         await confirm(host, "failing")
         result, _events = await run(host, "failing", input_text="Go")
@@ -852,12 +883,11 @@ async def test_a_failed_node_child_ends_without_a_pause(tmp_path: Path, monkeypa
     assert result.outcome.value == "completed"
     assert child_client.call_count == 1
     assert paused == []
-    (ended,) = aborted
-    assert ended.origin.kind == "sub_agent" and ended.origin.root.kind == "workflow_node"
-    assert "boom" in ended.last_error
-    (delegated,) = [event for event in tool_results if event.origin.kind == "workflow_node"]
-    assert delegated.result.startswith("Error: sub-agent 'Child' failed — ")
-    assert "boom" in delegated.result
+    (settled,) = settlements
+    assert settled.origin.kind == "sub_agent" and settled.origin.root.kind == "workflow_node"
+    assert settled.status == "failed" and settled.card_text
+    messages, _ = node_client.call_history[-1]
+    assert any('"status":"failed"' in message.text.replace(" ", "") for message in messages)
     # Nothing paused, so no control record awaits a chat restore that could never resume it.
     assert not pending_dir(session_dir).exists() or list(pending_dir(session_dir).iterdir()) == []
 
@@ -868,7 +898,9 @@ async def test_the_text_a_node_child_wrote_never_stops_its_retry(
     """No workflow surface shows a node's sub-agent text: a stream dropped after a completed answer segment is
     sent again in place, as the chat child's would be had nothing shown."""
     use_fast_sub_agent_policy(monkeypatch)
-    node_client = MockChatClient(responses=[_delegate("inspect the tree"), MockResponse(text="node done")])
+    node_client = MockChatClient(
+        responses=[_delegate("inspect the tree"), sleep_for_child(), MockResponse(text="node done")]
+    )
     child_client = MockChatClient(
         responses=[
             MockResponse(text="Shown part.Cut off", chunk_size=11, chunk_delay=0),
@@ -889,13 +921,13 @@ async def test_the_text_a_node_child_wrote_never_stops_its_retry(
                 raise ConnectionError("dropped")
 
     monkeypatch.setattr(child_client, "_stream_updates", cut)
-    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node_client], builtin_tools=True)
     _hand_out_child_client(monkeypatch, child_client)
     project = make_workdir(tmp_path)
     write_workflow(project, "retried", _WORKFLOW)
     host = make_host(tmp_path, project=project, profiles=[_delegating_profile(), _child_profile()], stream=True)
     paused = await capture_events(host.event_bus, InvocationPaused)
-    tool_results = await capture_events(host.event_bus, InvocationToolCallResult)
+    settlements = await capture_events(host.event_bus, InvocationSettled)
     try:
         await confirm(host, "retried")
         result, _events = await run(host, "retried", input_text="Go")
@@ -905,8 +937,8 @@ async def test_the_text_a_node_child_wrote_never_stops_its_retry(
     assert result.outcome.value == "completed"
     assert child_client.call_count == 2
     assert paused == []
-    (delegated,) = [event for event in tool_results if event.origin.kind == "workflow_node"]
-    assert delegated.result == "child retried answer"
+    (settled,) = settlements
+    assert settled.status == "completed" and settled.card_text == "child retried answer"
 
 
 @pytest.mark.parametrize("parallel", [False, True])
@@ -1005,3 +1037,117 @@ async def test_a_mode_change_during_node_construction_reaches_its_sub_agents(
     assert parts.approval.approval_mode is ApprovalMode.MANUAL
     assert parts.sub_agent_tools is not None
     assert parts.sub_agent_tools.approval_mode is ApprovalMode.MANUAL
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_retry_keeps_the_delivered_child_report_without_repeating_delegation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.foundation.models.turns import is_human_user_message, sub_agent_notice
+    from tests.orchestration.workflows._loop_support import auto_retry_node
+
+    node = ErrorMockChatClient(
+        outcomes=[
+            _delegate("inspect once"),
+            sleep_for_child(),
+            FrameworkBoom("transport failed after report"),
+            MockResponse(tool_calls=[("sub_agent", "list-retained", {"action": "list"})]),
+            MockResponse(text="Resumed"),
+        ]
+    )
+    child = MockChatClient(responses=[MockResponse(text="Inspected")])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node], builtin_tools=True)
+    _hand_out_child_client(monkeypatch, child)
+    project = make_workdir(tmp_path)
+    write_workflow(project, "review", _WORKFLOW)
+    host = make_host(
+        tmp_path, project=project, profiles=[_delegating_profile(), _child_profile()], allow_user_interaction=True
+    )
+    starts = await capture_events(host.event_bus, InvocationStarted)
+    try:
+        await confirm(host, "review")
+        async with auto_retry_node(host, "node", max_retries=1) as paused:
+            result, _ = await run(host, "review", input_text="Read once")
+        directory = host.workflow_session_dir
+        assert directory is not None
+    finally:
+        await host.shutdown()
+    assert result.outcome.value == "completed" and result.outputs[0].value.text == "Resumed"
+    assert len(paused) == 1 and child.call_count == 1
+    (started,) = [event for event in starts if event.origin.kind == "sub_agent"]
+    (listing,) = [
+        c.result
+        for message in node.call_history[-1][0]
+        for c in message.contents
+        if c.type == "function_result" and c.call_id == "list-retained"
+    ]
+    assert started.origin.invocation_id in listing
+    for messages, _ in node.call_history[-3:]:
+        (report,) = [m for m in messages if sub_agent_notice(m) == "report"]
+        assert started.origin.invocation_id in report.text and "Inspected" in report.text
+        (seed,) = [m for m in messages if is_human_user_message(m)]
+        assert "Read once" in seed.text
+    for attempt in (1, 2):
+        archive = read_node_transcript(run_dir(directory, result.run_id), "node@iter#1", attempt)
+        assert archive is not None
+        assert sum(sub_agent_notice(m) == "report" for m in archive.replay.messages) == 1
+
+
+@pytest.mark.parametrize("loop", [False, True])
+async def test_fresh_attempt_drops_follow_ups_from_rolled_back_work(tmp_path, monkeypatch, loop) -> None:
+    import json
+
+    from tests.orchestration.workflows._loop_support import auto_retry_node
+
+    node = MockChatClient(
+        responses=[
+            _delegate("discard this"),
+            sleep_for_child(),
+            MockResponse(text="discarded"),
+            MockResponse(tool_calls=[("sub_agent", "list-new", {"action": "list"})]),
+            MockResponse(text="kept"),
+        ]
+    )
+    child = MockChatClient(responses=[MockResponse(text="rolled back")])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node], builtin_tools=True)
+    _hand_out_child_client(monkeypatch, child)
+    project = make_workdir(tmp_path)
+    source = f"""from chrys.workflows import WorkflowBuilder
+wf = WorkflowBuilder("rollback")
+attempt = 0
+def flaky_edge(value):
+    global attempt
+    attempt += 1
+    if attempt == 1:
+        raise RuntimeError("outgoing edge failed")
+    return True
+def output(value):
+    return value.text
+def body(scope):
+    node = scope.agent("node", profile={PROFILE!r}, context_mode={"loop" if loop else "isolated"!r})
+    end = scope.python("end", output)
+    scope.edge(node, end, when=flaky_edge)
+    return node, end
+"""
+    if loop:
+        source += "start = end = wf.loop('L', body=body, until=lambda v: True, max_iterations=2)\n"
+    else:
+        source += "start, end = body(wf)\n"
+    write_workflow(project, "review", (source + "wf.start(start)\nwf.output(end)\nworkflow = wf.build()\n").encode())
+    host = make_host(
+        tmp_path, project=project, profiles=[_delegating_profile(), _child_profile()], allow_user_interaction=True
+    )
+    try:
+        await confirm(host, "review")
+        async with auto_retry_node(host, "node", max_retries=1) as paused:
+            result, _ = await run(host, "review", input_text="inspect")
+    finally:
+        await host.shutdown()
+    assert result.outcome.value == "completed" and len(paused) == 1 and child.call_count == 1
+    (listing,) = [
+        c.result
+        for message in node.call_history[-1][0]
+        for c in message.contents
+        if c.type == "function_result" and c.call_id == "list-new"
+    ]
+    assert json.loads(listing) == {"runs": []}

@@ -267,6 +267,9 @@ async def _make_ctx(
         initial_workspace=Workspace.from_cwd(str(tmp_path)),
         allow_user_interaction=allow_user_interaction,
         surface=surface,
+        # This fixture drives direct per-profile calls and their streamed
+        # answers. Async delegation is covered in test_async_subagents.
+        async_subagents=False,
     )
     try:
         await engine.start(parent_profile)

@@ -21,7 +21,9 @@ from chrys.foundation.events.types import SessionRestore
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
 from chrys.kernel.types import UsageDetails
+from chrys.orchestration.sub_agents.kernel_policy import KernelSubAgentPolicy
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.context.compaction.last_words import CompactionStatus
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import (
@@ -47,18 +49,20 @@ def _counters(main: object) -> dict[str, str]:
     return {card._task_prompt: card._render_subtitle() for card in main.query(SubAgentToolCall)}  # type: ignore[attr-defined]
 
 
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["legacy", "async"])
 @pytest.mark.parametrize("children", [1, 3], ids=["one", "parallel"])
 async def test_restored_sub_agent_cards_show_their_context_and_spend(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     agent_engine: AgentEngineFactory,
     children: int,
+    asynchronous: bool,
 ) -> None:
     settings, models = make_mock_settings_and_registry(stream=True)
     lead = AgentProfile(
         name="Lead",
         instructions="Delegate.",
-        tools=ToolsConfig(builtins=[]),
+        tools=ToolsConfig(builtins=["sleep"] if asynchronous else []),
         approval=ApprovalConfig(default="auto"),
         compaction=CompactionConfig(enabled=False),
         sub_agents=SubAgentsConfig(agents=[SubAgentRef(profile="Writer")]),
@@ -69,7 +73,7 @@ async def test_restored_sub_agent_cards_show_their_context_and_spend(
         instructions="Write.",
         tools=ToolsConfig(builtins=[]),
         approval=ApprovalConfig(default="auto"),
-        compaction=CompactionConfig(enabled=False),
+        compaction=CompactionConfig(enabled=True),
     )
     # Every child spends the same, so the cards match whichever child takes which answer.
     child_client = MockChatClient(
@@ -83,8 +87,21 @@ async def test_restored_sub_agent_cards_show_their_context_and_spend(
     )
     client = MockChatClient(
         responses=[
-            MockResponse(tool_calls=[("Writer", f"story{i}", {"prompt": f"Write story {i}"}) for i in range(children)]),
-            MockResponse(text="Done."),
+            MockResponse(
+                tool_calls=[
+                    (
+                        "sub_agent" if asynchronous else "Writer",
+                        f"story{i}",
+                        {
+                            "prompt": f"Write story {i}",
+                            **({"action": "start", "profile": "Writer"} if asynchronous else {}),
+                        },
+                    )
+                    for i in range(children)
+                ]
+            ),
+            *([MockResponse(tool_calls=[("sleep", "await-story", {"seconds": 2})])] if asynchronous else []),
+            *[MockResponse(text="Done.") for _ in range(children)],
         ]
     )
     monkeypatch.setattr(
@@ -103,8 +120,21 @@ async def test_restored_sub_agent_cards_show_their_context_and_spend(
         initial_workspace=Workspace.from_cwd(str(tmp_path)),
         surface=SessionSurface.TUI,
         initial_approval_mode=ApprovalMode.BYPASS,
+        async_subagents=asynchronous,
     )
     engine.pin_model_profile()
+
+    begin = KernelSubAgentPolicy.begin
+
+    async def compact_child(policy, *args, **kwargs):
+        await begin(policy, *args, **kwargs)
+        # Drive the real callback once per child without a second model.
+        publish = policy._compaction.strategy._last_words_generator._publish_status
+        await publish(CompactionStatus("compact", "started"))
+        await publish(CompactionStatus("compact", "finished", outcome="ok"))
+        await publish(CompactionStatus("compact", "committed"))
+
+    monkeypatch.setattr(KernelSubAgentPolicy, "begin", compact_child)
     app = make_chrys_app(
         tmp_path / "sessions",
         settings=engine.settings_handle.settings,
@@ -143,7 +173,8 @@ async def test_restored_sub_agent_cards_show_their_context_and_spend(
             description="every live card complete",
         )
         live = _counters(main)
-        assert all("Ctx: 9.1k tokens · Spend: 9.1k tokens" in counters for counters in live.values()), live
+        assert len(main.query_one(ChatPanel).delegations) == (children if asynchronous else 0)
+        assert all("Ctx: 9.1k tokens · Spend: 9.1k tokens · Compactions: 1" in row for row in live.values()), live
 
         session_id = engine.session.session_id
         await main._sessions.create_new_session()
@@ -174,4 +205,5 @@ async def test_restored_sub_agent_cards_show_their_context_and_spend(
             description="every replayed card complete",
         )
 
+        assert len(main.query_one(ChatPanel).delegations) == (children if asynchronous else 0)
         assert _counters(main) == live

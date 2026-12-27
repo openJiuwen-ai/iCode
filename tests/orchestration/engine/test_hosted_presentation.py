@@ -39,6 +39,7 @@ from chrys.orchestration.engine.run.bindings import TurnBindings
 from chrys.orchestration.invoker.resources import Conversation
 from chrys.service.agent_middleware.events.hosted_tools import (
     FinalTextOp,
+    HostedPresentationBridge,
     HostedToolResultOp,
     adapt_hosted_tool,
 )
@@ -343,6 +344,23 @@ async def test_final_text_op_publishes_the_turn_completion_message(
     assert isinstance(message, InvocationMessage) and message.origin.kind == "turn"
     assert (message.text, message.structured_output_completed) == expected
     assert message.is_final is True
+
+
+@pytest.mark.asyncio
+async def test_interrupt_during_hosted_reconciliation_keeps_the_card_but_drops_final() -> None:
+    executor, _, events = await _executor_fixture([])
+    executor._bound_emitter = executor._invocation_publishers.bind(executor.inputs.origin)
+
+    async def publish(operation):
+        await executor._publish_hosted_operation(operation, emitter=executor._emitter)
+        if isinstance(operation, HostedToolResultOp):
+            executor._interrupt.set_interrupted()
+
+    executor._hosted_bridge = HostedPresentationBridge(publish, run_generation=1)
+    result = AgentResponse(messages=[Message("assistant", [_hosted_image_item(), "answer"])])
+    await executor.succeeded(result)
+    assert any(isinstance(e, InvocationToolCallResult) for e in events)
+    assert not _turn_messages(events)
 
 
 @pytest.mark.asyncio

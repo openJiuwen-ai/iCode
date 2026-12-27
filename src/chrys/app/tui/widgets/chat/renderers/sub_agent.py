@@ -38,6 +38,7 @@ from chrys.app.tui.widgets.chat.agent_transcript_surface import (
     TranscriptToolStartOp,
     TranscriptToolStatusOp,
 )
+from chrys.app.tui.widgets.chat.delegations import Delegation, SubAgentOpened
 from chrys.app.tui.widgets.chat.renderers.sleep import SleepSkipClicked
 from chrys.app.tui.widgets.chat.tool_call import (
     TOOL_CARD_COMPLETED,
@@ -76,6 +77,7 @@ if TYPE_CHECKING:
     from chrys.foundation.events.types import CompactionSample
     from chrys.service.session.sub_agent_transcript import PersistedSubAgentTranscript
 
+_SUB_AGENT_MANAGE_PAUSE = msg("tui.tool_card.sub_agent.manage_pause", fallback="Resolve pause")
 _SUB_AGENT_TASK = msg("tui.tool_card.sub_agent.task", fallback="Task")
 _SUB_AGENT_TASK_PROMPT = msg("tui.tool_card.sub_agent.task_prompt", fallback="Task Prompt")
 _SUB_AGENT_DURATION = msg("tui.tool_card.sub_agent.duration", fallback="Duration: {duration}")
@@ -135,6 +137,10 @@ _OWN_AGENT_PREFIX = re.compile(r"sub-agent '[^']*' (?:failed —\s*)?")
 _ERROR_REASON_MAX_CHARS = 400
 # The start of an answer the activity line shows; text past it never reaches the line.
 _ACTIVITY_TEXT_LIMIT = 512
+
+
+def sub_agent_pause_reason(reason: str) -> MessageRef:
+    return _SUB_AGENT_REASON_MESSAGES.get(reason, _SUB_AGENT_REASON_PAUSED).bind()
 
 
 def _error_reason(result: str) -> str:
@@ -360,6 +366,7 @@ class SubAgentToolCall(BaseToolCard):
     ) -> None:
         super().__init__(call_id, tool_name, args_summary, args=args)
         self._spin_idx = 0
+        self.delegation: Delegation | None = None
         self._transcript_journal = AgentTranscriptJournal()
         self._final_transcript_recorded = False
         self._transcript_loader: Callable[[str], Awaitable[PersistedSubAgentTranscript | None]] | None = None
@@ -396,11 +403,54 @@ class SubAgentToolCall(BaseToolCard):
         # the time ``compose()`` reads it, which crashes ``Text(...)``.
         self._task_prompt = self._extract_prompt(self.args_summary, self.args)
 
+    def bind_delegation(self, run: Delegation) -> None:
+        """The list, detail and original card share a single accepted task."""
+        if self.delegation is not run:
+            self.delegation = run
+            self._transcript_journal = run.journal
+            if run.parent is None:
+                self._adopt_persisted_progress(run.progress)
+            self.claim_invocation(run.run_id, run.alias, run.log_file)
+            if run.prompt and run.prompt != self._task_prompt:
+                self.update_args({**self.args, "prompt": run.prompt})
+        if self.is_mounted:
+            self.refresh_delegation()
+
+    def refresh_delegation(self) -> None:
+        run = self.delegation
+        if run is None:
+            return
+        if run.active:
+            previous_pause = self.status == "paused"
+            paused = run.status == "paused"
+            if paused != previous_pause or run.status == "stopping":
+                if run.status != "stopping":
+                    self._transcript_journal.record(TranscriptPausedOp() if paused else TranscriptResumedOp())
+                self.status = "paused" if paused else "running"
+                self._clear_transient_state()
+            if self.is_mounted:
+                header = self.query_one("#sa-label", ToolCardHeader)
+                header.show_view_only((_SUB_AGENT_MANAGE_PAUSE if paused else _SUB_AGENT_VIEW_DETAILS).bind())
+        self._sync_activity_summary()
+        if self.is_mounted:
+            self._update_title()
+
+    def open_tool_view(self) -> None:
+        # A nested invocation (workflow node) belongs to this transcript, outside the chat sidebar.
+        if self.delegation is None or any(isinstance(owner, AgentTranscriptSurface) for owner in self.ancestors):
+            super().open_tool_view()
+        else:
+            self.post_message(SubAgentOpened(self.delegation.run_id))
+
     def _render_message(self, reference: MessageRef) -> str:
         return render_str(widget_localizer(self), reference)
 
     def _activity_text(self) -> Text:
         activity = self._latest_activity
+        if (run := self.delegation) is not None and run.state != "running":
+            activity = run.label
+            if run.card_text:
+                activity = sanitize_legacy_scalar(run.card_text[:240].splitlines()[0])
         plain = activity if isinstance(activity, str) else self._render_message(activity)
         return Text(plain, no_wrap=True, overflow="ellipsis")
 
@@ -476,6 +526,8 @@ class SubAgentToolCall(BaseToolCard):
                 )
 
     def on_mount(self) -> None:
+        if self.delegation is not None:
+            self.refresh_delegation()
         self._timer = self.set_interval(0.12, self._spin)
         self._sync_activity_summary()
 
@@ -551,6 +603,15 @@ class SubAgentToolCall(BaseToolCard):
         return fmt_duration(ms)
 
     def _render_title(self) -> str:
+        if (run := self.delegation) is not None:
+            symbol = {
+                "paused": "▪",
+                "completed": "✓",
+                "failed": "✗",
+                "cancelled": "○" if run.cancel_source == "parent" else "■",
+                "unknown": "○",
+            }.get(run.status, self._SPINNERS[self._spin_idx])
+            return f"{symbol} {sanitize_legacy_scalar(run.alias)} · {run.short_id} · {self._render_message(run.label)}"
         if self.status == "running":
             return f"{self._SPINNERS[self._spin_idx]} {self.tool_name}"
         if self.status == "complete":
@@ -739,6 +800,10 @@ class SubAgentToolCall(BaseToolCard):
         self._linked_display_name = agent_name
         self._transcript_profile_name = agent_name
         self._remember_activity(self._agent_activity())
+
+    def set_final_usage(self, total_usage_tokens: int) -> None:
+        if total_usage_tokens:
+            self._progress_total_usage_tokens = total_usage_tokens
 
     def update_progress(
         self,
@@ -1133,6 +1198,27 @@ class SubAgentToolCall(BaseToolCard):
         self.approval = kwargs.get("approval")
         metadata = kwargs.get("metadata")
         self.metadata = metadata if isinstance(metadata, dict) else {}
+        if (run := self.delegation) is not None:
+            self.result_text = run.card_text
+            self.duration_ms = run.duration_ms
+            self.status = "complete" if run.status == "completed" else "error"
+            self._settle_running_inner_tools(completed=self.status == "complete")
+            if run.parent is not None:
+                run.journal.finalize_retention(durable_replay_available=False, card_text=run.card_text)
+            self._drop_inner_call_tracking()
+            self._clear_transient_state()
+            self.add_class({"completed": "-complete", "failed": "-error"}.get(run.status, "-rejected"))
+            if self._timer is not None:
+                self._timer.stop()
+            if self.is_mounted:
+                header = self.query_one("#sa-label", ToolCardHeader)
+                header.update(self._label_text(run.duration_ms))
+                if run.card_text:
+                    self._show_completion_controls()
+                else:
+                    header.show_view_only(_SUB_AGENT_VIEW_DETAILS.bind())
+            self.refresh_delegation()
+            return
         if self.metadata.get(TOOL_INTERRUPTED_METADATA_KEY) is True:
             self.result_text = result
             self.duration_ms = duration_ms
@@ -1192,13 +1278,14 @@ class SubAgentToolCall(BaseToolCard):
             self._update_title()
         self._show_completion_controls()
 
-    def _adopt_persisted_progress(self) -> None:
+    def _adopt_persisted_progress(self, totals: SubAgentProgressTotals | None = None) -> None:
         """Take each counter the card never saw live from the run's totals its parent result keeps.
 
         A card restored from a saved session saw none of them. A live card keeps
         every counter it saw, and takes only one that stayed at zero.
         """
-        totals = SubAgentProgressTotals.from_metadata((self.metadata or {}).get(SUB_AGENT_PROGRESS_METADATA_KEY))
+        if totals is None:
+            totals = SubAgentProgressTotals.from_metadata((self.metadata or {}).get(SUB_AGENT_PROGRESS_METADATA_KEY))
         self._progress_tool_calls = self._progress_tool_calls or totals.tool_calls
         self._progress_ctx_tokens = self._progress_ctx_tokens or totals.context_tokens
         self._progress_total_usage_tokens = self._progress_total_usage_tokens or totals.usage_tokens
@@ -1278,9 +1365,7 @@ class SubAgentToolCall(BaseToolCard):
         if self._timer is not None:
             self._timer.stop()
         elapsed_ms = int((time.monotonic() - self._start_time) * 1000)
-        reason_definition = _SUB_AGENT_REASON_MESSAGES.get(reason, _SUB_AGENT_REASON_PAUSED)
-        reason_label = self._render_message(reason_definition.bind())
-        info_lines = [reason_label]
+        info_lines = [self._render_message(sub_agent_pause_reason(reason))]
         if retry_attempts:
             info_lines.append(self._render_message(_SUB_AGENT_AFTER_RETRIES.bind(count=retry_attempts)))
         if last_error_display:

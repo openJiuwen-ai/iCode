@@ -41,12 +41,15 @@ from chrys.foundation.events.types import (
     InvocationContentFinished,
     InvocationContextPressure,
     InvocationContextUpdate,
+    InvocationDelegationReminder,
+    InvocationDelegationsDrained,
     InvocationEvent,
     InvocationMessage,
     InvocationPaused,
     InvocationProgress,
     InvocationResumed,
     InvocationRetryAttempt,
+    InvocationSettled,
     InvocationStarted,
     InvocationSteered,
     InvocationToolCallArgsUpdated,
@@ -175,6 +178,9 @@ _HEADLESS_RUN_EVENT_TYPES = (
     InvocationCompactionFinished,
     InvocationCompactionStarted,
     InvocationStarted,
+    InvocationDelegationReminder,
+    InvocationDelegationsDrained,
+    InvocationSettled,
     InvocationPaused,
     InvocationProgress,
     InvocationResumed,
@@ -414,6 +420,7 @@ class ChrysSessionHost:
         on_turn_started: Callable[[], None] | None = None,
         surface: SessionSurface | None = None,
         pause_failed_sub_agents: bool = True,
+        async_subagents: bool = True,
         auto_memory_host: bool = True,
     ) -> None:
         self._surface = surface
@@ -453,6 +460,7 @@ class ChrysSessionHost:
             allow_user_interaction=allow_user_interaction,
             surface=surface,
             pause_failed_sub_agents=pause_failed_sub_agents,
+            async_subagents=async_subagents,
             auto_memory_host=auto_memory_host,
         )
         self._approval_mode = self._engine.session.approval_mode

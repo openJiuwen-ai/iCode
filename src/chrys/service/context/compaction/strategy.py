@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from chrys.foundation.errors import context_overflow_limit, iter_explicit_graph
+from chrys.foundation.models.turns import sub_agent_notice
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.trajectory.context import ExchangeTrace, current_trajectory
 from chrys.foundation.trajectory.event_types import CompactionSkipReason, PromptCacheMissCause
@@ -1246,6 +1247,9 @@ class UnifiedContextStrategy:
             return None
         views: list[Message] = []
         for message in project_included_messages(messages):
+            if sub_agent_notice(message):
+                # The scoped path strips stale reminders and labels reports as evidence.
+                return None
             view = copy(message)
             view.contents = list(message.contents)
             view.additional_properties = dict(message.additional_properties)

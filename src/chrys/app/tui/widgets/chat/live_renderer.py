@@ -744,6 +744,11 @@ class LiveTranscriptRenderer:
                 msg.update(Text(f"  ◦ {new_text}"))
                 break
 
+    async def withdraw_reminders(self, keys: tuple[str, ...]) -> None:
+        for key in keys:
+            if key.startswith("subagent-"):
+                await self.remove_system(key)
+
     async def remove_system(self, key: str) -> None:
         """Remove the first system message matching ``key``."""
         for msg in self._query.direct_children():

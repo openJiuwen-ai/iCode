@@ -240,7 +240,7 @@ def decode_completion(
                 additional_properties=message_reasoning_props(choice.message, origin=origin),
             )
         )
-    return ChatResponse(
+    result = ChatResponse(
         messages=messages,
         response_id=response.id,
         created_at=openai_created_at_iso(response.created),
@@ -250,6 +250,8 @@ def decode_completion(
         response_format=options.get("response_format"),
         additional_properties=metadata,
     )
+    result._chrys_refused = refused
+    return result
 
 
 def decode_usage(usage: CompletionUsage, *, variant: ChatCompletionsVariant) -> UsageDetails:

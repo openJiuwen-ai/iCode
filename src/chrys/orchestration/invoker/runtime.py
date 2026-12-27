@@ -97,7 +97,7 @@ class ReminderInputs(TypedDict):
     max_context_tokens: NotRequired[int]
     warn_threshold_pct: NotRequired[float]
     automatic_compaction: NotRequired[bool]
-    sub_agent_names: NotRequired[list[str] | None]
+    sub_agent_names: NotRequired[list[str] | str | None]
     shell_tool_enabled: NotRequired[bool]
     workspace_section: NotRequired[bool]
     memory_text: NotRequired[str]

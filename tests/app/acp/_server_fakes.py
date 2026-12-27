@@ -18,9 +18,13 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     AgentRuntimeDetails,
     ApprovalModeUpdated,
+    ApprovalRequest,
+    ApprovalResponse,
+    AskUserResponse,
     Event,
     ModelProfileSwitched,
     ProfileSwitched,
+    QuestionToUser,
     RollbackResult,
     UsageUpdate,
     Warning,
@@ -192,8 +196,28 @@ class _FakeHost:
         return
 
     async def iter_turn_events(self, _message: Any):
-        for event in self.events:
-            yield event
+        # A real engine can keep streaming sibling events while the user decides,
+        # but a live request still keeps the engine's turn open.
+        pending = {
+            event.request_id: asyncio.Event()
+            for event in self.events
+            if isinstance(event, QuestionToUser) or (isinstance(event, ApprovalRequest) and not event.judging)
+        }
+
+        async def answered(event: ApprovalResponse | AskUserResponse) -> None:
+            if wait := pending.get(event.request_id):
+                wait.set()
+
+        await self.event_bus.subscribe(ApprovalResponse, answered)
+        await self.event_bus.subscribe(AskUserResponse, answered)
+        try:
+            for event in self.events:
+                yield event
+            for wait in pending.values():
+                await wait.wait()
+        finally:
+            await self.event_bus.unsubscribe(ApprovalResponse, answered)
+            await self.event_bus.unsubscribe(AskUserResponse, answered)
         self.last_turn_outcome = self.outcome
 
     async def iter_retry_events(self, text: str | None = None):
@@ -299,6 +323,7 @@ class _FakeManager:
         self.injected: list[tuple[str, str]] = []
         self.rollbacks: list[dict[str, Any]] = []
         self.rollback_superseded_turn_ids: list[str] = []
+        self.sub_agent_pause_ids: list[str] = []
         self.sub_agent_retries: list[tuple[str, str]] = []
         self.sub_agent_aborts: list[tuple[str, str]] = []
         self.approval_modes: list[tuple[str, str]] = []
@@ -379,11 +404,13 @@ class _FakeManager:
             await synchronize(self._session, result)
         return result
 
-    async def retry_sub_agent(self, session_id: str, invocation_id: str) -> None:
+    async def retry_sub_agent(self, session_id: str, invocation_id: str, pause_event_id: str = "") -> None:
         self.sub_agent_retries.append((session_id, invocation_id))
+        self.sub_agent_pause_ids.append(pause_event_id)
 
-    async def abort_sub_agent(self, session_id: str, invocation_id: str) -> None:
+    async def abort_sub_agent(self, session_id: str, invocation_id: str, pause_event_id: str = "") -> None:
         self.sub_agent_aborts.append((session_id, invocation_id))
+        self.sub_agent_pause_ids.append(pause_event_id)
 
     async def set_approval_mode(self, session_id: str, mode: str) -> ApprovalModeUpdated:
         self.approval_modes.append((session_id, mode))

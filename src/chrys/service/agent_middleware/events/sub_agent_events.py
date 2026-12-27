@@ -45,6 +45,7 @@ from chrys.service.agent_middleware._metadata_keys import (
     _SHELL_CAPTURE_KEY,
     _SHORT_ID_LEN,
 )
+from chrys.service.agent_middleware.events.delegation import DelegationTool, ResultReview
 from chrys.service.agent_middleware.events.hook_dispatch import (
     AfterToolCall,
     apply_before_tool_hooks,
@@ -159,10 +160,12 @@ class SubAgentEventMiddleware(FunctionMiddleware):
         tool_result_ceiling_tokens: int | None = None,
         *,
         origin: InvocationOrigin,
+        parent_call_id: str = "",
         extension_hooks: ExtensionToolHooks | None = None,
     ) -> None:
         self._bus = event_bus
         self._origin = origin
+        self._parent_call_id = parent_call_id
         self._extension_hooks = extension_hooks
         self._agent_name = agent_name
         self._invocation_id = invocation_id
@@ -428,6 +431,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
         await self._bus.publish(
             InvocationProgress(
                 origin=self._origin,
+                parent_call_id=self._parent_call_id,
                 agent_name=self._agent_name,
                 tool_call_count=self._tool_call_count,
                 total_tokens=self._total_tokens,
@@ -523,6 +527,11 @@ class SubAgentEventMiddleware(FunctionMiddleware):
         set_call_id(context, call_id)
 
         tool_kind = get_tool_kind(context.function) or ""
+        if isinstance(context.function, DelegationTool):
+            context.function.review = ResultReview(
+                self._hook_manager, self._extension_hooks, self._session_id, self._profile_name, self._workspace_cwd
+            )
+            tool_name = context.function.alias
         blocked = await apply_before_tool_hooks(
             manager=self._hook_manager,
             context=context,
@@ -579,7 +588,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
         """Core tool-call processing for sub-agents."""
         tool_kind = get_tool_kind(context.function) or ""
         is_shell = tool_kind == KIND_SHELL
-        is_sub_agent = tool_kind == KIND_SUB_AGENT
+        is_sub_agent = tool_kind == KIND_SUB_AGENT and not isinstance(context.function, DelegationTool)
 
         # Pre-execution mutation tracking
         _meta = context.metadata if isinstance(context.metadata, dict) else {}

@@ -19,6 +19,7 @@ from chrys.foundation.platform.files import atomic_write_owner_only_text
 from chrys.foundation.text.mentions import format_file_mention
 from chrys.foundation.util.session_ids import session_short_id
 from chrys.kernel import Content, Message
+from chrys.kernel.delegation import _notice
 from chrys.service.context.providers.history import CompressedBlock
 from chrys.service.state.serializers import (
     serialize_message,
@@ -128,6 +129,7 @@ async def test_fork_session_copies_and_rewrites_session_identity(tmp_path: Path)
     outside_image = tmp_path / "outside.png"
     outside_image.write_bytes(b"outside")
     outside_mention = format_file_mention(outside_image)
+    report = _notice("report", json.dumps({"text": f"inspect @{clipboard_image}"}))
     data_bytes = b"\x00\x01"
     state = {
         "service_catalogs": {"handle": "provider-session", "versions": {"skills": "digest"}},
@@ -140,6 +142,7 @@ async def test_fork_session_copies_and_rewrites_session_identity(tmp_path: Path)
                 ],
             ),
             Message("assistant", [f"the original path was {parent_mention}"]),
+            report,
         ],
         "compressed_msgs": [
             CompressedBlock(
@@ -147,6 +150,7 @@ async def test_fork_session_copies_and_rewrites_session_identity(tmp_path: Path)
                 messages=[
                     Message("user", [f"compressed {parent_mention} and {second_parent_mention}"]),
                     Message("assistant", [f"compressed assistant keeps {parent_mention}"]),
+                    report,
                 ],
                 summary_text="compressed clipboard mentions",
                 marker_id="turn_1",
@@ -290,6 +294,10 @@ async def test_fork_session_copies_and_rewrites_session_identity(tmp_path: Path)
     assert parent_mention not in compressed_user_text
     assert second_parent_mention not in compressed_user_text
     assert parent_mention in compressed_assistant_text
+    for state in (fork_envelope["state"], fork_envelope["state"]["compressed_msgs"][0]):
+        assert state["messages"][2] == parent_envelope["state"]["messages"][2]
+        assert json.loads(state["messages"][2]["contents"][0]["text"]) == {"text": f"inspect @{clipboard_image}"}
+    assert report.message_id not in fork_envelope["state"][TRAJECTORY_STATE_KEY]["inherited_user_items"]
     assert (
         fork_envelope["state"]["messages"][0]["contents"][1]["uri"]
         == parent_envelope["state"]["messages"][0]["contents"][1]["uri"]

@@ -76,7 +76,8 @@ async def test_session_initialization_failure_is_shared_and_full_reload_recovers
         assert connect.call_count == scan.call_count == 1
         assert child_factory.call_count == 3
         await server.prompt([text_block("inspect the fixture")], session_id=session.session_id)
-        assert {"Child0", "Child1", "Child2", "load_skill"} <= _tools_sent(initial)
+        assert {"sub_agent", "load_skill"} <= _tools_sent(initial)
+        assert not {"Child0", "Child1", "Child2"} & _tools_sent(initial)
         assert "remote" not in _tools_sent(initial)
         connect.return_value = good
         await asyncio.to_thread(

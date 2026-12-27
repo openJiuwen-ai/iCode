@@ -54,6 +54,8 @@ _ACP_HMAC_KEY_BYTES = 32
 _ACP_RING_ITEMS = 500
 _ACP_RING_BYTES = 256 * 1024
 _ACP_ATTEMPT_ITEMS = 50
+ASYNC_TERMINAL_STATUSES = ("completed", "failed", "cancelled")
+_ASYNC_RECOVERABLE = (*ASYNC_TERMINAL_STATUSES, "running", "paused", "orphaned")
 _AUDIT_ERROR_CODES = {
     "aborted": "sub_agent_aborted",
     "cancelled": "cancelled",
@@ -100,6 +102,20 @@ MAX_AUDIT_SCAN_TOTAL_BYTES = 512 * 1024 * 1024
 SUB_AGENT_REPAIR_FAILED_KEY = "_chrys_repair_failed"
 
 
+def audit_time(value: object) -> float:
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value).timestamp()
+        except ValueError, OverflowError, OSError:
+            pass
+    return 0.0
+
+
+def audit_duration_ms(meta: dict[str, Any]) -> int:
+    started, ended = audit_time(meta.get("created_at")), audit_time(meta.get("ended_at"))
+    return max(0, round((ended - started) * 1000)) if started and ended else 0
+
+
 @dataclass(slots=True)
 class SubAgentLogStats:
     """In-memory counters snapshotted into sub-agent audit logs."""
@@ -108,6 +124,8 @@ class SubAgentLogStats:
     total_tokens: int = 0
     total_usage_tokens: int = 0
     usage_unreported_attempts: int = 0
+    duration_ms: int | None = None
+    compactions: int = 0
 
     def record_tool_call(self) -> None:
         self.tool_call_count += 1
@@ -116,14 +134,14 @@ class SubAgentLogStats:
         self.total_tokens = total_tokens
         self.total_usage_tokens = total_usage_tokens
 
-    def totals(self, *, compactions: int = 0) -> SubAgentProgressTotals:
-        """The counters as the parent result keeps them, with the run's committed *compactions*."""
+    def totals(self) -> SubAgentProgressTotals:
+        """The counters as the parent result keeps them."""
         return SubAgentProgressTotals(
             tool_calls=self.tool_call_count,
             context_tokens=self.total_tokens,
             usage_tokens=self.total_usage_tokens,
             unreported_attempts=self.usage_unreported_attempts,
-            compactions=compactions,
+            compactions=self.compactions,
         )
 
 
@@ -157,6 +175,7 @@ class SubAgentSessionLogWriter:
         working_dirs: list[str] | None = None,
         stats: SubAgentLogStats | None = None,
         runner: str = "kernel",
+        asynchronous: bool = False,
     ) -> None:
         self._parent_session_dir = parent_session_dir
         self._parent_session_id = parent_session_id or ""
@@ -172,6 +191,7 @@ class SubAgentSessionLogWriter:
         self._working_dirs = list(working_dirs or ([primary_cwd] if primary_cwd else []))
         self._stats = stats or SubAgentLogStats()
         self._runner = runner
+        self._asynchronous = asynchronous
         self._acp_command = ""
         self._acp_args: list[str] = []
         self._created_at = _utc_now()
@@ -209,6 +229,8 @@ class SubAgentSessionLogWriter:
         failure_reason: str = "",
         ended: bool = False,
         acp_state: dict[str, Any] | None = None,
+        card_text: str | None = None,
+        cancel_source: str = "",
     ) -> bool:
         """Best-effort write of the current invocation envelope."""
         path = self.path
@@ -225,6 +247,8 @@ class SubAgentSessionLogWriter:
                     failure_reason=failure_reason,
                     ended=ended,
                     acp_state=acp_state,
+                    card_text=card_text,
+                    cancel_source=cancel_source,
                 )
                 write_task = asyncio.create_task(asyncio.to_thread(_atomic_write_json, path, envelope))
                 try:
@@ -262,6 +286,8 @@ class SubAgentSessionLogWriter:
         failure_reason: str,
         ended: bool,
         acp_state: dict[str, Any] | None,
+        card_text: str | None,
+        cancel_source: str,
     ) -> dict[str, Any]:
         serialized_state = serialize_state(state or {}) if self._runner == "kernel" else {}
         now = _utc_now()
@@ -286,7 +312,7 @@ class SubAgentSessionLogWriter:
             "updated_at": now,
             "ended_at": now if ended else "",
             "prompt_preview": self._prompt_preview,
-            "result_preview": preview_text(result) if keep_result_preview else "",
+            "result_preview": preview_text(result) if keep_result_preview and not self._asynchronous else "",
             "message_count": len(serialized_state.get("messages", [])),
             "tool_call_count": self._stats.tool_call_count,
             "total_tokens": self._stats.total_tokens,
@@ -299,10 +325,28 @@ class SubAgentSessionLogWriter:
             "model_id": self._model.model_id,
             "model_base_url_origin": self._model.base_url_origin,
         }
+        if self._asynchronous:
+            meta["sub_agent_async"] = True
+            meta["compactions"] = self._stats.compactions
+            if status in ASYNC_TERMINAL_STATUSES:
+                self._stats.duration_ms = audit_duration_ms(meta)
+                # Replacing false with true during drain cannot increase the encoded size.
+                meta["report_unsent"] = False
+                if card_text is None and keep_result_preview:
+                    card_text = result
+                if card_text:
+                    meta["card_text"] = card_text
+            if status == "cancelled" and cancel_source:
+                meta["cancel_source"] = cancel_source
         if self._runner == "kernel" and serialized_history_has_occurrence_ids(serialized_state):
             meta["transcript_occurrence_identity"] = SUB_AGENT_TRANSCRIPT_OCCURRENCE_IDENTITY
         if self._runner == "acp":
             normalized = normalize_acp_state(acp_state or {}, parent_session_dir=self._parent_session_dir)
+            if normalized.pop("progress_omitted", False):
+                meta["progress_omitted"] = True
+                normalized["translated_updates"] = [
+                    item for item in normalized.get("translated_updates", []) if item.get("seq") is None
+                ]
             normalized["usage_unreported_attempts"] = self._stats.usage_unreported_attempts
             normalized["launch"] = acp_launch_provenance(self._acp_command, self._acp_args)
             return {"meta": meta, "acp_state": normalized}
@@ -352,11 +396,87 @@ def make_sub_agent_log_file_name(tool_name: str, invocation_id: str) -> str:
         temp_prefix=SUB_AGENT_LOG_TMP_PREFIX,
         temp_suffix=SUB_AGENT_LOG_TMP_SUFFIX,
     )
+    # Replay and fork skip hidden files. Keep the original alias in the audit metadata.
+    if stem.startswith("."):
+        stem = "_" + stem[1:]
     return f"{stem}{suffix}"
 
 
 def validate_invocation_id(invocation_id: str) -> bool:
     return bool(_INVOCATION_ID_RE.fullmatch(invocation_id))
+
+
+def read_async_sub_agent_log(parent_session_dir: Path, alias: str, run_id: str) -> dict[str, Any] | None:
+    """Load the audit matching a trusted receipt. Only real terminal states outrank a report.
+
+    Keep running, paused and orphaned distinct so replay can show an interruption
+    when there is no matching report. No directory scan or recovery writes here.
+    """
+    if not alias or not validate_invocation_id(run_id):
+        return None
+    name = make_sub_agent_log_file_name(alias, run_id)
+    if not is_safe_sub_agent_log_basename(name):
+        return None
+    try:
+        raw = _secure_read_bytes(sessions_dir(parent_session_dir) / name, max_bytes=MAX_SUB_AGENT_AUDIT_BYTES)
+        envelope = json.loads(raw)
+        if not isinstance(envelope, dict):
+            return None
+        meta = envelope.get("meta")
+        if (
+            not isinstance(meta, dict)
+            or meta.get("record_type") != "sub_agent_session"
+            or meta.get("sub_agent_async") is not True
+            or meta.get("tool_name") != alias
+            or meta.get("invocation_id") != run_id
+            or meta.get("status") not in _ASYNC_RECOVERABLE
+        ):
+            return None
+        if meta.get("runner") == "acp":
+            state = envelope.get("acp_state")
+            if not isinstance(state, dict):
+                return None
+            validate_acp_state_file_references(state, parent_session_dir=parent_session_dir)
+        elif meta.get("runner") != "kernel" or not isinstance(envelope.get("state"), dict):
+            return None
+        return envelope
+    except OSError, ValueError, RecursionError:
+        return None
+
+
+def mark_sub_agent_report_unsent(parent_session_dir: Path, alias: str, run_id: str) -> bool:
+    """Stamp an already settled audit after draining, preserving its original result and progress."""
+    return _update_terminal_log(parent_session_dir, alias, run_id, {"report_unsent": True})
+
+
+def annotate_sub_agent_settlement(
+    parent_session_dir: Path,
+    alias: str,
+    run_id: str,
+    source: str,
+    card_text: str,
+) -> bool:
+    """Record a confirmed cancellation source or background cleanup outcome."""
+    updates = {"card_text": card_text}
+    if source:
+        updates["cancel_source"] = source
+    return _update_terminal_log(parent_session_dir, alias, run_id, updates)
+
+
+def _update_terminal_log(parent_session_dir: Path, alias: str, run_id: str, updates: dict[str, Any]) -> bool:
+    envelope = read_async_sub_agent_log(parent_session_dir, alias, run_id)
+    if envelope is None or envelope["meta"]["status"] not in ASYNC_TERMINAL_STATUSES:
+        return False
+    meta = envelope["meta"]
+    if all(meta.get(key) == value for key, value in updates.items()):
+        return True
+    meta.update(updates)
+    try:
+        _atomic_write_json(sessions_dir(parent_session_dir) / make_sub_agent_log_file_name(alias, run_id), envelope)
+    except (OSError, ValueError, RecursionError) as exc:
+        logger.warning("Failed to update sub-agent settlement %s: %s", run_id, format_exception_log_summary(exc))
+        return False
+    return True
 
 
 def preview_text(text: str, *, max_chars: int = SUB_AGENT_LOG_PREVIEW_MAX_CHARS) -> str:
@@ -841,6 +961,9 @@ class SubAgentSessionArtifactService:
                     "ended_at": now,
                 }
             )
+            if meta.get("sub_agent_async") is True:
+                _atomic_write_json(path, envelope)
+                return True
             serialized = json.dumps(envelope, indent=2, ensure_ascii=False, allow_nan=False)
             try:
                 atomic_write_owner_only_text(path, serialized)
@@ -1072,13 +1195,32 @@ def is_safe_sub_agent_log_basename(name: str) -> bool:
 
 
 def _atomic_write_json(path: Path, envelope: dict[str, Any]) -> None:
-    # A surrogateescaped workspace path (meta primary_cwd/working_dirs) or any
-    # other field is made write-safe at the sink: atomic_write_owner_only_text
-    # encodes with backslashreplace, so this cannot crash on a lone surrogate.
-    atomic_write_owner_only_text(
-        path,
-        json.dumps(envelope, indent=2, ensure_ascii=False, allow_nan=False),
-    )
+    meta = envelope["meta"]
+
+    def encode() -> bytes | None:
+        # Match atomic_write_owner_only_text, including surrogateescaped workspace paths.
+        text = json.dumps(envelope, indent=2, ensure_ascii=False, allow_nan=False)
+        data = text.encode("utf-8", errors="backslashreplace")
+        if meta.get("sub_agent_async") is True and len(data) > MAX_SUB_AGENT_AUDIT_BYTES:
+            return None
+        return data
+
+    payload = encode()
+    # Degrade only a new snapshot. A drain marker must never discard saved evidence.
+    if payload is None and meta.get("report_unsent") is not True:
+        meta["progress_omitted"] = True
+        meta["message_count"] = 0
+        if meta["runner"] == "acp":
+            envelope["acp_state"]["translated_updates"] = []
+        else:
+            envelope["state"] = serialize_state({})
+        payload = encode()
+        if payload is None and "card_text" in meta:
+            del meta["card_text"]
+            payload = encode()
+    if payload is None:
+        raise ValueError("Sub-agent audit exceeds the read ceiling")
+    atomic_write_owner_only_bytes(path, payload)
 
 
 def _utc_now() -> str:

@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.models.invocations import InvocationOrigin
     from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
     from chrys.service.approval.lifecycle import ApprovalAttempt
 
@@ -95,6 +96,7 @@ class ApprovalDecisionArbiter:
         on_verdict: Callable[[JudgeVerdict], None] | None = None,
         attempt: ApprovalAttempt | None = None,
         evidence: ApprovalEvidence | None = None,
+        origin: InvocationOrigin | None = None,
     ) -> None:
         """Publish a verdict and fulfil only while the attempt is valid and undecided."""
         from chrys.service.approval.judge import FormalEvaluationCancelled, JudgeVerdict
@@ -130,6 +132,7 @@ class ApprovalDecisionArbiter:
             return
         await self._bus.publish(
             ApprovalReviewed(
+                origin=origin,
                 request_id=request_id,
                 approved=verdict.approved,
                 reason=verdict.reason,

@@ -13,6 +13,7 @@ import threading
 import pytest
 from acp.schema import (
     AgentMessageChunk,
+    AgentThoughtChunk,
     ContentToolCallContent,
     FileEditToolCallContent,
     ImageContentBlock,
@@ -40,6 +41,7 @@ from chrys.orchestration.invoker import acp_protocol as acp_protocol_module
 from chrys.orchestration.invoker.acp_protocol import AcpUpdateTranslator, preview_text
 from chrys.service.acp_client import client as acp_client_module
 from chrys.service.acp_client.errors import AcpTransportError
+from chrys.service.session.sub_agent_transcript import project_agent_transcript
 from tests.orchestration.sub_agents._acp_fakes import session_notification
 from tests.support.event_capture import capture_events
 from tests.support.images import noisy_image_bytes
@@ -963,3 +965,120 @@ async def test_a_start_a_cancel_cut_off_is_delivered_again_before_the_interrupte
     await translator.flush_interrupted()
 
     assert log == [("start", "Read", ""), ("result", "Read", "interrupted")]
+
+
+def _delegated_translator(bus: EventBus) -> AcpUpdateTranslator:
+    return AcpUpdateTranslator(
+        event_bus=bus,
+        session_id="parent",
+        agent_name="External",
+        invocation_id="inv",
+        attempt=2,
+        origin=InvocationOrigin("sub_agent", "parent", "inv", None),
+        delegated=True,
+    )
+
+
+def _project_updates(updates):
+    transcript = project_agent_transcript(
+        {
+            "meta": {"runner": "acp", "sub_agent_async": True, "status": "completed"},
+            "acp_state": {"translated_updates": updates},
+        }
+    )
+    assert transcript is not None
+    return [message["contents"][0] for message in transcript.messages]
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+async def test_delegated_audit_retains_tool_terminal_before_long_answer(status):
+    bus = EventBus()
+    chunks = await capture_events(bus, InvocationContentDelta)
+    translator = _delegated_translator(bus)
+    await translator.put(
+        1,
+        session_notification(
+            ToolCallStart(
+                sessionUpdate="tool_call",
+                toolCallId="lookup",
+                title="Read",
+                status="in_progress",
+                rawOutput="stale",
+            )
+        ),
+    )
+    await translator.put(
+        2,
+        session_notification(
+            ToolCallProgress(
+                sessionUpdate="tool_call_update",
+                toolCallId="lookup",
+                status=status,
+                rawInput={str(i): "x" * 1800 for i in range(200)},
+                rawOutput="new",
+            )
+        ),
+    )
+    await translator.put(
+        3,
+        session_notification(
+            AgentThoughtChunk(
+                sessionUpdate="agent_thought_chunk", content=TextContentBlock(type="text", text="thought")
+            )
+        ),
+    )
+    for seq in range(4, 505):
+        await translator.put(
+            seq,
+            session_notification(
+                AgentMessageChunk(
+                    sessionUpdate="agent_message_chunk", content=TextContentBlock(type="text", text="answer")
+                )
+            ),
+        )
+    assert translator.result_text() == "answer" * 501
+    assert not chunks
+    updates = translator.translated_updates
+    assert len(updates) == 2
+    assert updates[-1]["attempt"] == 2 and updates[-1]["seq"] == 2
+    assert updates[-1]["update"]["status"] == status
+    assert len(json.dumps(updates, ensure_ascii=False, separators=(",", ":")).encode()) <= 256 * 1024
+    call, result = _project_updates(updates)
+    assert "omitted" in str(call["arguments"])
+    assert result["result"] == "[omitted]"
+
+
+@pytest.mark.parametrize(
+    ("cleared", "expected"),
+    [
+        ({}, "structured"),
+        ({"content": []}, "raw"),
+        ({"rawOutput": ""}, "structured"),
+        ({"content": [], "rawOutput": ""}, ""),
+    ],
+)
+async def test_sparse_acp_updates_match_live_merged_and_legacy_progress(cleared, expected):
+    bus = EventBus()
+    results = await capture_events(bus, InvocationToolCallResult)
+    translator = _delegated_translator(bus)
+    updates = [
+        ToolCallStart(
+            sessionUpdate="tool_call",
+            toolCallId="lookup",
+            title="Read",
+            status="in_progress",
+            rawInput={"file": "a"},
+            rawOutput="raw",
+            content=[ContentToolCallContent(type="content", content=TextContentBlock(type="text", text="structured"))],
+        ),
+        ToolCallProgress(sessionUpdate="tool_call_update", toolCallId="lookup", **cleared),
+        ToolCallProgress(sessionUpdate="tool_call_update", toolCallId="lookup", status="completed"),
+    ]
+    for i, update in enumerate(updates):
+        await translator.put(i, session_notification(update))
+    assert results[0].result == expected
+    legacy = [{"update": u.model_dump(mode="json", by_alias=True)} for u in updates]
+    for rows in [legacy, translator.translated_updates[-1:]]:
+        call, result = _project_updates(rows)
+        assert call["arguments"] == {"file": "a"}
+        assert result["result"] == expected

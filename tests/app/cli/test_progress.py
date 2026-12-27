@@ -43,10 +43,12 @@ from chrys.foundation.events.types import (
     InvocationContentDelta,
     InvocationContentFinished,
     InvocationContextPressure,
+    InvocationDelegationsDrained,
     InvocationEvent,
     InvocationMessage,
     InvocationPaused,
     InvocationRetryAttempt,
+    InvocationSettled,
     InvocationStarted,
     InvocationToolCallArgsUpdated,
     InvocationToolCallResult,
@@ -922,3 +924,30 @@ def test_extension_progress_keeps_context_out_of_the_answer():
         assert allows_headless_event(event)
         progress.handle(event)
     assert _lines(buffer) == ["tracker · 1 pending"]
+
+
+def test_delegation_progress_ends_once_on_settlement_without_printing_child_prose() -> None:
+    progress, buffer = _turn()
+    progress.handle(_start(TURN, "c1", "Explore", KIND_SUB_AGENT, {"prompt": "Read the patch"}))
+    receipt = _result(TURN, "c1", metadata={"sub_agent_async": True})
+    progress.handle(receipt)
+    assert _lines(buffer) == ["→ agent  Explore: Read the patch"]
+    settled = InvocationSettled(
+        origin=CHILD, parent_call_id="c1", status="completed", card_text="private", duration_ms=3000
+    )
+    progress.handle(settled)
+    progress.handle(InvocationDelegationsDrained(origin=TURN, settlements=(settled,)))
+    assert len(_lines(buffer)) == 2
+    assert "✓" in _lines(buffer)[1] and "3" in _lines(buffer)[1]
+    assert "private" not in buffer.getvalue()
+
+
+def test_early_delegation_failure_or_drain_before_receipt_does_not_turn_into_success() -> None:
+    progress, buffer = _turn()
+    progress.handle(_start(TURN, "c1", "Explore", KIND_SUB_AGENT, {"prompt": "Read the patch"}))
+    settled = InvocationSettled(origin=CHILD, parent_call_id="c1", status="failed", card_text="private")
+    progress.handle(InvocationDelegationsDrained(origin=TURN, settlements=(settled,)))
+    progress.handle(_result(TURN, "c1", metadata={"sub_agent_async": True}))
+    assert len(_lines(buffer)) == 2
+    assert "failed" in _lines(buffer)[1]
+    assert "private" not in buffer.getvalue()

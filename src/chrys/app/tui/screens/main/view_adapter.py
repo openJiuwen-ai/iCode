@@ -45,6 +45,7 @@ from chrys.app.tui.util.diff_comments import DiffComment, DiffDraft
 from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.widgets import PromptDraft
 from chrys.app.tui.widgets.btw import BtwPanel
+from chrys.app.tui.widgets.chat.delegations import SubAgentLink
 from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotKey, FileSnapshotPayload
 from chrys.app.tui.widgets.chat.messages import ERROR_RETRY_ACTION
 from chrys.app.tui.widgets.chat.panel import ChatPanel
@@ -1404,6 +1405,19 @@ class MainScreenViewAdapter:
 
         return body.no_preview if isinstance(body, ApprovalBody) else ""
 
+    def _sub_agent_link(self, event: ApprovalRequest | HookConfirmationRequest) -> SubAgentLink | None:
+        origin = event.origin
+        if origin is None or origin.kind != "sub_agent" or origin.root.kind != "turn":
+            return None
+        run = self._screen.query_one(ChatPanel).delegations.get(origin.invocation_id)
+        if run is None or run.parent != origin.parent or not run.active:
+            return None
+        return SubAgentLink(
+            run,
+            self._render_status_message(SubAgentLink.label_ref()),
+            lambda: self._screen.open_delegation(run.run_id, from_approval=True),
+        )
+
     def show_approval_dialog(
         self,
         event: ApprovalRequest,
@@ -1429,6 +1443,7 @@ class MainScreenViewAdapter:
             reuse_offer=event.reuse_offer,
             verdict=_judge_verdict(verdict) if verdict is not None else None,
         )
+        dialog.sub_agent_link = self._sub_agent_link(event)
         self._screen.app.push_screen(dialog, on_result)
         return dialog
 
@@ -1452,6 +1467,7 @@ class MainScreenViewAdapter:
         from chrys.app.tui.screens.main.hook_confirmation_dialog import hook_confirmation_dialog
 
         dialog = hook_confirmation_dialog(event, locale_controller=self._locale_controller)
+        dialog.sub_agent_link = self._sub_agent_link(event)
         self._screen.app.push_screen(dialog, on_result)
         return dialog
 

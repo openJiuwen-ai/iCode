@@ -63,12 +63,15 @@ from chrys.foundation.events.types import (
     InvocationContentFinished,
     InvocationContextPressure,
     InvocationContextUpdate,
+    InvocationDelegationReminder,
+    InvocationDelegationsDrained,
     InvocationEvent,
     InvocationMessage,
     InvocationPaused,
     InvocationProgress,
     InvocationResumed,
     InvocationRetryAttempt,
+    InvocationSettled,
     InvocationStarted,
     InvocationToolCallArgsUpdated,
     InvocationToolCallProgress,
@@ -106,6 +109,7 @@ _ACCENT: Final = "cyan"
 
 _NAMED_EVENTS: Final = (
     InvocationStarted,
+    InvocationSettled,
     InvocationMessage,
     InvocationContentDelta,
     InvocationContentFinished,
@@ -365,6 +369,14 @@ class InvocationActivity:
         match event:
             case InvocationStarted():
                 return
+            case InvocationSettled():
+                self._settled(event)
+            case InvocationDelegationsDrained():
+                for terminal in event.settlements:
+                    self._settled(terminal)
+            case InvocationDelegationReminder():
+                self._flush_answer(origin, lead)
+                self._status(lead, f"Sub-agents · {event.running} running · {event.paused} paused", nested=nested)
             case InvocationToolCallStart():
                 self._flush_answer(origin, lead)
                 self._tool_start(event, lead, nested=nested)
@@ -514,7 +526,28 @@ class InvocationActivity:
             duration_ms=0,
         )
 
+    def _settled(self, event: InvocationSettled) -> None:
+        if event.origin.parent is None:
+            return
+        key = self._key(event.origin.parent, event.parent_call_id)
+        call = self._calls.pop(key, None)
+        if call is None or call.ended:
+            return
+        reason = "failed"
+        if event.status == "cancelled":
+            reason = "interrupted" if event.cancel_source == "parent" else "stopped"
+        self._end_line(
+            call,
+            failed=event.status != "completed",
+            reason=reason,
+            elapsed=event.duration_ms / 1000,
+            compact=self._writer.follows_start_of(key),
+        )
+
     def _tool_result(self, event: InvocationToolCallResult) -> None:
+        if event.metadata.get("sub_agent_async"):
+            # Admission and settlement can arrive in either order.
+            return
         key = self._key(event.origin, event.call_id)
         call = self._calls.pop(key, None)
         if call is None:

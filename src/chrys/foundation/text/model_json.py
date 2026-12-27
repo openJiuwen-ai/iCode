@@ -31,3 +31,8 @@ def model_json(value: Any, *, default: Callable[[Any], Any] | None = None, inden
 def model_path(path: str) -> str:
     """Render *path* as a single-line, round-trippable JSON string for the model."""
     return model_json(path).translate(_JSON_LINE_BREAK_ESCAPES)
+
+
+def reminder_json(value: Any) -> str:
+    """Keep literal reminder tags out of JSON without changing the decoded data."""
+    return model_json(value).replace("<", r"\u003c").replace(">", r"\u003e")

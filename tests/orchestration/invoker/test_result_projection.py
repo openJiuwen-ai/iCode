@@ -12,6 +12,11 @@ from chrys.orchestration.sub_agents.kernel_policy import KernelSubAgentPolicy
 from chrys.service.agent_middleware.events.hosted_tools import FinalSegment
 
 
+def test_final_text_never_falls_back_to_a_user_report() -> None:
+    response = AgentResponse(messages=[Message("assistant", ["progress"]), Message("user", ["report"])])
+    assert TurnBindings._extract_final_text(response) == ""
+
+
 def _narrated_call() -> Message:
     return Message("assistant", ["Let me look. ", Content.from_function_call("c1", "read_file", arguments={})])
 

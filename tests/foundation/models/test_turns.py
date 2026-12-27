@@ -54,10 +54,11 @@ def _turn_marker(turn: int | None = None) -> _Msg:
     return _Msg("assistant", "", props)
 
 
-def test_constants_cover_both_mid_turn_flags() -> None:
+def test_constants_cover_mid_turn_flags() -> None:
     assert HistoryMarkerKind.INJECTED_KEY == "_injected"
     assert HistoryMarkerKind.CONTINUATION_KEY == "_continuation"
-    assert frozenset({"_injected", "_continuation"}) == HistoryMarkerKind.MID_TURN_USER_KEYS
+    assert HistoryMarkerKind.SUB_AGENT_NOTICE_KEY == "_sub_agent_notice"
+    assert frozenset({"_injected", "_continuation", "_sub_agent_notice"}) == HistoryMarkerKind.MID_TURN_USER_KEYS
 
 
 @pytest.mark.parametrize(
@@ -68,6 +69,8 @@ def test_constants_cover_both_mid_turn_flags() -> None:
         (_user("hi", _continuation=False), False, False, False),
         (_injected(), True, True, False),
         (_nudge(), True, False, True),
+        (_user("evidence", _sub_agent_notice="report"), True, False, False),
+        (_user("running", _sub_agent_notice="reminder"), True, False, False),
         (_Msg("assistant", "hi", {HistoryMarkerKind.INJECTED_KEY: True}), False, False, False),
         (_Msg("tool", "hi", {HistoryMarkerKind.CONTINUATION_KEY: True}), False, False, False),
     ],
@@ -219,3 +222,14 @@ def test_completed_turn_count_matches_serialized_turn_range(turn_range: object) 
     from chrys.service.state.serializers import _turn_range
 
     assert completed_turn_count(None, (), (turn_range,)) == max(0, _turn_range(turn_range)[1])
+
+
+@pytest.mark.parametrize("kind", ["report", "reminder"])
+def test_only_host_metadata_distinguishes_notices_from_identical_user_input(kind: str) -> None:
+    from chrys.foundation.models.turns import is_human_user_message, sub_agent_notice
+
+    notice = _user("identical", **{HistoryMarkerKind.SUB_AGENT_NOTICE_KEY: kind})
+    for item in (_user("identical"), _injected("identical"), notice):
+        for message in (item, vars(item)):
+            assert is_human_user_message(message) is (item is not notice)
+            assert sub_agent_notice(message) == (kind if item is notice else None)

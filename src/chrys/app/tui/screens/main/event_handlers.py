@@ -101,11 +101,15 @@ from chrys.foundation.events.types import (
     InvocationContentFinished,
     InvocationContextPressure,
     InvocationContextUpdate,
+    InvocationDelegationReminder,
+    InvocationDelegationsDrained,
+    InvocationEvent,
     InvocationMessage,
     InvocationPaused,
     InvocationProgress,
     InvocationResumed,
     InvocationRetryAttempt,
+    InvocationSettled,
     InvocationStarted,
     InvocationSteered,
     InvocationToolCallArgsUpdated,
@@ -267,6 +271,10 @@ class BackendEventCallbacks:
     settings_reloaded: Callable[[], None]
     approval_default_saved: Callable[[str], None]
     save_approval_default: Callable[[str], Awaitable[None]]
+    apply_delegation: Callable[[InvocationEvent], bool] = lambda _event: False
+    has_paused_delegation: Callable[[], bool] = lambda: False
+    can_open_dialog: Callable[[], bool] = lambda: True
+    pending_changed: Callable[[], None] = lambda: None
     follow_manual_reload: Callable[[], None] = lambda: None
     accept_approval_update: Callable[[ApprovalModeUpdated], bool] = lambda _event: True
     route_session_error: Callable[[Error], bool] = lambda _event: False
@@ -366,9 +374,13 @@ class BackendEventHandler:
             self._dialog_gateway,
             render_message=self._render_display,
             timeout_seconds=callbacks.approval_timeout_seconds,
+            can_open=callbacks.can_open_dialog,
+            changed=callbacks.pending_changed,
         )
-        self._question_controller = QuestionQueueController(self._dialog_gateway)
-        self._hook_confirmations = HookConfirmationQueueController(self._dialog_gateway)
+        self._question_controller = QuestionQueueController(self._dialog_gateway, can_open=callbacks.can_open_dialog)
+        self._hook_confirmations = HookConfirmationQueueController(
+            self._dialog_gateway, can_open=callbacks.can_open_dialog, changed=callbacks.pending_changed
+        )
         self._agent_load_controller = AgentLoadDialogController(self._dialog_gateway)
         self._image_compression_controller = ImageCompressionDialogController(self._dialog_gateway)
         self._presenter = MainScreenPresenter(view, state)
@@ -383,7 +395,7 @@ class BackendEventHandler:
         """Why the live run waits for the user: ``!`` a paused sub-agent, ``?`` an approval or question."""
         # Only chat sub-agents pause, and a cancel can end one without an event:
         # past its chat run, a pause no longer waits.
-        if self._paused_sub_agents and self.agent_running:
+        if self.agent_running and (self._paused_sub_agents or self._callbacks.has_paused_delegation()):
             return RETRY_MARK
         if (
             self._approval_controller.awaiting_user
@@ -422,6 +434,18 @@ class BackendEventHandler:
     def _ui(self) -> MainScreenPresenter:
         """Return the screen presenter."""
         return self._presenter
+
+    def pending_origins(self) -> set[InvocationOrigin]:
+        return self._approval().pending_origins() | self._hook_confirmations.pending_origins()
+
+    def resume_dialogs(self) -> None:
+        # Each queue rechecks the screen stack before showing a modal.
+        if not self._approval().dialog_open:
+            self._approval().show_next()
+        if self._hook_confirmations.open_request is None:
+            self._hook_confirmations.show_next()
+        if not self._questions().dialog_open:
+            self._questions().show_next()
 
     def _approval(self) -> ApprovalQueueController:
         return self._approval_controller
@@ -1436,6 +1460,22 @@ class BackendEventHandler:
 
         s.debug("InvocationToolCallResult", f"{event.tool_name} ({fmt_duration(event.duration_ms)})")
 
+    async def on_delegation_settled(self, event: InvocationSettled) -> None:
+        if _chat_sub_agent(event.origin):
+            self._callbacks.apply_delegation(event)
+
+    async def on_delegations_drained(self, event: InvocationDelegationsDrained) -> None:
+        if event.origin.kind == "turn":
+            self._callbacks.apply_delegation(event)
+
+    async def on_delegation_reminder(self, event: InvocationDelegationReminder) -> None:
+        from chrys.app.tui.widgets.chat.delegations import delegation_reminder
+        from chrys.foundation.models.turns import sub_agent_reminder_id
+
+        if event.origin.kind == "turn" and event.origin.session_id == self._ui().chat_session_id():
+            message = self._render_display(delegation_reminder(event.running, event.paused))
+            await self._ui().add_system(message, key=sub_agent_reminder_id(event.item_id))
+
     async def on_sub_agent_invocation_start(self, event: InvocationStarted) -> None:
         """Link the just-started invocation to its mounted widget.
 
@@ -1445,6 +1485,9 @@ class BackendEventHandler:
         when the first LLM call hits transient errors.
         """
         if not _chat_sub_agent(event.origin):
+            return
+        if event.asynchronous:
+            self._callbacks.apply_delegation(event)
             return
         s = self
         if not s.agent_running:
@@ -1560,6 +1603,8 @@ class BackendEventHandler:
     async def on_sub_agent_progress(self, event: InvocationProgress) -> None:
         if not _chat_sub_agent(event.origin):
             return
+        if event.parent_call_id or event.stopping:
+            self._callbacks.apply_delegation(event)
         s = self
         if not s.agent_running:
             return
@@ -1662,6 +1707,8 @@ class BackendEventHandler:
         """
         if not _chat_sub_agent(event.origin):
             return
+        if self._callbacks.apply_delegation(event):
+            return
         s = self
         if not s.agent_running:
             return
@@ -1705,6 +1752,8 @@ class BackendEventHandler:
     async def on_sub_agent_resumed_after_pause(self, event: InvocationResumed) -> None:
         """Clear the paused state — the controller is running again."""
         if not _chat_sub_agent(event.origin):
+            return
+        if self._callbacks.apply_delegation(event):
             return
         self._paused_sub_agents.discard(event.origin.invocation_id)
         self._ui().sub_agent_resumed_after_pause(event.origin.invocation_id)

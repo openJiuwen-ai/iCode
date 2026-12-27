@@ -132,11 +132,13 @@ class ToolDetailModal(BaseDialog[None]):
         raw_output: str = "",
         copy_enabled: bool = True,
         initial_tab: str = "input",
+        footer_widgets: list[Widget] | None = None,
     ) -> None:
         super().__init__()
         self._title = title
         self._input_widgets = input_widgets
         self._output_widgets = output_widgets
+        self._footer_widgets = footer_widgets or []
         self._raw_input = raw_input
         self._raw_output = raw_output
         self._copy_enabled = copy_enabled
@@ -186,6 +188,8 @@ class ToolDetailModal(BaseDialog[None]):
                             yield ToolViewContent(
                                 self._output_widgets or [Static(Text(render_str(localizer, _NO_OUTPUT.bind())))]
                             )
+
+            yield from self._footer_widgets
 
     def on_mount(self) -> None:
         if self._initial != "tool-view-input":

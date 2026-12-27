@@ -828,3 +828,19 @@ def test_tag_last_user_message_still_targets_last_injected_user() -> None:
 
     assert injected.additional_properties[HistoryMarkerKind.PROFILE_SWITCH_TO_KEY] == "docs"
     assert HistoryMarkerKind.PROFILE_SWITCH_TO_KEY not in opener.additional_properties
+
+
+def test_profile_switch_and_fresh_turn_cleanup_leave_sub_agent_evidence_intact() -> None:
+    from chrys.kernel.delegation import _notice
+
+    latest = _injected_user("also check docs")
+    report = _notice("report", latest.text)
+    reminder = _notice("reminder", "work in progress")
+    history = _new_history(Message("user", ["inspect"]), latest, report, reminder)
+    history.tag_last_user_message(HistoryMarkerKind.PROFILE_SWITCH_TO_KEY, "docs")
+    assert latest.additional_properties[HistoryMarkerKind.PROFILE_SWITCH_TO_KEY] == "docs"
+    cleanup = history.prepare_fresh_turn()
+    assert cleanup.removed_item_ids == (f"subagent-{reminder.message_id}",)
+    assert not cleanup.removed_input_ids
+    assert history.messages[-1] is report
+    assert HistoryMarkerKind.PROFILE_SWITCH_TO_KEY not in report.additional_properties

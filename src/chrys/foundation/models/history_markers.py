@@ -90,7 +90,8 @@ class HistoryMarkerKind:
     # wholesale in ``session.json``.
     INJECTED_KEY: Final[str] = "_injected"
     CONTINUATION_KEY: Final[str] = "_continuation"
-    MID_TURN_USER_KEYS: Final[frozenset[str]] = frozenset({INJECTED_KEY, CONTINUATION_KEY})
+    SUB_AGENT_NOTICE_KEY: Final[str] = "_sub_agent_notice"
+    MID_TURN_USER_KEYS: Final[frozenset[str]] = frozenset({INJECTED_KEY, CONTINUATION_KEY, SUB_AGENT_NOTICE_KEY})
     # Per-consumption identity for injected messages: stamped on the wire
     # copy at consumption and on the persisted/replayed history copy, so
     # crash-recovery replay dedups by identity — same-TEXT matching cannot

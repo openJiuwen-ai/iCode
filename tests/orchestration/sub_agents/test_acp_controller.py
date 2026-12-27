@@ -229,12 +229,14 @@ async def test_controller_post_session_transport_pauses_then_abort_never_leaks_d
     bus = EventBus()
     pauses = await capture_events(bus, InvocationPaused)
     install_client(monkeypatch, scripts=[{"prompt": AcpTransportError("wire closed")}])
-    controller = make_controller(bus, tmp_path)
+    controller = make_controller(bus, tmp_path, parent_event_call_id="parent-call")
     task = asyncio.create_task(controller.run())
     await wait_for(lambda: bool(pauses), description="ACP pause")
     assert pauses[0].diagnostic_path == str(tmp_path / "stderr.log")
     assert controller.request_abort()
     result = await task
+    # A parent ID on the pause would make ACP wait for an asynchronous settlement.
+    assert not pauses[0].parent_call_id
     assert result.startswith("Error:")
     assert str(tmp_path / "stderr.log") not in result
 

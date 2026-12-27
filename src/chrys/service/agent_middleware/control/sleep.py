@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from chrys.foundation.events.types import SleepSkip, UserInterrupt
 from chrys.foundation.tool_kinds import KIND_SLEEP, get_tool_kind
+from chrys.kernel.delegation import current_delegations
 from chrys.kernel.middleware import FunctionMiddleware
 from chrys.service.agent_middleware._metadata_keys import _SLEEP_INTERRUPTED_KEY, _SLEEP_SKIPPED_KEY
 from chrys.service.agent_middleware.control.hook_commit import commit_tool_execution
@@ -164,11 +165,15 @@ class SleepMiddleware(FunctionMiddleware):
         """The result of a sleep that ends now for a background command or the user, or None to sleep on."""
         news = self._tasks.unreported(current_scope.get()) if self._tasks is not None else []
         user = self._user_message_waiting is not None and self._user_message_waiting()
-        if not news and not user:
+        delegations = current_delegations.get()
+        report = delegations is not None and delegations.pending
+        if not news and not user and not report:
             return None
         lines = [
             f"Sleep ended early after {format_sleep_seconds(elapsed)} (requested {format_sleep_seconds(requested)})."
         ]
+        if report:
+            lines.append("A subagent report is ready.")
         if user:
             lines.append("The user sent a new message.")
         # An outcome that changes while the logs are read is news for a later sleep, with its own tail.

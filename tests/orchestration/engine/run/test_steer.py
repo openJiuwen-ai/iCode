@@ -34,6 +34,7 @@ from chrys.foundation.events.types import (
     UserInjectSteer,
     UserInterrupt,
     UserMessage,
+    UserRetry,
 )
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.recovery import RecoveryPersistOutcome
@@ -239,6 +240,57 @@ async def test_a_plain_message_waits_for_the_running_tool_and_the_next_model_cal
     assert _results(second) == ["held: x"]
     assert _said(second)[-1] == ("user", "also this")
     assert _turn_events(started.events, InvocationSteered) == []
+
+
+@pytest.mark.parametrize("steer", [True, False])
+async def test_next_tool_keeps_guidance_consumed_before_an_interrupted_stream(
+    tmp_path: Path, agent_engine, monkeypatch: pytest.MonkeyPatch, steer: bool
+) -> None:
+    held = _HeldTool()
+    observed = []
+
+    async def inspect_guidance() -> str:
+        approval = started.engine.current.require_loaded().bindings.approval
+        observed.append(approval.snapshot_retry_state())
+        return "checked"
+
+    inspect_tool = FunctionTool(func=inspect_guidance, name="inspect_guidance", description="Check guidance")
+    client = _HeldStreamClient(
+        [
+            MockResponse(tool_calls=[("hold", "c1", {"message": "x"})]),
+            MockResponse(text="Partial answer", chunk_size=6),
+            MockResponse(tool_calls=[("inspect_guidance", "c2", {})]),
+            MockResponse(text="Done."),
+        ],
+        hold_stream=2,
+    )
+    started = await _start(
+        agent_engine, tmp_path, monkeypatch, client, event_types=_STEER_EVENTS, tools=[held.tool, inspect_tool]
+    )
+    try:
+        await started.bus.publish(UserMessage(text="review"))
+        await _wait_entered(started, held)
+        await started.bus.publish(UserMessage(text="read only"))
+        held.release.set()
+        await _wait_shown(started, client)
+        if steer:
+            await started.bus.publish(UserMessage(text="focus on tests", steer=True))
+        else:
+            await started.bus.publish(UserMessage(text="unsent", injection_id="queued"))
+            await started.bus.publish(UserInterrupt())
+            await await_run_task_chain(started.engine, turn_state=started.engine.turns.turn_state)
+            await started.bus.publish(UserRetry(text="focus on tests"))
+        await await_run_task_chain(started.engine, turn_state=started.engine.turns.turn_state)
+    finally:
+        held.release.set()
+        client.release.set()
+
+    request = [message for message in _request(client, 2) if message.role == "user"]
+    refs = [read_analytics_item_id(message.additional_properties) for message in request]
+    assert len(refs) == 3 and all(refs)
+    (guidance,) = observed
+    assert guidance.user_messages == ("review", "read only", "focus on tests")
+    assert guidance.guidance_refs == tuple(refs)
 
 
 async def test_a_steer_once_the_answer_landed_aborts_nothing_and_the_message_misses_the_run(
@@ -703,6 +755,9 @@ class _HeldCascade:
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
         self.cascades = 0
+
+    def in_async_worker(self) -> bool:
+        return False
 
     async def cascade_abort_all(self) -> None:
         self.cascades += 1

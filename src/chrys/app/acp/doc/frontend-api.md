@@ -79,9 +79,9 @@ The client declares what it handles under `clientCapabilities._meta.chrys`:
 
 `subAgentPause: true` (exactly `true`) says the client shows a paused sub-agent
 and answers it with `sub_agent/retry` or `sub_agent/abort`. Without it a failed
-sub-agent ends at once, as in `icode run`: the client gets
-`chrys/sub_agent_aborted` and the parent model gets the error as the tool
-result, so no turn waits on a decision the client can't make. A session keeps
+sub-agent ends immediately. The parent model receives a failure report.
+The client receives `chrys/sub_agent_settled` and a compatibility
+`chrys/sub_agent_aborted` notification. A session keeps
 what the `initialize` before it declared, for its whole life; a client
 initializes once per connection.
 
@@ -441,11 +441,15 @@ A provider client's automatic resend within a model call adds an entry to `model
 
 | Method | Params | Effect |
 |---|---|---|
-| `sub_agent/retry` | `sessionId`, `invocationId` | Retry a paused sub-agent invocation. |
-| `sub_agent/abort` | `sessionId`, `invocationId` | Abort a paused sub-agent invocation. |
+| `sub_agent/retry` | `sessionId`, `invocationId`, optional `pauseEventId` | Retry a paused invocation. |
+| `sub_agent/abort` | `sessionId`, `invocationId`, optional `pauseEventId` | Stop one running or paused invocation. |
 
-A sub-agent pauses only for a client that declared `subAgentPause` (see
-*Capability discovery*); for any other, its failure ends it at once.
+Clients declaring `subAgentPause` should echo the `pauseEventId` from
+`chrys/sub_agent_paused` when answering a pause. The server ignores decisions
+for an earlier pause. For a stop issued while running, send only the session
+and invocation IDs. Older clients can still address the current pause by
+invocation ID. A successful RPC acknowledges the request. Keep the card open
+until the invocation settles.
 
 ### Profiles / config / MCP
 
@@ -675,12 +679,16 @@ once the user allows the request, the server emits a `tool_call_update` with
 status `in_progress` (carrying the active turn metadata) before resuming the
 tool. `toolCall._meta.chrys.approvalRequestId` carries the approval `requestId`
 so clients can pair a flagged `chrys/approval_reviewed` verdict with the
-permission dialog that follows. Sub-agent tool calls get no standard card of
-their own (their activity is noted on the parent call's card); their permission's
-`toolCallId` matches `callId` in `chrys/sub_agent_tool_call_start` and
-`chrys/sub_agent_tool_call_result`. A permission forwarded from an ACP sub-agent
-names no local tool call and carries an id of its own. The client answers by the
-request's JSON-RPC `id`; `toolCallId` is not an approval handle.
+permission dialog that follows.
+
+Sub-agent permissions use separate cards keyed by
+`subagent-permission-<requestId>`, even if a local tool call has the same ID
+as a parent call or a remote agent supplies no call ID. The permission's
+`toolCall._meta.chrys` identifies the owner with `runId` and `profile`, and
+includes `originalCallId` when available. Child hook confirmations use their
+own request IDs and include the same owner information. Answer each request
+by its JSON-RPC `id`. Other children can continue and request permissions
+concurrently. Discard outstanding dialogs when their requests end.
 
 A request may carry `toolCall._meta.chrys.humanOnly: true`. An approval host
 must preserve this requirement when forwarding the request and may only select
@@ -906,7 +914,7 @@ One-way `ext_notification` pushes, bridged from `EventBus`:
   `chrys/sub_agent_progress`, `chrys/sub_agent_retry_attempt`,
   `chrys/sub_agent_compaction_started`, `chrys/sub_agent_compaction_finished`,
   `chrys/sub_agent_compaction_committed`,
-  `chrys/sub_agent_paused`, `chrys/sub_agent_resumed`,
+  `chrys/sub_agent_paused`, `chrys/sub_agent_resumed`, `chrys/sub_agent_settled`,
   `chrys/sub_agent_aborted`, `chrys/sub_agent_cascade_aborted`.
 
 Notes:
@@ -946,6 +954,20 @@ Notes:
 - Sub-agent events are dual-path too: each `chrys/sub_agent_*` notification is
   emitted *and* the bridge projects standard `session/update` tool-call progress
   onto the parent sub-agent tool call, so standard-only clients still see progress.
+- Use the full `invocationId` from `chrys/sub_agent_invocation_start` as the run
+  ID and `parentCallId` to locate the original delegation card. A start receipt
+  acknowledges admission. Keep showing progress on that card. On
+  `chrys/sub_agent_progress` with `stopping: true`, disable retry and stop.
+- `chrys/sub_agent_settled` carries `sessionId`, `agentName`, `invocationId`,
+  `parentCallId`, `toolName`, `status` (completed, failed or cancelled),
+  `cancelSource` (user, model, parent or empty), `durationMs` and
+  `totalUsageTokens`. Apply the terminal state once. A legacy abort event
+  or a late receipt for the same invocation does not start another card.
+  Standard clients get the reviewed output or a safe placeholder on the
+  parent tool card. Its `_meta.chrys` includes `runId`, `profile`, `status`
+  and, where relevant, `cancelSource`. A missing terminal record yields
+  `unknown`. A later `reportUnsent: true` marks a result that never reached
+  the parent model. Preserve the card's existing status and output.
 - `chrys/sub_agent_tool_call_start` can repeat for the same `invocationId` and
   `callId` when an ACP sub-agent changes how a call shows (its title, kind,
   arguments or hosted-tool details) before its result: the latest start updates

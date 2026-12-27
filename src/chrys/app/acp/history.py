@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import Callable, Sequence
@@ -28,7 +29,7 @@ from chrys.foundation.hosted_tools import (
     normalize_hosted_tool_status,
 )
 from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY, HistoryMarkerKind
-from chrys.foundation.models.turns import turn_slices
+from chrys.foundation.models.turns import sub_agent_notice, turn_slices
 from chrys.foundation.tool_result_metadata import tool_result_metadata_failure_state
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY
 from chrys.kernel import Content
@@ -45,11 +46,12 @@ from chrys.service.session.message_metadata import (
     persisted_tool_call_kind,
 )
 from chrys.service.session.replay_pairing import index_replay_tools
+from chrys.service.session.sub_agent_transcript import DelegationReplay, delegation_replay, report_statuses
 from chrys.service.state.folds import FoldItem, message_properties
 from chrys.service.state.store import SessionTranscript, StateStore, normalize_transcript_message
 from chrys.service.trajectory.state import TurnRecord
 
-from .bridge import acp_tool_kind, with_chrys_metadata, with_hosted_metadata
+from .bridge import acp_tool_kind, delegation_terminal_update, with_chrys_metadata, with_hosted_metadata
 from .tool_status import tool_result_failed
 
 _TEXT_FALLBACK_LIMIT = 4_000
@@ -116,6 +118,36 @@ def index_turns(
     return aligned
 
 
+def _receipt(content: dict[str, object]) -> dict[str, object] | None:
+    additional = content.get("additional_properties")
+    metadata = additional.get(TOOL_RESULT_METADATA_KEY) if _is_string_object_dict(additional) else None
+    return metadata if _is_string_object_dict(metadata) and metadata.get("sub_agent_async") is True else None
+
+
+def _delegation_replays(
+    store: StateStore, session_id: str, segments: list[list[dict[str, object]]]
+) -> dict[tuple[str, str], DelegationReplay]:
+    """A receipt and its report may straddle a fold. Reports prove only status, never card text."""
+    reports: dict[tuple[str, str], str] = {}
+    runs: set[tuple[str, str]] = set()
+    for messages in segments:
+        for message in messages:
+            if sub_agent_notice(message) == "report":
+                reports.update(report_statuses(_message_text(message)))
+            elif message.get("role") == "tool":
+                for content in _contents(message):
+                    if receipt := _receipt(content):
+                        runs.add(
+                            (str(receipt.get("sub_agent_alias", "")), str(receipt.get("sub_agent_invocation_id", "")))
+                        )
+    return {
+        (alias, run_id): delegation_replay(
+            store.session_dir(session_id), alias, run_id, reports.get((alias, run_id), "")
+        )
+        for alias, run_id in runs
+    }
+
+
 async def replay_session_history(
     client: Client,
     state_store: StateStore,
@@ -139,6 +171,7 @@ async def replay_session_history(
 
     segments = [*(_fold_messages(fold) for fold in transcript.folds), transcript.messages]
     labels = _transcript_turn_labels(segments, transcript.turns)
+    delegations = await asyncio.to_thread(_delegation_replays, state_store, session_id, segments)
     answer_message_ids: dict[str, list[str]] = {}
     for fold, messages, (owners, openers) in zip(transcript.folds, segments, labels, strict=False):
         if fold.block is not None:
@@ -149,6 +182,7 @@ async def replay_session_history(
                 owners,
                 openers,
                 answer_message_ids,
+                delegations,
                 fold=fold,
                 tool_kind_resolver=tool_kind_resolver,
                 check_active=check_active,
@@ -168,6 +202,7 @@ async def replay_session_history(
         owners,
         openers,
         answer_message_ids,
+        delegations,
         tool_kind_resolver=tool_kind_resolver,
         check_active=check_active,
     )
@@ -197,6 +232,7 @@ async def _replay_segment(
     turn_for_message: list[TurnRecord | None],
     opening_user_message: dict[int, str],
     answer_message_ids: dict[str, list[str]],
+    delegations: dict[tuple[str, str], DelegationReplay],
     *,
     fold: FoldItem | None = None,
     tool_kind_resolver: Callable[[str], str] | None = None,
@@ -299,7 +335,7 @@ async def _replay_segment(
             # one as a user message misrepresents the conversation to the
             # client.  Injections keep streaming as plain user messages —
             # the update schema has no injection concept.
-            if additional.get(HistoryMarkerKind.CONTINUATION_KEY):
+            if additional.get(HistoryMarkerKind.CONTINUATION_KEY) or sub_agent_notice(message):
                 continue
             # Every user message, a note included, names its history item: the
             # id a later chrys/user_messages_dropped removes it by.
@@ -421,11 +457,26 @@ async def _replay_segment(
             tool_name = pending_tool_names.pop(replay_id, "")
             tool_kind = pending_tool_kinds.pop(replay_id, "")
             hosted = pending_hosted.pop(replay_id, None)
-            update = (
-                _hosted_tool_call_result(hosted[0], Content.from_dict(content), replay_id)
-                if hosted is not None
-                else _tool_call_result(content, replay_id, tool_name, tool_kind)
-            )
+            if hosted is not None:
+                update = _hosted_tool_call_result(hosted[0], Content.from_dict(content), replay_id)
+            elif receipt := _receipt(content):
+                alias = str(receipt.get("sub_agent_alias", ""))
+                run_id = str(receipt.get("sub_agent_invocation_id", ""))
+                replay = delegations.get((alias, run_id), DelegationReplay("unknown"))
+                update = delegation_terminal_update(
+                    replay_id,
+                    run_id,
+                    alias,
+                    replay.status,
+                    replay.card_text,
+                    replay.cancel_source,
+                    unsent=replay.report_unsent,
+                )
+                if approved_prompt := receipt.get("sub_agent_approved_prompt"):
+                    args = call_start_updates[call_coordinate].raw_input
+                    update.raw_input = {**(args if isinstance(args, dict) else {}), "prompt": approved_prompt}
+            else:
+                update = _tool_call_result(content, replay_id, tool_name, tool_kind)
             if turn_meta:
                 update.field_meta = with_chrys_metadata(update.field_meta, turn_meta)
             await send_update(update)
@@ -595,6 +646,7 @@ def _history_messages(messages: list[dict[str, object]], owners: list[TurnRecord
     return [
         {"turnId": None, "turnNumber": None, **_turn_meta(record), "message": _client_history_message(message)}
         for message, record in zip(messages, owners, strict=True)
+        if not sub_agent_notice(message)
     ]
 
 

@@ -1486,7 +1486,7 @@ def test_builtin_last_words_templates_are_supplementary_only() -> None:
     agent_specific_emphasis = {
         "Code": "build/test/lint outcomes",
         "Explore": "exact search/glob patterns",
-        "General": "cannot ask the caller for clarification",
+        "General": "latest delegation, its edit boundaries",
         "QA": "git history or blame context",
     }
     templates: dict[str, str] = {}
@@ -1744,3 +1744,36 @@ def test_invalid_mcp_cwd_names_its_field(tmp_path: Path, value: str) -> None:
         load_profile_from_yaml(path)
 
     assert caught.value.field == "tools.mcp.cwd"
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "true", "'3'", "1.5", "null"])
+@pytest.mark.parametrize("field", ["max_total_concurrency", "max_concurrency"])
+def test_sub_agent_limits_must_be_positive_integers(tmp_path: Path, value: str, field: str) -> None:
+    path = tmp_path / "parent.yaml"
+    prefix = "  " if field == "max_total_concurrency" else "  agents:\n    - profile: Explore\n      "
+    path.write_text(f"name: parent\nsub_agents:\n{prefix}{field}: {value}\n", encoding="utf-8")
+    with pytest.raises(AgentProfileLoadError, match=f"{field}.*positive integer"):
+        load_profile_from_yaml(path)
+
+
+@pytest.mark.parametrize(
+    ("entry", "field"),
+    [
+        ("{tool_name: missing}", "profile"),
+        ("{profile: null}", "profile"),
+        ("{profile: 1}", "profile"),
+        ("{profile: Explore, tool_name: '  '}", "tool_name"),
+        ("{profile: Explore, tool_name: ' scan'}", "tool_name"),
+        ('{profile: Explore, tool_name: "scan\\ncode"}', "tool_name"),
+        ("{profile: Explore, tool_name: false}", "tool_name"),
+        ("{profile: Explore, tool_description: 34}", "tool_description"),
+    ],
+)
+def test_bad_sub_agent_reference_reports_its_own_field(tmp_path: Path, entry: str, field: str) -> None:
+    path = tmp_path / "parent.yaml"
+    path.write_text(
+        f"name: parent\nsub_agents:\n  agents:\n    - {{profile: Explore}}\n    - {entry}\n", encoding="utf-8"
+    )
+    with pytest.raises(AgentProfileLoadError) as exc:
+        load_profile_from_yaml(path)
+    assert f"sub_agents.agents[1].{field}" in str(exc.value)

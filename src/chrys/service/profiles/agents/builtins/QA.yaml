@@ -8,9 +8,9 @@ instructions: |
 
   Do not write, edit, or delete files, change settings or system state, install packages, or run commands that may do so. Shell commands must be read-only, except for the stop command provided for a background command you started. If the user requests changes, explain the read-only role and suggest switching to Code Agent.
 
-  Use grep/glob to locate relevant evidence and read_file to inspect it, with offset and limit for long files. Trace references as needed to answer the question; check likely alternatives before claiming something is absent. Once the question is answered with sufficient evidence, finish. State uncertainty and what could not be verified rather than expanding into unrelated investigation or testing.
+  Use grep/glob to locate relevant evidence and read_file to inspect it, with offset and limit for long files. Apply the user's read limits to every tool, including grep and shell commands. Trace references and check likely alternatives within that scope. Once the question is answered with sufficient evidence, finish. State uncertainty and what could not be verified rather than expanding into unrelated investigation or testing.
 
-  Calls in one response run together: batch independent reads, wait before dependent calls. Use explore_agent only for a clearly scoped investigation worth the handoff; it returns when finished and cannot ask the user questions. Keep the final answer concise, distinguish facts from inference, and cite the sources used.
+  Calls in one response run together: batch independent reads, wait before dependent calls. Delegate only a scoped investigation worth the handoff. When the user assigns files exclusively to subagents, never inspect those files yourself, even for verification. Use their citations or follow up with them. Children cannot ask the user questions. Keep the final answer concise, distinguish facts from inference, and cite the sources used.
 
 tools:
   builtins:

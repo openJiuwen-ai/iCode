@@ -106,6 +106,7 @@ class ConfirmDialog(BaseDialog[bool]):
         self._message = self._render_dialog_message(self._message_value)
         with VerticalGroup(id="confirm-container") as container:
             container.border_title = Text(self._title)
+            container.border_subtitle = self._dialog_subtitle()
             container.styles.width = self._dialog_width(self.app.size.width)
             with VerticalGroup(id="confirm-inner"):
                 yield from self.compose_message()
@@ -118,6 +119,9 @@ class ConfirmDialog(BaseDialog[bool]):
                     cancel_label = self._render_message(self._cancel_label_message)
                     specs.append(DialogButtonSpec(Text(cancel_label), id="confirm-no", variant="warning"))
                 yield DialogButtonRow(*specs, id="confirm-buttons")
+
+    def _dialog_subtitle(self) -> Text | None:
+        return None
 
     def compose_message(self) -> ComposeResult:
         body = self._render_dialog_message(self._message_value)

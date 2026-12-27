@@ -224,3 +224,23 @@ async def test_catalog_reminder_and_builder_agree_on_the_staged_revision(tmp_pat
     context = provider._load_skill_call_context({"skill_name": "pdf"})
     assert context is not None
     assert context["skill_revision"] in provider.render_catalog_reminder()
+
+
+async def test_an_invocation_keeps_its_catalog_tools_and_revision_when_a_sibling_refreshes() -> None:
+    async def load():
+        return [Skill(name="pdf", description="Render PDFs", content=version)]
+
+    version = "first version"
+    shared = ChrysSkillsProvider(load)
+    await shared.initialize()
+    first = shared.for_invocation()
+    version = "second version"
+    await shared.refresh_context()
+    second = shared.for_invocation()
+    assert first.render_catalog_reminder() != second.render_catalog_reminder()
+    for provider, expected in [(first, "first version"), (second, "second version")]:
+        for tool in provider._chrys_tools:
+            context = resolve_tool_call_context(tool, {"skill_name": "pdf"})
+            assert context["skill_revision"] in provider.render_catalog_reminder()
+            if tool.name == "load_skill":
+                assert expected in await tool.func(skill_name="pdf")
