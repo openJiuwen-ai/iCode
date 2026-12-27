@@ -478,37 +478,22 @@ class RuntimeConfigController:
             return
         from chrys.foundation.events.types import AgentProfileSwitch, SettingsReload
 
-        if self._services.agent_registry is not None:
-            self._services.agent_registry.load_user_profiles()
-
-        new_active_name: str | None = pending_switch
-        if new_active_name is None and result == "switched" and self._services.agent_registry is not None:
-            profiles = self._services.agent_registry.list_profiles()
-            if profiles:
-                new_active_name = profiles[0].name
-
-        if new_active_name is not None and self._services.agent_registry is not None:
-            new_profile = self._services.agent_registry.get(new_active_name)
-            if new_profile is not None:
-                label = new_profile.display_name or new_profile.name
-                # Not the user's pick: new sessions keep starting on their agent unless it was this one.
-                await self._services.bus.publish(AgentProfileSwitch(profile_name=new_active_name, source="fallback"))
-                if pending_switch is None:
-                    self._view.notify(_AGENT_SWITCHED.bind(label=label), title=_AGENT_TITLE.bind())
-                self._callbacks.debug("AgentConfig", f"switched → {new_active_name}")
+        registry = self._services.agent_registry
+        if registry is not None and (pending_switch is not None or result == "switched"):
+            profile = registry.reload_main_after_edit(pending_switch)
+            if profile is None:
+                self._view.notify(_NO_MAIN_AGENTS.bind(), title=_AGENT_TITLE.bind(), severity="warning", timeout=5)
+                self._callbacks.debug("AgentConfig", "no main-eligible profiles remain")
                 return
-            if result == "switched":
-                self._view.notify(
-                    _NO_MAIN_AGENTS.bind(),
-                    title=_AGENT_TITLE.bind(),
-                    severity="warning",
-                    timeout=5,
-                )
-                self._callbacks.debug(
-                    "AgentConfig", "switched but no main-eligible profiles remain — engine state stale"
-                )
-                return
+            await self._services.bus.publish(AgentProfileSwitch(profile_name=profile.name, source="fallback"))
+            if pending_switch != profile.name:
+                label = profile.display_name or profile.name
+                self._view.notify(_AGENT_SWITCHED.bind(label=label), title=_AGENT_TITLE.bind())
+            self._callbacks.debug("AgentConfig", f"switched → {profile.name}")
+            return
 
+        if registry is not None:
+            registry.load_user_profiles(registry.directory)
         await self._services.bus.publish(SettingsReload())
         self._view.notify(_CONFIGURATION_UPDATED.bind(), title=_SETTINGS_TITLE.bind())
         self._callbacks.debug("AgentConfig", result)

@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from textual.widgets import Button, Input, OptionList, Select
+from textual.widgets import Button, Input, OptionList, Select, TabbedContent
 from textual.widgets._select import SelectCurrent
 
 from chrys.foundation.platform.files import atomic_write_owner_only_text
@@ -325,6 +325,30 @@ async def test_select_new_child_during_name_swap_or_chained_rename(destination: 
         assert view.get("Other").id == "0123456789ab"
         assert view.get(destination).id == "0123456789ac"
         assert [ref.profile for ref in view.get("Other").sub_agents.agents] == [destination]
+
+
+@pytest.mark.parametrize("open_subagents", [False, True])
+async def test_self_reference_survives_another_draft_reusing_the_old_name(open_subagents: bool) -> None:
+    registry = _profiles()
+    child = registry.get("Child")
+    child.sub_agents.agents = [SubAgentRef("Child")]
+    registry.register(child, source=registry.save(child))
+    async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
+        await _rename(screen, pilot)
+        await _choose(screen, pilot, _draft_for_original(screen, "Other").key)
+        await _rename(screen, pilot, "Child")
+        await _choose(screen, pilot, _draft_for_original(screen, "Child").key)
+        if open_subagents:
+            # Wait for the untouched picker without assuming it still matches the draft.
+            screen.query_one("#ac-tabs", TabbedContent).active = "sub-agents"
+            await _wait_for_selectors(screen, pilot, "#sa-profile-0")
+            await wait_for(lambda: not screen._hydrating, pilot=pilot, description="sub-agent picker ready")
+        await _submit(screen, pilot, screen.query_one("#ac-save", Button))
+    reloaded = AgentProfileRegistry()
+    reloaded.load_all_readonly()
+    saved = reloaded.get("Helper")
+    assert saved.id == "0123456789ab"
+    assert [reloaded.get(ref.profile).id for ref in saved.sub_agents.agents] == [saved.id]
 
 
 async def test_clone_of_parent_reusing_child_name_keeps_child_reference() -> None:

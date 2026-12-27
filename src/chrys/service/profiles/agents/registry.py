@@ -477,6 +477,25 @@ class AgentProfileRegistry:
                 logger.warning("Failed to load builtin agent profile %s: %s", path.name, e)
         return loaded
 
+    def reload_main_after_edit(self, preferred: str | None) -> AgentProfile | None:
+        """Revalidate a deferred switch when the editor closes.
+
+        Start from the templates so deleted overrides cannot survive an
+        incremental load. A second editor can also rename or retire the pick.
+        """
+        previous = self.get(preferred) if preferred else None
+        view = self.reload_base()
+        view.load_user_profiles(self.directory)
+        self.install_reload(view)
+
+        if previous is not None:
+            candidate = self.get_native_profile(previous.name, previous.id)
+            if candidate is not None and not candidate.sub_agent_only:
+                return candidate
+        # The old identity is no longer eligible. Choose again from the
+        # current main agents, including a restored builtin or a new profile.
+        return next(iter(self.list_profiles(include_managed=False)), None)
+
     def load_user_profiles(self, directory: Path | None = None) -> int:
         """Load user-defined agent profiles from a directory.
 

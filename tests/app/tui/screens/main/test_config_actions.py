@@ -52,7 +52,9 @@ from tests.support.waiting import wait_for
 @pytest.fixture(autouse=True)
 def _isolate_chrys_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep model-pointer reads/writes away from the developer's real config."""
-    fake_platform = type("P", (), {"config_dir": tmp_path})()
+    from tests.support.platform_fakes import platform_with_config_dir
+
+    fake_platform = platform_with_config_dir(tmp_path)
     monkeypatch.setattr("chrys.foundation.platform.get_platform", lambda: fake_platform)
     monkeypatch.setenv("CHRYS_MODEL_PROFILE", "")
     monkeypatch.delenv("CHRYS_MODEL_PROFILE")
@@ -151,6 +153,59 @@ def test_agent_config_saved_uses_profile_description_port() -> None:
     assert subtitle_updates == [True]
     assert view.chat_profiles == ["Code Renamed"]
     assert view.status_profiles == [("Code Renamed", "description for CodeProfile")]
+
+
+@pytest.mark.parametrize("change", ["retire-fallback", "remove-override", "replace-spare"])
+async def test_agent_config_switch_uses_a_current_main_agent(change: str) -> None:
+    from chrys.foundation.events.types import AgentProfileSwitch
+    from chrys.service.profiles.agents.edits import AgentProfileEdits
+    from chrys.service.profiles.agents.schema import AgentProfile
+
+    registry = AgentProfileRegistry()
+    registry.save(AgentProfile(name="Spare", id="0123456789ab"))
+    registry.load_all()
+    bus = EventBus()
+    state = MainScreenState()
+    state.runtime.profile = "Spare" if change == "remove-override" else "Code"
+    controller = RuntimeConfigController(
+        state=state,
+        services=MainScreenServices(bus=bus, agent_registry=registry),
+        view=cast(Any, _View()),
+        callbacks=_callbacks(),
+    )
+    switches = []
+
+    async def capture(event: AgentProfileSwitch) -> None:
+        target = registry.get(event.profile_name)
+        switches.append((event.profile_name, event.source, target.sub_agent_only))
+
+    await bus.subscribe(AgentProfileSwitch, capture)
+    if change == "retire-fallback":
+        fallback = AgentProfileEdits(registry).save([("Code", replace(registry.get("Code"), sub_agent_only=True))])
+        assert fallback.name == "QA"
+        controller.on_agent_config_saved(None, fallback.name)
+        other = AgentProfileRegistry()
+        other.load_all()
+        AgentProfileEdits(other).save([("QA", replace(other.get("QA"), sub_agent_only=True))])
+    elif change == "replace-spare":
+        editor = AgentProfileEdits(registry)
+        registry.save(replace(registry.get("QA"), sub_agent_only=True))
+        registry.save(AgentProfile(name="Spare", id="fedcba987654"))
+        fallback = editor.save([("Code", replace(registry.get("Code"), sub_agent_only=True))])
+        assert fallback.id == "fedcba987654"
+        controller.on_agent_config_saved(None, fallback.name)
+    else:
+        override = registry.save(replace(registry.get("Code"), sub_agent_only=True))
+        registry.load_user_profiles()
+        editor = AgentProfileEdits(registry)
+        override.unlink()
+        fallback = editor.delete("Spare")
+        assert fallback.name == "Code"
+        controller.on_agent_config_saved(None, fallback.name)
+
+    await controller.on_agent_config_result("switched")
+    expected = "Code" if change == "remove-override" else "Spare"
+    assert switches == [(expected, "fallback", False)]
 
 
 @pytest.mark.asyncio

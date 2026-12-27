@@ -763,6 +763,7 @@ class AgentsConfigScreen(BaseDialog[str]):
                 config,
                 registry=self._registry,
                 available_profiles=profiles,
+                current_profile_name=self._selected_draft_key,
                 read_only=self._read_only,
             )
         )
@@ -778,6 +779,11 @@ class AgentsConfigScreen(BaseDialog[str]):
         bound = {ref.profile for ref in selected.sub_agents.agents}
         for draft in visible:
             if draft.key == self._selected_draft_key:
+                # An existing self-reference must round-trip even if another
+                # draft has taken the original name.
+                if draft.reference in bound:
+                    profiles[draft.key] = draft.profile
+                    references[draft.key] = draft.reference
                 continue
             # Every child must be selectable, even halfway through a swap.
             name = draft.profile.name

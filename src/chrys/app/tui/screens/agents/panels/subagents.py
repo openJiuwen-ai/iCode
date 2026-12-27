@@ -446,14 +446,6 @@ class SubAgentsConfigPanel(VerticalScroll):
             profiles = self._registry.list_profiles(include_sub_agent_only=True, include_managed=False)
         return {profile.name: profile for profile in profiles}
 
-    def _available_profiles(self) -> list[tuple[Text, str]]:
-        """Choice values can differ from names while drafts are being renamed."""
-        return [
-            (Text(f"{p.display_name or p.name}{' (ACP)' if p.acp is not None else ''}"), key)
-            for key, p in self._profile_lookup().items()
-            if p.name != self._current_profile_name
-        ]
-
     def compose(self) -> ComposeResult:
         localizer = widget_localizer(self)
         with Vertical(classes="sa-header-bar"):
@@ -487,8 +479,14 @@ class SubAgentsConfigPanel(VerticalScroll):
                 HatchedEmptyState(render_str(widget_localizer(self), _EMPTY.bind()), classes="sa-empty")
             )
             return
-        available = self._available_profiles()
         profile_lookup = self._profile_lookup()
+        options = [
+            (Text(f"{p.display_name or p.name}{' (ACP)' if p.acp is not None else ''}"), key)
+            for key, p in profile_lookup.items()
+        ]
+        # Only an existing self-reference gets the self option. New rows
+        # still offer other agents exclusively.
+        available = [option for option in options if option[1] != self._current_profile_name]
         await container.mount(
             *(
                 SubAgentCard(
@@ -497,7 +495,7 @@ class SubAgentsConfigPanel(VerticalScroll):
                     tool_description=ref.tool_description,
                     max_concurrency=ref.max_concurrency,
                     index=i,
-                    available_profiles=available,
+                    available_profiles=options if ref.profile == self._current_profile_name else available,
                     registry=self._registry,
                     profile_lookup=profile_lookup,
                     max_concurrency_text=self._max_concurrency_override_for_index(i),
