@@ -282,6 +282,10 @@ class SessionJsonPanel(ScrollView):
         self._set_status(message)
 
     def _set_status(self, message: str) -> None:
+        # Keep candidate paths out of the title and clipboard until the read
+        # has verified the checkpoint belongs to this session.
+        self._session_path = ""
+        self.border_subtitle = ""
         self._status = message
         self._text_lines = []
         self._plain_lines = []
@@ -308,11 +312,9 @@ class SessionJsonPanel(ScrollView):
             problem = _SESSION_JSON_READ_ERROR.bind(error=str(exc))
         if path is None:
             self._session_id = session_id
-            self._session_path = ""
             self._formatted_json = ""
             self._file_signature = None
             self._update_border_title()
-            self.border_subtitle = ""
             self.set_status(self._render_message(problem or _SESSION_JSON_NOT_FOUND.bind()))
             return
 
@@ -331,9 +333,7 @@ class SessionJsonPanel(ScrollView):
         self._session_id = session_id
         self._file_signature = None
         self._formatted_json = ""
-        self._session_path = str(path)
         self._update_border_title()
-        self.border_subtitle = Text(self._session_path)
         self._content_generation += 1
         generation = self._content_generation
         self._set_status(self._render_message(_SESSION_JSON_LOADING.bind()))
@@ -394,6 +394,8 @@ class SessionJsonPanel(ScrollView):
         """Background worker: read, format, highlight, then update the widget."""
         try:
             signature, formatted = await asyncio.to_thread(self._read_formatted, path, self._session_id)
+            if not self._can_commit_worker(generation):
+                return
             text_lines, plain_lines, widths, max_w = await asyncio.to_thread(
                 self._highlight, formatted, dark, gutter_color
             )
@@ -403,8 +405,6 @@ class SessionJsonPanel(ScrollView):
                 if isinstance(e, OSError) and e.errno == errno.EFBIG:
                     problem = _SESSION_JSON_TOO_LARGE.bind(limit=_DISPLAY_LIMIT_MIB)
                 else:
-                    self._session_path = ""
-                    self.border_subtitle = ""
                     problem = (
                         _SESSION_JSON_NOT_FOUND.bind()
                         if isinstance(e, FileNotFoundError)
@@ -415,6 +415,8 @@ class SessionJsonPanel(ScrollView):
 
         if not self._can_commit_worker(generation):
             return
+        self._session_path = str(path)
+        self.border_subtitle = Text(self._session_path)
         self._set_loading(False)
         self._file_signature = signature
         self._formatted_json = formatted

@@ -571,6 +571,7 @@ async def test_session_json_hide_during_load_prevents_stale_commit(
     release.set()
     await task
 
+    assert call_count == 1  # Do not start highlighting a hidden checkpoint.
     assert panel._formatted_json == ""
     assert panel._text_lines == []
     assert panel._plain_lines == []

@@ -50,6 +50,7 @@ from tests.app.tui.widgets._trajectory_fixtures import (
     plain_look,
 )
 from tests.service.analytics._events import EventLog
+from tests.support.tui_helpers import click_when_settled
 from tests.support.waiting import wait_for
 
 # The Insights page as a wide dashboard lays it out.
@@ -285,32 +286,38 @@ async def test_session_data_is_only_json_content_and_obeys_lifecycle_order(
     path.parent.mkdir(parents=True)
     _write_operations(path)
     calls: list[tuple[str, bool]] = []
+    checkpoint = path.parents[1] / "session.json"
+    checkpoint.write_text('{"meta":{"session_id":"session"},"state":{}}', encoding="utf-8")
 
     async with _DashboardApp().run_test(size=(120, 30)) as pilot:
         dashboard = pilot.app.query_one(TrajectoryDashboard)
         session_json = dashboard.query_one(SessionJsonPanel)
         original_hide = session_json.hide_session_json
+        original_load = session_json.load_session
 
-        def load_session(_session_id: str) -> None:
+        def load_session(session_id: str) -> None:
             calls.append(("load", session_json.display))
+            original_load(session_id)
 
         def hide_session_json() -> None:
             calls.append(("hide", session_json.display))
             original_hide()
 
         monkeypatch.setattr(session_json, "load_session", load_session)
+        monkeypatch.setattr(session_json, "_resolve_session_path", lambda _session_id: checkpoint)
         monkeypatch.setattr(session_json, "hide_session_json", hide_session_json)
         dashboard.show_session("session", path)
         await _wait_loaded(dashboard, pilot)
 
         await pilot.click("#session-data")
+        await pilot.app.workers.wait_for_complete()
         await pilot.pause()
         assert dashboard.active_tab is DashboardTab.SESSION_DATA
         assert dashboard.display is True
         assert session_json.display is True
         assert dashboard.query_one(TrajectoryTextView).display is False
         assert calls[-1] == ("load", True)
-        assert dashboard.border_subtitle == str(path.parents[1] / "session.json")
+        assert dashboard.border_subtitle == str(checkpoint)
         assert session_json.styles.border.top[0] == ""
 
         await pilot.click("#overview")
@@ -357,14 +364,24 @@ async def test_session_data_opens_the_active_sessions_canonical_flat_file(
                 patch.setattr(state_store, "open_binary_read_with_retry", denied)
                 await pilot.click("#session-data")
                 await pilot.app.workers.wait_for_complete()
+                await pilot.pause()
                 assert panel._status == "Error reading session file: archive temporarily unavailable"
                 assert panel.session_path == "" and not panel.is_loading
+                assert not dashboard.border_subtitle
                 await pilot.click("#overview")
             await pilot.click("#session-data")
             await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
             assert "Visible flat checkpoint" in "\n".join(panel._plain_lines)
             assert dashboard.border_subtitle == str(flat)
             assert flat.is_file() and not primary.exists()
+
+            # A different full UUID can project to the same legacy filename.
+            dashboard.show_session(identity[:-1] + "0", trajectory)
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
+            assert panel._status == "No session file found."
+            assert not panel.session_path and not dashboard.border_subtitle
 
 
 async def test_tab_activation_moves_focus_into_the_visible_content_view(tmp_path: Path) -> None:
@@ -463,9 +480,11 @@ async def test_session_data_status_renders_like_the_dashboard_empty_state(
     assert status_label.style.color != json_foreground
 
 
+@pytest.mark.parametrize("suspend_during_load", [False, True], ids=["visible", "shell"])
 async def test_session_data_load_overlays_the_shared_loading_indicator(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    suspend_during_load: bool,
 ) -> None:
     path = tmp_path / "events.jsonl"
     _write_operations(path)
@@ -482,7 +501,8 @@ async def test_session_data_load_overlays_the_shared_loading_indicator(
         await release.wait()
         await original_load(panel, path, dark, gutter_color, generation)
 
-    monkeypatch.setattr(SessionJsonPanel, "_load_worker", create_autospec(original_load, side_effect=slow_load))
+    worker = create_autospec(original_load, side_effect=slow_load)
+    monkeypatch.setattr(SessionJsonPanel, "_load_worker", worker)
 
     async with _DashboardApp().run_test(size=(120, 30)) as pilot:
         dashboard = pilot.app.query_one(TrajectoryDashboard)
@@ -504,6 +524,7 @@ async def test_session_data_load_overlays_the_shared_loading_indicator(
         # The viewer stays displayed so its worker can commit; the shared
         # indicator floats over it on its own layer, leaving the tab strip.
         assert session_json.is_loading is True
+        assert not session_json.session_path and not dashboard.border_subtitle
         assert session_json.display is True
         assert text_view.display is False
         assert dashboard.query_one(ChrysLoadingIndicator).display is True
@@ -518,7 +539,18 @@ async def test_session_data_load_overlays_the_shared_loading_indicator(
             description="loading overlay covers the session viewer",
         )
 
+        if suspend_during_load:
+            assert dashboard.suspend_for_shell_mode()
+            session_json.suspend_for_shell_mode()
         release.set()
+        if suspend_during_load:
+            # Let the dashboard handle the completion message under the shell.
+            await pilot.app.workers.wait_for_complete()
+            await pilot.pause()
+            assert not session_json.display and session_json._plain_lines
+            assert dashboard.finish_shell_mode()
+            session_json.finish_shell_mode(restore=dashboard.session_json_visible)
+            await _wait_loaded(dashboard, pilot)
         await wait_for(
             lambda: not session_json.is_loading and loading_state.display is False,
             timeout=5,
@@ -527,10 +559,12 @@ async def test_session_data_load_overlays_the_shared_loading_indicator(
         )
         assert session_json.display is True
         assert session_json._plain_lines
+        assert worker.call_count == 1
+        assert session_json.session_path == dashboard.border_subtitle == str(session_file)
         assert text_view.display is False
 
         # Leaving the tab releases the viewer and never leaves the overlay up.
-        await pilot.click("#overview")
+        await click_when_settled(pilot, "#overview")
         await pilot.pause()
         assert session_json.display is False
         assert loading_state.display is False

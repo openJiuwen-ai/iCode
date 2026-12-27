@@ -677,12 +677,12 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         if len(payload) != before.st_size or signature_from_stat(after) != signature:
             raise OSError(errno.EAGAIN, "Session file changed during read")
         data = json.loads(payload.decode("utf-8"))
-        # Legacy files share the session root. Only expose a verified owner,
-        # including when two full IDs map to the same short filename.
-        identity = cls._checkpoint_session_id(validated_checkpoint(data))
-        if (identity is None and path.name == f"{_session_short_id(session_id)}.json") or (
-            identity is not None and not _matches_startup_id(session_id, identity)
-        ):
+        # Legacy files require a valid checkpoint. A primary file can be
+        # inspected even with damaged state, but its metadata still identifies it.
+        flat = path.name == f"{_session_short_id(session_id)}.json"
+        candidate = {"meta": data.get("meta")} if not flat and isinstance(data, dict) else data
+        identity = cls._checkpoint_session_id(validated_checkpoint(candidate))
+        if (identity is None and flat) or (identity is not None and not same_session_id(identity, session_id)):
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
         return signature, data
 

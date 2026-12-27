@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -204,6 +205,28 @@ async def test_checkpoint_preview_never_migrates_or_reads_legacy_unbounded(
     assert primary.exists() == (case == "primary")
 
 
+@pytest.mark.parametrize(
+    "state, short_id, flat",
+    [(None, False, False), ([], False, False), (None, True, False), ({}, True, True)],
+    ids=["null", "array", "legacy-id", "legacy-id-flat"],
+)
+async def test_preview_rejects_foreign_checkpoint_owners(tmp_path: Path, state, short_id: bool, flat: bool) -> None:
+    session_id = "12345678-abcd-4111-8222-123456789abc"
+    directory = tmp_path / "12345678abcd"
+    directory.mkdir()
+    path = directory.with_suffix(".json") if flat else directory / "session.json"
+    data = {"meta": {"session_id": session_id[:-1] + "0"}, "state": state}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    async with SessionJsonPanelApp().run_test() as pilot:
+        panel = pilot.app.query_one(SessionJsonPanel)
+        panel.display = True
+        panel._session_dir_for = lambda _session_id: directory
+        panel.load_session(directory.name if short_id else session_id)
+        await pilot.app.workers.wait_for_complete()
+        assert panel._status == "No session file found."
+        assert not panel.session_path and not panel._formatted_json
+
+
 async def test_session_data_keeps_the_active_store_when_custom_root_becomes_writable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -234,9 +257,10 @@ async def test_session_data_keeps_the_active_store_when_custom_root_becomes_writ
         await pilot.pause()
         assert app.screen._view_adapter.current_chat_session_id() == session_id
         await pilot.press("f12")
-        await pilot.click("#session-data")
-        await app.workers.wait_for_complete()
+        await pilot.pause()
+        assert await pilot.click("#session-data")
         panel = app.screen.query_one(SessionJsonPanel)
+        await wait_for(lambda: bool(panel.session_path), pilot=pilot, description="verified session file")
         assert panel.session_path == str(active)
         assert '"active"' in panel._formatted_json
     assert active.exists() and stale.exists()

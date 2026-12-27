@@ -427,7 +427,13 @@ class TrajectoryDashboard(Container):
     @on(SessionJsonPanel.LoadStateChanged)
     def _on_session_json_load_state_changed(self, event: SessionJsonPanel.LoadStateChanged) -> None:
         event.stop()
+        if self._shell_restore_foreground:
+            # Keep the suspended viewer's result. Returning from the shell
+            # syncs visibility and labels against the completed load.
+            return
         self._sync_content_visibility()
+        if self.session_json_visible:
+            self._update_border_labels()
 
     def _sync_content_visibility(self) -> None:
         if not self.is_mounted:
@@ -521,9 +527,9 @@ class TrajectoryDashboard(Container):
         if not self._session_id:
             self.border_subtitle = Text("")
             return
-        if self.active_tab is DashboardTab.SESSION_DATA and self._path is not None:
+        if self.active_tab is DashboardTab.SESSION_DATA:
             opened = self.query_one(SessionJsonPanel).session_path if self._session_json_loaded else ""
-            self.border_subtitle = Text(surrogate_safe_text(opened or str(self._path.parents[1] / "session.json")))
+            self.border_subtitle = Text(surrogate_safe_text(opened))
             return
         subtitle = self._precision_legend()
         subtitle.append(" · ")
