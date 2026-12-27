@@ -242,7 +242,8 @@ class RuntimeConfigController:
         if not command.applied or edit is None:
             return
         target = edit.target
-        if command.manual or (target is not None and command.refreshed_agent == (target.name, target.id)):
+        refreshed = target is not None and command.refreshed_agent == (target.name, target.id)
+        if command.manual or (edit.action != "scan" and refreshed):
             runtime.confirm_agent_edit(edit)
 
     def start_agent_profile_switch(self, profile_name: str) -> object:
@@ -473,7 +474,7 @@ class RuntimeConfigController:
         """Handle a mid-modal Save from AgentsConfigScreen."""
         runtime = self._state.runtime
         if switch_to is not None:
-            runtime.pending_agent_edit = PendingAgentEdit(switch_to, switch=True)
+            runtime.pending_agent_edit = PendingAgentEdit(switch_to)
         # A deferred switch may still fail. Only its confirmation can update
         # the running agent's label. Display-only edits need no switch.
         if new_display is not None and runtime.pending_agent_switch is None:
@@ -503,7 +504,7 @@ class RuntimeConfigController:
             return
 
         previous = runtime.pending_agent_switch
-        runtime.pending_agent_edit = PendingAgentEdit(previous, switch=previous is not None)
+        runtime.pending_agent_edit = PendingAgentEdit(previous)
         registry = self._services.agent_registry
         if registry is not None:
             current = self.resolve_profile_name()
@@ -519,7 +520,7 @@ class RuntimeConfigController:
             # Even an ordinary reload has a known target once the scan succeeds.
             replaced = preferred is not None and preferred.id != profile.id
             switch = previous is not None or result == "switched" or profile.name != current or replaced
-            runtime.pending_agent_edit = PendingAgentEdit(profile, switch=switch)
+            runtime.pending_agent_edit = PendingAgentEdit(profile, "switch" if switch else "reload")
 
         target = runtime.pending_agent_switch
         command = AgentProfileSwitch(profile_name=target.name, source="fallback") if target else SettingsReload()

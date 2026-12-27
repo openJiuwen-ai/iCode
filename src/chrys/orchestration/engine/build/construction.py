@@ -294,6 +294,7 @@ async def build_agent(
 
     from chrys.service.approval.judge import ApprovalJudge
     from chrys.service.llm.route_sessions import derive_llm_route_session_id
+    from chrys.service.profiles.agents.registry import is_managed_agent_name
     from chrys.service.profiles.models.resolver import resolve_for_agent, resolve_judge_profile
 
     old_coordinator = target.mutation_coordinator
@@ -303,6 +304,11 @@ async def build_agent(
         # "Use the active model" means the model this agent runs on. A session override or the
         # agent profile's own model moves that away from ``settings.model_profile``, which may
         # then name nothing usable at all.
+        # Plugin roots and their attachments are resolved afresh by prepare_profiles.
+        child_profiles = None
+        if agent_registry is not None and profile.sub_agents.agents and not is_managed_agent_name(profile.name):
+            child_profiles = agent_registry.child_view(profile)
+            agent_registry = child_profiles
         plugin_catalog = None
         plugin_admission = None
         if session.surface in (SessionSurface.CLI, SessionSurface.TUI):
@@ -470,6 +476,7 @@ async def build_agent(
             staged=staged,
             plugin_catalog=plugin_catalog,
             loaded=LoadedAgent(
+                child_profiles=child_profiles,
                 plugin_admission=plugin_admission,
                 prepared=result.prepared,
                 conversation=result.conversation,

@@ -299,6 +299,45 @@ async def test_committed_edit_retries_on_close_after_a_lock_timeout(
     assert requests == ["Beta" if rename else "reload"]
 
 
+async def test_model_pick_after_lock_timeout_does_not_replace_the_directory_rescan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from chrys.foundation.events.types import AgentProfileSwitch
+    from chrys.service.profiles.agents import serializer
+    from chrys.service.profiles.agents.edits import AgentProfileEdits
+
+    controller, registry, bus, view = _agent_editor()
+    running = registry.get("Alpha")
+    renamed = replace(running, name="Beta")
+    AgentProfileEdits(registry).save([("Alpha", renamed)])
+    controller.on_agent_config_saved(None, renamed)
+    other = AgentProfileRegistry()
+    other.load_all()
+    AgentProfileEdits(other).save([("Beta", replace(renamed, sub_agent_only=True))])
+
+    def busy(_directory):
+        raise TimeoutError("profiles locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(serializer, "profile_directory_lock", busy)
+        await controller.on_agent_config_result("updated")
+    assert view.notifications[0][2] == "error"
+
+    async def refresh(event: SettingsReload) -> None:
+        active = registry.match_main(running)
+        event.refreshed_agent = (active.name, active.id)
+        event.applied = True
+
+    monkeypatch.setattr("chrys.service.profiles.models.env_bridge.activate_model_profile", lambda _: None)
+    await bus.subscribe(SettingsReload, refresh)
+    async with capture_event_sequence(bus, SettingsReload) as reloads:
+        await controller.on_model_picked("local")
+    assert [e.refreshed_agent for e in reloads] == [("Beta", running.id)]
+    async with capture_event_sequence(bus, AgentProfileSwitch) as switches:
+        await controller.on_agent_config_result("")
+    assert [(e.source, e.profile_name) for e in switches] == [("fallback", "Code")]
+
+
 async def test_rejected_reload_retries_until_confirmed_and_notifies_once() -> None:
     controller, _, bus, view = _agent_editor()
     requests = []
@@ -390,9 +429,15 @@ async def test_manual_pick_cannot_clear_an_edit_saved_while_waiting_for_confirma
 async def test_model_pick_only_confirms_the_agent_it_refreshed(
     monkeypatch: pytest.MonkeyPatch, refreshed: tuple[str, str] | None
 ) -> None:
+    from chrys.service.profiles.agents.edits import AgentProfileEdits
+
     controller, registry, bus, _ = _agent_editor()
     target = replace(registry.get("Alpha"), name="Beta")
+    AgentProfileEdits(registry).save([("Alpha", target)])
     controller.on_agent_config_saved(None, target)
+    # The directory scan succeeded, but no engine confirmed the switch.
+    await controller.on_agent_config_result("updated")
+    target = registry.get("Beta")
     monkeypatch.setattr("chrys.service.profiles.models.env_bridge.activate_model_profile", lambda _: None)
 
     async def respond(event: SettingsReload) -> None:

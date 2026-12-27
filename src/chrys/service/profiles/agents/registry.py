@@ -378,6 +378,17 @@ class AgentProfileRegistry:
             return self._profiles.get(name)
         return self.get_by_id(profile_id, disambiguating_name=name, include_managed=False)
 
+    def child_view(self, parent: AgentProfile) -> AgentProfileRegistry:
+        """Bind only direct child definitions. A missing child stays missing for this build."""
+        view = AgentProfileRegistry()
+        for ref in parent.sub_agents.agents:
+            name = ref.profile
+            if name in self._profiles:
+                view._profiles[name] = self._profiles[name]
+            if name in self.managed:
+                view.managed[name] = self.managed[name]
+        return view
+
     def match_main(self, previous: AgentProfile) -> AgentProfile | None:
         """Find this main agent in the current registry, without choosing a replacement."""
         if is_managed_agent_name(previous.name):

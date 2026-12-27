@@ -184,10 +184,10 @@ class RunState:
 
 @dataclass(frozen=True, slots=True)
 class PendingAgentEdit:
-    """The target of a saved edit. An ordinary save has no known target until the directory scan."""
+    """The next step for a saved edit. A known switch target does not imply a successful scan."""
 
     target: AgentProfile | None = None
-    switch: bool = False
+    action: Literal["scan", "reload", "switch"] = "scan"
 
 
 @dataclass
@@ -216,7 +216,7 @@ class RuntimeState:
     @property
     def pending_agent_switch(self) -> AgentProfile | None:
         edit = self.pending_agent_edit
-        return edit.target if edit and edit.switch else None
+        return edit.target if edit and edit.action != "reload" else None
 
     @property
     def active_registry_name(self) -> str:

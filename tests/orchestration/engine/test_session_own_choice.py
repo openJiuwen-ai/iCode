@@ -738,6 +738,53 @@ async def test_model_pick_after_rejected_fallback_does_not_adopt_a_reused_agent_
     assert engine.current.manifest.profile_instructions == expected.instructions
 
 
+@pytest.mark.parametrize("reuse_name", [True, False])
+async def test_model_pick_after_rejected_fallback_keeps_the_registered_child(
+    agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reuse_name: bool
+) -> None:
+    from chrys.orchestration.sub_agents.tools import SubAgentTools
+    from chrys.service.profiles.agents.schema import SubAgentRef, SubAgentsConfig
+
+    registered: list[list[str]] = []
+    register = SubAgentTools.register_many
+
+    async def record(tools, entries, *args, **kwargs):
+        await register(tools, entries, *args, **kwargs)
+        registered.append([profile.id for _, profile in entries])
+
+    monkeypatch.setattr(SubAgentTools, "register_many", record)
+    child = replace(_profile("Child"), id="0123456789ab", sub_agent_only=True)
+    other = replace(_profile("Other"), id="0123456789ac", sub_agent_only=True)
+    parent = replace(
+        _profile("Alpha"), id="0123456789ad", sub_agents=SubAgentsConfig(agents=[SubAgentRef(profile="Child")])
+    )
+    started = await _start(agent_engine, monkeypatch, tmp_path, agent=parent, agents=(parent, child, other, _QA))
+    engine = started.engine
+    assert registered == [[child.id]]
+
+    started.agents.remove("Child", cascade=False)
+    if reuse_name:
+        started.agents.remove("Other")
+        started.agents.register(replace(other, name="Child"))
+    started.agents.register(replace(child, name="Helper"))
+    updated = SubAgentsConfig(agents=[SubAgentRef(profile="Helper")])
+    started.agents.register(replace(parent, sub_agent_only=True, sub_agents=updated))
+    fallback = AgentProfileSwitch(profile_name="QA", source="fallback")
+    denied = RebuildPermitDenied(reason="superseded", code="runtime_mutation_superseded", message="Newer build")
+    with monkeypatch.context() as patch:
+        acquire = engine.permits.acquire_rebuild_permit
+        patch.setattr(engine.permits, "acquire_rebuild_permit", create_autospec(acquire, return_value=denied))
+        await _publish(engine, fallback)
+    assert not fallback.applied and engine.session.agent_profile is parent
+
+    await asyncio.to_thread(activate_model_profile, SAVED_MODEL)
+    await _publish(engine, SettingsReload(model_chosen=True))
+
+    assert _model(engine) == SAVED_MODEL
+    assert engine.session.agent_profile.id == parent.id
+    assert registered == [[child.id], [child.id]]
+
+
 async def test_a_reload_keeps_the_session_model_until_its_profile_is_deleted(
     agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
