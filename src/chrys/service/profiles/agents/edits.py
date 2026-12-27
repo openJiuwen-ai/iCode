@@ -15,6 +15,7 @@ from chrys.foundation.text.yaml_io import dump_yaml
 from chrys.service.profiles.agents import serializer
 from chrys.service.profiles.agents.cloning import name_key
 from chrys.service.profiles.agents.loader import _parse_profile, scan_profile_dir
+from chrys.service.profiles.agents.registry import _is_canonical_profile_file
 from chrys.service.profiles.file_scan import (
     is_filename_safe_profile_name,
     profile_fingerprint,
@@ -113,8 +114,9 @@ class AgentProfileEdits:
 
         # Use the version read with the profile. A file may already have
         # changed between application startup and opening the editor.
+        versions = registry.source_fingerprints
         self._fingerprints = {
-            name: registry.source_fingerprints.get(name) or profile_fingerprint(self._path(name))
+            name: versions[name] if name in versions else profile_fingerprint(self._path(name))
             for name in stored & self._original.keys()
         }
         self._pending_backups: set[str] = set()
@@ -215,11 +217,12 @@ class AgentProfileEdits:
         if retiring:
             base = self._registry.reload_base()
             live = {p.name: p for p in base.list_profiles(include_sub_agent_only=True, include_managed=False)}
-            # A duplicate may be quarantined on reload. It cannot be relied on
-            # as the only remaining main agent.
-            disk = {p.name: p for _, p in scan.loaded}
-            if len(disk) != len(scan.loaded):
-                raise ProfileEditConflict(min(retiring))
+            # A noncanonical file may override a builtin or be quarantined.
+            # Count only overrides already at their registered paths.
+            disk = {p.name: p for path, p in scan.loaded if _is_canonical_profile_file(path, self._path(p.name))}
+            for _, profile in scan.loaded:
+                if profile.name not in disk:
+                    live.pop(profile.name, None)
             live.update(disk)
             for name in removed:
                 live.pop(name, None)

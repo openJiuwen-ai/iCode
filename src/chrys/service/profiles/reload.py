@@ -58,6 +58,7 @@ class ProfileReload:
         self.agents = agents.reload_base() if agents else None
         self.models = models.reload_base() if models else None
         self._old_agents = {p: agents.get(key) for p, key in agents.sources.items()} if agents else {}
+        self._old_fingerprints = agents.source_fingerprints.copy() if agents else {}
         self._old_models = models.sources.copy() if models else {}
         self._source_successors: dict[tuple[str, str], AgentProfile | None] = {}
         self._agent_files: ProfileDirScan[AgentProfile] | None = None
@@ -123,6 +124,9 @@ class ProfileReload:
                 old_agent = self._old_agents.get(path)
                 if old_agent is not None and not any(p.name == old_agent.name for _, p in scan.loaded):
                     self.agents.register(old_agent, source=path)
+                    # Keep the definition and its baseline together. An unknown
+                    # baseline must not be inferred from a later repair.
+                    self.agents.source_fingerprints[old_agent.name] = self._old_fingerprints.get(old_agent.name)
                     kept.append(location)
                 else:
                     skipped.append(location)
@@ -273,7 +277,7 @@ class ProfileReload:
                     if final_files.directory_error or final_files.fingerprints != expected:
                         raise ConfigError(_STALE.bind(), hint=self.changes_hint())
                     self.agents.source_fingerprints.update(
-                        (name, digest) for path, name in self.agents.sources.items() if (digest := expected.get(path))
+                        (agent.name, final_files.fingerprints[path]) for path, agent in final_files.loaded
                     )
         except ConfigError as exc:
             exc.display_hint = self.changes_hint()

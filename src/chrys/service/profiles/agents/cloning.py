@@ -64,20 +64,25 @@ def copy_profile(
     profile: AgentProfile,
     identity: CloneIdentity,
     replacements: Mapping[str, tuple[CloneIdentity, AgentProfile]] | None = None,
+    *,
+    self_reference: tuple[str, str] | None = None,
 ) -> AgentProfile:
     """Copy content, retarget copied children and preserve their exposed tool interface."""
     duplicate = deepcopy(profile)
     duplicate.name, duplicate.display_name, duplicate.id = identity.name, identity.display_name, identity.id
-    targets = dict(replacements or {})
-    targets.setdefault(profile.name, (identity, profile))
+    # A draft's current name may still identify a different child in its references.
+    source, destination = self_reference or (profile.name, identity.name)
     for ref in duplicate.sub_agents.agents:
-        if target := targets.get(ref.profile):
-            new_identity, original = target
-            ref.tool_name = ref.tool_name or ref.profile
-            ref.tool_description = (
-                ref.tool_description
-                or original.description
-                or f"Delegate task to {original.display_name or original.name}"
-            )
-            ref.profile = new_identity.name
+        if ref.profile == source:
+            target_name, original = destination, profile
+        elif replacements and ref.profile in replacements:
+            target, original = replacements[ref.profile]
+            target_name = target.name
+        else:
+            continue
+        ref.tool_name = ref.tool_name or original.name
+        ref.tool_description = (
+            ref.tool_description or original.description or f"Delegate task to {original.display_name or original.name}"
+        )
+        ref.profile = target_name
     return duplicate

@@ -754,8 +754,6 @@ class AgentsConfigScreen(BaseDialog[str]):
         pane = self.query_one("#sub-agents", TabPane)
         pane.remove_children()
         profiles, self._sub_agent_references = self._sub_agent_choices()
-        # Prefer the original spelling while it still belongs to this child.
-        # A swap or a clone may already have claimed it.
         option = {ref: name for name, ref in self._sub_agent_references.items()}
         config = copy.deepcopy(profile.sub_agents)
         for ref in config.agents:
@@ -776,19 +774,20 @@ class AgentsConfigScreen(BaseDialog[str]):
         visible = self._visible_drafts()
         originals = {draft.original_name for draft in visible}
         counts = Counter(draft.profile.name for draft in visible)
+        selected = self._drafts[self._selected_draft_key].profile
+        bound = {ref.profile for ref in selected.sub_agents.agents}
         for draft in visible:
             if draft.key == self._selected_draft_key:
                 continue
             # Every child must be selectable, even halfway through a swap.
             name = draft.profile.name
             key = name if name and counts[name] == 1 else draft.key
+            # Preserve the selection token of an existing row, but always
+            # display and validate the current child, never the old snapshot.
+            if draft.original_name in bound and not counts[draft.reference]:
+                key = draft.reference
             profiles[key] = draft.profile
             references[key] = draft.reference
-            # Keep a saved reference selectable by its original spelling
-            # only while no other draft has claimed that name.
-            if draft.original_profile is not None and not counts[draft.reference]:
-                profiles[draft.reference] = draft.original_profile
-                references[draft.reference] = draft.reference
         for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
             if profile.name not in originals and profile.name not in profiles:
                 profiles[profile.name] = profile
@@ -1362,10 +1361,13 @@ class AgentsConfigScreen(BaseDialog[str]):
         if source_draft is None:
             return
 
-        source = source_draft.profile
-        duplicate = self._registry.clone(source, reserved_profiles=(draft.profile for draft in self._drafts.values()))
-        self._canonicalize_profile_for_ui(duplicate)
         key = self._new_draft_key()
+        duplicate = self._registry.clone(
+            source_draft.profile,
+            reserved_profiles=(draft.profile for draft in self._drafts.values()),
+            self_reference=(source_draft.reference, key),
+        )
+        self._canonicalize_profile_for_ui(duplicate)
         self._drafts[key] = _AgentDraft(
             key=key,
             original_name=None,
@@ -1436,10 +1438,8 @@ class AgentsConfigScreen(BaseDialog[str]):
         # would silently strip the reference from every parent profile
         # and re-save them — a dangerous action to take without the
         # user's explicit consent.  Make the user unlink manually first.
-        target_names = {target.name, draft.reference}
-        # Other drafts can select either spelling. In a name swap, the
-        # registered owner still owns references to its original name.
-        if name != target.name and self._registry.get(name) is None:
+        target_names = {draft.reference}
+        if self._registry.get(name) is None:
             target_names.add(name)
         referencing = self._referencing_profiles_for_delete(draft, target_names)
         if referencing:
@@ -1473,30 +1473,19 @@ class AgentsConfigScreen(BaseDialog[str]):
         )
 
     def _referencing_profiles_for_delete(self, draft: _AgentDraft, target_names: set[str]) -> list[str]:
-        referencing: list[str] = []
-        seen_names: set[str] = set()
-
-        def add_if_referencing(profile_name: str, display_name: str, refs) -> None:
-            if profile_name in target_names or profile_name in seen_names:
-                return
-            if any(ref.profile in target_names for ref in refs):
-                seen_names.add(profile_name)
-                referencing.append(display_name or profile_name)
-
-        for other in self._visible_drafts():
-            if other.key == draft.key:
-                continue
-            add_if_referencing(
-                other.original_name or other.profile.name, other.profile.display_name, other.profile.sub_agents.agents
-            )
-
-        # Deletion takes effect immediately. A pending unlink in a parent's
-        # draft does not remove its saved reference until the next save.
+        referencing = {
+            other.reference: other.profile.display_name or other.profile.name
+            for other in self._visible_drafts()
+            if other.key != draft.key and any(ref.profile in target_names for ref in other.profile.sub_agents.agents)
+        }
+        # Deletion is immediate. A pending unlink has not removed the saved reference.
         if draft.original_name is not None:
             for profile in self._registry.list_profiles(include_sub_agent_only=True):
-                add_if_referencing(profile.name, profile.display_name, profile.sub_agents.agents)
-
-        return referencing
+                if profile.name != draft.original_name and any(
+                    ref.profile == draft.original_name for ref in profile.sub_agents.agents
+                ):
+                    referencing.setdefault(profile.name, profile.display_name or profile.name)
+        return list(referencing.values())
 
     def _remaining_visible_after_delete(self, draft: _AgentDraft) -> list[AgentProfile]:
         if draft.original_name is None:

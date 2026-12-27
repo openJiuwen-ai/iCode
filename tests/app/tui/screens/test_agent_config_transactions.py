@@ -58,6 +58,14 @@ async def _rename(screen, pilot, name: str = "Helper") -> None:
     await wait_for(lambda: not screen.query_one("#ac-save", Button).disabled, pilot=pilot, description="rename ready")
 
 
+async def _choose(screen, pilot, key: str) -> None:
+    sidebar = screen.query_one("#ac-list", OptionList)
+    sidebar.highlighted = sidebar.get_option_index(key)
+    sidebar.action_select()
+    await wait_for(lambda: screen._selected_draft_key == key, pilot=pilot, description=f"select {key}")
+    await _wait_for_hydrated(screen, pilot)
+
+
 async def _submit(screen, pilot, button: Button) -> None:
     before = {notice.identity for notice in screen.app._notifications}
     button.press()
@@ -91,6 +99,18 @@ def _files(registry: AgentProfileRegistry) -> dict[str, bytes]:
     return {path.name: path.read_bytes() for path in registry.directory.glob("*.yaml")}
 
 
+async def _assert_delete_blocked(screen, pilot, parent: str) -> None:
+    before = {notice.identity for notice in screen.app._notifications}
+    screen.query_one("#ac-delete", Button).press()
+    await wait_for(
+        lambda: screen.app.screen is not screen or any(n.identity not in before for n in screen.app._notifications),
+        pilot=pilot,
+        description="delete guarded or confirmation shown",
+    )
+    assert screen.app.screen is screen
+    assert any(parent in str(n.message) for n in screen.app._notifications if n.identity not in before)
+
+
 @pytest.mark.parametrize("reference", ["saved", "draft"])
 async def test_immediate_delete_checks_saved_and_draft_references(reference: str) -> None:
     registry = _profiles(parent="Parent" if reference == "saved" else "")
@@ -103,15 +123,23 @@ async def test_immediate_delete_checks_saved_and_draft_references(reference: str
         else:
             parent.profile.sub_agents.agents.append(SubAgentRef(profile="Helper"))
         parent.dirty = True
-        before = {notice.identity for notice in screen.app._notifications}
-        screen.query_one("#ac-delete", Button).press()
-        await wait_for(
-            lambda: screen.app.screen is not screen or any(n.identity not in before for n in screen.app._notifications),
-            pilot=pilot,
-            description="delete guarded or confirmation shown",
-        )
-        assert screen.app.screen is screen
-        assert any("Other Agent" in str(n.message) for n in screen.app._notifications if n.identity not in before)
+        await _assert_delete_blocked(screen, pilot, "Other Agent")
+
+
+async def test_new_parent_reusing_child_name_blocks_delete() -> None:
+    registry = _profiles()
+    async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
+        await _rename(screen, pilot)
+        screen.query_one("#ac-new", Button).press()
+        await _wait_for_selected_profile_name(screen, pilot, "new-agent")
+        await _wait_for_hydrated(screen, pilot)
+        await _rename(screen, pilot, "Child")
+        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        screen.query_one("#sa-add-btn", Button).press()
+        await _wait_for_selectors(screen, pilot, "#sa-profile-0")
+        screen.query_one("#sa-profile-0", Select).value = "Helper"
+        await _choose(screen, pilot, _draft_for_original(screen, "Child").key)
+        await _assert_delete_blocked(screen, pilot, "new-agent")
 
 
 @pytest.mark.parametrize("plugins", [False, True])
@@ -299,20 +327,42 @@ async def test_select_new_child_during_name_swap_or_chained_rename(destination: 
         assert [ref.profile for ref in view.get("Other").sub_agents.agents] == [destination]
 
 
+async def test_clone_of_parent_reusing_child_name_keeps_child_reference() -> None:
+    registry = _profiles(parent="Parent")
+    async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
+        await _rename(screen, pilot)
+        await _choose(screen, pilot, _draft_for_original(screen, "Parent").key)
+        await _rename(screen, pilot, "Child")
+        screen.query_one("#ac-clone", Button).press()
+        await _wait_for_selected_profile_name(screen, pilot, "Child-copy")
+        await _wait_for_hydrated(screen, pilot)
+        await _submit(screen, pilot, screen.query_one("#ac-save", Button))
+    for name in ("Child", "Child-copy"):
+        saved = load_profile_from_yaml(registry.directory / f"{name}.yaml")
+        assert [ref.profile for ref in saved.sub_agents.agents] == ["Helper"]
+
+
+async def test_subagent_alias_can_reuse_a_renamed_childs_old_name() -> None:
+    registry = _profiles()
+    parent = make_profile("Parent", id="0123456789ad", display_name="Parent Agent", description="Uses two children")
+    parent.sub_agents.agents = [SubAgentRef("Child"), SubAgentRef("Other")]
+    registry.register(parent, source=registry.save(parent))
+    async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
+        await _rename(screen, pilot)
+        await _choose(screen, pilot, _draft_for_original(screen, "Parent").key)
+        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        screen.query_one("#sa-tool-name-1", Input).value = "Child"
+        await _submit(screen, pilot, screen.query_one("#ac-save", Button))
+    saved = load_profile_from_yaml(registry.directory / "Parent.yaml")
+    assert [(ref.profile, ref.tool_name) for ref in saved.sub_agents.agents] == [("Helper", ""), ("Other", "Child")]
+
+
 @pytest.mark.parametrize("clone", [False, True])
 async def test_reusing_a_temporary_name_keeps_the_selected_child(clone: bool) -> None:
     registry = _profiles()
     parent = make_profile("Parent", id="0123456789ad", display_name="Parent Agent", description="Uses a child")
     registry.register(parent, source=registry.save(parent))
     async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
-
-        async def choose(key: str) -> None:
-            sidebar = screen.query_one("#ac-list", OptionList)
-            sidebar.highlighted = sidebar.get_option_index(key)
-            sidebar.action_select()
-            await wait_for(lambda: screen._selected_draft_key == key, pilot=pilot, description=f"select {key}")
-            await _wait_for_hydrated(screen, pilot)
-
         if clone:
             screen.query_one("#ac-clone", Button).press()
             await _wait_for_selected_profile_name(screen, pilot, "Child-copy")
@@ -322,7 +372,7 @@ async def test_reusing_a_temporary_name_keeps_the_selected_child(clone: bool) ->
         parent_key = _draft_for_original(screen, "Parent").key
         await _rename(screen, pilot, "Temporary")
         screen.query_one("#bc-display-name", Input).value = "Chosen child"
-        await choose(parent_key)
+        await _choose(screen, pilot, parent_key)
         await _activate_agent_config_tab(screen, pilot, "sub-agents")
         screen.query_one("#sa-add-btn", Button).press()
         await _wait_for_selectors(screen, pilot, "#sa-profile-0")
@@ -334,12 +384,12 @@ async def test_reusing_a_temporary_name_keeps_the_selected_child(clone: bool) ->
             description="selected the renamed child",
         )
         final = "Child" if clone else "Final"
-        await choose(child.key)
+        await _choose(screen, pilot, child.key)
         await _activate_agent_config_tab(screen, pilot, "basic")
         await _rename(screen, pilot, final)
         if clone:
             # Both drafts are temporarily called Child, including the selected clone.
-            await choose(parent_key)
+            await _choose(screen, pilot, parent_key)
             await _activate_agent_config_tab(screen, pilot, "sub-agents")
             await _wait_for_selectors(screen, pilot, "#sa-profile-0")
             await wait_for(
@@ -347,12 +397,12 @@ async def test_reusing_a_temporary_name_keeps_the_selected_child(clone: bool) ->
                 pilot=pilot,
                 description="a duplicate name does not clear the selected clone",
             )
-            await choose(_draft_for_original(screen, "Child").key)
+            await _choose(screen, pilot, _draft_for_original(screen, "Child").key)
             await _activate_agent_config_tab(screen, pilot, "basic")
             await _rename(screen, pilot, "Moved")
-        await choose(_draft_for_original(screen, "Other").key)
+        await _choose(screen, pilot, _draft_for_original(screen, "Other").key)
         await _rename(screen, pilot, "Temporary")
-        await choose(parent_key)
+        await _choose(screen, pilot, parent_key)
         await _activate_agent_config_tab(screen, pilot, "sub-agents")
         await _wait_for_selectors(screen, pilot, "#sa-profile-0")
         await wait_for(

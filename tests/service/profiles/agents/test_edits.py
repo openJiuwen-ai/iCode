@@ -19,6 +19,7 @@ from chrys.service.profiles.agents.registration import registered_sub_agents, va
 from chrys.service.profiles.agents.registry import AgentProfileRegistry, resolve_launch_profile
 from chrys.service.profiles.agents.schema import AgentProfile, SubAgentRef, SubAgentsConfig
 from chrys.service.profiles.agents.serializer import save_profile
+from chrys.service.profiles.reload import ProfileReload
 from tests.support.secure_files import plant_owner_only_bytes
 
 
@@ -175,6 +176,24 @@ def test_two_editors_cannot_retire_both_builtin_main_agents(tmp_path: Path) -> N
     assert resolve_launch_profile(fresh, "Code") == fresh.get("QA")
 
 
+@pytest.mark.parametrize("valid_canonical", [False, True])
+def test_retiring_main_ignores_a_conflicting_spare(tmp_path: Path, valid_canonical: bool) -> None:
+    registry = AgentProfileRegistry()
+    registry.load_all(tmp_path)
+    editor = AgentProfileEdits(registry)
+    registry.save(replace(registry.get("QA"), sub_agent_only=True))
+    plant_owner_only_bytes(tmp_path / "Spare.yml", b"name: Spare\nid: 0123456789ab\n")
+    canonical = tmp_path / "Spare.yaml"
+    plant_owner_only_bytes(canonical, b"name: Spare\nid: 123456789abc\n" if valid_canonical else b"name: [")
+    changes = [("Code", replace(registry.get("Code"), sub_agent_only=True))]
+    if valid_canonical:
+        assert editor.save(changes).id == "123456789abc"
+    else:
+        with pytest.raises(ProfileEditConflict, match="Code"):
+            editor.save(changes)
+        assert not (tmp_path / "Code.yaml").exists()
+
+
 def test_loaded_versions_follow_normalized_filenames(tmp_path: Path) -> None:
     for file, name in (("A", "B"), ("B", "A")):
         plant_owner_only_bytes(tmp_path / f"{file}.yaml", f"name: {name}\nid: 0123456789a{name.lower()}\n".encode())
@@ -261,6 +280,29 @@ def test_external_changes_lost_by_normalization_are_conflicts(tmp_path: Path, ch
     with pytest.raises(ProfileEditConflict, match="Child"):
         editor.save([("Child", replace(child, display_name="My child"))])
     assert path.read_bytes() == newer
+
+
+@pytest.mark.parametrize("case", ["retained", "normalize-other", "missing-fingerprint"])
+def test_reload_keeps_the_fingerprint_of_a_retained_profile(tmp_path: Path, case: str) -> None:
+    child = AgentProfile(name="Child", id="0123456789ab", metadata={"priority": 1})
+    path = save_profile(child, target_dir=tmp_path)
+    registry = AgentProfileRegistry()
+    registry.load_user_profiles(tmp_path)
+    if case == "missing-fingerprint":
+        registry.register(child, source=path)
+    original = registry.source_fingerprints.get("Child")
+    atomic_write_owner_only_bytes(path, b"name: [")
+    if case == "normalize-other":
+        plant_owner_only_bytes(tmp_path / "Other.yaml", b"name: Other\n")
+    reload = ProfileReload(registry, None)
+    reload.scan()
+    reload.normalize()
+    reload.install()
+    save_profile(replace(child, metadata={"priority": True}), target_dir=tmp_path)
+    with pytest.raises(ProfileEditConflict, match="Child"):
+        AgentProfileEdits(registry).save([("Child", replace(registry.get("Child"), display_name="My child"))])
+    assert registry.source_fingerprints.get("Child") == original
+    assert load_profile_from_yaml(path).metadata["priority"] is True
 
 
 @pytest.mark.parametrize("name", ["Helper", "LateParent", "Child"])

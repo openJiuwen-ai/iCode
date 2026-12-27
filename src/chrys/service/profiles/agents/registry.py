@@ -58,7 +58,7 @@ class AgentProfileRegistrySnapshot:
     builtin_profiles: dict[str, AgentProfile]
     user_dir: Path | None
     sources: dict[Path, str] = field(default_factory=dict)
-    source_fingerprints: dict[str, str] = field(default_factory=dict)
+    source_fingerprints: dict[str, str | None] = field(default_factory=dict)
 
 
 def legacy_profile_id(name: str) -> str:
@@ -213,7 +213,7 @@ class AgentProfileRegistry:
         self._builtin_profiles: dict[str, AgentProfile] = {}
         self._user_dir: Path | None = None
         self.sources: dict[Path, str] = {}
-        self.source_fingerprints: dict[str, str] = {}
+        self.source_fingerprints: dict[str, str | None] = {}
         self.revision = 0
         self.prompt_backups: list[str] = []
 
@@ -303,7 +303,13 @@ class AgentProfileRegistry:
                 builtin_override=self.is_builtin(profile.name),
             )
 
-    def clone(self, profile: AgentProfile, *, reserved_profiles: Iterable[AgentProfile] = ()) -> AgentProfile:
+    def clone(
+        self,
+        profile: AgentProfile,
+        *,
+        reserved_profiles: Iterable[AgentProfile] = (),
+        self_reference: tuple[str, str] | None = None,
+    ) -> AgentProfile:
         """Create an independent editable identity for a runtime candidate or installed copy."""
         from chrys.service.profiles.agents.cloning import allocate_identity, copy_profile, name_key
 
@@ -312,7 +318,8 @@ class AgentProfileRegistry:
         occupied.update(name_key(p.display_name) for p in profiles)
         if self.directory.exists():
             occupied.update(name_key(path.stem) for path in self.directory.iterdir())
-        return copy_profile(profile, allocate_identity(profile, occupied, {p.id for p in profiles}))
+        identity = allocate_identity(profile, occupied, {p.id for p in profiles})
+        return copy_profile(profile, identity, self_reference=self_reference)
 
     def register(self, profile: AgentProfile, *, source: Path | None = None, fingerprint: str | None = None) -> None:
         """Register an agent profile definition."""
