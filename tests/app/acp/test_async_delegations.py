@@ -38,6 +38,7 @@ from chrys.foundation.events.types import (
 from chrys.foundation.models.ask_user import AskUserQuestion
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.foundation.platform.files import atomic_write_owner_only_text
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE
 from chrys.kernel import Content, Message
 from chrys.orchestration.session_host import EndTurn
@@ -288,8 +289,9 @@ async def test_folded_receipt_replays_from_audit_or_report_status_only(tmp_path,
     store.load_session_transcript = AsyncMock(return_value=transcript)
     if audit:
         path = sessions_dir(store.session_dir("s1")) / make_sub_agent_log_file_name("check", _A.invocation_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        # A plain write can give the Administrators group ownership on Windows.
+        atomic_write_owner_only_text(
+            path,
             json.dumps(
                 {
                     "meta": {
@@ -304,7 +306,7 @@ async def test_folded_receipt_replays_from_audit_or_report_status_only(tmp_path,
                     },
                     "state": {},
                 }
-            )
+            ),
         )
     client = _FakeClient()
     await replay_session_history(client, store, "s1")

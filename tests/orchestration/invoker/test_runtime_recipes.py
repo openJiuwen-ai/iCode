@@ -292,12 +292,12 @@ async def test_real_build_warns_a_model_without_automatic_compaction_to_fold(
 async def test_real_wire_retries_fire_each_shells_pass_start_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_engine: AgentEngineFactory, stream: bool
 ) -> None:
-    starts: list[tuple[ResponseValidationMiddleware, int, int]] = []
-    clients = []
+    starts: list[tuple[str, int]] = []
     original = ResponseValidationMiddleware.begin_pass_hosted_baseline
 
     def begin(self: ResponseValidationMiddleware, *, resumes_background_response: bool) -> None:
-        starts.append((self, clients[0].call_count, clients[1].call_count))
+        # The parent can already be sleeping when the child starts its pass.
+        starts.append(("root", main.call_count) if self is root_validation else ("child", child.call_count))
         original(self, resumes_background_response=resumes_background_response)
 
     monkeypatch.setattr(
@@ -326,19 +326,15 @@ async def test_real_wire_retries_fire_each_shells_pass_start_once(
         ],
         child=[ConnectionError("child transport"), MockResponse(text="child done")],
     )
-    clients.extend([main, child])
     try:
+        root_validation = engine.current.loaded.bindings._response_validation
         await engine.event_bus.publish(UserMessage(text="root question"))
         await await_run_task_chain(engine, turn_state=engine.turns.turn_state, expect_installed=True)
         assert not engine.current.loaded.bindings.state.run_failed
         assert main.call_count == 4
         assert child.call_count == 2
-        root_validation = engine.current.loaded.bindings._response_validation
-        # A wire retry stays inside its pass: each shell's pass starts once.
-        assert [
-            ("root" if owner is root_validation else "child", root_calls, child_calls)
-            for owner, root_calls, child_calls in starts
-        ] == [("root", 0, 0), ("child", 2, 0)]
+        # Each shell starts one pass before its first request. Wire retries stay in that pass.
+        assert starts == [("root", 0), ("child", 0)]
         assert all("root question" in messages[-1].text for messages, _ in main.call_history[:2])
         assert all("child question" in messages[-1].text for messages, _ in child.call_history)
         assert not engine.current.loaded.sub_agent_tools._controllers
