@@ -47,7 +47,7 @@ async def _active(workspace_case, tmp_path):
     await ask(engine, "second")
     manager = _manager(str(tmp_path), workspace_case.store)
     host = _Host(engine)
-    session = ManagedSession(session_id=engine.session_id, cwd=str(tmp_path), profile_name="Code", host=host)
+    session = ManagedSession(session_id=engine.session_id, cwd=str(tmp_path), host=host)
     manager._sessions[session.session_id] = session
     return manager, session
 

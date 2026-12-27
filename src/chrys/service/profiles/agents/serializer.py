@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import MISSING, fields
 from typing import TYPE_CHECKING, Any
 
-from chrys.foundation.platform.files import atomic_write_owner_only_text
+from chrys.foundation.platform.files import atomic_write_owner_only_bytes, atomic_write_owner_only_text
 from chrys.foundation.text.yaml_io import dump_yaml
 from chrys.service.profiles.agents.loader import (
     AgentProfileLoadError,
@@ -246,7 +246,19 @@ def builtin_override_dict(profile: AgentProfile) -> dict[str, Any]:
     return data
 
 
-def save_profile(profile: AgentProfile, *, target_dir: Path | None = None, builtin_override: bool = False) -> Path:
+def profile_yaml(profile: AgentProfile, *, builtin_override: bool = False) -> str:
+    """Prepare the same YAML for publication and transaction bookkeeping."""
+    return dump_yaml(builtin_override_dict(profile) if builtin_override else profile_to_dict(profile))
+
+
+def save_profile(
+    profile: AgentProfile,
+    *,
+    target_dir: Path | None = None,
+    builtin_override: bool = False,
+    create_only: bool = False,
+    _prepared_yaml: str | None = None,
+) -> Path:
     """Serialize *profile* to YAML and write to ``{target_dir}/{name}.yaml``.
 
     ``target_dir`` defaults to ``~/.chrys/agents/`` (the user profiles dir).
@@ -259,10 +271,12 @@ def save_profile(profile: AgentProfile, *, target_dir: Path | None = None, built
     out_dir = target_dir if target_dir is not None else _user_profiles_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{profile.name}.yaml"
-    data = builtin_override_dict(profile) if builtin_override else profile_to_dict(profile)
-    text = dump_yaml(data)
+    text = _prepared_yaml if _prepared_yaml is not None else profile_yaml(profile, builtin_override=builtin_override)
     with profile_directory_lock(out_dir):
-        atomic_write_owner_only_text(path, text)
+        if create_only:
+            atomic_write_owner_only_bytes(path, text.encode("utf-8", errors="backslashreplace"), create_only=True)
+        else:
+            atomic_write_owner_only_text(path, text)
     logger.debug("Saved agent profile to %s", path)
     return path
 

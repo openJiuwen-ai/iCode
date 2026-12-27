@@ -40,6 +40,7 @@ from chrys.service.mutations.types import (
     RestoreResult,
     TurnMutations,
 )
+from chrys.service.profiles.agents.schema import AgentProfile
 from chrys.service.state.store import SessionTranscript
 from chrys.service.todos.tracker import TodoTracker
 from chrys.service.trajectory.state import TurnRecord
@@ -134,6 +135,7 @@ class _FakeMutationTracker:
 
 @dataclass
 class _FakeEngine:
+    agent_profile: AgentProfile = field(default_factory=lambda: AgentProfile(name="Code"))
     runtime_details: AgentRuntimeDetails = field(default_factory=AgentRuntimeDetails)
     mutation_tracker: _FakeMutationTracker | None = None
     current_turn_number: int = 0
@@ -236,7 +238,6 @@ class _FakeHost:
 class _FakeSession(ManagedSession):
     cwd: str = ""
     host: _FakeHost = field(default_factory=lambda: _FakeHost(event_bus=EventBus()))
-    profile_name: str = "Code"
     session_id: str = "s1"
     prompt_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Mirrors ``ManagedSession``'s admission: a session serves one turn at a
@@ -294,7 +295,6 @@ class _FakeStateStore:
 class _LoadedSession(ManagedSession):
     cwd: str = ""
     session_id: str
-    profile_name: str = "Code"
     host: _FakeHost = field(default_factory=lambda: _FakeHost(event_bus=EventBus()))
     prompt_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _turns_reserved: int = 0

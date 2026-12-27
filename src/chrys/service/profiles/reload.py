@@ -58,6 +58,7 @@ class ProfileReload:
         self.agents = agents.reload_base() if agents else None
         self.models = models.reload_base() if models else None
         self._old_agents = {p: agents.get(key) for p, key in agents.sources.items()} if agents else {}
+        self._old_fingerprints = agents.source_fingerprints.copy() if agents else {}
         self._old_models = models.sources.copy() if models else {}
         self._source_successors: dict[tuple[str, str], AgentProfile | None] = {}
         self._agent_files: ProfileDirScan[AgentProfile] | None = None
@@ -77,7 +78,7 @@ class ProfileReload:
         ):
             raise ConfigError(_STALE.bind())
 
-    def scan(self, *, generate_agent_ids: bool = True) -> None:
+    def scan(self, *, read_only: bool = False) -> None:
         kept: list[str] = []
         skipped: list[str] = []
         if self.models is not None:
@@ -108,7 +109,7 @@ class ProfileReload:
             )
             for path, agent in scan.loaded:
                 # Read-only scans can recover a built-in ID but cannot persist a new custom one.
-                needs_id = not agent.id and (generate_agent_ids or agent.name in BUILTIN_PROFILE_NAMES)
+                needs_id = not agent.id and (not read_only or agent.name in BUILTIN_PROFILE_NAMES)
                 if needs_id:
                     agent.id = legacy_profile_id(agent.name)
                 refs = agent.sub_agents.agents
@@ -117,15 +118,16 @@ class ProfileReload:
                     agent.sub_agents.agents = [ref for ref in refs if ref.profile != "Plan"]
                 if needs_id or drop_plan:
                     self._rewrites.append(agent)
-                self.agents.register(agent, source=path)
+                self.agents.register(agent, source=path, fingerprint=scan.fingerprints[path])
             for path, issue in scan.invalid.items():
                 location = f"{path} [{issue.location}]"
-                old_agent = self._old_agents.get(path)
-                if old_agent is not None and not any(p.name == old_agent.name for _, p in scan.loaded):
-                    self.agents.register(old_agent, source=path)
+                if self.agents.retain_invalid(path, self._old_agents.get(path), self._old_fingerprints):
                     kept.append(location)
                 else:
                     skipped.append(location)
+            # A first read-only discovery has no installed files to preserve.
+            if not read_only or self._old_agents:
+                self.agents.check_partial_reload(self._old_definitions[0], scan.invalid)
             # Preserve the input paths: normalization may rename these files before
             # the launch agent is resolved. An absent tracked source cannot match by name.
             self._source_successors = {
@@ -272,6 +274,9 @@ class ProfileReload:
                     final_files = scan_agents(directory)
                     if final_files.directory_error or final_files.fingerprints != expected:
                         raise ConfigError(_STALE.bind(), hint=self.changes_hint())
+                    self.agents.source_fingerprints.update(
+                        (agent.name, final_files.fingerprints[path]) for path, agent in final_files.loaded
+                    )
         except ConfigError as exc:
             exc.display_hint = self.changes_hint()
             raise

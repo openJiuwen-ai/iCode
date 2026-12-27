@@ -330,6 +330,23 @@ class AgentLoader:
         staged = staged_loaded.workdir_identity
         return installed is not None and staged is not None and installed != staged
 
+    def _agents_for_build(
+        self, profile: AgentProfile, staged: StagedBuild, profiles: ProfileReload | None
+    ) -> AgentProfileRegistry | None:
+        """A staged reload owns its registry. A detached running parent keeps its original children."""
+        if profiles is not None:
+            return profiles.agents
+        registry = self._agent_registry
+        if staged.restore_session is not None or profile is not self._session.agent_profile:
+            return registry
+        loaded = self._current.loaded
+        if loaded is None or loaded.child_profiles is None:
+            return registry
+        # A failed switch may have left the registry ahead of the running parent.
+        if registry is not None and registry.get(profile.name) is not profile:
+            return loaded.child_profiles
+        return registry
+
     async def build(
         self,
         profile: AgentProfile,
@@ -352,7 +369,7 @@ class AgentLoader:
             session=self._session,
             persistence=self._persistence,
             bus=self._bus,
-            agent_registry=profiles.agents if profiles is not None else self._agent_registry,
+            agent_registry=self._agents_for_build(profile, staged, profiles),
             model_registry=profiles.models if profiles is not None else self._model_registry,
             workspace_change_tracker=self._workspace_change_tracker,
             turn_state=self._turn_state,

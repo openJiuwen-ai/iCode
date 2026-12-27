@@ -43,6 +43,7 @@ from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 from tests.app.tui.screens._model_config_support import _model_config_result_events
+from tests.support.event_capture import capture_event_sequence
 from tests.support.tui_helpers import discard_worker
 from tests.support.waiting import wait_for
 
@@ -50,7 +51,9 @@ from tests.support.waiting import wait_for
 @pytest.fixture(autouse=True)
 def _isolate_chrys_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep model-pointer reads/writes away from the developer's real config."""
-    fake_platform = type("P", (), {"config_dir": tmp_path})()
+    from tests.support.platform_fakes import platform_with_config_dir
+
+    fake_platform = platform_with_config_dir(tmp_path)
     monkeypatch.setattr("chrys.foundation.platform.get_platform", lambda: fake_platform)
     monkeypatch.setenv("CHRYS_MODEL_PROFILE", "")
     monkeypatch.delenv("CHRYS_MODEL_PROFILE")
@@ -142,14 +145,390 @@ def test_agent_config_saved_uses_profile_description_port() -> None:
         profile_descriptions=_ProfileDescriptions(),
     )
 
-    controller.on_agent_config_saved("Code Renamed", "CodeProfile")
+    state.runtime.profile_name = "CodeProfile"
+    controller.on_agent_config_saved("Code Renamed", None)
 
     assert state.runtime.profile == "Code Renamed"
-    assert state.runtime.pending_active_switch == "CodeProfile"
+    assert state.runtime.pending_agent_edit is None
     assert profile_updates == ["Code Renamed"]
     assert subtitle_updates == [True]
     assert view.chat_profiles == ["Code Renamed"]
     assert view.status_profiles == [("Code Renamed", "description for CodeProfile")]
+
+
+@pytest.mark.parametrize(
+    "change", ["retire-fallback", "remove-override", "replace-spare", "swap", "ordinary-retire", "ordinary-rename"]
+)
+async def test_agent_config_switch_uses_a_current_main_agent(change: str) -> None:
+    from chrys.foundation.events.types import AgentProfileSwitch
+    from chrys.service.profiles.agents.edits import AgentProfileEdits
+    from chrys.service.profiles.agents.schema import AgentProfile
+
+    registry = AgentProfileRegistry()
+    registry.save(AgentProfile(name="Spare", id="0123456789ab"))
+    registry.load_all()
+    bus = EventBus()
+    state = MainScreenState()
+    state.runtime.profile = "Spare" if change in {"remove-override", "swap"} else "Code"
+    controller = RuntimeConfigController(
+        state=state,
+        services=MainScreenServices(bus=bus, agent_registry=registry),
+        view=cast(Any, _View()),
+        callbacks=_callbacks(),
+    )
+    switches = []
+
+    async def capture(event: AgentProfileSwitch) -> None:
+        target = registry.get(event.profile_name)
+        switches.append((event.profile_name, event.source, target.sub_agent_only))
+
+    await bus.subscribe(AgentProfileSwitch, capture)
+    if change == "retire-fallback":
+        fallback = AgentProfileEdits(registry).save([("Code", replace(registry.get("Code"), sub_agent_only=True))])
+        assert fallback.name == "QA"
+        controller.on_agent_config_saved(None, fallback)
+        other = AgentProfileRegistry()
+        other.load_all()
+        AgentProfileEdits(other).save([("QA", replace(other.get("QA"), sub_agent_only=True))])
+    elif change == "replace-spare":
+        editor = AgentProfileEdits(registry)
+        registry.save(replace(registry.get("QA"), sub_agent_only=True))
+        registry.save(AgentProfile(name="Spare", id="fedcba987654"))
+        fallback = editor.save([("Code", replace(registry.get("Code"), sub_agent_only=True))])
+        assert fallback.id == "fedcba987654"
+        controller.on_agent_config_saved(None, fallback)
+    elif change == "swap":
+        for name in ("Code", "QA"):
+            registry.save(replace(registry.get(name), sub_agent_only=True))
+        registry.save(AgentProfile(name="Alpha", id="aaaaaaaaaaaa"))
+        registry.save(AgentProfile(name="Beta", id="bbbbbbbbbbbb"))
+        registry.load_all()
+        editor = AgentProfileEdits(registry)
+        other = AgentProfileRegistry()
+        other.load_all()
+        AgentProfileEdits(other).save(
+            [
+                ("Alpha", replace(other.get("Alpha"), name="Beta")),
+                ("Beta", replace(other.get("Beta"), name="Alpha")),
+            ]
+        )
+        fallback = editor.delete("Spare")
+        assert (fallback.name, fallback.id) == ("Alpha", "bbbbbbbbbbbb")
+        controller.on_agent_config_saved(None, fallback)
+    elif change.startswith("ordinary"):
+        other = AgentProfileRegistry()
+        other.load_all()
+        if change == "ordinary-retire":
+            AgentProfileEdits(other).save([("Code", replace(other.get("Code"), sub_agent_only=True))])
+        else:
+            AgentProfileEdits(other).save([("Spare", replace(other.get("Spare"), name="Changed"))])
+        await controller.on_agent_config_result("updated")
+        if change == "ordinary-retire":
+            assert switches == [("QA", "fallback", False)]
+        else:
+            assert not switches
+            assert registry.get("Spare") is None
+            assert registry.get_by_id("0123456789ab").name == "Changed"
+        return
+    else:
+        override = registry.save(replace(registry.get("Code"), sub_agent_only=True))
+        registry.load_user_profiles()
+        editor = AgentProfileEdits(registry)
+        override.unlink()
+        fallback = editor.delete("Spare")
+        assert fallback.name == "Code"
+        controller.on_agent_config_saved(None, fallback)
+
+    await controller.on_agent_config_result("switched")
+    expected = {"remove-override": "Code", "swap": "Alpha"}.get(change, "Spare")
+    assert switches == [(expected, "fallback", False)]
+
+
+def _agent_editor() -> tuple[RuntimeConfigController, AgentProfileRegistry, EventBus, _View]:
+    from tests.app.tui.screens._agent_config_support import make_profile
+
+    registry = AgentProfileRegistry()
+    registry.save(make_profile("Alpha", id="0123456789ab", display_name="Original", description="Original agent"))
+    registry.load_all()
+    state, bus, view = MainScreenState(), EventBus(), _View()
+    state.runtime.profile_name = "Alpha"
+    state.runtime.profile = "Original"
+    controller = RuntimeConfigController(
+        state=state,
+        services=MainScreenServices(bus=bus, agent_registry=registry),
+        view=cast(Any, view),
+        callbacks=_callbacks(),
+    )
+    return controller, registry, bus, view
+
+
+@pytest.mark.parametrize("rename", [True, False])
+async def test_committed_edit_retries_on_close_after_a_lock_timeout(
+    monkeypatch: pytest.MonkeyPatch, rename: bool
+) -> None:
+    from chrys.foundation.events.types import AgentProfileSwitch
+    from chrys.service.profiles.agents import serializer
+    from chrys.service.profiles.agents.edits import AgentProfileEdits
+
+    controller, registry, bus, view = _agent_editor()
+    edited = replace(registry.get("Alpha"), instructions="New instructions")
+    if rename:
+        edited = replace(edited, name="Beta", display_name="Beta")
+    AgentProfileEdits(registry).save([("Alpha", edited)])
+    if rename:
+        controller.on_agent_config_saved(edited.display_name, edited)
+        assert controller._state.runtime.profile == "Original"
+    requests = []
+
+    async def apply(event: AgentProfileSwitch | SettingsReload) -> None:
+        requests.append(event.profile_name if isinstance(event, AgentProfileSwitch) else "reload")
+        event.applied = True
+
+    def busy(_directory):
+        raise TimeoutError("profiles locked")
+
+    await bus.subscribe(AgentProfileSwitch, apply)
+    await bus.subscribe(SettingsReload, apply)
+    with monkeypatch.context() as patch:
+        patch.setattr(serializer, "profile_directory_lock", busy)
+        await controller.on_agent_config_result("updated")
+    assert not requests and view.notifications[0][2] == "error"
+    # Closing retries the committed edit exactly once, even if F2 is opened again.
+    await controller.on_agent_config_result("")
+    await controller.on_agent_config_result("")
+    assert requests == ["Beta" if rename else "reload"]
+
+
+async def test_model_pick_after_lock_timeout_does_not_replace_the_directory_rescan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from chrys.foundation.events.types import AgentProfileSwitch
+    from chrys.service.profiles.agents import serializer
+    from chrys.service.profiles.agents.edits import AgentProfileEdits
+
+    controller, registry, bus, view = _agent_editor()
+    running = registry.get("Alpha")
+    renamed = replace(running, name="Beta")
+    AgentProfileEdits(registry).save([("Alpha", renamed)])
+    controller.on_agent_config_saved(None, renamed)
+    other = AgentProfileRegistry()
+    other.load_all()
+    AgentProfileEdits(other).save([("Beta", replace(renamed, sub_agent_only=True))])
+
+    def busy(_directory):
+        raise TimeoutError("profiles locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(serializer, "profile_directory_lock", busy)
+        await controller.on_agent_config_result("updated")
+    assert view.notifications[0][2] == "error"
+
+    async def refresh(event: SettingsReload) -> None:
+        active = registry.match_main(running)
+        event.refreshed_agent = (active.name, active.id)
+        event.applied = True
+
+    monkeypatch.setattr("chrys.service.profiles.models.env_bridge.activate_model_profile", lambda _: None)
+    await bus.subscribe(SettingsReload, refresh)
+    async with capture_event_sequence(bus, SettingsReload) as reloads:
+        await controller.on_model_picked("local")
+    assert [e.refreshed_agent for e in reloads] == [("Beta", running.id)]
+    async with capture_event_sequence(bus, AgentProfileSwitch) as switches:
+        await controller.on_agent_config_result("")
+    assert [(e.source, e.profile_name) for e in switches] == [("fallback", "Code")]
+
+
+async def test_rejected_reload_retries_until_confirmed_and_notifies_once() -> None:
+    controller, _, bus, view = _agent_editor()
+    requests = []
+
+    async def respond(event: SettingsReload) -> None:
+        requests.append(event)
+        event.applied = len(requests) > 1
+
+    await bus.subscribe(SettingsReload, respond)
+    await controller.on_agent_config_result("updated")
+    assert not view.notifications
+    # Inspecting the settings during a running turn must not retry a rebuild.
+    controller._state.run.agent_running = True
+    controller.open_agent_config()
+    assert view.pushed[-1][1] is None
+    controller._state.run.agent_running = False
+    await controller.on_agent_config_result("")
+    await controller.on_agent_config_result("")
+    assert len(requests) == 2
+    assert len(view.notifications) == 1
+
+
+@pytest.mark.parametrize("applied", [True, False])
+async def test_manual_pick_after_rejected_rename_only_retries_if_the_pick_failed(applied: bool) -> None:
+    from chrys.foundation.events.types import AgentProfileSwitch
+    from chrys.service.profiles.agents.edits import AgentProfileEdits
+
+    controller, registry, bus, _ = _agent_editor()
+    renamed = replace(registry.get("Alpha"), name="Beta")
+    AgentProfileEdits(registry).save([("Alpha", renamed)])
+    controller.on_agent_config_saved(None, renamed)
+    sessions = _confirmation_session_handler(controller._state, controller._services)
+    await bus.subscribe(ProfileSwitched, sessions.on_profile_switched)
+
+    async def respond(event: AgentProfileSwitch) -> None:
+        if event.source == "user" and applied:
+            await bus.publish(
+                ProfileSwitched(from_profile="Alpha", to_profile=event.profile_name), raise_handler_errors=True
+            )
+            event.applied = True
+
+    await bus.subscribe(AgentProfileSwitch, respond)
+    async with capture_event_sequence(bus, AgentProfileSwitch, SettingsReload) as requests:
+        await controller.on_agent_config_result("updated")
+        await controller.switch_agent_profile("Beta")
+        await controller.on_agent_config_result("")
+    expected = [("fallback", "Beta"), ("user", "Beta")]
+    if not applied:
+        expected.append(("fallback", "Beta"))
+    assert [(e.source, e.profile_name) if isinstance(e, AgentProfileSwitch) else "reload" for e in requests] == expected
+
+
+async def test_settings_reload_can_finish_an_ordinary_edit_after_the_first_rebuild_failed() -> None:
+    controller, _, bus, _ = _agent_editor()
+    calls = []
+
+    async def respond(command: SettingsReload) -> None:
+        calls.append(command)
+        if len(calls) == 2:
+            command.applied = True
+            command.refreshed_agent = ("Alpha", "0123456789ab")
+
+    await bus.subscribe(SettingsReload, respond)
+    await controller.on_agent_config_result("updated")
+    await controller.reload_settings(SettingsReload())
+    await controller.on_agent_config_result("")
+    assert len(calls) == 2
+
+
+async def test_manual_pick_cannot_clear_an_edit_saved_while_waiting_for_confirmation() -> None:
+    from chrys.foundation.events.types import AgentProfileSwitch
+
+    controller, registry, bus, _ = _agent_editor()
+    controller.on_agent_config_saved(None, registry.get("QA"))
+    sessions = _confirmation_session_handler(controller._state, controller._services)
+    await bus.subscribe(ProfileSwitched, sessions.on_profile_switched)
+
+    async def respond(event: AgentProfileSwitch) -> None:
+        controller.on_agent_config_saved(None, registry.get("Code"))
+        await bus.publish(ProfileSwitched(from_profile="Alpha", to_profile="QA"), raise_handler_errors=True)
+        event.applied = True
+
+    await bus.subscribe(AgentProfileSwitch, respond)
+    await controller.switch_agent_profile("QA")
+    assert controller._state.runtime.pending_agent_switch is registry.get("Code")
+
+
+@pytest.mark.parametrize("refreshed", [None, ("Beta", "other"), ("Beta", "0123456789ab")])
+async def test_model_pick_only_confirms_the_agent_it_refreshed(
+    monkeypatch: pytest.MonkeyPatch, refreshed: tuple[str, str] | None
+) -> None:
+    from chrys.service.profiles.agents.edits import AgentProfileEdits
+
+    controller, registry, bus, _ = _agent_editor()
+    target = replace(registry.get("Alpha"), name="Beta")
+    AgentProfileEdits(registry).save([("Alpha", target)])
+    controller.on_agent_config_saved(None, target)
+    # The directory scan succeeded, but no engine confirmed the switch.
+    await controller.on_agent_config_result("updated")
+    target = registry.get("Beta")
+    monkeypatch.setattr("chrys.service.profiles.models.env_bridge.activate_model_profile", lambda _: None)
+
+    async def respond(event: SettingsReload) -> None:
+        event.applied = True
+        event.refreshed_agent = refreshed
+
+    await bus.subscribe(SettingsReload, respond)
+    await controller.on_model_picked("local")
+    expected = None if refreshed == (target.name, target.id) else target
+    assert controller._state.runtime.pending_agent_switch is expected
+
+
+@pytest.mark.parametrize("local_rename", [True, False])
+async def test_reopen_after_rejected_switch_follows_profile_id(local_rename: bool) -> None:
+    from textual.widgets import Button, Input, OptionList
+
+    from chrys.foundation.events.types import AgentProfileSwitch
+    from chrys.service.profiles.agents.edits import AgentProfileEdits
+    from tests.app.tui.screens._agent_config_support import _wait_for_hydrated, _wait_for_selectors
+    from tests.support.tui_helpers import PlaceholderHostApp
+
+    controller, registry, bus, view = _agent_editor()
+    saved = replace(registry.get("Alpha"), name="Beta" if local_rename else "Alpha", instructions="Edited")
+    AgentProfileEdits(registry).save([("Alpha", saved)])
+    if local_rename:
+        controller.on_agent_config_saved(None, saved)
+    other = AgentProfileRegistry()
+    other.load_all()
+    replacement = replace(saved, id="0123456789ac", display_name="Replacement")
+    AgentProfileEdits(other).save([(saved.name, replace(saved, name="Gamma")), (None, replacement)])
+    switches = []
+
+    async def respond(event: AgentProfileSwitch) -> None:
+        switches.append((event.profile_name, registry.get(event.profile_name).id))
+        event.applied = len(switches) > 1
+
+    await bus.subscribe(AgentProfileSwitch, respond)
+    await controller.on_agent_config_result("updated")
+    assert switches == [("Gamma", saved.id)]
+    if not local_rename:
+        # The picker must still offer the new owner of the running agent's old name.
+        controller.on_profile_tag_clicked()
+        picker, _ = view.pushed[-1]
+        assert picker._current_profile != replacement.name
+    controller.open_agent_config()
+    screen, _ = view.pushed[-1]
+    assert isinstance(screen, AgentsConfigScreen)
+    app = PlaceholderHostApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await app.push_screen(screen)
+        await _wait_for_selectors(screen, pilot, "#bc-name")
+        await _wait_for_hydrated(screen, pilot)
+        selected = screen._drafts[screen._selected_draft_key]
+        assert selected.profile.id == saved.id
+        option = screen.query_one("#ac-list", OptionList).get_option(selected.key)
+        assert str(option.prompt).splitlines()[0] == "◦ Original"
+        screen.query_one("#bc-name", Input).value = "Delta"
+        save = screen.query_one("#ac-save", Button)
+        await wait_for(lambda: not save.disabled, pilot=pilot, description="rename ready")
+        save.press()
+        await wait_for(lambda: registry.get("Delta") is not None, pilot=pilot, description="rename saved")
+    await controller.on_agent_config_result("updated")
+    assert switches == [("Gamma", saved.id), ("Delta", saved.id)]
+    assert registry.get(saved.name).id == replacement.id
+
+
+@pytest.mark.parametrize("applied", [True, False])
+async def test_fallback_success_notification_requires_engine_confirmation(applied: bool) -> None:
+    from chrys.foundation.events.types import AgentProfileSwitch
+
+    registry = AgentProfileRegistry()
+    registry.load_all()
+    state, bus, view = MainScreenState(), EventBus(), _View()
+    state.runtime.profile_name = "Code"
+    controller = RuntimeConfigController(
+        state=state,
+        services=MainScreenServices(bus=bus, agent_registry=registry),
+        view=cast(Any, view),
+        callbacks=_callbacks(),
+    )
+    registry.save(replace(registry.get("Code"), sub_agent_only=True))
+    switches = []
+
+    async def respond(event: AgentProfileSwitch) -> None:
+        switches.append(event.profile_name)
+        event.applied = applied
+
+    await bus.subscribe(AgentProfileSwitch, respond)
+    await controller.on_agent_config_result("updated")
+    assert switches == ["QA"]
+    assert len(view.notifications) == int(applied)
 
 
 @pytest.mark.asyncio
@@ -758,7 +1137,14 @@ def _confirmation_session_handler(state: MainScreenState, services: MainScreenSe
     )
     handler._presenter = cast(
         Any,
-        SimpleNamespace(set_tool_info=_noop, clear_status=_noop, flash_status=_noop),
+        SimpleNamespace(
+            set_tool_info=_noop,
+            clear_status=_noop,
+            flash_status=_noop,
+            set_chat_profile=_noop,
+            set_status_profile=_noop,
+            update_welcome=_noop,
+        ),
     )
     return handler
 
@@ -919,11 +1305,16 @@ async def test_changes_that_are_not_the_users_pick_leave_the_prompt_card_alone(
         await controller.on_model_config_result("updated")
     elif change == "model_settings_deleted":
         await controller.on_model_config_result("deleted")
-    elif change == "agent_config_rename":
-        controller.on_agent_config_saved("Code Renamed", "QA")
-        await controller.on_agent_config_result("")
-    elif change == "agent_config_fallback":
-        await controller.on_agent_config_result("switched")
+    elif change in {"agent_config_rename", "agent_config_fallback"}:
+        from chrys.foundation.events.types import AgentProfileSwitch
+
+        async def confirm(event: AgentProfileSwitch) -> None:
+            event.applied = True
+
+        await controller._services.bus.subscribe(AgentProfileSwitch, confirm)
+        if change == "agent_config_rename":
+            controller.on_agent_config_saved("Code Renamed", controller._services.agent_registry.get("QA"))
+        await controller.on_agent_config_result("switched" if change == "agent_config_fallback" else "")
     elif change == "agent_config_saved":
         controller.on_agent_config_saved("Code Renamed", None)
     elif change == "agent_picker_while_running":
@@ -932,4 +1323,4 @@ async def test_changes_that_are_not_the_users_pick_leave_the_prompt_card_alone(
         await controller.on_model_picked("picked-id")
 
     assert picks == []
-    assert state.runtime.pending_active_switch is None or change == "agent_config_saved"
+    assert state.runtime.pending_agent_edit is None

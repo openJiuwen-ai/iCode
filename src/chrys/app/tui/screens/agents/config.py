@@ -8,8 +8,8 @@ import asyncio
 import contextlib
 import copy
 import logging
-import re
 import uuid
+from collections import Counter
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from enum import StrEnum
@@ -36,6 +36,7 @@ from chrys.app.tui.widgets.config_card import CardListChanged
 from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.i18n import DisplayBlock, MessageDef, MessageRef, msg
+from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict, retarget_children
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
@@ -44,7 +45,7 @@ if TYPE_CHECKING:
     from chrys.app.plugin_management import ExtensionTools, ToolContext
     from chrys.app.tui.screens.agents.mcp_choices import MCPChoices
     from chrys.app.tui.screens.agents.panels.tools import ToolSelection
-    from chrys.service.profiles.agents.registry import AgentProfileRegistry, AgentProfileRegistrySnapshot
+    from chrys.service.profiles.agents.registry import AgentProfileRegistry
     from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
 
@@ -62,9 +63,9 @@ _PLUGIN_OFFLINE = msg(
     "tui.agent_config.plugins.offline",
     fallback="{label} is offline. Restore the original directory to detach one binding, or preview {command} to remove the entire local record of this plugin for that directory.",
 )
-_PLUGIN_PROFILE_CHANGED = msg(
+_PROFILE_CHANGED = msg(
     "tui.agent_config.plugins.profile_changed",
-    fallback="Another editor replaced {agent}. Reopen agent settings before making changes.",
+    fallback="Cannot safely change {agent}. Check the agent files, run /reload, then reopen agent settings.",
 )
 _PLUGIN_BINDINGS = msg(
     "tui.agent_config.plugins.bound",
@@ -150,6 +151,11 @@ class _AgentDraft:
     is_builtin: bool
     dirty: bool = False
 
+    @property
+    def reference(self) -> str:
+        """Stable sub-agent reference until this batch is saved."""
+        return self.original_name or self.key
+
 
 @dataclass
 class _AgentDraftSnapshot:
@@ -157,16 +163,6 @@ class _AgentDraftSnapshot:
 
     profile: AgentProfile
     dirty: bool
-
-
-@dataclass
-class _AgentSaveSnapshot:
-    """State needed to roll back a multi-profile save."""
-
-    files: dict[Path, bytes | None]
-    registry: AgentProfileRegistrySnapshot
-    current_profile: str
-    active_profile_name: str
 
 
 class _AgentConfigPanelsNotReady(RuntimeError):
@@ -229,7 +225,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         active_model_profile_id: str = "",
         workspace_cwd: str | None = None,
         workspace_roots: list[str] | None = None,
-        on_saved: Callable[[str | None, str | None], None] | None = None,
+        on_saved: Callable[[str | None, AgentProfile | None], None] | None = None,
         read_only: bool = False,
     ) -> None:
         self._registry = registry
@@ -251,6 +247,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         self._selected_draft_key: str = ""
         self._drafts: dict[str, _AgentDraft] = {}
         self._mounted_tabs: set[str] = set()
+        self._sub_agent_references: dict[str, str] = {}
         # Per draft key: its MCP server cards' folds when it was last shown. The panel is
         # rebuilt from the draft, which carries no UI state, each time the agent loads.
         self._mcp_card_folds: dict[str, list[bool]] = {}
@@ -282,13 +279,8 @@ class AgentsConfigScreen(BaseDialog[str]):
                         self._original_active_profile_name = p.name
                         break
         self._active_profile_name = self._original_active_profile_name
-        # Sync callback fired after each successful Save (no dismiss).
-        # Args: (new_display_label, new_registry_name).
-        # ``new_display_label`` is non-None when the active profile's
-        # display label changed (caller refreshes main-screen widgets).
-        # ``new_registry_name`` is non-None when the active profile's
-        # registry name changed (caller queues an engine switch for
-        # modal Close).
+        # Refresh a changed label immediately. Pass the saved profile on
+        # rename or promotion so Close can follow its ID across further edits.
         self._on_saved = on_saved
         super().__init__()
 
@@ -351,6 +343,7 @@ class AgentsConfigScreen(BaseDialog[str]):
     def on_mount(self) -> None:
         if not self._composed_live:
             return
+        self._edits = AgentProfileEdits(self._registry)
         self._initialize_drafts()
         self._populate_sidebar()
         self._select_initial_profile()
@@ -755,40 +748,62 @@ class AgentsConfigScreen(BaseDialog[str]):
 
         pane = self.query_one("#sub-agents", TabPane)
         pane.remove_children()
+        profiles, self._sub_agent_references = self._sub_agent_choices()
+        option = {ref: name for name, ref in self._sub_agent_references.items()}
+        config = copy.deepcopy(profile.sub_agents)
+        for ref in config.agents:
+            ref.profile = option.get(ref.profile, ref.profile)
+        draft = self._drafts[self._selected_draft_key]
         pane.mount(
             SubAgentsConfigPanel(
-                profile.sub_agents,
+                config,
                 registry=self._registry,
-                current_profile_name=profile.name,
-                available_profiles=self._sub_agent_available_profiles(),
+                available_profiles=profiles,
+                current_profile_name=draft.key,
+                # Editing Basic replaces the draft profile while the cards stay mounted.
+                resolve_profile=lambda key: draft.profile if key == draft.key else profiles.get(key),
                 read_only=self._read_only,
             )
         )
 
-    def _sub_agent_available_profiles(self) -> list[AgentProfile]:
-        profiles: list[AgentProfile] = []
-        seen_names: set[str] = set()
+    def _sub_agent_choices(self) -> tuple[dict[str, AgentProfile], dict[str, str]]:
+        profiles: dict[str, AgentProfile] = {}
+        references: dict[str, str] = {}
 
-        def add(profile: AgentProfile) -> None:
-            if not profile.name or profile.name in seen_names:
-                return
-            seen_names.add(profile.name)
-            profiles.append(profile)
-
-        visible_drafts = self._visible_drafts()
-        represented_originals = {draft.original_name for draft in visible_drafts if draft.original_name is not None}
-        for draft in visible_drafts:
+        visible = self._visible_drafts()
+        originals = {draft.original_name for draft in visible}
+        counts = Counter(draft.profile.name for draft in visible)
+        selected = self._drafts[self._selected_draft_key].profile
+        bound = {ref.profile for ref in selected.sub_agents.agents}
+        for draft in visible:
             if draft.key == self._selected_draft_key:
+                # An existing self-reference must round-trip even if another
+                # draft has taken the original name.
+                if draft.reference in bound:
+                    profiles[draft.key] = draft.profile
+                    references[draft.key] = draft.reference
                 continue
-            if draft.original_profile is not None and draft.original_name != draft.profile.name:
-                add(draft.original_profile)
-        for draft in visible_drafts:
-            add(draft.profile)
+            # Every child must be selectable, even halfway through a swap.
+            name = draft.profile.name
+            key = name if name and counts[name] == 1 else draft.key
+            # Preserve the selection token of an existing row, but always
+            # display and validate the current child, never the old snapshot.
+            if draft.original_name in bound and not counts[draft.reference]:
+                key = draft.reference
+            profiles[key] = draft.profile
+            references[key] = draft.reference
         for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
-            if profile.name in represented_originals:
-                continue
-            add(profile)
-        return profiles
+            if profile.name not in originals and profile.name not in profiles:
+                profiles[profile.name] = profile
+                references[profile.name] = profile.name
+        return profiles, references
+
+    def _sub_agent_renames(self) -> dict[str, str]:
+        return {
+            draft.reference: draft.profile.name
+            for draft in self._visible_drafts()
+            if draft.reference != draft.profile.name
+        }
 
     def _mount_skills_tab(self, profile) -> None:
         from chrys.app.tui.screens.agents.panels.skills import SkillsConfigPanel
@@ -836,7 +851,12 @@ class AgentsConfigScreen(BaseDialog[str]):
         draft = self._drafts.get(self._selected_draft_key)
         if draft is None:
             return set()
-        return {tool_name for ref in draft.profile.sub_agents.agents if (tool_name := ref.tool_name or ref.profile)}
+        renames = self._sub_agent_renames()
+        return {
+            tool_name
+            for ref in draft.profile.sub_agents.agents
+            if (tool_name := ref.tool_name or renames.get(ref.profile, ref.profile))
+        }
 
     def _mount_memory_tab(self, profile) -> None:
         from chrys.app.tui.screens.agents.panels.memory import MemoryConfigPanel
@@ -1345,10 +1365,13 @@ class AgentsConfigScreen(BaseDialog[str]):
         if source_draft is None:
             return
 
-        source = source_draft.profile
-        duplicate = self._registry.clone(source, reserved_profiles=(draft.profile for draft in self._drafts.values()))
-        self._canonicalize_profile_for_ui(duplicate)
         key = self._new_draft_key()
+        duplicate = self._registry.clone(
+            source_draft.profile,
+            reserved_profiles=(draft.profile for draft in self._drafts.values()),
+            self_reference=(source_draft.reference, key),
+        )
+        self._canonicalize_profile_for_ui(duplicate)
         self._drafts[key] = _AgentDraft(
             key=key,
             original_name=None,
@@ -1419,9 +1442,9 @@ class AgentsConfigScreen(BaseDialog[str]):
         # would silently strip the reference from every parent profile
         # and re-save them — a dangerous action to take without the
         # user's explicit consent.  Make the user unlink manually first.
-        target_names = {target.name}
-        if draft.original_name is not None:
-            target_names.add(draft.original_name)
+        target_names = {draft.reference}
+        if self._registry.get(name) is None:
+            target_names.add(name)
         referencing = self._referencing_profiles_for_delete(draft, target_names)
         if referencing:
             preview = ", ".join(referencing[:3])
@@ -1454,30 +1477,19 @@ class AgentsConfigScreen(BaseDialog[str]):
         )
 
     def _referencing_profiles_for_delete(self, draft: _AgentDraft, target_names: set[str]) -> list[str]:
-        referencing: list[str] = []
-        seen_names: set[str] = set()
-
-        def add_if_referencing(profile_name: str, display_name: str, refs) -> None:
-            if profile_name in target_names or profile_name in seen_names:
-                return
-            if any(ref.profile in target_names for ref in refs):
-                seen_names.add(profile_name)
-                referencing.append(display_name or profile_name)
-
-        for other in self._visible_drafts():
-            if other.key == draft.key:
-                continue
-            add_if_referencing(other.profile.name, other.profile.display_name, other.profile.sub_agents.agents)
-
-        represented_originals = {
-            other.original_name for other in self._visible_drafts() if other.original_name is not None
+        referencing = {
+            other.reference: other.profile.display_name or other.profile.name
+            for other in self._visible_drafts()
+            if other.key != draft.key and any(ref.profile in target_names for ref in other.profile.sub_agents.agents)
         }
-        for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
-            if profile.name in represented_originals:
-                continue
-            add_if_referencing(profile.name, profile.display_name, profile.sub_agents.agents)
-
-        return referencing
+        # Deletion is immediate. A pending unlink has not removed the saved reference.
+        if draft.original_name is not None:
+            for profile in self._registry.list_profiles(include_sub_agent_only=True):
+                if profile.name != draft.original_name and any(
+                    ref.profile == draft.original_name for ref in profile.sub_agents.agents
+                ):
+                    referencing.setdefault(profile.name, profile.display_name or profile.name)
+        return list(referencing.values())
 
     def _remaining_visible_after_delete(self, draft: _AgentDraft) -> list[AgentProfile]:
         if draft.original_name is None:
@@ -1500,27 +1512,9 @@ class AgentsConfigScreen(BaseDialog[str]):
         latest.load_all_readonly()
         return latest
 
-    def _plugin_bindings_block_change(
-        self, draft: _AgentDraft, latest: AgentProfileRegistry | None = None, *, deleting: bool = False
-    ) -> bool:
+    def _plugin_bindings_block_change(self, draft: _AgentDraft, *, deleting: bool = False) -> bool:
         profile = draft.profile
         original = draft.original_profile
-        if latest is not None and latest is not self._registry:
-            stored = latest.get(draft.original_name) if draft.original_name else None
-            destination = latest.get(profile.name) if not deleting and profile.name != draft.original_name else None
-            previous = self._registry.get(profile.name)
-            changed = stored if stored and stored.id and stored.id != profile.id else None
-            if destination and (not previous or destination.id != previous.id):
-                changed = destination
-            if changed:
-                self.notify(
-                    self._render_toast(_PLUGIN_PROFILE_CHANGED.bind(agent=changed.name)),
-                    title=self._render_toast(_VALIDATION_ERROR_TITLE.bind()),
-                    severity="error",
-                    markup=False,
-                )
-                return True
-            original = stored or original
         if not original or not original.id:
             return False
         change_identity = (
@@ -1569,47 +1563,30 @@ class AgentsConfigScreen(BaseDialog[str]):
         if self._read_only:
             return
         from chrys.foundation.config.errors import ConfigError
-        from chrys.service.profiles.agents.serializer import delete_profile, profile_directory_lock
+        from chrys.service.profiles.agents.serializer import profile_directory_lock
 
         draft = self._drafts.get(draft_key)
         if draft is None or draft.is_builtin:
             return
         old_active_name = self._active_profile_name
-        promoted_profile: AgentProfile | None = None
 
         if draft.original_name is not None:
-            if draft.original_name == old_active_name:
-                remaining_main = [
-                    p for p in self._registry.list_profiles(include_managed=False) if p.name != draft.original_name
-                ]
-                if not remaining_main:
-                    self.notify(
-                        self._render_toast(_LAST_MAIN_AGENT.bind()),
-                        title=self._render_toast(_AGENT_TITLE.bind()),
-                        severity="warning",
-                        timeout=5,
-                        markup=False,
-                    )
-                    return
-                promoted_profile = remaining_main[0]
             try:
                 with profile_directory_lock(self._registry.directory):
-                    if self._plugin_bindings_block_change(draft, self._latest_plugin_profiles(), deleting=True):
+                    if self._plugin_bindings_block_change(draft, deleting=True):
                         return
-                    delete_profile(draft.original_name)
+                    fallback = self._edits.delete(draft.original_name)
+            except ProfileEditConflict as exc:
+                self._report_edit_conflict(exc)
+                return
             except (ConfigError, OSError) as exc:
                 self.notify(
                     str(exc), title=self._render_toast(_SAVE_ERROR_TITLE.bind()), severity="error", markup=False
                 )
                 return
-            self._registry.remove(draft.original_name)
             self._set_dismiss_intent(_DismissIntent.UPDATED)
-            if promoted_profile is not None:
-                self._active_profile_name = promoted_profile.name
-                self._current_profile = promoted_profile.display_name or promoted_profile.name
-                self._set_dismiss_intent(_DismissIntent.SWITCHED)
-                if self._on_saved is not None:
-                    self._on_saved(None, promoted_profile.name)
+            if draft.original_name == old_active_name and fallback is not None:
+                self._promote_main(fallback)
 
         self._drafts.pop(draft_key, None)
 
@@ -1691,8 +1668,17 @@ class AgentsConfigScreen(BaseDialog[str]):
                 )
                 return
         draft_snapshot = self._snapshot_drafts()
-        retargeted_profiles = self._retarget_renamed_sub_agent_refs()
-        errors = self._validate_drafts(retargeted_profiles)
+        renames = self._sub_agent_renames()
+        for draft in self._visible_drafts():
+            # UI normalization (e.g. extension order) is not a user edit.
+            # Retarget untouched parents from the actual registry snapshot.
+            parent = draft.profile
+            if renames and not draft.dirty and draft.original_name and parent.sub_agents.agents:
+                parent = copy.deepcopy(self._registry.get(draft.original_name)) or parent
+            if retarget_children(parent, renames):
+                draft.profile = parent
+                draft.dirty = True
+        errors = self._validate_drafts()
         if errors:
             # Read before the restore: it can clear a dirty flag the retargeting set for this pass.
             invalid_mcp_servers = self._selected_draft_invalid_mcp_servers()
@@ -1707,20 +1693,25 @@ class AgentsConfigScreen(BaseDialog[str]):
             )
             return
         try:
-            latest = self._latest_plugin_profiles()
             dirty = [draft for draft in self._visible_drafts() if draft.dirty]
-            if any(self._plugin_bindings_block_change(draft, latest) for draft in dirty):
+            if any(self._plugin_bindings_block_change(draft) for draft in dirty):
                 self._restore_drafts(draft_snapshot)
                 return
             if tools:
                 from chrys.app.plugin_extensions import profile_tool_conflicts
                 from chrys.app.plugin_summary import TOOL_CONFLICT
 
-                profiles = [draft.profile for draft in dirty] + retargeted_profiles
-                conflicts = profile_tool_conflicts(tools, latest, profiles, self._plugin_context)
+                profiles = [draft.profile for draft in dirty]
+                conflicts = profile_tool_conflicts(
+                    tools, self._latest_plugin_profiles(), profiles, self._plugin_context
+                )
                 if conflicts:
                     raise ValueError(self._render_toast(TOOL_CONFLICT.bind(tools=", ".join(conflicts))))
-            self._apply_all(retargeted_profiles)
+            self._apply_all()
+        except ProfileEditConflict as exc:
+            self._restore_drafts(draft_snapshot)
+            self._report_edit_conflict(exc)
+            return
         except Exception as exc:
             self._restore_drafts(draft_snapshot)
             self.notify(
@@ -1736,6 +1727,14 @@ class AgentsConfigScreen(BaseDialog[str]):
             title=self._render_toast(AGENT_SETTINGS_TITLE.bind()),
             severity="information",
             timeout=3,
+            markup=False,
+        )
+
+    def _report_edit_conflict(self, exc: ProfileEditConflict) -> None:
+        self.notify(
+            self._render_toast(_PROFILE_CHANGED.bind(agent=exc.name)),
+            title=self._render_toast(_VALIDATION_ERROR_TITLE.bind()),
+            severity="error",
             markup=False,
         )
 
@@ -1834,7 +1833,7 @@ class AgentsConfigScreen(BaseDialog[str]):
             # As in _validate_all: a panel that can't validate is skipped, never fails the Save handler.
             logger.debug("Could not unfold the invalid MCP server cards", exc_info=True)
 
-    def _validate_drafts(self, retargeted_profiles: list[AgentProfile] | None = None) -> list[str]:
+    def _validate_drafts(self) -> list[str]:
         """Validate the staged draft graph before writing anything to disk."""
         model_profile_exists: Callable[[str], bool] | None = None
         model_registry = self._model_registry
@@ -1850,7 +1849,7 @@ class AgentsConfigScreen(BaseDialog[str]):
             workspace_cwd=self._workspace_cwd,
             workspace_roots=self._workspace_roots,
         )
-        return store.validate(retargeted_profiles, render_message=self._render_toast)
+        return store.validate(render_message=self._render_toast)
 
     # ── Apply ────────────────────────────────────────────────────────
 
@@ -1908,57 +1907,6 @@ class AgentsConfigScreen(BaseDialog[str]):
                 ]
             )
             raise RuntimeError(error_message)
-
-    def _retarget_renamed_sub_agent_refs(self) -> list[AgentProfile]:
-        """Keep staged sub-agent references pointed at profiles renamed in this transaction."""
-        name_counts: dict[str, int] = {}
-        for draft in self._visible_drafts():
-            name = draft.profile.name.strip()
-            if name:
-                lowered = name.casefold()
-                name_counts[lowered] = name_counts.get(lowered, 0) + 1
-
-        rename_map = {
-            draft.original_name: draft.profile.name
-            for draft in self._visible_drafts()
-            if draft.original_name
-            and draft.profile.name
-            and draft.original_name != draft.profile.name
-            and re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$", draft.profile.name)
-            and name_counts.get(draft.profile.name.casefold()) == 1
-        }
-        if not rename_map:
-            return []
-
-        for draft in self._visible_drafts():
-            changed = False
-            for ref in draft.profile.sub_agents.agents:
-                new_name = rename_map.get(ref.profile)
-                if new_name is None or new_name == ref.profile:
-                    continue
-                ref.profile = new_name
-                changed = True
-            if changed:
-                draft.dirty = True
-
-        represented_originals = {
-            draft.original_name for draft in self._visible_drafts() if draft.original_name is not None
-        }
-        retargeted_profiles: list[AgentProfile] = []
-        for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
-            if profile.name in represented_originals:
-                continue
-            updated = copy.deepcopy(profile)
-            changed = False
-            for ref in updated.sub_agents.agents:
-                new_name = rename_map.get(ref.profile)
-                if new_name is None or new_name == ref.profile:
-                    continue
-                ref.profile = new_name
-                changed = True
-            if changed:
-                retargeted_profiles.append(updated)
-        return retargeted_profiles
 
     def _live_panel[P: Widget](self, panel_cls: type[P]) -> P:
         """Return the mounted ``panel_cls`` panel, skipping one that a profile load is replacing.
@@ -2057,147 +2005,38 @@ class AgentsConfigScreen(BaseDialog[str]):
             raise RuntimeError(self._render_toast(_PANELS_READ_ERROR.bind(details=DisplayBlock("\n".join(failures)))))
         for applier, cfg in collected:
             applier(updated, cfg)
+        if "sub-agents" in self._mounted_tabs:
+            # Bind a temporary spelling while the picker still knows who
+            # owns it. Another draft may reuse the spelling before save.
+            retarget_children(updated, self._sub_agent_references)
         self._registry.enforce_builtin_prompts(updated)
         self._canonicalize_profile_for_ui(updated)
         return updated
 
-    @staticmethod
-    def _profile_yaml_path(name: str) -> Path:
-        from chrys.foundation.platform import get_platform
-
-        return get_platform().config_dir / "agents" / f"{name}.yaml"
-
-    def _snapshot_save_state(self, affected_names: set[str]) -> _AgentSaveSnapshot:
-        affected_paths = {self._profile_yaml_path(name) for name in affected_names}
-        return _AgentSaveSnapshot(
-            files={path: path.read_bytes() if path.is_file() else None for path in affected_paths},
-            registry=self._registry.snapshot(),
-            current_profile=self._current_profile,
-            active_profile_name=self._active_profile_name,
-        )
-
-    def _restore_save_state(self, snapshot: _AgentSaveSnapshot) -> None:
-        self._current_profile = snapshot.current_profile
-        self._active_profile_name = snapshot.active_profile_name
-        self._registry.restore(snapshot.registry)
-        from chrys.foundation.platform.files import atomic_write_owner_only_bytes
-
-        for path, content in snapshot.files.items():
-            if content is None:
-                with contextlib.suppress(FileNotFoundError):
-                    path.unlink()
-            else:
-                # Same writer as save_profile: a rolled-back file must keep the
-                # owner-only mode the serializer gave it, not the umask default.
-                atomic_write_owner_only_bytes(path, content)
-
-    def _old_profile_path_is_still_targeted(self, old_name: str, target_names: set[str]) -> bool:
-        old_path = self._profile_yaml_path(old_name)
-        for target_name in target_names:
-            target_path = self._profile_yaml_path(target_name)
-            if old_path == target_path:
-                return True
-            with contextlib.suppress(OSError):
-                if old_path.exists() and target_path.exists() and old_path.samefile(target_path):
-                    return True
-        return False
-
-    def _should_persist_retargeted_profile(self, profile: AgentProfile) -> bool:
-        return not self._registry.is_builtin(profile.name) or self._profile_yaml_path(profile.name).is_file()
-
-    def _perform_save(
-        self,
-        dirty_drafts: list[_AgentDraft],
-        retargeted_profiles: list[AgentProfile],
-        *,
-        old_names: set[str],
-        target_names: set[str],
-        old_active_name: str,
-    ) -> tuple[str | None, str | None]:
-        for draft in dirty_drafts:
-            self._registry.save(draft.profile)
-        for profile in retargeted_profiles:
-            if self._should_persist_retargeted_profile(profile):
-                self._registry.save(profile)
-
-        for old_name in old_names:
-            old_path = self._profile_yaml_path(old_name)
-            if not self._old_profile_path_is_still_targeted(old_name, target_names) and old_path.is_file():
-                old_path.unlink()
-
-        dirty_target_names = {draft.profile.name for draft in dirty_drafts}
-        for old_name in old_names:
-            # Registry keys are intentionally case-sensitive here: case-only renames
-            # need only the old exact key removed, without matching the new key.
-            # cascade=False is required because refs were already retargeted; cascading
-            # here would strip valid parent refs to the renamed profile.
-            if old_name not in dirty_target_names:
-                self._registry.remove(old_name, cascade=False)
-
-        active_new_display: str | None = None
-        active_new_name: str | None = None
-        for draft in dirty_drafts:
-            updated = draft.profile
-            old_name = draft.original_name
-            self._registry.register(updated)
-
-            # Detect edits to the session-active profile so the main
-            # screen can refresh its input-bar tag / subtitle on Save.
-            if old_name == old_active_name:
-                new_display = updated.display_name or updated.name
-                if new_display != self._current_profile:
-                    active_new_display = new_display
-                if updated.name != self._active_profile_name:
-                    active_new_name = updated.name
-
-        for profile in retargeted_profiles:
-            self._registry.register(profile)
-        return active_new_display, active_new_name
-
-    def _apply_all(self, retargeted_profiles: list[AgentProfile] | None = None) -> None:
+    def _apply_all(self) -> None:
         if self._read_only:
             return
         dirty_drafts = [draft for draft in self._drafts.values() if draft.dirty]
-        retargeted_profiles = retargeted_profiles or []
-        if not dirty_drafts and not retargeted_profiles:
+        if not dirty_drafts:
             return
 
-        old_active_name = self._active_profile_name
-        active_new_display: str | None = None
-        active_new_name: str | None = None
-
-        renamed_drafts = [
-            draft for draft in dirty_drafts if draft.original_name and draft.profile.name != draft.original_name
-        ]
-
-        old_names = {draft.original_name for draft in renamed_drafts if draft.original_name is not None}
-        target_names = {draft.profile.name for draft in dirty_drafts}
-        target_names.update(
-            profile.name for profile in retargeted_profiles if self._should_persist_retargeted_profile(profile)
-        )
-        from chrys.service.profiles.agents.serializer import profile_directory_lock
-
-        with profile_directory_lock(self._registry.directory):
-            self._registry.migrate_builtin_prompts()
-            snapshot = self._snapshot_save_state(old_names | target_names)
-            try:
-                active_new_display, active_new_name = self._perform_save(
-                    dirty_drafts,
-                    retargeted_profiles,
-                    old_names=old_names,
-                    target_names=target_names,
-                    old_active_name=old_active_name,
-                )
-            except Exception:
-                self._restore_save_state(snapshot)
-                raise
-
+        changes = [(draft.original_name, draft.profile) for draft in dirty_drafts]
+        fallback = self._edits.save(changes)
         self._notify_prompt_backups()
 
-        if active_new_display is not None:
-            self._current_profile = active_new_display
-        if active_new_name is not None:
-            self._active_profile_name = active_new_name
+        active_new_display: str | None = None
+        switch_to: AgentProfile | None = None
+        for draft in dirty_drafts:
+            if draft.original_name != self._active_profile_name:
+                continue
+            updated = draft.profile
+            display = updated.display_name or updated.name
+            if display != self._current_profile:
+                active_new_display = self._current_profile = display
+            if updated.name != self._active_profile_name:
+                self._active_profile_name = updated.name
+                switch_to = updated
+            break
 
         self._set_dismiss_intent(_DismissIntent.UPDATED)
         selected_name = self._selected_profile_name
@@ -2230,9 +2069,9 @@ class AgentsConfigScreen(BaseDialog[str]):
 
         # Notify the caller of any active-profile change so main-screen widgets
         # refresh immediately and registry-name renames queue a switch for Close.
-        if (active_new_display is not None or active_new_name is not None) and self._on_saved is not None:
-            self._on_saved(active_new_display, active_new_name)
-        elif active_new_name is not None:
+        if (active_new_display is not None or switch_to is not None) and self._on_saved is not None:
+            self._on_saved(active_new_display, switch_to)
+        elif switch_to is not None:
             self._set_dismiss_intent(_DismissIntent.SWITCHED)
 
         # A save can retire the session-active profile from main duty (the
@@ -2243,12 +2082,12 @@ class AgentsConfigScreen(BaseDialog[str]):
         # This runs after the rename notification above so its queued switch
         # overrides a rename that would otherwise re-target the retired name.
         active = self._registry.get(self._active_profile_name)
-        if active is not None and active.sub_agent_only:
-            remaining_main = [p for p in self._registry.list_profiles(include_managed=False) if p.name != active.name]
-            if remaining_main:
-                promoted = remaining_main[0]
-                self._active_profile_name = promoted.name
-                self._current_profile = promoted.display_name or promoted.name
-                self._set_dismiss_intent(_DismissIntent.SWITCHED)
-                if self._on_saved is not None:
-                    self._on_saved(None, promoted.name)
+        if active is not None and active.sub_agent_only and fallback is not None:
+            self._promote_main(fallback)
+
+    def _promote_main(self, profile: AgentProfile) -> None:
+        self._active_profile_name = profile.name
+        self._current_profile = profile.display_name or profile.name
+        self._set_dismiss_intent(_DismissIntent.SWITCHED)
+        if self._on_saved is not None:
+            self._on_saved(None, profile)

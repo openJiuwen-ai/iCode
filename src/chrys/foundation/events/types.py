@@ -436,6 +436,8 @@ class AgentProfileSwitch(Event):
     source: Literal["user", "fallback"] = "user"
     """``user``: the user's own pick, which new sessions also start on. ``fallback``: a
     frontend replacing the session's agent after its profile was deleted, renamed or retired."""
+    applied: bool = field(default=False, compare=False)
+    """Set by the engine when the requested agent is in force."""
 
 
 @dataclass
@@ -508,6 +510,10 @@ class SettingsReload(Event):
     """With ``manual``: the model this reload selects stays with this session, as ACP's hosts share one pointer."""
     follow_process_model: bool = False
     """The default model was just set for the whole process: what this session settled on earlier ends."""
+    applied: bool = field(default=False, compare=False)
+    """Set by the engine once the reloaded settings are installed."""
+    refreshed_agent: tuple[str, str] | None = field(default=None, compare=False)
+    """The (name, id) loaded from the registry. Empty when keeping the previous definition."""
 
 
 @dataclass(frozen=True, kw_only=True)

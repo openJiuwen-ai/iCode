@@ -266,6 +266,16 @@ def test_agent_load_failed_preserves_failed_profile_label() -> None:
     assert loading == [False]
     assert flashes == ["Agent load failed: missing api key"]
 
+    state.runtime.details_confirmed = True
+    asyncio.run(
+        handler.on_agent_load_failed(
+            AgentLoadFailed(operation="switch", agent_profile="QA", display_name="QA", message="unavailable")
+        )
+    )
+    assert state.runtime.profile == "Code"
+    assert profiles == ["Code"]
+    assert flashes[-1] == "Agent load failed: unavailable"
+
 
 def test_finish_agent_load_clears_loading_if_dialog_finish_fails() -> None:
     """A stale successful-load dialog must not prevent input-bar unlock."""
@@ -716,6 +726,7 @@ def test_profile_switched_syncs_model_cache_only_for_active_selection(
     expected: str,
 ) -> None:
     tool_trails: list[StatusTrail] = []
+    welcome_profiles: list[str] = []
 
     class _FakeEvents:
         def format_tool_info(
@@ -733,6 +744,9 @@ def test_profile_switched_syncs_model_cache_only_for_active_selection(
             return
 
     class _FakeStatusBar:
+        def set_profile(self, _profile: str, *, description: str = "") -> None:
+            return
+
         def set_tool_info(self, trail: StatusTrail) -> None:
             tool_trails.append(trail)
 
@@ -747,6 +761,10 @@ def test_profile_switched_syncs_model_cache_only_for_active_selection(
     sidebar = SimpleNamespace(hooks_panel=SimpleNamespace(runs_changed=lambda: hook_runs.append(None)))
 
     def query_one(cls: type):
+        if cls.__name__ == "ChatPanel":
+            return SimpleNamespace(
+                set_profile=lambda _profile: None, update_welcome=lambda profile, cwd: welcome_profiles.append(profile)
+            )
         if cls.__name__ == "StatusBar":
             return _FakeStatusBar()
         if cls.__name__ == "SidebarPanel":
@@ -784,5 +802,6 @@ def test_profile_switched_syncs_model_cache_only_for_active_selection(
     )
 
     assert services.active_model_profile_id == expected
+    assert welcome_profiles == ["Code"]
     assert [status_trail(trail) for trail in tool_trails] == ["1 hook"]
     assert hook_runs == [None]

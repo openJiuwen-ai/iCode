@@ -37,6 +37,7 @@ class _PinnableEngine:
 
     def __init__(self) -> None:
         self.workspace = None
+        self.agent_profile: AgentProfile | None = None
         self.build_generation = 0
         self.session = SimpleNamespace(workspace_plan=None, shutting_down=False)
         self.current = SimpleNamespace(loaded=object())
@@ -45,6 +46,9 @@ class _PinnableEngine:
         self.snapshot: ProfileSwitched | None = None
         self.recovered_from_sidecar = False
         self.loaded_settings = LoadedSettings(settings=Settings(), provenance={})
+
+    def profile_in_force(self, target: AgentProfile) -> bool:
+        return self.agent_profile is target
 
     def pin_ask_user_timeout(self) -> None:
         self.timeout_pinned = True
@@ -267,16 +271,13 @@ class _SettingsScopeHost:
         self.engine = _SettingsScopeEngine(loaded)
 
 
-class _EngineStub:
+class _EngineStub(_PinnableEngine):
     def __init__(self, *, is_turn_active: bool) -> None:
-        self.workspace = None
+        super().__init__()
         self.is_turn_active = is_turn_active
         self.current_turn_number = 3
         self.conversation_revision = 0
-        self.build_generation = 0
-        self.session = SimpleNamespace(shutting_down=False, workspace_cwd=lambda: "")
-        self.current = SimpleNamespace(loaded=object())
-        self.permits = SimpleNamespace(gate_lock=asyncio.Lock())
+        self.session.workspace_cwd = lambda: ""
 
     def execution_busy(self) -> bool:
         return self.is_turn_active

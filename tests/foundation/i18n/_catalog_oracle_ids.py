@@ -125,6 +125,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "profiles.reload_kept",
     "profiles.reload_normalize_failed",
     "profiles.reload_stale",
+    "profiles.reload_unverified_child",
     "controls.reload_applied",
     "controls.reload_drain_failed",
     "controls.reload_drain_cancelled",

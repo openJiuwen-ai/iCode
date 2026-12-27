@@ -228,16 +228,22 @@ async def test_tui_clone_preserves_self_reference_and_unsaved_draft_identities()
         screen.query_one("#ac-clone", Button).press()
         await wait_for(lambda: screen._selected_profile_name == "Code-copy", pilot=pilot, description="first clone")
         await _wait_for_hydrated(screen, pilot)
-        first = screen._drafts[screen._selected_draft_key].profile
+        first_key = screen._selected_draft_key
+        first = screen._drafts[first_key].profile
         screen.query_one("#ac-clone", Button).press()
         await wait_for(lambda: screen._selected_profile_name == "Code-copy-2", pilot=pilot, description="second clone")
         second = screen._drafts[screen._selected_draft_key].profile
         assert len({source.id, first.id, second.id}) == 3
-        assert first.sub_agents.agents[0].profile == first.name
-        assert second.sub_agents.agents[0].profile == second.name
+        assert first.sub_agents.agents[0].profile == first_key
+        assert second.sub_agents.agents[0].profile == screen._selected_draft_key
         assert second.sub_agents.agents[0].tool_name == "Code"
         assert second.sub_agents.agents[0].tool_description == source.description
         assert registry.get(first.name) is None and registry.get(second.name) is None
+        await _wait_for_hydrated(screen, pilot)
+        screen.query_one("#ac-save", Button).press()
+        await wait_for(lambda: registry.get(second.name) is not None, pilot=pilot, description="clones saved")
+        for clone in (first, second):
+            assert registry.get(clone.name).sub_agents.agents[0].profile == clone.name
 
 
 async def test_save_waits_without_blocking_and_harvests_latest_editor_content():

@@ -48,7 +48,7 @@ from chrys.app.workspace_commands import (
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.context import EvalContext
-from chrys.foundation.config.errors import ConfigValueError
+from chrys.foundation.config.errors import ConfigError, ConfigValueError
 from chrys.foundation.config.process_settings import reattribute_command_line, route_restart_settings
 from chrys.foundation.config.runtime_pointer import (
     MODEL_POINTER_ENV,
@@ -111,13 +111,14 @@ from chrys.orchestration.session_host import (
 from chrys.sdk import ApprovalMode, ApprovalModeResult, ApprovalModes
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mutations.types import RestoreOutcome, exclusion_reason_label
+from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
 from chrys.service.profiles.agents.loader import AgentProfileLoadError, is_filename_safe_profile_name
 from chrys.service.profiles.agents.loader import load_profile_from_yaml as load_agent_profile_from_yaml
 from chrys.service.profiles.agents.loader import read_profile_dir as read_agent_profile_dir
 from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_selector
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
+from chrys.service.profiles.agents.serializer import async_profile_directory_lock, profile_directory_lock
 from chrys.service.profiles.agents.serializer import delete_profile as delete_agent_profile
-from chrys.service.profiles.agents.serializer import profile_directory_lock
 from chrys.service.profiles.agents.serializer import profile_to_dict as agent_profile_to_dict
 from chrys.service.profiles.agents.serializer import stored_profile_name as stored_agent_profile_name
 from chrys.service.profiles.diagnostics import (
@@ -435,7 +436,6 @@ class ManagedSession:
 
     session_id: str
     cwd: str
-    profile_name: str
     host: ChrysSessionHost
     # Per-session auto-title generator; the bridge forwards its
     # ``SessionTitleUpdated`` events as ACP ``session_info_update``.
@@ -476,6 +476,12 @@ class ManagedSession:
     # drops a segment from history to ask for it again tells the client to
     # drop its messages.
     answer_message_ids: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    @property
+    def profile_name(self) -> str:
+        """The installed agent can follow a rename during any rebuild."""
+        profile = self.host.engine.agent_profile
+        return profile.name if profile else ""
 
     @property
     def turns_reserved(self) -> bool:
@@ -770,10 +776,13 @@ class AcpSessionManager:
                         )
                         raise AcpSessionError(msg)
                     self._require_agent_profile_file_owner(parent.name, parent_owner)
-        deleted = delete_agent_profile(name)
-        if deleted:
-            self._agent_registry.remove(name)
-        return {"name": name, "deleted": deleted}
+        try:
+            AgentProfileEdits(self._agent_registry, directory=_agent_profile_directory()).delete(name, cascade=True)
+        except ProfileEditConflict as exc:
+            raise AcpSessionError(
+                f"Cannot verify ownership of agent profile file for {exc.name!r}. Reload and retry."
+            ) from exc
+        return {"name": name, "deleted": True}
 
     def reset_agent_profile(self, name: str) -> dict[str, object]:
         """Reset a built-in agent while retaining Skills, MCP, Memory, and Extensions settings."""
@@ -1113,7 +1122,6 @@ class AcpSessionManager:
             managed = ManagedSession(
                 session_id=session_id,
                 cwd=resolved_cwd,
-                profile_name=profile.name,
                 host=host,
                 title_updater=title_updater,
             )
@@ -1199,7 +1207,6 @@ class AcpSessionManager:
             managed = ManagedSession(
                 session_id=canonical_id,
                 cwd=resolved_cwd,
-                profile_name=host.engine.current_profile_snapshot().to_profile or meta.agent_profile,
                 host=host,
                 title_updater=title_updater,
             )
@@ -1584,17 +1591,15 @@ class AcpSessionManager:
                 # Invalid profiles publish an Error rather than ProfileSwitched, so reject
                 # here instead of waiting out the 60s timeout for an event that never comes.
                 raise _agent_profile_not_found(profile_name, self._agent_registry)
-            if session.profile_name == profile.name:
+            if session.host.engine.profile_in_force(profile):
                 return session.host.engine.current_profile_snapshot()
-            result = await self._await_runtime_mutation_locked(
+            return await self._await_runtime_mutation_locked(
                 session,
                 AgentProfileSwitch(profile_name=profile.name, session_id=session.host.session_id),
                 ProfileSwitched,
                 timeout_message=f"Timed out waiting for profile switch: {profile.name}",
                 failure_message="Profile switch failed.",
             )
-            session.profile_name = result.to_profile or profile.name
-            return result
 
     async def _await_runtime_mutation_locked(
         self,
@@ -1742,9 +1747,12 @@ class AcpSessionManager:
     async def _reload_settings_locked(
         self, session: ManagedSession, *, warnings: list[Warning] | None, follow_process_model: bool
     ) -> SettingsReloaded:
-        # These versions must stay stable while a full reload on this session runs.
-        self._agent_registry.load_all()
-        self._model_registry.load_all()
+        try:
+            async with async_profile_directory_lock(self._agent_registry.directory):
+                self._agent_registry.reload_user_profiles_locked()
+        except (ConfigError, OSError) as exc:
+            raise AcpSessionError(str(exc)) from exc
+        self._model_registry.load_all(self._model_registry.user_directory)
         return await self._await_runtime_mutation_locked(
             session,
             SettingsReload(follow_process_model=follow_process_model),
@@ -1795,8 +1803,6 @@ class AcpSessionManager:
             if before is None or handle.base is before:
                 raise
             unfinished = str(exc)
-        # The rebuild may have fallen back from an agent whose file went away.
-        session.profile_name = session.host.engine.current_profile_snapshot().to_profile or session.profile_name
         try:
             async with asyncio.timeout_at(deadline):
                 await asyncio.to_thread(self._refresh_default_settings, strict=True)

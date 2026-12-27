@@ -130,7 +130,7 @@ async def test_agent_config_delete_active_then_save_promoted_edit_still_switches
         registry,
         current_profile="Active",
         active_profile_name="active",
-        on_saved=lambda display, name: saved_callbacks.append((display, name)),
+        on_saved=lambda display, profile: saved_callbacks.append((display, profile.name if profile else None)),
     ) as (screen, pilot):
         screen._do_delete(screen._selected_draft_key)
         await pilot.pause()
@@ -193,7 +193,7 @@ async def test_agent_config_saving_active_profile_as_acp_promotes_replacement_ma
         current_profile="Active",
         initial_profile="active",
         active_profile_name="active",
-        on_saved=lambda display, name: saved_callbacks.append((display, name)),
+        on_saved=lambda display, profile: saved_callbacks.append((display, profile.name if profile else None)),
     ) as (screen, pilot):
         screen.query_one("#bc-agent-type", Select).value = "acp"
         await wait_for(

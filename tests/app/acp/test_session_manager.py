@@ -16,10 +16,10 @@ from chrys.app.acp import session_manager as session_manager_module
 from chrys.app.acp.session_manager import AcpSessionError, AcpSessionManager, ManagedSession
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings
-from chrys.foundation.events.types import ProfileSwitched
 from chrys.foundation.util.lock import FileLock
 from chrys.kernel import Message
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.profiles.agents.schema import AgentProfile
 from chrys.service.state.store import ChatSessionMeta, JsonFileStateStore
 from chrys.service.state.workflow import WorkflowSessionState
 from tests.app.acp._session_manager_fakes import (
@@ -385,7 +385,6 @@ async def test_load_session_returns_existing_active_session(tmp_path, monkeypatc
     existing = ManagedSession(  # type: ignore[arg-type]
         session_id="project-session",
         cwd=str(project),
-        profile_name="Code",
         host=existing_host,
     )
     manager._sessions["project-session"] = existing  # type: ignore[assignment]
@@ -419,7 +418,6 @@ async def test_load_session_checks_active_sessions_before_persisted_list(tmp_pat
     existing = ManagedSession(  # type: ignore[arg-type]
         session_id="project-session",
         cwd=str(project),
-        profile_name="Code",
         host=existing_host,
     )
     manager._sessions["project-session"] = existing  # type: ignore[assignment]
@@ -454,7 +452,7 @@ async def test_load_session_tracks_profile_resolved_by_restore(tmp_path, monkeyp
 
     class _RenamedProfileHost(_StartedHost):
         async def start(self) -> None:
-            self.engine.snapshot = ProfileSwitched(to_profile="Renamed")
+            self.engine.agent_profile = AgentProfile(name="Renamed")
 
     monkeypatch.setattr(session_manager_module, "ChrysSessionHost", _RenamedProfileHost)
 
@@ -483,7 +481,6 @@ async def test_session_history_uses_active_recovery_source(tmp_path) -> None:
     manager._sessions["project-session"] = ManagedSession(  # type: ignore[assignment]
         session_id="project-session",
         cwd=str(project),
-        profile_name="Code",
         host=existing_host,
     )
 
@@ -602,7 +599,6 @@ async def test_delete_session_rejects_an_ambiguous_short_id_before_touching_acti
     managed = ManagedSession(  # type: ignore[arg-type]
         session_id=active_id,
         cwd=str(tmp_path),
-        profile_name="Code",
         host=host,
     )
     manager._sessions[active_id] = managed
@@ -635,7 +631,6 @@ async def test_delete_session_marks_an_active_target_closing_but_not_on_rejectio
     managed = ManagedSession(  # type: ignore[arg-type]
         session_id="saved-session",
         cwd=str(project),
-        profile_name="Code",
         host=host,
     )
     manager._sessions["saved-session"] = managed
@@ -677,7 +672,6 @@ async def test_load_session_rejects_a_closing_session_instead_of_reusing_or_relo
     existing = ManagedSession(  # type: ignore[arg-type]
         session_id="project-session",
         cwd=str(project),
-        profile_name="Code",
         host=_CloseHost("project-session"),
     )
     manager._sessions["project-session"] = existing  # type: ignore[assignment]
@@ -715,7 +709,6 @@ async def test_close_waits_for_session_prompt_lock(tmp_path) -> None:
     managed = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(project),
-        profile_name="Code",
         host=host,
     )
     manager._sessions["s1"] = managed
@@ -751,7 +744,6 @@ async def test_delete_session_removes_saved_session_and_shuts_down_active_host(t
     manager._sessions["project-session"] = ManagedSession(  # type: ignore[assignment]
         session_id="project-session",
         cwd=str(project),
-        profile_name="Code",
         host=host,
     )
 
@@ -989,7 +981,6 @@ async def test_load_session_rejects_additional_directories_for_active_session(tm
     manager._sessions["project-session"] = ManagedSession(  # type: ignore[assignment]
         session_id="project-session",
         cwd=str(project),
-        profile_name="Code",
         host=_CloseHost("project-session"),
     )
 

@@ -820,6 +820,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 list_themes=lambda: sorted(app.available_themes),
                 save_notifications=self._schedule_notification_settings_save,
                 notification_service=self._notification_service,
+                reload_settings=self._config_actions.reload_settings,
                 turn_lifecycle_task=self._services.turn_lifecycle_task,
                 turn_in_progress=lambda: self._state.run.agent_running or self._services.execution_busy(),
             ),
@@ -2224,7 +2225,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         ]
 
     def _prompt_card_current_agent(self) -> tuple[str, str]:
-        return self._state.runtime.profile_name, self._state.runtime.profile
+        return self._state.runtime.active_registry_name, self._state.runtime.profile
 
     def _prompt_card_current_model(self, agent: str) -> tuple[str, str]:
         """The model that runs on the send's agent with no model switch, as (profile id, display name).
@@ -3258,14 +3259,13 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             themes = await asyncio.to_thread(scan_user_themes)
             self._manual_reload_themes = themes
             try:
-                await self._services.bus.publish(
-                    SettingsReload(
-                        manual=True,
-                        session_id=session_id or None,
-                        tui_projection=projection,
-                        available_themes=cast("ChrysApp", self.app).themes_after(themes),
-                    )
+                command = SettingsReload(
+                    manual=True,
+                    session_id=session_id or None,
+                    tui_projection=projection,
+                    available_themes=cast("ChrysApp", self.app).themes_after(themes),
                 )
+                await self._config_actions.reload_settings(command)
             finally:
                 if self._manual_reload_themes is themes:
                     self._manual_reload_themes = None

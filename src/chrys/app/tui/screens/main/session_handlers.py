@@ -1344,18 +1344,32 @@ class SessionHandler:
         if event.runtime_details.model.selection_source == "active":
             self._callbacks.set_active_model_profile_id(event.runtime_details.model.profile_id)
 
-        # Same profile (settings reload / workspace change) — update tool info
-        # and context panel but skip profile switch UI.
+        # A replacement can reuse the old name with a different label and description.
+        s.profile = to_label
+        self._callbacks.refresh_model_indicator()
+        s.update_subtitle()
+        ui.set_chat_profile(to_label)
+        ui.set_status_profile(to_label, description=self._get_profile_description(event.to_profile))
+        if not s.has_messages:
+            ui.update_welcome(profile=to_label, cwd=s.workspace_cwd())
+
+        trail = self._format_tool_info(
+            event.tool_names,
+            event.skill_names,
+            memory_files=event.memory_files,
+            runtime_details=event.runtime_details,
+        )
+        ui.set_tool_info(trail)
+        ui.clear_status()
+
+        if event.sub_agent_tool_names:
+            from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
+            from chrys.app.tui.widgets.chat.tool_renderers import register_dynamic_renderer
+
+            for name in event.sub_agent_tool_names:
+                register_dynamic_renderer(name, SubAgentToolCall)
+
         if event.from_profile == event.to_profile:
-            self._callbacks.refresh_model_indicator()
-            trail = self._format_tool_info(
-                event.tool_names,
-                event.skill_names,
-                memory_files=event.memory_files,
-                runtime_details=event.runtime_details,
-            )
-            ui.set_tool_info(trail)
-            ui.clear_status()
             if event.max_context_tokens:
                 current_context_usage = s.context_usage_state
                 ui.set_context_usage_state(
@@ -1381,13 +1395,6 @@ class SessionHandler:
             self._agent_load.finish_agent_load(_FINISH_AGENT_READY.bind(agent=to_label))
             self._callbacks.post_gc_message(GcAbsorbRequested(GcAbsorbReason.PROFILE_UI_UPDATED))
             return
-
-        s.profile = to_label
-        self._callbacks.refresh_model_indicator()
-        s.update_subtitle()
-        ui.set_chat_profile(to_label)
-        desc = self._get_profile_description(event.to_profile)
-        ui.set_status_profile(to_label, description=desc)
 
         if s.has_messages:
             # Each fresh switch (after messages) gets a unique key so committed
@@ -1427,23 +1434,7 @@ class SessionHandler:
                 await ui.remove_system(key)
                 s.profile_switch_from = None
                 s.profile_switch_to = None
-        else:
-            ui.update_welcome(profile=to_label, cwd=s.workspace_cwd())
 
-        trail = self._format_tool_info(
-            event.tool_names,
-            event.skill_names,
-            memory_files=event.memory_files,
-            runtime_details=event.runtime_details,
-        )
-        ui.set_tool_info(trail)
-        ui.clear_status()
-        if event.sub_agent_tool_names:
-            from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
-            from chrys.app.tui.widgets.chat.tool_renderers import register_dynamic_renderer
-
-            for name in event.sub_agent_tool_names:
-                register_dynamic_renderer(name, SubAgentToolCall)
         s.debug("ProfileSwitched", f"{from_label} -> {to_label}")
         self._agent_load.finish_agent_load(_FINISH_PROFILE_SWITCHED.bind(from_label=from_label, to_label=to_label))
         self._callbacks.post_gc_message(GcAbsorbRequested(GcAbsorbReason.PROFILE_UI_UPDATED))

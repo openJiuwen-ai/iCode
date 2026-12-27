@@ -57,8 +57,10 @@ async def test_settings_reload_with_no_executor_uses_refreshed_profile(monkeypat
     )
     start_calls = stub_engine_start(monkeypatch, engine)
 
-    await engine._on_settings_reload(SettingsReload())
+    reload = SettingsReload()
+    await engine._on_settings_reload(reload)
 
+    assert reload.applied is True
     assert engine.settings is replacement_settings
     assert start_calls == [(refreshed, "settings_reload")]
 
@@ -116,10 +118,12 @@ async def test_failed_settings_reload_keeps_workspace_baseline(
 
     monkeypatch.setattr(engine.lifecycle, "start", failing_start)
 
+    reload = SettingsReload()
     with pytest.raises(RuntimeError, match="rebuild failed"):
-        await engine._on_settings_reload(SettingsReload())
+        await engine._on_settings_reload(reload)
 
     # The reload rolled back to the enabled settings; the live baseline must survive.
+    assert reload.applied is False
     assert engine.settings.workspace_change_notice is True
     assert tracker.baseline == baseline
 
@@ -444,8 +448,10 @@ async def test_settings_reload_without_an_agent_reloads_instead_of_echoing_succe
     start_calls = stub_engine_start(monkeypatch, engine)
     monkeypatch.setenv("CHRYS_SESSION_TITLE_AUTO", "0")
 
-    await engine._on_settings_reload(SettingsReload())
+    reload = SettingsReload()
+    await engine._on_settings_reload(reload)
 
+    assert reload.applied is True
     assert engine.settings.session_title_auto is False
     # Only the rebuild is skipped — there is no runtime to replace.
     assert start_calls == []
@@ -1417,7 +1423,9 @@ async def test_all_manual_permit_refusals_have_their_own_localized_non_turn_erro
         return RebuildPermitDenied(reason=reason, code=f"runtime_mutation_{reason}", message="Raw permit diagnostic")
 
     monkeypatch.setattr(engine.permits, "acquire_rebuild_permit", refuse)
-    await engine._on_settings_reload(SettingsReload(manual=True, session_id=engine.session_id))
+    reload = SettingsReload(manual=True, session_id=engine.session_id)
+    await engine._on_settings_reload(reload)
+    assert reload.applied is False
     (error,) = errors
     assert error.code == "manual_settings_reload_denied"
     assert error.display_message.definition.key == notice

@@ -9,24 +9,33 @@ import logging
 import re
 import unicodedata
 import uuid
-from collections.abc import Callable, Iterable
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
+from chrys.foundation.config.errors import ConfigError
 from chrys.foundation.config.settings import DEFAULT_AGENT_PROFILE
+from chrys.foundation.i18n import DisplayPath, msg
 from chrys.service.profiles.agents.loader import (
     AgentProfileLoadError,
     load_profile_from_yaml,
     scan_profile_dir,
 )
+from chrys.service.profiles.file_scan import profile_fingerprint
 
 if TYPE_CHECKING:
     from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.file_scan import ProfileDirScan
 
 logger = logging.getLogger(__name__)
+
+_UNVERIFIED_CHILD = msg(
+    "profiles.reload_unverified_child",
+    fallback="Cannot verify the sub-agents of {parent}. Check {path} and retry the reload.",
+)
 
 # Stable hardcoded ids for built-in profiles.  Mirrors what is stamped into
 # the YAML files under ``service/profiles/agents/builtins/``.  Used by the legacy-id
@@ -57,6 +66,7 @@ class AgentProfileRegistrySnapshot:
     builtin_profiles: dict[str, AgentProfile]
     user_dir: Path | None
     sources: dict[Path, str] = field(default_factory=dict)
+    source_fingerprints: dict[str, str | None] = field(default_factory=dict)
 
 
 def legacy_profile_id(name: str) -> str:
@@ -211,6 +221,7 @@ class AgentProfileRegistry:
         self._builtin_profiles: dict[str, AgentProfile] = {}
         self._user_dir: Path | None = None
         self.sources: dict[Path, str] = {}
+        self.source_fingerprints: dict[str, str | None] = {}
         self.revision = 0
         self.prompt_backups: list[str] = []
 
@@ -245,6 +256,7 @@ class AgentProfileRegistry:
     def install_reload(self, view: AgentProfileRegistry) -> None:
         self._profiles = view._profiles
         self.sources = view.sources
+        self.source_fingerprints = view.source_fingerprints
         self.prompt_backups = view.prompt_backups
         self._enforce_builtin_prompt_invariant()
         self.revision += 1
@@ -299,7 +311,13 @@ class AgentProfileRegistry:
                 builtin_override=self.is_builtin(profile.name),
             )
 
-    def clone(self, profile: AgentProfile, *, reserved_profiles: Iterable[AgentProfile] = ()) -> AgentProfile:
+    def clone(
+        self,
+        profile: AgentProfile,
+        *,
+        reserved_profiles: Iterable[AgentProfile] = (),
+        self_reference: tuple[str, str] | None = None,
+    ) -> AgentProfile:
         """Create an independent editable identity for a runtime candidate or installed copy."""
         from chrys.service.profiles.agents.cloning import allocate_identity, copy_profile, name_key
 
@@ -308,9 +326,10 @@ class AgentProfileRegistry:
         occupied.update(name_key(p.display_name) for p in profiles)
         if self.directory.exists():
             occupied.update(name_key(path.stem) for path in self.directory.iterdir())
-        return copy_profile(profile, allocate_identity(profile, occupied, {p.id for p in profiles}))
+        identity = allocate_identity(profile, occupied, {p.id for p in profiles})
+        return copy_profile(profile, identity, self_reference=self_reference)
 
-    def register(self, profile: AgentProfile, *, source: Path | None = None) -> None:
+    def register(self, profile: AgentProfile, *, source: Path | None = None, fingerprint: str | None = None) -> None:
         """Register an agent profile definition."""
         self.enforce_builtin_prompts(profile)
         conflicts = _profile_id_matches(
@@ -327,6 +346,10 @@ class AgentProfileRegistry:
                 names,
             )
         self._profiles[profile.name] = profile
+        if fingerprint is None:
+            self.source_fingerprints.pop(profile.name, None)
+        else:
+            self.source_fingerprints[profile.name] = fingerprint
         if source is not None:
             self.sources[source] = profile.name
         elif self._user_dir is not None:
@@ -340,6 +363,7 @@ class AgentProfileRegistry:
             builtin_profiles=deepcopy(self._builtin_profiles),
             user_dir=self._user_dir,
             sources=self.sources.copy(),
+            source_fingerprints=self.source_fingerprints.copy(),
         )
 
     def restore(self, snapshot: AgentProfileRegistrySnapshot) -> None:
@@ -348,6 +372,7 @@ class AgentProfileRegistry:
         self._builtin_profiles = deepcopy(snapshot.builtin_profiles)
         self._user_dir = snapshot.user_dir
         self.sources = snapshot.sources.copy()
+        self.source_fingerprints = snapshot.source_fingerprints.copy()
         self._enforce_builtin_prompt_invariant()
         self.revision += 1
 
@@ -360,6 +385,28 @@ class AgentProfileRegistry:
         if not profile_id:
             return self._profiles.get(name)
         return self.get_by_id(profile_id, disambiguating_name=name, include_managed=False)
+
+    def child_view(self, parent: AgentProfile) -> AgentProfileRegistry:
+        """Bind only direct child definitions. A missing child stays missing for this build."""
+        view = AgentProfileRegistry()
+        for ref in parent.sub_agents.agents:
+            name = ref.profile
+            if name in self._profiles:
+                view._profiles[name] = self._profiles[name]
+            if name in self.managed:
+                view.managed[name] = self.managed[name]
+        return view
+
+    def match_main(self, previous: AgentProfile) -> AgentProfile | None:
+        """Find this main agent in the current registry, without choosing a replacement."""
+        if is_managed_agent_name(previous.name):
+            # Plugin identities are scoped to their route and source.
+            match = self.managed.get(previous.name)
+            if match is None or match.id != previous.id:
+                return None
+        else:
+            match = self.get_native_profile(previous.name, previous.id)
+        return match if match is not None and not match.sub_agent_only else None
 
     def get_by_id(
         self, profile_id: str, *, disambiguating_name: str = "", include_managed: bool = True
@@ -460,6 +507,24 @@ class AgentProfileRegistry:
                 logger.warning("Failed to load builtin agent profile %s: %s", path.name, e)
         return loaded
 
+    def main_after_edit(self, preferred: AgentProfile | None) -> AgentProfile | None:
+        """Follow a saved identity across renames, selecting a fallback only if necessary."""
+        return resolve_new_session_profile(self, preferred or "", DEFAULT_AGENT_PROFILE)
+
+    def reload_main_after_edit(self, preferred: AgentProfile | None) -> AgentProfile | None:
+        """Resolve the committed choice against one complete, current directory view."""
+        from chrys.service.profiles.agents.serializer import profile_directory_lock
+
+        with profile_directory_lock(self.directory):
+            self.reload_user_profiles_locked()
+            return self.main_after_edit(preferred)
+
+    def reload_user_profiles_locked(self) -> None:
+        """Replace the live registry only after a checked scan. The caller holds the directory lock."""
+        view = self.reload_base()
+        view._load_user_files(self.directory, previous=self)
+        self.install_reload(view)
+
     def load_user_profiles(self, directory: Path | None = None) -> int:
         """Load user-defined agent profiles from a directory.
 
@@ -479,16 +544,59 @@ class AgentProfileRegistry:
         except OSError as exc:
             logger.warning("Could not update agent profiles; loading without writes: %s", exc)
             registered = 0
-            for path, profile in scan_profile_dir(target).loaded:
+            scan = scan_profile_dir(target)
+            for path, profile in scan.loaded:
                 canonical = target / f"{profile.name}.yaml"
                 # Noncanonical files must first be normalized by a writable load:
                 # otherwise an editor would save/delete a different file.
                 if _is_canonical_profile_file(path, canonical):
-                    self.register(profile, source=path)
+                    self.register(profile, source=path, fingerprint=scan.fingerprints[path])
                     registered += 1
             return registered
 
-    def _load_user_files(self, target: Path) -> int:
+    def retain_invalid(self, path: Path, previous: AgentProfile | None, fingerprints: dict[str, str | None]) -> bool:
+        """Keep a temporarily unreadable definition unless a valid file now supplies it."""
+        if previous is None or previous.name in self.sources.values():
+            return False
+        self.register(previous, source=path)
+        # An unknown baseline must not be inferred from a later repair.
+        self.source_fingerprints[previous.name] = fingerprints.get(previous.name)
+        return True
+
+    def check_partial_reload(self, previous: dict[str, AgentProfile], invalid: Collection[Path]) -> None:
+        """A binding touching an unreadable file must be provable from the last working registry."""
+        failed = {_canonical_caseless(self.sources.get(path, path.stem)): path for path in invalid}
+        if not failed:
+            return
+        # A readable user definition wins over an invalid second source.
+        readable = {name for path, name in self.sources.items() if path not in invalid}
+
+        def failure(name: str) -> Path | None:
+            return None if name in readable else failed.get(_canonical_caseless(name))
+
+        def bindings(profiles: dict[str, AgentProfile]):
+            counts = Counter(p.id for p in profiles.values() if p.id and not is_managed_agent_name(p.name))
+            for parent in profiles.values():
+                if is_managed_agent_name(parent.name):
+                    continue
+                for ref in parent.sub_agents.agents:
+                    child = profiles.get(ref.profile)
+                    # Duplicate IDs cannot prove a binding. An absent target can stay absent.
+                    if counts[parent.id] > 1 or (child and counts[child.id] > 1):
+                        yield parent.name, ref.profile, None
+                        continue
+                    # An ID-less profile is comparable only if the exact object was retained.
+                    parent_id = parent.id or id(parent)
+                    child_id = (child.id or id(child)) if child else None
+                    yield parent.name, ref.profile, (parent_id, ref.profile, ref.tool_name or ref.profile, child_id)
+
+        known = {binding for _, _, binding in bindings(previous) if binding is not None}
+        for parent, child, binding in bindings(self._profiles | self.managed):
+            path = failure(parent) or failure(child)
+            if path is not None and binding not in known:
+                raise ConfigError(_UNVERIFIED_CHILD.bind(parent=parent, path=DisplayPath(path)))
+
+    def _load_user_files(self, target: Path, *, previous: AgentProfileRegistry | None = None) -> int:
         from chrys.service.profiles.agents.serializer import profile_directory_lock
 
         scan = scan_profile_dir(target)
@@ -514,15 +622,28 @@ class AgentProfileRegistry:
                 scan = scan_profile_dir(target)
                 if scan.directory_error:
                     raise scan.directory_error
-                loaded = self.canonicalize_profile_files(scan.loaded, target)
+
+                def move(source: Path, destination: Path) -> None:
+                    # Versions follow files through renames, including swaps.
+                    source.rename(destination)
+                    scan.fingerprints[destination] = scan.fingerprints.pop(source)
+
+                loaded = self.canonicalize_profile_files(scan.loaded, target, move=move)
                 try:
-                    if self.migrate_builtin_prompts():
-                        scan = scan_profile_dir(target)
-                        loaded = self.canonicalize_profile_files(scan.loaded, target)
+                    migrated = self.migrate_builtin_prompts()
                 except (OSError, ValueError) as exc:
                     logger.warning("Builtin prompt backup is pending; original files were preserved: %s", exc)
-                for _, profile in loaded:
-                    self._migrate_legacy_id_if_needed(profile, target)
+                else:
+                    if migrated:
+                        scan = scan_profile_dir(target)
+                        if scan.directory_error:
+                            raise scan.directory_error
+                        loaded = self.canonicalize_profile_files(scan.loaded, target, move=move)
+                for path, profile in loaded:
+                    if not profile.id:
+                        self._migrate_legacy_id_if_needed(profile, target)
+                        if profile.id:
+                            scan.fingerprints[path] = profile_fingerprint(path)
                 self._drop_retired_plan_refs((profile for _, profile in loaded), scan, target)
         elif scan.invalid:
             # This path only explains why Plan cleanup is deferred; it cannot write.
@@ -543,8 +664,15 @@ class AgentProfileRegistry:
                 )
             else:
                 seen.add(key)
-            self.register(p, source=source)
+            self.register(p, source=source, fingerprint=scan.fingerprints.get(source))
             registered += 1
+        if previous is not None:
+            for path in scan.invalid:
+                name = previous.sources.get(path)
+                if name is not None:
+                    self.retain_invalid(path, previous.get(name), previous.source_fingerprints)
+            if scan.invalid:
+                self.check_partial_reload(previous._profiles | previous.managed, scan.invalid)
         return registered
 
     def canonicalize_profile_files(
@@ -830,6 +958,7 @@ class AgentProfileRegistry:
             ]
             try:
                 path = self.save(profile, target_dir=user_dir)
+                scan.fingerprints[path] = profile_fingerprint(path)
             except (OSError, ValueError) as exc:
                 logger.warning(
                     "Dropped agent profile %r's references to the removed Plan sub-agent for this run but could "
@@ -862,6 +991,7 @@ class AgentProfileRegistry:
         if existed:
             self.revision += 1
             self.sources = {path: key for path, key in self.sources.items() if key != name}
+            self.source_fingerprints.pop(name, None)
         if existed and cascade:
             self._remove_sub_agent_refs(name)
         return existed
@@ -895,12 +1025,12 @@ class AgentProfileRegistry:
         """Build a pristine built-in profile while retaining user-owned integrations."""
         template = self.get_builtin_template(name)
         if template is None:
-            msg = f"Agent profile is not built-in: {name}"
-            raise ValueError(msg)
+            message = f"Agent profile is not built-in: {name}"
+            raise ValueError(message)
         current = preserve_from or self._profiles.get(name)
         if current is None:
-            msg = f"Agent profile not found: {name}"
-            raise ValueError(msg)
+            message = f"Agent profile not found: {name}"
+            raise ValueError(message)
         template.skills = deepcopy(current.skills)
         template.tools.mcp = deepcopy(current.tools.mcp)
         template.memory = deepcopy(current.memory)
@@ -916,11 +1046,12 @@ class AgentProfileRegistry:
         ]
 
     def _remove_sub_agent_refs(self, name: str) -> None:
-        """Remove all sub-agent references to *name* from other profiles and persist changes."""
+        """Update the in-memory view only. The edit transaction owns all file changes."""
         for profile in self.profiles_referencing(name):
-            profile.sub_agents.agents = [a for a in profile.sub_agents.agents if a.profile != name]
-            if not self.is_builtin(profile.name):
-                self.save(profile)
+            # An engine may still be running this exact definition with its original tools.
+            updated = deepcopy(profile)
+            updated.sub_agents.agents = [a for a in updated.sub_agents.agents if a.profile != name]
+            self._profiles[updated.name] = updated
 
     def load_all(self, user_dir: Path | None = None) -> int:
         """Load builtins + user profiles. Returns total loaded."""
@@ -938,7 +1069,7 @@ class AgentProfileRegistry:
 
         self.load_builtins()
         profiles = ProfileReload(self, None)
-        profiles.scan(generate_agent_ids=False)
+        profiles.scan(read_only=True)
         # The scan reads the real user directory even though the base view has no
         # explicit one; keeping it lets a later miss name the file that failed to parse.
         if profiles.agents is not None:
@@ -963,17 +1094,13 @@ def resolve_new_session_profile(
     """Resolve a known launch choice against the current public profiles."""
     if isinstance(launch, str):
         return resolve_launch_profile(registry, launch)
-    if is_managed_agent_name(launch.name):
-        # Neither a native ID collision nor a new source at the same route can take over this choice.
-        kept = registry.managed.get(launch.name)
-        if kept is not None and kept.id == launch.id and not kept.sub_agent_only:
-            return kept
-        fallback = resolve_launch_profile(registry, default_agent)
-        return fallback if fallback is not None and fallback.name != launch.name else None
-    kept = registry.get_native_profile(launch.name, launch.id)
-    if kept is not None and not kept.sub_agent_only:
+    kept = registry.match_main(launch)
+    if kept is not None:
         return kept
-    return resolve_launch_profile(registry, default_agent)
+    fallback = resolve_launch_profile(registry, default_agent)
+    if is_managed_agent_name(launch.name) and fallback is not None and fallback.name == launch.name:
+        return None
+    return fallback
 
 
 def resolve_launch_profile(registry: AgentProfileRegistry, preferred_name: str) -> AgentProfile | None:

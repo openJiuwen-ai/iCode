@@ -67,7 +67,6 @@ def _manager_with_active_session(model_registry: ModelProfileRegistry, cwd: Path
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(cwd),
-        profile_name="Code",
         host=_InjectHost(EventBus(), is_turn_active=False),  # ty: ignore[invalid-argument-type]
     )
     return manager
@@ -402,7 +401,6 @@ async def test_full_sentence_keeps_available_list_when_it_fits() -> None:
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(Path.cwd()),
-        profile_name="Code",
         host=_InjectHost(EventBus(), is_turn_active=False),  # ty: ignore[invalid-argument-type]
     )
 

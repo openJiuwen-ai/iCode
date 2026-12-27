@@ -271,6 +271,8 @@ def migrate_builtin_prompts(registry: AgentProfileRegistry, directory: Path) -> 
                     raise OSError("An agent profile changed while preparing its prompt backup. Try again.")
                 source = decode_bytes(raw, errors="strict")
                 if needs_prompt_migration(source):
+                    if path.is_symlink():
+                        raise OSError(f"Cannot migrate a linked agent profile: {path.name}")
                     sources[path.name] = source, fingerprint
         if not sources and not old:
             return []
@@ -293,6 +295,8 @@ def migrate_builtin_prompts(registry: AgentProfileRegistry, directory: Path) -> 
             _publish_backup(directory, entry)
         for entry in ready:
             source = directory / entry.source_file
+            if source.is_symlink():
+                raise OSError(f"Cannot migrate a linked agent profile: {source.name}")
             actual = profile_fingerprint(source)
             if actual == _hash(entry.cleaned_text):
                 continue

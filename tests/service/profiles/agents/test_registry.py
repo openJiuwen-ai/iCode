@@ -147,6 +147,185 @@ def test_remove_can_skip_sub_agent_ref_cascade(monkeypatch) -> None:
     assert saved == []
 
 
+@pytest.mark.parametrize("scenario", ["canonical", "migrate", "unreadable"])
+def test_reload_main_after_edit_requires_a_locked_complete_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    from chrys.foundation.util.lock import FileLock
+
+    (tmp_path / "Code.yaml").write_text("name: Code\nid: b011c0de0001\nsub_agent_only: true\n", encoding="utf-8")
+    registry = AgentProfileRegistry()
+    registry.load_all(tmp_path)
+    before = registry.snapshot()
+    (tmp_path / "QA.yaml").write_text("name: QA\nid: b0119a000005\nsub_agent_only: true\n", encoding="utf-8")
+    filename = "Spare.yml" if scenario == "migrate" else "Spare.yaml"
+    (tmp_path / filename).write_text("name: Spare\nid: 0123456789ab\n", encoding="utf-8")
+    iterdir = _Path.iterdir
+
+    def list_profiles(directory):
+        if directory == tmp_path:
+            if scenario == "unreadable":
+                raise PermissionError("cannot list profiles")
+            # A second writer must be unable to enter even on the no-migration path.
+            with pytest.raises(TimeoutError), FileLock(directory / ".profiles.lock", timeout=0):
+                pass
+        return iterdir(directory)
+
+    monkeypatch.setattr(_Path, "iterdir", list_profiles)
+    if scenario == "unreadable":
+        with pytest.raises(PermissionError, match="cannot list profiles"):
+            registry.reload_main_after_edit(None)
+        assert registry.snapshot() == before
+    else:
+        assert registry.reload_main_after_edit(None).name == "Spare"
+        assert (tmp_path / "Spare.yaml").is_file()
+
+
+@pytest.mark.parametrize("name", ["Alpha", "Code"])
+def test_reload_after_unrelated_edit_keeps_invalid_main_and_its_fingerprint(tmp_path: Path, name: str) -> None:
+    path = tmp_path / f"{name}.yaml"
+    path.write_text(f"name: {name}\nid: 0123456789ab\ndisplay_name: Customized\n", encoding="utf-8")
+    registry = AgentProfileRegistry()
+    registry.load_all(tmp_path)
+    main = registry.get(name)
+    fingerprint = registry.source_fingerprints[name]
+    path.write_text("name: [", encoding="utf-8")
+    registry.save(AgentProfile(name="Spare", id="abcdef012345"))
+
+    assert registry.reload_main_after_edit(main) == main
+    assert registry.get(name) == main
+    assert registry.sources[path] == name
+    assert registry.source_fingerprints[name] == fingerprint
+    assert registry.get("Spare") is not None
+
+
+def test_first_manual_reload_checks_a_new_unreadable_child_but_discovery_can_skip_it(tmp_path: Path) -> None:
+    from chrys.foundation.config.errors import ConfigError
+    from chrys.service.profiles.reload import ProfileReload
+
+    registry = AgentProfileRegistry()
+    registry.load_all(tmp_path)
+    _write_profile_with_sub_agents(tmp_path, "Code", registry.get("Code").id, "  - profile: Helper\n")
+    (tmp_path / "Helper.yaml").write_text("name: [", encoding="utf-8")
+
+    with pytest.raises(ConfigError, match=r"Helper\.yaml"):
+        ProfileReload(registry, None).scan()
+    registry.load_all_readonly()
+    assert _sub_agent_profiles(registry.get("Code")) == ["Helper"]
+
+
+@pytest.mark.parametrize("entry", ["editor", "manual"])
+@pytest.mark.parametrize(
+    ("change", "unreadable", "retry"),
+    [
+        ("swap", "Alpha", True),
+        ("swap", "Other", True),
+        ("swap", "Spare", False),
+        ("rename-child", "Helper", True),
+        ("rename-child", "Spare", False),
+        ("rename-parent", "Child", False),
+        ("replace-parent", "Child", True),
+        ("delete-child", "Spare", False),
+        ("already-missing", "Alpha", False),
+    ],
+)
+def test_partial_reload_preserves_child_bindings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, change: str, unreadable: str, retry: bool
+) -> None:
+    from chrys.foundation.config.errors import ConfigError
+    from chrys.service.profiles import file_scan
+    from chrys.service.profiles.agents.serializer import save_profile
+    from chrys.service.profiles.reload import ProfileReload
+
+    def write_parent(name: str, child: str, identity: str) -> None:
+        refs = f"  - profile: {child}\n    tool_name: delegate\n"
+        _write_profile_with_sub_agents(tmp_path, name, identity, refs)
+
+    def write_child(name: str, identity: str) -> None:
+        save_profile(AgentProfile(name=name, id=identity, sub_agent_only=True), target_dir=tmp_path)
+
+    write_parent("Alpha", "Child", "c0ffee000001")
+    if change != "already-missing":
+        write_child("Child", "c0ffee000002")
+    write_child("Other", "c0ffee000003")
+    save_profile(AgentProfile(name="Spare", id="c0ffee000004"), target_dir=tmp_path)
+    registry = AgentProfileRegistry()
+    registry.load_user_profiles(tmp_path)
+    before = registry.snapshot()
+
+    parent = "Gamma" if change == "rename-parent" else "Alpha"
+    parent_id = "c0ffee000005" if change == "replace-parent" else "c0ffee000001"
+    child = {"swap": "Other", "rename-child": "Helper"}.get(change, "Child")
+    if parent != "Alpha":
+        (tmp_path / "Alpha.yaml").unlink()
+    write_parent(parent, child, parent_id)
+    if change in {"rename-child", "delete-child"}:
+        (tmp_path / "Child.yaml").unlink()
+    if child != "Child":
+        write_child(child, "c0ffee000002")
+    if change == "swap":
+        write_child("Child", "c0ffee000003")
+    read = file_scan.read_profile_bytes
+
+    def read_except_one(path: Path) -> bytes:
+        if path == tmp_path / f"{unreadable}.yaml":
+            raise PermissionError("temporarily unreadable")
+        return read(path)
+
+    def reload_agents() -> None:
+        if entry == "editor":
+            registry.reload_main_after_edit(registry.get("Alpha"))
+        else:
+            profiles = ProfileReload(registry, None)
+            profiles.scan()
+            profiles.install()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_scan, "read_profile_bytes", read_except_one)
+        if retry:
+            with pytest.raises(ConfigError, match=rf"{unreadable}\.yaml"):
+                reload_agents()
+            assert registry.snapshot() == before
+        else:
+            reload_agents()
+    if retry:
+        reload_agents()
+    current = registry.get(parent)
+    assert current is not None and current.id == parent_id
+    assert current.sub_agents.agents == [SubAgentRef(profile=child, tool_name="delegate")]
+    if change in {"delete-child", "already-missing"}:
+        assert registry.get(child) is None
+    else:
+        assert registry.get(child).id == "c0ffee000002"
+    assert registry.get("Spare").id == "c0ffee000004"
+
+
+@pytest.mark.parametrize("swap", [True, False])
+def test_partial_reload_checks_only_bindings_to_the_retained_child(tmp_path: Path, swap: bool) -> None:
+    from chrys.foundation.config.errors import ConfigError
+    from chrys.service.profiles.agents.serializer import save_profile
+
+    both = "  - profile: Child\n  - profile: Other\n"
+    one = "  - profile: Other\n"
+    _write_profile_with_sub_agents(tmp_path, "Alpha", "c0ffee000001", both if swap else one)
+    save_profile(AgentProfile(name="Child", id="c0ffee000002"), target_dir=tmp_path)
+    save_profile(AgentProfile(name="Other", id="c0ffee000003"), target_dir=tmp_path)
+    registry = AgentProfileRegistry()
+    registry.load_user_profiles(tmp_path)
+    (tmp_path / "Other.yaml").write_text("name: [", encoding="utf-8")
+    _write_profile_with_sub_agents(tmp_path, "Alpha", "c0ffee000001", one if swap else both)
+
+    if swap:
+        # The old Other ID now belongs to Child. A remaining reference named Other is ambiguous.
+        save_profile(AgentProfile(name="Child", id="c0ffee000003"), target_dir=tmp_path)
+        with pytest.raises(ConfigError, match=r"Other\.yaml"):
+            registry.reload_main_after_edit(registry.get("Alpha"))
+    else:
+        # Adding a readable sibling leaves the original Other binding intact.
+        selected = registry.reload_main_after_edit(registry.get("Alpha"))
+        assert _sub_agent_profiles(selected) == ["Child", "Other"]
+
+
 def test_snapshot_restore_restores_registry_metadata(tmp_path: Path) -> None:
     reg = AgentProfileRegistry()
     reg.load_all(user_dir=tmp_path)

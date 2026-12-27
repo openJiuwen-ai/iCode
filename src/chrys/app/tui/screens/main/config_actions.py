@@ -12,7 +12,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from chrys.app.tui.screens.main.model_indicator import model_lock_notice
-from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState
+from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, PendingAgentEdit
 from chrys.foundation.config.errors import config_error_display
 from chrys.foundation.i18n import msg
 from chrys.sdk import ApprovalMode, ApprovalModes
@@ -64,7 +64,8 @@ if TYPE_CHECKING:
     from chrys.app.tui.notifications import NotificationService
     from chrys.app.tui.screens.main.ports import ProfileDescriptionProvider, RuntimeConfigView, StartWorker
     from chrys.app.tui.screens.main.settings_coordinator import SettingsCoordinator
-    from chrys.foundation.events.types import SessionOnlySwitch
+    from chrys.foundation.events.types import AgentProfileSwitch, SessionOnlySwitch, SettingsReload
+    from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
 
 
@@ -162,7 +163,7 @@ class RuntimeConfigController:
                 self.start_agent_profile_switch(result)
 
         self._view.push_screen(
-            AgentsScreen(self._services.agent_registry, self._state.runtime.profile_name), _on_result
+            AgentsScreen(self._services.agent_registry, self._state.runtime.active_registry_name), _on_result
         )
 
     def on_selector_busy(self, selector: Literal["profile", "model"]) -> None:
@@ -238,8 +239,20 @@ class RuntimeConfigController:
                 timeout=5,
             )
             return
-        await self._services.bus.publish(SettingsReload(model_chosen=True))
+        await self.reload_settings(SettingsReload(model_chosen=True))
         self._callbacks.user_picked()
+
+    async def reload_settings(self, command: SettingsReload) -> None:
+        """Only a full rescan or a confirmed target can settle an outstanding agent edit."""
+        runtime = self._state.runtime
+        edit = runtime.pending_agent_edit
+        await self._services.bus.publish(command)
+        if not command.applied or edit is None:
+            return
+        target = edit.target
+        refreshed = target is not None and command.refreshed_agent == (target.name, target.id)
+        if command.manual or (edit.action != "scan" and refreshed):
+            runtime.confirm_agent_edit(edit)
 
     def start_agent_profile_switch(self, profile_name: str) -> object:
         """Run :meth:`switch_agent_profile` in a screen worker."""
@@ -251,9 +264,16 @@ class RuntimeConfigController:
             return
         from chrys.foundation.events.types import AgentProfileSwitch
 
-        await self._services.bus.publish(AgentProfileSwitch(profile_name=profile_name))
+        await self._apply_agent_choice(AgentProfileSwitch(profile_name=profile_name))
         self._callbacks.user_picked()
         self._callbacks.debug("AgentProfileSwitch", profile_name)
+
+    async def _apply_agent_choice(self, command: AgentProfileSwitch | SettingsReload) -> bool:
+        """A successful picker or editor command settles the pending choice it superseded."""
+        runtime = self._state.runtime
+        edit = runtime.pending_agent_edit
+        await self._services.bus.publish(command)
+        return command.applied and runtime.confirm_agent_edit(edit)
 
     def _config_read_only(self) -> bool:
         """Whether a config dialog opening now is read-only: a turn runs, or a send in flight will start one.
@@ -332,7 +352,7 @@ class RuntimeConfigController:
             registry.install_profiles(directory, profiles)
         await self._adopt_global_default_when_nothing_active()
         # The engine drops whatever the reload finds gone (the session's own model included).
-        await self._services.bus.publish(SettingsReload())
+        await self.reload_settings(SettingsReload())
         if result == "updated":
             self._view.notify(_MODEL_PROFILE_UPDATED.bind(), title=_MODEL_SETTINGS_TITLE.bind())
         self._callbacks.debug("ModelConfig", result)
@@ -366,7 +386,7 @@ class RuntimeConfigController:
     def resolve_profile_name(self) -> str:
         """The current agent's profile name; matched by display name only until the engine reports it."""
         if self._state.runtime.profile_name:
-            return self._state.runtime.profile_name
+            return self._state.runtime.active_registry_name
         if self._services.agent_registry is not None:
             for profile in self._services.agent_registry.list_profiles(include_sub_agent_only=True):
                 if (profile.display_name or profile.name) == self._state.runtime.profile:
@@ -404,7 +424,7 @@ class RuntimeConfigController:
         handle = self._services.settings_handle
         runtime = self._state.runtime
         registry = self._services.agent_registry
-        active = registry.get(runtime.profile_name) if registry and runtime.details_confirmed else None
+        active = registry.get(runtime.active_registry_name) if registry and runtime.details_confirmed else None
         return ToolContext(
             handle.settings if handle else None,
             self._services.model_registry,
@@ -426,15 +446,19 @@ class RuntimeConfigController:
         if self._state.transition_busy:
             self._view.notify(_AGENT_CONFIG_LOADING.bind(), title=_BUSY_TITLE.bind(), severity="warning")
             return
-        if self._services.agent_registry is None:
+        registry = self._services.agent_registry
+        if registry is None:
             return
         from chrys.app.tui.screens.agents.config import AgentsConfigScreen
 
-        active_name = self.resolve_profile_name()
+        read_only = self._config_read_only()
+        pending = self._state.runtime.pending_agent_switch
+        target = registry.main_after_edit(pending) if pending else None
+        active_name = target.name if target else self.resolve_profile_name()
         kwargs = {"initial_tab": tab} if tab is not None else {}
         self._view.push_screen(
             AgentsConfigScreen(
-                self._services.agent_registry,
+                registry,
                 current_profile=self._state.runtime.profile,
                 initial_profile=active_name,
                 plugin_id=plugin_id,
@@ -448,21 +472,26 @@ class RuntimeConfigController:
                 workspace_cwd=self._state.workspace_marker.current_cwd or None,
                 workspace_roots=list(self._state.workspace.roots),
                 on_saved=self.on_agent_config_saved,
-                read_only=self._config_read_only(),
+                read_only=read_only,
                 **kwargs,
             ),
-            self._start_agent_config_result,
+            None if read_only else self._start_agent_config_result,
         )
 
-    def on_agent_config_saved(self, new_display: str | None, new_registry_name: str | None) -> None:
+    def on_agent_config_saved(self, new_display: str | None, switch_to: AgentProfile | None) -> None:
         """Handle a mid-modal Save from AgentsConfigScreen."""
-        if new_display is not None:
-            self._state.runtime.profile = new_display
+        runtime = self._state.runtime
+        if switch_to is not None:
+            runtime.pending_agent_edit = PendingAgentEdit(switch_to)
+        # A deferred switch may still fail. Only its confirmation can update
+        # the running agent's label. Display-only edits need no switch.
+        if new_display is not None and runtime.pending_agent_switch is None:
+            runtime.profile = new_display
             self._callbacks.set_profile_display(new_display)
             self._callbacks.update_subtitle()
             with contextlib.suppress(Exception):
                 self._view.set_chat_profile(new_display)
-            lookup_name = new_registry_name or self.resolve_profile_name()
+            lookup_name = self.resolve_profile_name()
             desc = (
                 self._profile_descriptions.get_profile_description(lookup_name)
                 if self._profile_descriptions is not None
@@ -471,55 +500,48 @@ class RuntimeConfigController:
             with contextlib.suppress(Exception):
                 self._view.set_status_profile(new_display, description=desc)
 
-        if new_registry_name is not None:
-            self._state.runtime.pending_active_switch = new_registry_name
-
     def _start_agent_config_result(self, result: str) -> None:
         self._callbacks.start_worker(partial(self.on_agent_config_result, result))
 
     async def on_agent_config_result(self, result: str) -> None:
         """Handle agent config modal result — reload and optionally switch."""
-        pending_switch = self._state.runtime.pending_active_switch
-        self._state.runtime.pending_active_switch = None
-
-        if not result and pending_switch is None:
-            return
+        from chrys.foundation.config.errors import ConfigError
         from chrys.foundation.events.types import AgentProfileSwitch, SettingsReload
 
-        if self._services.agent_registry is not None:
-            self._services.agent_registry.load_user_profiles()
+        runtime = self._state.runtime
+        if not result and runtime.pending_agent_edit is None:
+            return
 
-        new_active_name: str | None = pending_switch
-        if new_active_name is None and result == "switched" and self._services.agent_registry is not None:
-            profiles = self._services.agent_registry.list_profiles()
-            if profiles:
-                new_active_name = profiles[0].name
-
-        if new_active_name is not None and self._services.agent_registry is not None:
-            new_profile = self._services.agent_registry.get(new_active_name)
-            if new_profile is not None:
-                label = new_profile.display_name or new_profile.name
-                # Not the user's pick: new sessions keep starting on their agent unless it was this one.
-                await self._services.bus.publish(AgentProfileSwitch(profile_name=new_active_name, source="fallback"))
-                if pending_switch is None:
-                    self._view.notify(_AGENT_SWITCHED.bind(label=label), title=_AGENT_TITLE.bind())
-                self._callbacks.debug("AgentConfig", f"switched → {new_active_name}")
+        previous = runtime.pending_agent_switch
+        runtime.pending_agent_edit = PendingAgentEdit(previous)
+        registry = self._services.agent_registry
+        if registry is not None:
+            current = self.resolve_profile_name()
+            preferred = previous or registry.get(current)
+            try:
+                profile = registry.reload_main_after_edit(preferred)
+            except (ConfigError, OSError) as exc:
+                self._view.notify(config_error_display(exc), title=_AGENT_TITLE.bind(), severity="error")
                 return
-            if result == "switched":
-                self._view.notify(
-                    _NO_MAIN_AGENTS.bind(),
-                    title=_AGENT_TITLE.bind(),
-                    severity="warning",
-                    timeout=5,
-                )
-                self._callbacks.debug(
-                    "AgentConfig", "switched but no main-eligible profiles remain — engine state stale"
-                )
+            if profile is None:
+                self._view.notify(_NO_MAIN_AGENTS.bind(), title=_AGENT_TITLE.bind(), severity="warning", timeout=5)
                 return
+            # Even an ordinary reload has a known target once the scan succeeds.
+            replaced = preferred is not None and preferred.id != profile.id
+            switch = previous is not None or result == "switched" or profile.name != current or replaced
+            runtime.pending_agent_edit = PendingAgentEdit(profile, "switch" if switch else "reload")
 
-        await self._services.bus.publish(SettingsReload())
-        self._view.notify(_CONFIGURATION_UPDATED.bind(), title=_SETTINGS_TITLE.bind())
-        self._callbacks.debug("AgentConfig", result)
+        target = runtime.pending_agent_switch
+        command = AgentProfileSwitch(profile_name=target.name, source="fallback") if target else SettingsReload()
+        if not await self._apply_agent_choice(command):
+            return
+
+        if target is None:
+            self._view.notify(_CONFIGURATION_UPDATED.bind(), title=_SETTINGS_TITLE.bind())
+        elif previous is None or previous.name != target.name:
+            label = target.display_name or target.name
+            self._view.notify(_AGENT_SWITCHED.bind(label=label), title=_AGENT_TITLE.bind())
+        self._callbacks.debug("AgentConfig", target.name if target else "updated")
 
     def start_approval_mode_change(self, arg: str) -> object:
         """Run :meth:`set_approval_mode` in a screen worker."""

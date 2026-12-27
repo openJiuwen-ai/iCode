@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.workspace import Workspace
     from chrys.orchestration.engine.engine import AgentEngine
     from chrys.service.profiles.agents.registry import AgentProfileRegistry
+    from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.state.store import StateStore
     from chrys.service.workspaces.registry import WorkspaceRegistry
@@ -181,13 +182,21 @@ class RunState:
         return self.final_reply_generation == self.generation
 
 
+@dataclass(frozen=True, slots=True)
+class PendingAgentEdit:
+    """The next step for a saved edit. A known switch target does not imply a successful scan."""
+
+    target: AgentProfile | None = None
+    action: Literal["scan", "reload", "switch"] = "scan"
+
+
 @dataclass
 class RuntimeState:
     """Active runtime metadata shown by the main screen."""
 
     profile: str = ""
     profile_name: str = ""
-    """The active agent's profile name, its identity; ``profile`` is its display label."""
+    """The running agent's last confirmed name. ``profile`` is its display label."""
     main_usage_source_id: str = ""
     details: AgentRuntimeDetails = field(default_factory=AgentRuntimeDetails)
     details_confirmed: bool = False
@@ -202,11 +211,24 @@ class RuntimeState:
     """
     hook_render_pending: bool = False
     """A render of the last snapshot is queued: later snapshots in the same pump only replace what it reads."""
-    # Set when a Save inside the agent config modal renames the active profile.
-    # The engine switch waits for the modal to close (``on_agent_config_result``):
-    # switching sooner would tear down the live agent while the modal's panels
-    # still reference the old profile object.
-    pending_active_switch: str | None = None
+    pending_agent_edit: PendingAgentEdit | None = None
+
+    @property
+    def pending_agent_switch(self) -> AgentProfile | None:
+        edit = self.pending_agent_edit
+        return edit.target if edit and edit.action != "reload" else None
+
+    @property
+    def active_registry_name(self) -> str:
+        """A pending replacement means the running name may now belong to a different agent."""
+        return self.profile_name if self.pending_agent_switch is None else ""
+
+    def confirm_agent_edit(self, edit: PendingAgentEdit | None) -> bool:
+        """Consume only the edit that preceded a successful request, never a later save."""
+        if self.pending_agent_edit is not edit:
+            return False
+        self.pending_agent_edit = None
+        return True
 
     def keep_hook_snapshot_of(self, session_id: str) -> None:
         """Forget every session's hook snapshot but *session_id*'s."""

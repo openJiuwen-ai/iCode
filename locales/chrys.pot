@@ -992,6 +992,13 @@ msgstr ""
 msgid "profiles.reload_stale"
 msgstr ""
 
+#. English: Cannot verify the sub-agents of {parent}. Check {path} and retry
+#. the reload.
+#. chrys-meta={"fingerprint":"b139a9f0e81ec929a19beef16eacf1633846a5bc0f8bcb0af0a51cb0ebf9080d","multiline":false,"placeholders":["parent","path"]}
+#: src/chrys/service/profiles/agents/registry.py
+msgid "profiles.reload_unverified_child"
+msgstr ""
+
 #. English: Images cannot be added while the agent is responding.  Wait for the
 #. current response to finish, then send the image in a new message.
 #. chrys-meta={"fingerprint":"19fea43b9400b956c1585d69dd8a2dced2973043a74b02ffcb5751a5677e9458","multiline":true,"placeholders":[]}
@@ -3327,9 +3334,9 @@ msgstr ""
 msgid "tui.agent_config.plugins.on"
 msgstr ""
 
-#. English: Another editor replaced {agent}. Reopen agent settings before
-#. making changes.
-#. chrys-meta={"fingerprint":"5431d9fe6f17cd26c1dc6f1acb0dcd4907be08383888c52552ae5d10d0c74872","multiline":false,"placeholders":["agent"]}
+#. English: Cannot safely change {agent}. Check the agent files, run /reload,
+#. then reopen agent settings.
+#. chrys-meta={"fingerprint":"5eb0a87fd44ff4d197385d30c4374fb8a6800de9c3bbe5569d94978eaf5ac4c7","multiline":false,"placeholders":["agent"]}
 #: src/chrys/app/tui/screens/agents/config.py
 msgid "tui.agent_config.plugins.profile_changed"
 msgstr ""

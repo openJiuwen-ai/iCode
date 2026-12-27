@@ -1168,7 +1168,7 @@ class SuggestionHandler:
         disabled: set[str] = set()
         for p in profiles:
             label = p.display_name or p.name
-            is_current = p.name == self._state.runtime.profile_name
+            is_current = p.name == self._state.runtime.active_registry_name
             prefix = "◦ " if is_current else "  "
             items.append(
                 SuggestionItem(

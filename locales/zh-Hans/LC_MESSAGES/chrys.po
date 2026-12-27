@@ -1024,6 +1024,13 @@ msgstr "无法整理 {path}：{reason}"
 msgid "profiles.reload_stale"
 msgstr "刷新期间配置发生了变化，请再次执行 /reload。"
 
+#. English: Cannot verify the sub-agents of {parent}. Check {path} and retry
+#. the reload.
+#. chrys-meta={"fingerprint":"b139a9f0e81ec929a19beef16eacf1633846a5bc0f8bcb0af0a51cb0ebf9080d","multiline":false,"placeholders":["parent","path"]}
+#: src/chrys/service/profiles/agents/registry.py
+msgid "profiles.reload_unverified_child"
+msgstr "无法确认 {parent} 的子智能体引用。请检查 {path} 后重新加载。"
+
 #. English: Images cannot be added while the agent is responding.  Wait for the
 #. current response to finish, then send the image in a new message.
 #. chrys-meta={"fingerprint":"19fea43b9400b956c1585d69dd8a2dced2973043a74b02ffcb5751a5677e9458","multiline":true,"placeholders":[]}
@@ -3368,12 +3375,12 @@ msgstr "{label} 已离线。恢复原目录后可单独解除绑定。也可以�
 msgid "tui.agent_config.plugins.on"
 msgstr "已启用"
 
-#. English: Another editor replaced {agent}. Reopen agent settings before
-#. making changes.
-#. chrys-meta={"fingerprint":"5431d9fe6f17cd26c1dc6f1acb0dcd4907be08383888c52552ae5d10d0c74872","multiline":false,"placeholders":["agent"]}
+#. English: Cannot safely change {agent}. Check the agent files, run /reload,
+#. then reopen agent settings.
+#. chrys-meta={"fingerprint":"5eb0a87fd44ff4d197385d30c4374fb8a6800de9c3bbe5569d94978eaf5ac4c7","multiline":false,"placeholders":["agent"]}
 #: src/chrys/app/tui/screens/agents/config.py
 msgid "tui.agent_config.plugins.profile_changed"
-msgstr "其他窗口已更换智能体 {agent} 的配置。请重新打开智能体设置后再修改。"
+msgstr "无法安全修改 {agent}。请检查智能体配置文件，运行 /reload，然后重新打开智能体设置。"
 
 #. English: Reauthorize
 #. chrys-meta={"fingerprint":"958c320296381fd117d8e7b89f31a7cc16e3cd082a5e58327742bb776ef6e4a1","multiline":false,"placeholders":[]}
