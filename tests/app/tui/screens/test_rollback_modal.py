@@ -187,6 +187,7 @@ async def test_rollback_deferred_state_keeps_first_painted_indicator_until_previ
             attribution_refresh=None,
             projection_acquire=None,
             projection_release=None,
+            load_plan=None,
         )
 
     modal = RollbackModal(
@@ -311,6 +312,7 @@ async def test_rollback_loading_height_matches_completed_empty_preview(tmp_path:
             attribution_refresh=None,
             projection_acquire=None,
             projection_release=None,
+            load_plan=None,
         )
 
     modal = RollbackModal(
@@ -580,6 +582,18 @@ async def test_populated_main_screen_rollback_opens_before_snapshot_scan_without
         rollback_projection_fenced = False
         projection_acquisitions = 0
         projection_releases = 0
+
+        @property
+        def rollback(self):
+            return self
+
+        async def project_files(self, target_turn):
+            from types import SimpleNamespace
+
+            from chrys.service.mutations.rollback_preview import preview_plan
+
+            assert self.rollback_projection_fenced
+            return SimpleNamespace(preview_id="picker"), preview_plan(tracker, target_turn, str(tmp_path), None)
 
         async def begin_rollback_projection(
             self,

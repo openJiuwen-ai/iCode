@@ -15,14 +15,17 @@ from chrys.foundation.events.types import (
     Error,
     Event,
     SessionOnlySwitch,
+    SessionTransitionResult,
     SetApprovalMode,
     UserInjectCancel,
     UserInjectSteer,
     UserInterrupt,
     UserMessage,
     UserRetry,
+    UserRollback,
 )
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.mutations.rollback_preview import RollbackPreview
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -39,6 +42,8 @@ __all__ = [
     "Errored",
     "Refused",
     "RetryUnavailable",
+    "RollbackPreview",
+    "SessionRollbacks",
     "SessionTurns",
     "TurnInputs",
     "TurnObserver",
@@ -187,3 +192,43 @@ class SessionTurns:
                 if observe is not None:
                     await observe(item)
         raise RuntimeError("Session ended without a turn outcome.")
+
+
+class SessionRollbacks:
+    """Preview a target, then consume that preview on the same live session."""
+
+    def __init__(self, bus: EventBus, preview: Callable[[int], Awaitable[RollbackPreview]]) -> None:
+        self._bus = bus
+        self._preview = preview
+
+    async def preview(self, target_turn: int) -> RollbackPreview:
+        return await self._preview(target_turn)
+
+    @staticmethod
+    def confirmation(
+        session_id: str, preview_id: str, target_turn: int, *, revert_changes: bool, selected_paths: list[str] | None
+    ) -> UserRollback:
+        if not isinstance(preview_id, str) or not preview_id:
+            raise ValueError("A rollback preview is required.")
+        return UserRollback(
+            session_id=session_id,
+            preview_id=preview_id,
+            target_turn=target_turn,
+            revert_changes=revert_changes,
+            selected_paths=None if selected_paths is None else list(selected_paths),
+        )
+
+    async def commit(
+        self, preview: RollbackPreview, *, revert_changes: bool = False, selected_paths: list[str] | None = None
+    ) -> SessionTransitionResult:
+        command = self.confirmation(
+            preview.session_id,
+            preview.preview_id,
+            preview.target_turn,
+            revert_changes=revert_changes,
+            selected_paths=selected_paths,
+        )
+        await self._bus.publish(command)
+        if command.result is None:
+            raise RuntimeError("Rollback returned no result.")
+        return command.result

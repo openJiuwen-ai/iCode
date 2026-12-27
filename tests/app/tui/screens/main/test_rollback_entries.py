@@ -42,6 +42,19 @@ class _EntryEngine:
         self.fenced = False
         self.target_threads: list[int] = []
 
+    @property
+    def rollback(self):
+        return self
+
+    async def project_files(self, target_turn):
+        from types import SimpleNamespace
+
+        from chrys.service.mutations.rollback_preview import preview_plan
+
+        assert self.fenced
+        plan = preview_plan(self.mutation_tracker, target_turn, self.workspace_primary_cwd, None)
+        return SimpleNamespace(preview_id="latest-preview"), plan
+
     def available_rollback_turns(self) -> list[int]:
         self.target_threads.append(threading.get_ident())
         return list(range(self.current_turn_number))
@@ -258,6 +271,7 @@ async def test_interrupt_card_discard_asks_before_it_discards(tmp_path: Path, de
     answer(True)
     await view.progress[0]()
     assert [(event.relative_turns, event.expected_conversation_revision) for event in published] == [(1, 7)]
+    assert published[0].preview_id == "latest-preview"
     assert complete == [True]
 
 
@@ -329,12 +343,20 @@ async def test_last_turn_with_only_creation_and_missing_backup_opens_the_dialog(
 
     await controller.rollback_from_message(clicked_turn, on_complete=lambda: completed.append(True))
     _, load, dismiss = view.pickers[-1]
-    assert await load() is not None
+    state = await load()
+    assert state is not None and state.load_plan is not None
+    owner = await state.projection_acquire()
+    try:
+        plan = await state.load_plan(2)
+        assert plan.blocked_by_missing_backup
+    finally:
+        state.projection_release(owner)
     dismiss((2, False, None))
     [dispatch] = view.progress
     await dispatch()
     [event] = published
     assert event.target_turn == 2
+    assert event.preview_id == "latest-preview"
     assert not event.revert_changes and event.selected_paths is None
     assert completed == [True, True]
 

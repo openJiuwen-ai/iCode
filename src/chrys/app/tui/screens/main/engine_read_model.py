@@ -14,19 +14,23 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from chrys.foundation.models.hook_runs import HookRunDetail, HookRunRecord
+    from chrys.sdk import RollbackPreview
     from chrys.service.hooks.run_log import HookRunLog
-    from chrys.service.mutations.coordination import MutationCoordinator
     from chrys.service.mutations.types import RollbackPlan
+
+
+class _PreviewSource(Protocol):
+    async def project_files(self, target_turn: int) -> tuple[RollbackPreview, RollbackPlan | None]: ...
 
 
 class EngineSnapshotSource(Protocol):
     """Engine surface read by the main-screen UI projection."""
 
     @property
-    def mutation_tracker(self) -> MutationTracker | None: ...
+    def rollback(self) -> _PreviewSource: ...
 
     @property
-    def mutation_coordinator(self) -> MutationCoordinator | None: ...
+    def mutation_tracker(self) -> MutationTracker | None: ...
 
     @property
     def current_turn_number(self) -> int: ...
@@ -48,9 +52,6 @@ class EngineSnapshotSource(Protocol):
 
     def turn_prompt_previews(self) -> dict[int, str]:
         """Return prompt previews keyed by turn number."""
-
-    async def refresh_mutation_attribution(self, *, force: bool = False) -> bool:
-        """Reclassify against peer claims; persist and report changes."""
 
     async def begin_rollback_projection(
         self,
@@ -75,25 +76,12 @@ class RollbackReadState:
     build_generation: int
     workspace_cwd: str
     turn_prompts: dict[int, str]
-    # Cross-session coordination hook: ``(plan, cwd) -> plan`` applying
-    # the same peer augmentation the engine runs at rollback execution
-    # (PEER_MODIFIED_SINCE exclusions + in-flight warnings), so the
-    # modal preview stays plan-WYSIWYG.  ``None`` when coordination is
-    # disabled.
-    plan_augment: Callable[[RollbackPlan, str], RollbackPlan] | None = None
-    # ``() -> awaitable[changed]`` re-running peer reclassification via
-    # the ENGINE refresh path.  The modal awaits this BEFORE building
-    # its plan: a peer claim published after the modal opened can demote
-    # local rows (contested/foreign), which reshapes the plan itself —
-    # augmentation alone cannot surface that. The first call forces a
-    # full refresh; later picker changes use the signature short-circuit.
-    # ``None`` when coordination is disabled.
-    attribution_refresh: Callable[[], Awaitable[bool]] | None = None
     # Preview projections re-read the live mutation tracker after the initial
     # history/target scan. The controller installs these callbacks so every
     # worker-thread read uses the same backend prompt-admission fence.
     projection_acquire: Callable[[], Awaitable[str]] | None = None
     projection_release: Callable[[str], None] | None = None
+    load_plan: Callable[[int], Awaitable[RollbackPlan | None]] | None = None
 
 
 class EngineReadModel:
@@ -153,6 +141,9 @@ class EngineReadModel:
         """Release the prompt-admission fence after projection completes."""
         self._engine.finish_rollback_projection(owner)
 
+    async def project_files(self, target_turn: int) -> tuple[RollbackPreview, RollbackPlan | None]:
+        return await self._engine.rollback.project_files(target_turn)
+
     async def load_rollback_state(self) -> RollbackReadState | None:
         """Build rollback state without blocking the Textual event loop.
 
@@ -174,27 +165,6 @@ class EngineReadModel:
         available = self._engine.available_rollback_turns()
         if tracker is None or not available:
             return None
-        coordinator = self._engine.mutation_coordinator
-        plan_augment = None
-        attribution_refresh = None
-        if coordinator is not None:
-
-            def plan_augment(plan: RollbackPlan, cwd: str) -> RollbackPlan:
-                return coordinator.augment_rollback_plan(tracker, plan, scope_paths=[cwd], fallback_root=cwd)
-
-            # The ENGINE refresh, not a raw ``coordinator.reclassify``:
-            # the engine persists the session when rows change. Preserve
-            # the former pre-modal forced refresh, but defer it into the
-            # modal's post-paint worker; later picker changes use the normal
-            # signature short-circuit.
-            force_next_refresh = True
-
-            async def attribution_refresh() -> bool:
-                nonlocal force_next_refresh
-                force = force_next_refresh
-                force_next_refresh = False
-                return await self._engine.refresh_mutation_attribution(force=force)
-
         return RollbackReadState(
             tracker=tracker,
             available_turns=available,
@@ -203,6 +173,4 @@ class EngineReadModel:
             build_generation=self._engine.build_generation,
             workspace_cwd=self._engine.workspace_primary_cwd,
             turn_prompts=self._engine.turn_prompt_previews(),
-            plan_augment=plan_augment,
-            attribution_refresh=attribution_refresh,
         )

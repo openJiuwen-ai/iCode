@@ -73,6 +73,7 @@ def _rollback_state(tmp_path: Path) -> SimpleNamespace:
         attribution_refresh=None,
         projection_acquire=None,
         projection_release=None,
+        load_plan=None,
     )
 
 

@@ -1,0 +1,104 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""The same rollback window and peer exclusions for interactive and remote previews."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from chrys.service.mutations.coordination import MutationCoordinator
+    from chrys.service.mutations.store import FileProbe
+    from chrys.service.mutations.tracker import MutationTracker
+    from chrys.service.mutations.types import RollbackPlan
+
+
+def plan_for_target(tracker: MutationTracker, target_turn: int) -> RollbackPlan | None:
+    """Keep the first target_turn turns, including when tracker ordinals have gaps."""
+    all_turns = tracker.get_all_turns()
+    if target_turn < 0 or not all_turns:
+        return None
+    turn_ids = {t.turn_id for t in all_turns if target_turn == 0 or t.turn_id > target_turn}
+    if not turn_ids:
+        return None
+    return tracker.get_rollback_plan_for_turns(turn_ids)
+
+
+def peer_check(
+    tracker: MutationTracker,
+    coordinator: MutationCoordinator | None,
+) -> Callable[[RollbackPlan, str], RollbackPlan] | None:
+    if coordinator is None:
+        return None
+
+    def augment(plan: RollbackPlan, cwd: str) -> RollbackPlan:
+        return coordinator.augment_rollback_plan(tracker, plan, scope_paths=[cwd], fallback_root=cwd)
+
+    return augment
+
+
+def preview_plan(
+    tracker: MutationTracker,
+    target_turn: int,
+    cwd: str,
+    augment: Callable[[RollbackPlan, str], RollbackPlan] | None,
+) -> RollbackPlan | None:
+    plan = plan_for_target(tracker, target_turn)
+    if plan is None:
+        return None
+    if augment is not None:
+        plan = augment(plan, cwd)
+    return tracker.preview_rollback(plan, hide_matched=True)
+
+
+@dataclass(frozen=True)
+class RollbackPreview:
+    """A single-use selection. The backend retains the evidence behind this view."""
+
+    preview_id: str
+    session_id: str
+    target_turn: int
+    paths: tuple[str, ...]
+    recovery_only: tuple[str, ...]
+    exclusions: tuple[tuple[str, str], ...]
+    warnings: tuple[str, ...]
+    blocked: bool
+
+
+@dataclass(frozen=True)
+class FileEvidence:
+    """The eligible set, backup identities and bounded probes of the live endpoints."""
+
+    entries: tuple[tuple[str, str | None, bool, FileProbe], ...] = ()
+    recovery: tuple[tuple[str, str | None], ...] = ()
+    recovery_only: tuple[str, ...] = ()
+    exclusions: tuple[tuple[str, str], ...] = ()
+    warnings: tuple[str, ...] = ()
+    blocked: bool = False
+
+    @classmethod
+    def capture(cls, tracker: MutationTracker, plan: RollbackPlan | None) -> FileEvidence:
+        if plan is None:
+            return cls()
+        return cls(
+            entries=tuple(
+                (path, saved.content_hash, saved.is_symlink, tracker.store.probe(path)) for path, saved in plan.entries
+            ),
+            recovery=tuple((snap.path, snap.content_hash) for snap in plan.recovery_snapshots),
+            recovery_only=plan.recovery_only_paths(),
+            exclusions=tuple((path, reason.value) for path, reason in plan.exclusions),
+            warnings=tuple(warning.code for warning in plan.warnings),
+            blocked=plan.blocked_by_missing_backup,
+        )
+
+    def guard_writes(self, plan: RollbackPlan) -> RollbackPlan:
+        """Extend the existing final write checks to file-tool edits as well as shell edits."""
+        from chrys.service.mutations.types import ShellEndpoint
+
+        endpoints = dict(plan.endpoints)
+        for path, _, _, live in self.entries:
+            endpoints.setdefault(path, ShellEndpoint(live.content_hash, live.is_symlink, live.skip_reason))
+        return replace(plan, endpoints=endpoints)

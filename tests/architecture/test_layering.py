@@ -1830,6 +1830,14 @@ def test_background_tasks_have_declared_owners() -> None:
             1,
             "the committed workspace event is drained with finish_close before releasing the rebuild permit",
         ),
+        ("rollback", "RollbackController", "preview"): (
+            1,
+            "the preview drains its target scan with finish_close before releasing the projection permit",
+        ),
+        ("rollback", "RollbackController", "_files_under_permit"): (
+            2,
+            "the projection or commit drains both the attribution refresh and file reads before releasing its permit",
+        ),
         ("state/controls", "RuntimeControls", "on_set_approval_mode"): (
             1,
             "each accepted command drains its own default write with finish_close even on caller cancellation",

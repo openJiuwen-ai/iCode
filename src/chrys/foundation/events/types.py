@@ -353,6 +353,9 @@ class UserRollback(Event):
     discarding the turns).  Ignored when ``revert_changes`` is False.
     """
 
+    preview_id: str | None = None
+    """When present, require a matching single-use backend preview under the transition fence."""
+
     recovery_only: tuple[str, ...] = ()
     """Picker exclusions whose recorded backups should survive history removal."""
 
@@ -1886,6 +1889,9 @@ class RollbackResult(Event):
 
     discarded_turn_count: int = 0
     """Number of history turns removed, independent of trajectory registry availability."""
+
+    save_succeeded: bool | None = None
+    """Post-restore save outcome. None when no additional save was needed or reached."""
 
     files_reverted: int = 0
     """Count of files that were actually changed on disk by the revert

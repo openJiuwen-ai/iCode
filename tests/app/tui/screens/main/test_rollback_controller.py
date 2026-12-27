@@ -53,6 +53,10 @@ class _RollbackProjectionFenceMixin:
     build_generation = 1
     workspace_primary_cwd = "/repo/workspace"
 
+    @property
+    def rollback(self):
+        return self
+
     async def begin_rollback_projection(
         self,
         *,
@@ -168,6 +172,12 @@ def test_show_rollback_uses_workspace_cwd(monkeypatch) -> None:
     class _FakeEngine(_RollbackProjectionFenceMixin):
         mutation_tracker = object()
         mutation_coordinator = _Coordinator("old")
+
+        async def project_files(self, target_turn):
+            return SimpleNamespace(preview_id="preview"), self.mutation_coordinator.augment_rollback_plan(
+                self.mutation_tracker, object()
+            )
+
         current_turn_number = 3
         conversation_revision = 7
 
@@ -222,8 +232,8 @@ def test_show_rollback_uses_workspace_cwd(monkeypatch) -> None:
     assert state_reads == ["targets", "prompts"]
     assert state.build_generation == 2
     assert state.workspace_cwd == "/repo/rebuilt-workspace"
-    assert state.plan_augment is not None
-    assert state.plan_augment(object(), state.workspace_cwd) == "rebuilt"
+    assert state.load_plan is not None
+    assert asyncio.run(state.load_plan(2)) == "rebuilt"
 
 
 @pytest.mark.parametrize(
@@ -1269,7 +1279,7 @@ def test_show_rollback_defers_attribution_refresh_to_modal(monkeypatch) -> None:
     import chrys.app.tui.screens.diff as diff_pkg
 
     pushed: list[object] = []
-    refreshed: list[bool] = []
+    refreshed: list[int] = []
     order: list[str] = []
     state_loaders: list[object] = []
 
@@ -1291,10 +1301,10 @@ def test_show_rollback_defers_attribution_refresh_to_modal(monkeypatch) -> None:
         def turn_prompt_previews(self) -> dict[int, str]:
             return {}
 
-        async def refresh_mutation_attribution(self, *, force: bool = False) -> bool:
+        async def project_files(self, target_turn):
             order.append("refresh")
-            refreshed.append(force)
-            return False
+            refreshed.append(target_turn)
+            return SimpleNamespace(preview_id="preview"), None
 
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
     screen = SimpleNamespace(
@@ -1312,9 +1322,9 @@ def test_show_rollback_defers_attribution_refresh_to_modal(monkeypatch) -> None:
     assert len(state_loaders) == 1
     state = asyncio.run(state_loaders[0]())
     assert state is not None
-    assert state.attribution_refresh is not None
-    asyncio.run(state.attribution_refresh())
-    assert refreshed == [True]
+    assert state.load_plan is not None
+    asyncio.run(state.load_plan(2))
+    assert refreshed == [2]
 
 
 def test_welcome_rollback_keeps_logo_metadata_and_suppresses_chdir_marker() -> None:

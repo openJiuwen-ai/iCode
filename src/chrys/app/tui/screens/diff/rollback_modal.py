@@ -33,6 +33,8 @@ from chrys.app.tui.widgets import Checkbox, ChrysLoadingIndicator, Select
 from chrys.foundation.i18n import DisplayBlock, DisplayPath, DisplaySequence, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.platform.paths import display_relpath
+from chrys.service.mutations.rollback_preview import plan_for_target as plan_for_target
+from chrys.service.mutations.rollback_preview import preview_plan
 from chrys.service.mutations.types import (
     ROLLBACK_DETECTION_INCOMPLETE,
     ROLLBACK_WARNING_NOTE,
@@ -134,10 +136,9 @@ class RollbackModalState(Protocol):
     current_turn: int
     workspace_cwd: str
     turn_prompts: dict[int, str]
-    plan_augment: Callable[[RollbackPlan, str], RollbackPlan] | None
-    attribution_refresh: Callable[[], Awaitable[bool]] | None
     projection_acquire: Callable[[], Awaitable[str]] | None
     projection_release: Callable[[str], None] | None
+    load_plan: Callable[[int], Awaitable[RollbackPlan | None]] | None
 
 
 class RollbackLoadCancelled(Exception):
@@ -378,17 +379,6 @@ def _build_cumulative_entries(
 _EXCLUSION_NOTE_MAX_PATHS = 3
 
 
-def plan_for_target(tracker: MutationTracker, target_turn: int) -> RollbackPlan | None:
-    """Build the rollback plan for the same turn window ``_entries_for_target`` shows."""
-    all_turns = tracker.get_all_turns()
-    if target_turn < 0 or not all_turns:
-        return None
-    turn_ids = {t.turn_id for t in all_turns if target_turn == 0 or t.turn_id > target_turn}
-    if not turn_ids:
-        return None
-    return tracker.get_rollback_plan_for_turns(turn_ids)
-
-
 def _exclusion_note_text(
     exclusions: list[tuple[str, RollbackExclusionReason]],
     cwd: str,
@@ -526,17 +516,15 @@ def _build_preview_state(
     plan_augment: Callable[[RollbackPlan, str], RollbackPlan] | None = None,
 ) -> tuple[list[DiffFileEntry], RollbackPlan | None]:
     """Build the expensive rollback entry and plan projection off-loop."""
-    plan = plan_for_target(tracker, target_turn)
+    plan = preview_plan(tracker, target_turn, cwd, plan_augment)
+    return _render_plan_entries(tracker, target_turn, cwd, plan)
+
+
+def _render_plan_entries(
+    tracker: MutationTracker, target_turn: int, cwd: str, plan: RollbackPlan | None
+) -> tuple[list[DiffFileEntry], RollbackPlan | None]:
     if plan is None:
         return [], None
-    # As in the engine, resolve peer claims before deciding which
-    # remaining files need a recovery copy instead of a workspace write.
-    if plan_augment is not None:
-        try:
-            plan = plan_augment(plan, cwd)
-        except Exception:
-            logger.debug("Rollback preview peer augmentation failed", exc_info=True)
-    plan = tracker.preview_rollback(plan, hide_matched=True)
     entries = _entries_for_target(tracker, target_turn, cwd, plan=plan)
     return filter_and_dedupe_entries(entries), plan
 
@@ -760,6 +748,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         self._attribution_refresh = attribution_refresh
         self._projection_acquire: Callable[[], Awaitable[str]] | None = None
         self._projection_release: Callable[[str], None] | None = None
+        self._load_plan: Callable[[int], Awaitable[RollbackPlan | None]] | None = None
         self._turn_prompts = turn_prompts or {}
         self._current_turn = current_turn
         self._load_state = load_state
@@ -864,10 +853,9 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         self._turn_prompts = state.turn_prompts
         self._current_turn = state.current_turn
         self._cwd = state.workspace_cwd
-        self._plan_augment = state.plan_augment
-        self._attribution_refresh = state.attribution_refresh
         self._projection_acquire = state.projection_acquire
         self._projection_release = state.projection_release
+        self._load_plan = state.load_plan
         if self._initial_selection is not None:
             if self._initial_selection not in self._available_turns:
                 raise RollbackLoadCancelled
@@ -961,6 +949,13 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
 
     async def _load_preview_state(self) -> tuple[list[DiffFileEntry], RollbackPlan | None]:
         """Refresh attribution and build the selected preview without touching the DOM."""
+        tracker = self._tracker
+        if tracker is None:
+            raise RuntimeError("rollback state was not loaded")
+        if self._load_plan is not None:
+            target = self._selected_turn
+            plan = await self._load_plan(target)
+            return await asyncio.to_thread(_render_plan_entries, tracker, target, self._cwd, plan)
         if self._attribution_refresh is not None:
             # Peer claims published after the modal opened can demote
             # local rows (contested/foreign), reshaping the plan the
@@ -974,9 +969,6 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
                 await self._attribution_refresh()
             except Exception:
                 logger.debug("Rollback preview attribution refresh failed", exc_info=True)
-        tracker = self._tracker
-        if tracker is None:
-            raise RuntimeError("rollback state was not loaded")
         return await asyncio.to_thread(
             _build_preview_state, tracker, self._selected_turn, self._cwd, self._plan_augment
         )

@@ -84,24 +84,11 @@ def test_engine_read_model_builds_rollback_state() -> None:
     assert state.build_generation == 11
     assert state.workspace_cwd == "/repo/workspace"
     assert state.turn_prompts == {1: "first", 2: "second"}
-    # No coordinator surface on the double → no peer hooks.
-    assert state.plan_augment is None
-    assert state.attribution_refresh is None
+    assert state.load_plan is None
 
 
-def test_engine_read_model_wires_peer_hooks_from_coordinator() -> None:
-    """With a live coordinator the read state carries both peer hooks.
-
-    ``plan_augment`` must forward the tracker and use the cwd as both
-    warning scope and non-git registry fallback — mirroring the engine's
-    rollback-time augmentation.  ``attribution_refresh`` must call the
-    ENGINE refresh (reclassify + save-if-changed), never a raw
-    ``coordinator.reclassify``: a direct reclassify updates the
-    short-circuit signatures without persisting, so a later engine
-    refresh reports "unchanged" and serialized read surfaces stay
-    stale forever.
-    """
-    import asyncio
+def test_backend_peer_check_uses_the_workspace_for_scope_and_fallback() -> None:
+    from chrys.service.mutations.rollback_preview import peer_check
 
     calls: list[tuple[object, ...]] = []
 
@@ -110,32 +97,8 @@ def test_engine_read_model_wires_peer_hooks_from_coordinator() -> None:
             calls.append(("augment", tracker, plan, scope_paths, fallback_root))
             return "augmented"
 
-    async def _refresh(*, force: bool = False) -> bool:
-        calls.append(("refresh", force))
-        return True
-
     tracker = object()
-    engine = SimpleNamespace(
-        mutation_tracker=tracker,
-        mutation_coordinator=_Coordinator(),
-        refresh_mutation_attribution=_refresh,
-        current_turn_number=3,
-        conversation_revision=7,
-        build_generation=11,
-        workspace_primary_cwd="/repo/workspace",
-        available_rollback_turns=lambda: [1, 2],
-        turn_prompt_previews=dict,
-    )
-
-    state = EngineReadModel(engine).rollback_state()
-
-    assert state is not None
-    assert state.plan_augment is not None
-    assert state.plan_augment("plan", "/ws") == "augmented"
+    augment = peer_check(tracker, _Coordinator())
+    assert augment is not None
+    assert augment("plan", "/ws") == "augmented"
     assert calls == [("augment", tracker, "plan", ["/ws"], "/ws")]
-
-    calls.clear()
-    assert state.attribution_refresh is not None
-    assert asyncio.run(state.attribution_refresh()) is True
-    assert asyncio.run(state.attribution_refresh()) is True
-    assert calls == [("refresh", True), ("refresh", False)]

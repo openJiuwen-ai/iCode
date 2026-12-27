@@ -292,6 +292,86 @@ def _write_nested_profiles(config_dir: Path, *, base_url: str) -> None:
     )
 
 
+@contextlib.asynccontextmanager
+async def _remote_session(client: _FakeClient, home: Path, workspace: Path):
+    async with spawn_agent_process(
+        client,
+        sys.executable,
+        "-m",
+        "chrys.app.cli.app",
+        "acp",
+        "-a",
+        "RemoteSmoke",
+        cwd=workspace,
+        env={
+            "CHRYS_SESSION_TITLE_AUTO": "0",
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "APPDATA": str(home / "appdata"),
+        },
+        transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
+    ) as (agent, _):
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        yield agent
+
+
+@pytest.mark.asyncio
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_rollback_preview_and_commit_match_local_sdk_over_real_stdio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, workspace = tmp_path / "child", tmp_path / "workspace"
+    workspace.mkdir()
+    model = _ScriptedOpenAiServer(write_path=workspace / "unused")
+    model.release = asyncio.Event()
+    model.release.set()
+    loaded, profiles, models = workspace_engine.mock_workspace_runtime(
+        monkeypatch,
+        client=MockChatClient(responses=[MockResponse(text="Nested Chrys session") for _ in range(2)]),
+    )
+    host = ChrysSessionHost(
+        profile_name=workspace_engine.PROFILE.name,
+        cwd=str(workspace),
+        loaded_settings=loaded,
+        agent_registry=profiles,
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "local-sessions"),
+        allow_user_interaction=True,
+        approval_mode=None,
+    )
+    client = _FakeClient()
+    await model.start()
+    try:
+        for config in (home / ".chrys", home / "appdata" / "chrys"):
+            _write_nested_profiles(config, base_url=model.base_url)
+        async with _remote_session(client, home, workspace) as agent:
+            sid = (await agent.new_session(cwd=str(workspace))).session_id
+            for prompt in ("first", "second"):
+                assert isinstance(await host.turns.prompt(prompt), EndTurn)
+                assert (await agent.prompt(prompt=[text_block(prompt)], session_id=sid)).stop_reason == "end_turn"
+            args = {"sessionId": sid, "targetTurn": 1}
+            here = await host.rollbacks.preview(1)
+            remote = await agent.ext_method("session/preview_rollback", args)
+            assert list(here.paths) == remote["paths"] == []
+            assert here.target_turn == remote["targetTurn"] == 1
+            with pytest.raises(RequestError):
+                await agent.ext_method("session/commit_rollback", args)
+            command = {**args, "previewId": remote["previewId"]}
+            for first in (True, False):
+                receipt = await host.rollbacks.commit(here)
+                wire = await agent.ext_method("session/commit_rollback", command)
+                assert receipt.committed is wire["committed"] is first
+                assert wire["synchronized"] is wire["reachedTarget"] is first
+                assert (receipt.error.code if receipt.error else None) == wire["errorCode"]
+                assert host.engine.current_turn_number == 1
+            assert sum(m == "chrys/rollback_result" for m, _ in client.ext_notifications) == 1
+            assert len(model.main_requests) == 2
+            await agent.close_session(session_id=sid)
+    finally:
+        await host.shutdown()
+        await model.close()
+
+
 @pytest.mark.asyncio
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_approval_modes_match_local_sdk_over_real_stdio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -358,24 +438,7 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(tmp_path: Path, mo
         for config in (home / ".chrys", home / "appdata" / "chrys"):
             _write_nested_profiles(config, base_url=model.base_url)
         client = _FakeClient(permission_responder=on_remote_request)
-        async with spawn_agent_process(
-            client,
-            sys.executable,
-            "-m",
-            "chrys.app.cli.app",
-            "acp",
-            "-a",
-            "RemoteSmoke",
-            cwd=workspace,
-            env={
-                "CHRYS_SESSION_TITLE_AUTO": "0",
-                "HOME": str(home),
-                "USERPROFILE": str(home),
-                "APPDATA": str(home / "appdata"),
-            },
-            transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
-        ) as (agent, _):
-            await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        async with _remote_session(client, home, workspace) as agent:
             sid = (await agent.new_session(cwd=str(workspace))).session_id
             other = (await agent.new_session(cwd=str(workspace))).session_id
 

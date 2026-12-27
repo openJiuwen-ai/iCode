@@ -156,6 +156,8 @@ ACP_EXTENSION_METHODS: tuple[str, ...] = (
     "session/mutations",
     "session/diff",
     "session/rollback",
+    "session/preview_rollback",
+    "session/commit_rollback",
     "sub_agent/retry",
     "sub_agent/abort",
     "session/skip_sleep",
@@ -1213,11 +1215,56 @@ class ChrysAcpServer:
             turn = _optional_int_param(params, "turn")
             await self._refresh_mutation_attribution(session_id)
             return self._diff_payload(session_id, path=path, turn=turn)
-        if method == "session/rollback":
+        if method == "session/rollback" or method == "session/preview_rollback" or method == "session/commit_rollback":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             target_turn = _int_param(params, "targetTurn")
+            if method == "session/preview_rollback":
+                try:
+                    view = await self._manager.preview_rollback(session_id, target_turn)
+                except Exception as exc:
+                    raise _request_error(exc) from exc
+                return {
+                    "sessionId": view.session_id,
+                    "previewId": view.preview_id,
+                    "targetTurn": view.target_turn,
+                    "paths": list(view.paths),
+                    "recoveryOnly": list(view.recovery_only),
+                    "exclusions": [{"path": path, "reason": reason} for path, reason in view.exclusions],
+                    "warnings": list(view.warnings),
+                    "blockedByMissingBackup": view.blocked,
+                }
             revert_changes = _bool_param(params, "revertChanges", default=False)
             selected_paths = _string_list_param(params, "selectedPaths")
+            if method == "session/commit_rollback":
+                preview_id = _string_param(params, "previewId")
+                if not preview_id:
+                    raise invalid_params({"details": "previewId is required."})
+                try:
+                    receipt, sync_error = await self._manager.commit_rollback(
+                        session_id,
+                        preview_id,
+                        target_turn=target_turn,
+                        revert_changes=revert_changes,
+                        selected_paths=selected_paths,
+                        synchronize=self._replay_rollback,
+                    )
+                except Exception as exc:
+                    raise _request_error(exc) from exc
+                rollback = receipt.rollback
+                reached = rollback is not None and rollback.reached_target
+                return {
+                    "sessionId": session_id,
+                    "committed": receipt.committed,
+                    "reachedTarget": reached,
+                    "runtimeSessionId": receipt.runtime_session_id,
+                    "saveSucceeded": rollback.save_succeeded if rollback else None,
+                    "untouchedPaths": list(rollback.untouched_paths) if rollback else [],
+                    "recoveryPath": rollback.recovery_path if rollback else "",
+                    "swapRecoveryPath": rollback.swap_recovery_path if rollback else "",
+                    "synchronized": receipt.committed and reached and sync_error is None,
+                    "errorCode": receipt.error.code if receipt.error else None,
+                    "result": _rollback_result_payload(rollback) if rollback else None,
+                }
             try:
                 result = await self._manager.rollback(
                     session_id,
@@ -2062,20 +2109,22 @@ class ChrysAcpServer:
             return
 
     async def _synchronize_rollback(self, session: ManagedSession, result: RollbackResult) -> None:
+        # The legacy method treats a disconnect after commit as a completed request.
+        with contextlib.suppress(ConnectionError):
+            await self._replay_rollback(session, result)
+
+    async def _replay_rollback(self, session: ManagedSession, result: RollbackResult) -> None:
         session.answer_message_ids = {}
-        try:
-            await self._client_or_error().ext_notification("chrys/rollback_result", _rollback_result_payload(result))
-            if result.target_turn > 0:
-                session.answer_message_ids = await replay_session_history(
-                    self._client_or_error(),
-                    self._manager.state_store,
-                    session.session_id,
-                    tool_kind_resolver=self._manager.tool_kind_resolver(session),
-                )
-                await self._send_runtime_update(session)
-            await self._send_plan_update(session)
-        except ConnectionError:
-            return
+        await self._client_or_error().ext_notification("chrys/rollback_result", _rollback_result_payload(result))
+        if result.target_turn > 0:
+            session.answer_message_ids = await replay_session_history(
+                self._client_or_error(),
+                self._manager.state_store,
+                session.session_id,
+                tool_kind_resolver=self._manager.tool_kind_resolver(session),
+            )
+            await self._send_runtime_update(session)
+        await self._send_plan_update(session)
 
     async def _release_session_waits(self, session: ManagedSession) -> None:
         try:

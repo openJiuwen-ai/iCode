@@ -27,6 +27,12 @@ class _Host:
         self.cancels = 0
 
     @property
+    def rollbacks(self):
+        from chrys.sdk import SessionRollbacks
+
+        return SessionRollbacks(self.event_bus, self.engine.rollback.preview)
+
+    @property
     def session_id(self):
         return self.engine.session_id
 
@@ -988,3 +994,118 @@ async def test_stalled_pipe_disconnects_even_after_the_first_send_is_cancelled(m
         release.set()
         await sender.close()
         await supervisor.shutdown()
+
+
+@pytest.mark.parametrize(
+    "case", ["changed", "older", "duplicate", "outside", "none", "all", "chat", "history", "save_failed"]
+)
+async def test_confirmed_rollback_is_single_use_and_pinned_to_the_preview(workspace_case, tmp_path, case, monkeypatch):
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    manager, session = await _active(workspace_case, tmp_path)
+    engine = session.host.engine
+    path = tmp_path / "document.txt"
+    tracker = engine.mutation_tracker
+    tracker.start_turn(2)
+    path.write_text("before", encoding="utf-8")
+    mutation = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, path.name)
+    path.write_text("after", encoding="utf-8")
+    tracker.record_after(mutation)
+    client = _FakeClient()
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(client)
+    args = {"sessionId": session.session_id, "targetTurn": 1}
+    try:
+        view = await server.ext_method("session/preview_rollback", args)
+        assert view["paths"] == [str(path)]
+        commit = {**args, "previewId": view["previewId"], "revertChanges": case != "chat"}
+        if case == "older":
+            await server.ext_method("session/preview_rollback", args)
+        if case == "history":
+            await ask(engine, "later")
+        if case in ("changed", "chat"):
+            path.write_text("other", encoding="utf-8")
+        if case == "outside":
+            commit["selectedPaths"] = [str(tmp_path / "other")]
+        if case == "duplicate":
+            commit["selectedPaths"] = [str(path)] * 2
+        if case == "none":
+            commit["selectedPaths"] = []
+        if case == "save_failed":
+            monkeypatch.setattr(
+                engine.writer,
+                "save_current_session",
+                create_autospec(engine.writer.save_current_session, return_value=False),
+            )
+        expected = case in ("none", "all", "chat", "save_failed")
+        result = await server.ext_method("session/commit_rollback", commit)
+        assert result["committed"] is result["reachedTarget"] is result["synchronized"] is expected, result
+        if case == "save_failed":
+            assert result["saveSucceeded"] is False
+            assert result["errorCode"] == "rollback_failed"
+        else:
+            assert result["saveSucceeded"] is (True if case in ("all", "none") else None)
+        assert engine.current_turn_number == (1 if expected else 3 if case == "history" else 2)
+        if not expected:
+            assert result["errorCode"] == "rollback_preview_changed"
+        replay = await server.ext_method("session/commit_rollback", commit)
+        assert not replay["committed"]
+        assert path.read_text(encoding="utf-8") == (
+            "other" if case in ("changed", "chat") else "before" if case in ("all", "save_failed") else "after"
+        )
+        assert sum(m == "chrys/rollback_result" for m, _ in client.ext_notifications) == int(expected)
+    finally:
+        await manager.close(session.session_id)
+
+
+async def test_confirmed_rollback_keeps_a_write_that_arrives_after_commit(workspace_case, tmp_path, monkeypatch):
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    manager, session = await _active(workspace_case, tmp_path)
+    tracker = session.host.engine.mutation_tracker
+    path = tmp_path / "record.txt"
+    path.write_text("before", encoding="utf-8")
+    tracker.start_turn(2)
+    edit = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, path.name)
+    path.write_text("after", encoding="utf-8")
+    tracker.record_after(edit)
+    restore = tracker.rollback_turns
+
+    def external_edit(*args, **kwargs):
+        path.write_text("someone else", encoding="utf-8")
+        return restore(*args, **kwargs)
+
+    monkeypatch.setattr(tracker, "rollback_turns", external_edit)
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(_FakeClient())
+    args = {"sessionId": session.session_id, "targetTurn": 1}
+    try:
+        view = await server.ext_method("session/preview_rollback", args)
+        result = await server.ext_method(
+            "session/commit_rollback", {**args, "revertChanges": True, "previewId": view["previewId"]}
+        )
+        assert result["committed"] and result["reachedTarget"]
+        assert path.read_text(encoding="utf-8") == "someone else"
+        assert not result["result"]["restoreResults"][0]["ok"]
+    finally:
+        await manager.close(session.session_id)
+
+
+async def test_a_failed_rollback_replay_does_not_undo_commit_or_report_synchronized(workspace_case, tmp_path):
+    manager, session = await _active(workspace_case, tmp_path)
+
+    class Disconnecting(_FakeClient):
+        async def ext_notification(self, method, params):
+            raise ConnectionError("peer disconnected")
+
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(Disconnecting())
+    args = {"sessionId": session.session_id, "targetTurn": 1}
+    try:
+        view = await server.ext_method("session/preview_rollback", args)
+        result = await server.ext_method("session/commit_rollback", {**args, "previewId": view["previewId"]})
+        assert result["committed"] and result["reachedTarget"]
+        assert not result["synchronized"]
+        assert session.host.engine.current_turn_number == 1
+    finally:
+        await manager.close(session.session_id)

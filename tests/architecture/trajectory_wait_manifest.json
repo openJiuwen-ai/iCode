@@ -1066,10 +1066,13 @@
       ]
     },
     "chrys.orchestration.engine.rollback": {
+      "RollbackController._confirm_preview": [
+        ["wrapper", "await self._files_under_permit(target)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._files_under_permit"]
+      ],
       "RollbackController._execute_user_rollback_after_resource_preflight": [
         ["thread_pool", "await loop.run_in_executor(None, lambda: coordinator.reclassify(tracker, force=True, fallback_root=workspace_cwd))", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, tracker.get_rollback_plan_for_turns, rollback_turn_ids)", "unresolved"],
-        ["thread_pool", "await loop.run_in_executor(None, lambda: coordinator.augment_rollback_plan(tracker, plan, scope_paths=[workspace_cwd], fallback_root=workspace_cwd))", "unresolved"],
+        ["thread_pool", "await loop.run_in_executor(None, augment, plan, workspace_cwd)", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, lambda: confirmed_plan.for_confirmation(only_paths, event.recovery_only, before_peer_check=local_plan))", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, tracker.prepare_rollback, plan, only_paths)", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, _prepare_selection_work, plan, only_paths)", "unresolved"],
@@ -1103,11 +1106,17 @@
       ],
       "RollbackController._execute_user_rollback_with_permit": [
         ["awaitable", "await self._writer.flush()", "unresolved"],
-        ["wrapper", "await self._execute_user_rollback_after_resource_preflight(event, sid=sid, session_generation=session_generation, transition_owner=transition_owner, target_turn=target_turn, rolled_back_user_text=rolled_back_user_text, lock_timeout_seconds=lock_timeout_seconds, welcome_lock_lease=welcome_lock_lease, pending=pending)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._execute_user_rollback_after_resource_preflight"]
+        ["wrapper", "await self._execute_user_rollback_after_resource_preflight(event, sid=sid, session_generation=session_generation, transition_owner=transition_owner, target_turn=target_turn, rolled_back_user_text=rolled_back_user_text, evidence=evidence, lock_timeout_seconds=lock_timeout_seconds, welcome_lock_lease=welcome_lock_lease, pending=pending)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._execute_user_rollback_after_resource_preflight"]
+      ],
+      "RollbackController._files_under_permit": [
+        ["wrapper", "await finish_close(asyncio.create_task(self._lifecycle.refresh_mutation_attribution(force=True)))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["wrapper", "await finish_close(asyncio.create_task(asyncio.to_thread(self._project_files, target)))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["thread_pool", "asyncio.to_thread(self._project_files, target)", "unresolved"]
       ],
       "RollbackController._prepare_user_rollback_with_permit": [
         ["awaitable", "await self._permits.wait_for_agent_load_idle()", "unresolved"],
-        ["wrapper", "await await_task_quiescence(lifecycle_task)", "unresolved", "chrys.foundation.util.async_tasks.await_task_quiescence"]
+        ["wrapper", "await await_task_quiescence(lifecycle_task)", "unresolved", "chrys.foundation.util.async_tasks.await_task_quiescence"],
+        ["wrapper", "await self._confirm_preview(event, sid, target_turn)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._confirm_preview"]
       ],
       "RollbackController._publish_rollback_snapshot": [
         ["awaitable", "await self._lifecycle.check_rollback_bindings(agent, files=files)", "unresolved"]
@@ -1118,7 +1127,17 @@
       "RollbackController.on_user_rollback": [
         ["awaitable", "await self._permits.prepare_session_transition_if_current('rollback', session_id=sid, session_generation=session_generation)", "unresolved"],
         ["wrapper", "await self._prepare_user_rollback_with_permit(event, sid=sid, session_generation=session_generation)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._prepare_user_rollback_with_permit"],
-        ["wrapper", "await self._execute_user_rollback_with_permit(event, sid=sid, session_generation=session_generation, transition_owner=transition_owner, target_turn=target_turn, rolled_back_user_text=rolled_back_user_text, lock_timeout_seconds=lock_timeout_seconds)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._execute_user_rollback_with_permit"]
+        ["wrapper", "await self._execute_user_rollback_with_permit(event, sid=sid, session_generation=session_generation, transition_owner=transition_owner, target_turn=target_turn, rolled_back_user_text=rolled_back_user_text, evidence=evidence, lock_timeout_seconds=lock_timeout_seconds)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._execute_user_rollback_with_permit"]
+      ],
+      "RollbackController.preview": [
+        ["wrapper", "await self.begin_rollback_projection(session_id=sid, session_generation=self._permits.session_generation)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController.begin_rollback_projection"],
+        ["wrapper", "await await_task_quiescence(self._turn_state.lease.run_task)", "unresolved", "chrys.foundation.util.async_tasks.await_task_quiescence"],
+        ["wrapper", "await finish_close(asyncio.create_task(asyncio.to_thread(self.available_turns)))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["thread_pool", "asyncio.to_thread(self.available_turns)", "unresolved"],
+        ["wrapper", "await self.project_files(target_turn)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController.project_files"]
+      ],
+      "RollbackController.project_files": [
+        ["wrapper", "await self._files_under_permit(target_turn)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._files_under_permit"]
       ],
       "_stage_recovery": [
         ["shield", "await asyncio.shield(export)", "unresolved"]
@@ -4175,6 +4194,12 @@
     "chrys.sdk": {
       "ApprovalModes.set_mode": [
         ["awaitable", "await self._bus.publish(command, raise_handler_errors=True, isolate_handler_cancellation=True)", "unresolved"]
+      ],
+      "SessionRollbacks.commit": [
+        ["awaitable", "await self._bus.publish(command)", "unresolved"]
+      ],
+      "SessionRollbacks.preview": [
+        ["awaitable", "await self._preview(target_turn)", "unresolved"]
       ],
       "SessionTurns._execute": [
         ["async_context", "async with aclosing(self._run(command))", "unresolved"],

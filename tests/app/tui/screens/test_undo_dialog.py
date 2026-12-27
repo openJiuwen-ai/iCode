@@ -153,6 +153,7 @@ async def test_pruned_picker_has_only_retained_turns_and_keyboard_can_choose(
             attribution_refresh=None,
             projection_acquire=None,
             projection_release=None,
+            load_plan=None,
         )
 
     modal = RollbackModal(

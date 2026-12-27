@@ -108,7 +108,7 @@ from chrys.orchestration.session_host import (
     agent_profile_not_found,
     collect_workspace_warnings,
 )
-from chrys.sdk import ApprovalMode, ApprovalModeResult, ApprovalModes
+from chrys.sdk import ApprovalMode, ApprovalModeResult, ApprovalModes, RollbackPreview, SessionRollbacks
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mutations.types import RestoreOutcome, exclusion_reason_label
 from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
@@ -1442,6 +1442,35 @@ class AcpSessionManager:
         # between the guard above and event delivery, this cannot spawn a stray run.
         await session.host.event_bus.publish(UserInject(text=text, session_id=session.host.session_id))
 
+    async def preview_rollback(self, session_id: str, target_turn: int) -> RollbackPreview:
+        session = self.get(session_id)
+        async with self._mutating_session(session):
+            if session.turns_reserved or session.host.engine.execution_busy():
+                raise AcpSessionError("Rollback is not available while a turn is active.")
+            async with session.prompt_lock:
+                if self.get(session_id) is not session:
+                    raise AcpSessionError("The session changed before preview.")
+                return await session.host.rollbacks.preview(target_turn)
+
+    async def commit_rollback(
+        self,
+        session_id: str,
+        preview_id: str,
+        *,
+        target_turn: int,
+        revert_changes: bool,
+        selected_paths: list[str] | None,
+        synchronize: Callable[[ManagedSession, RollbackResult], Awaitable[None]],
+    ) -> tuple[SessionTransitionResult, Exception | None]:
+        command = SessionRollbacks.confirmation(
+            session_id,
+            preview_id,
+            target_turn,
+            revert_changes=revert_changes,
+            selected_paths=selected_paths,
+        )
+        return await self._execute_rollback(self.get(session_id), command, synchronize)
+
     async def rollback(
         self,
         session_id: str,
@@ -1464,6 +1493,43 @@ class AcpSessionManager:
             expected_workspace_cwd=engine.session.workspace_cwd(),
             expected_build_generation=engine.build_generation,
         )
+        result, sync_error = await self._execute_rollback(session, command, synchronize)
+        rollback = result.rollback
+        if result.error is not None:
+            detail = _english_error_with_hint(result.error, fallback="Rollback failed.")
+            if rollback is not None:
+                files = _rollback_file_details(rollback)
+                if files:
+                    detail += "\n\n" + files
+                if rollback.reached_target:
+                    detail = f"Rolled back to turn {rollback.target_turn}, but {detail}"
+            if sync_error is not None:
+                sync_detail = (
+                    f"{type(sync_error).__name__}: {sync_error}" if str(sync_error) else type(sync_error).__name__
+                )
+                detail += f"\n\nFailed to synchronize rollback state: {sync_detail}"
+                raise RuntimeError(detail) from sync_error
+            raise AcpSessionError(detail)
+        if rollback is None or not rollback.reached_target:
+            raise AcpSessionError("Rollback did not reach the requested turn.")
+        if sync_error is not None:
+            sync_detail = f"{type(sync_error).__name__}: {sync_error}" if str(sync_error) else type(sync_error).__name__
+            detail = (
+                f"Rolled back to turn {rollback.target_turn}, but failed to synchronize rollback state: {sync_detail}"
+            )
+            # The rollback_result notification itself may have failed.
+            if files := _rollback_file_details(rollback):
+                detail += "\n\n" + files
+            raise RuntimeError(detail) from sync_error
+        return rollback
+
+    async def _execute_rollback(
+        self,
+        session: ManagedSession,
+        command: UserRollback,
+        synchronize: Callable[[ManagedSession, RollbackResult], Awaitable[None]] | None,
+    ) -> tuple[SessionTransitionResult, Exception | None]:
+        engine = session.host.engine
         async with self._mutating_session(session):
             if engine.execution_busy() or not session.reserve_turn():
                 raise AcpSessionError("Rollback is not available while a turn is active.")
@@ -1508,40 +1574,7 @@ class AcpSessionManager:
                         await finish_close(asyncio.create_task(synchronize_captured()))
                     if cancelled is not None:
                         raise cancelled
-                    if result.error is not None:
-                        detail = _english_error_with_hint(result.error, fallback="Rollback failed.")
-                        if rollback is not None:
-                            files = _rollback_file_details(rollback)
-                            if files:
-                                detail += "\n\n" + files
-                            if rollback.reached_target:
-                                detail = f"Rolled back to turn {rollback.target_turn}, but {detail}"
-                        if sync_error is not None:
-                            sync_detail = (
-                                f"{type(sync_error).__name__}: {sync_error}"
-                                if str(sync_error)
-                                else type(sync_error).__name__
-                            )
-                            detail += f"\n\nFailed to synchronize rollback state: {sync_detail}"
-                            raise RuntimeError(detail) from sync_error
-                        raise AcpSessionError(detail)
-                    if rollback is None or not rollback.reached_target:
-                        raise AcpSessionError("Rollback did not reach the requested turn.")
-                    if sync_error is not None:
-                        sync_detail = (
-                            f"{type(sync_error).__name__}: {sync_error}"
-                            if str(sync_error)
-                            else type(sync_error).__name__
-                        )
-                        detail = (
-                            f"Rolled back to turn {rollback.target_turn}, "
-                            f"but failed to synchronize rollback state: {sync_detail}"
-                        )
-                        # The rollback_result notification itself may have failed.
-                        if files := _rollback_file_details(rollback):
-                            detail += "\n\n" + files
-                        raise RuntimeError(detail) from sync_error
-                    return rollback
+                    return result, sync_error
             finally:
                 if reserved:
                     session.release_turn()
