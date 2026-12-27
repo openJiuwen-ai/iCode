@@ -183,9 +183,10 @@ def test_unrelated_save_never_migrates_a_linked_builtin_prompt(tmp_path: Path) -
     registry.directory.mkdir(exist_ok=True)
     link = registry.directory / "Code.yaml"
     symlink_or_skip(link, target)
+    original_target = link.readlink()
     with pytest.raises(OSError, match="Code"):
         editor.save([(None, AgentProfile(name="Helper", id="0123456789ab"))])
-    assert link.is_symlink() and link.readlink() == target
+    assert link.is_symlink() and link.readlink() == original_target
     assert target.read_bytes() == content
     assert not (registry.directory / "Code-Modified.yaml").exists()
     assert not (registry.directory / "Helper.yaml").exists()
@@ -317,3 +318,24 @@ def test_a_new_owner_of_the_destination_survives_failure(
     assert destination.read_bytes() == b"foreign"
     assert (tmp_path / "Child.yaml").exists()
     assert registry.get("Helper") is None
+
+
+@pytest.mark.parametrize("operation", ["rename", "delete"])
+def test_managed_parent_blocks_removing_a_native_child(tmp_path: Path, operation: str) -> None:
+    child = AgentProfile(name="Child", id="0123456789ab")
+    path = save_profile(child, target_dir=tmp_path)
+    registry = AgentProfileRegistry()
+    registry.load_user_profiles(tmp_path)
+    parent = replace(_parent("Child"), name="plugin:agent/parent", sub_agent_only=True)
+    registry.managed[parent.name] = parent
+    editor = AgentProfileEdits(registry)
+    original = path.read_bytes()
+    with pytest.raises(ProfileEditConflict, match=parent.name):
+        if operation == "delete":
+            editor.delete("Child")
+        else:
+            editor.save([("Child", replace(child, name="Helper"))])
+    assert path.read_bytes() == original
+    assert not (tmp_path / "Helper.yaml").exists()
+    assert registry.get("Child") is not None
+    assert registry.managed[parent.name].sub_agents.agents[0].profile == "Child"

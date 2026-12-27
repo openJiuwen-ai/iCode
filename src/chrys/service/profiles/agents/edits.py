@@ -139,7 +139,7 @@ class AgentProfileEdits:
             if name_key(path.stem) in affected:
                 raise ProfileEditConflict(path.stem)
         if removed:
-            for parent in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
+            for parent in self._registry.list_profiles(include_sub_agent_only=True):
                 if parent.name not in sources and any(ref.profile in removed for ref in parent.sub_agents.agents):
                     raise ProfileEditConflict(parent.name)
         checked: dict[str, str | None] = {}

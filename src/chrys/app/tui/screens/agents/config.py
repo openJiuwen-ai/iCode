@@ -1470,7 +1470,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         # Deletion takes effect immediately. A pending unlink in a parent's
         # draft does not remove its saved reference until the next save.
         if draft.original_name is not None:
-            for profile in self._registry.list_profiles(include_sub_agent_only=True, include_managed=False):
+            for profile in self._registry.list_profiles(include_sub_agent_only=True):
                 add_if_referencing(profile.name, profile.display_name, profile.sub_agents.agents)
 
         return referencing

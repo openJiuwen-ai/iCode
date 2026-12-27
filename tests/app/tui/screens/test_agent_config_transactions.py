@@ -206,10 +206,11 @@ async def test_rename_preserves_link_and_its_target(
     async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
         await _rename(screen, pilot)
         symlink_or_skip(link, target)
+        original_target = link.readlink()
         if dangling:
             _fail_write(monkeypatch, "Helper")
         await _submit(screen, pilot, screen.query_one("#ac-save", Button))
-        assert link.is_symlink() and link.readlink() == target
+        assert link.is_symlink() and link.readlink() == original_target
         if dangling:
             assert not target.exists()
         else:
