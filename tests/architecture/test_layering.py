@@ -48,6 +48,7 @@ TIER_ORDER = {
     # src/chrys/extensions.py, the Python extension authoring API, imports only the standard library.
     EXTENSIONS_SDK: 0,
     ORCHESTRATION: 3,
+    "sdk": 3,
     APP: 4,
 }
 
@@ -246,6 +247,16 @@ def test_first_party_imports_follow_layer_dag() -> None:
         )
 
     assert violations == []
+
+
+def test_app_uses_sdk_for_approval_mode_commands() -> None:
+    """Keep protocol and UI adapters out of the engine command path."""
+    for path in sorted((SRC / "app").rglob("*.py")):
+        for node in ast.walk(_parse(path)):
+            if isinstance(node, ast.ImportFrom):
+                assert all(alias.name != "SetApprovalMode" for alias in node.names), path
+            if isinstance(node, ast.Attribute):
+                assert node.attr != "SetApprovalMode", path
 
 
 def test_relative_cross_tier_imports_are_checked() -> None:
@@ -1809,6 +1820,10 @@ def test_background_tasks_have_declared_owners() -> None:
         ("loader", "AgentLoader", "_finish_workspace_install"): (
             1,
             "the committed workspace event is drained with finish_close before releasing the rebuild permit",
+        ),
+        ("state/controls", "RuntimeControls", "on_set_approval_mode"): (
+            1,
+            "each accepted command drains its own default write with finish_close even on caller cancellation",
         ),
         ("state/controls", "RuntimeControls", "_rebuild_workspace"): (
             1,

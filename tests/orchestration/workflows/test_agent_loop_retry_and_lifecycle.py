@@ -735,11 +735,20 @@ async def test_loop_six_parallel_loop_agents_exceeding_concurrency_cap_complete_
         assert other not in r3_asst
 
 
+@pytest.mark.parametrize("initial", [ApprovalMode.MANUAL, ApprovalMode.BYPASS])
 async def test_loop_agent_live_approval_mode_switch_while_idle_takes_effect_on_next_iteration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial: ApprovalMode
 ) -> None:
-    """TC-FAIL-04 (E-G5): Switching ApprovalMode MANUAL -> BYPASS while loop node A is idle applies to A's Iter 2."""
+    """TC-FAIL-04 (E-G5): Update each loop runtime once, during a pass or between iterations."""
+    from chrys.foundation.platform import get_platform
+    from chrys.orchestration.workflows.agent_node_build import KernelNodeParts
+
     project = make_workdir(tmp_path)
+    target = ApprovalMode.BYPASS if initial is ApprovalMode.MANUAL else ApprovalMode.MANUAL
+    if initial is ApprovalMode.BYPASS:
+        config = get_platform().config_dir / "prejudge.yaml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("schema_version: 1\nmode: enforce\nrules: [", encoding="utf-8")
     profile = make_profile(builtins=[])
 
     async def _guarded_op(label: str) -> str:
@@ -748,10 +757,8 @@ async def test_loop_agent_live_approval_mode_switch_while_idle_takes_effect_on_n
     guarded_tool = FunctionTool(name="guarded_op", description="Requires approval in MANUAL", func=_guarded_op)
     node_client = MockChatClient(
         responses=[
-            # Iter 1 (MANUAL): invokes guarded_op -> must emit ApprovalRequest
             MockResponse(tool_calls=[("guarded_op", "g1", {"label": "iter1"})]),
             MockResponse(text="iter1-ok"),
-            # Iter 2 (after switching to BYPASS while idle): invokes guarded_op -> must NOT prompt!
             MockResponse(tool_calls=[("guarded_op", "g2", {"label": "iter2"})]),
             MockResponse(text="iter2-ok"),
         ]
@@ -784,26 +791,40 @@ async def test_loop_agent_live_approval_mode_switch_while_idle_takes_effect_on_n
         tmp_path,
         project=project,
         profiles=[profile],
-        approval_mode=ApprovalMode.MANUAL,
+        approval_mode=initial,
         allow_user_interaction=True,
     )
     approvals_seen: list[ApprovalRequest] = []
-    switched = False
+    change = SetApprovalMode(mode=target.value)
+    apply_mode = create_autospec(KernelNodeParts.set_approval_mode, side_effect=KernelNodeParts.set_approval_mode)
+    monkeypatch.setattr(KernelNodeParts, "set_approval_mode", apply_mode)
+    applications: dict[str, int] = {}
+
+    async def _switch(phase: str, command: SetApprovalMode) -> None:
+        before = apply_mode.call_count
+        await host.event_bus.publish(command, raise_handler_errors=True)
+        applications[phase] = apply_mode.call_count - before
 
     async def _on_approval(event: ApprovalRequest) -> None:
         approvals_seen.append(event)
+        # Reselecting manual while the pass is active must not update the
+        # shared runtime through both its shell and its owning loop session.
+        await _switch("active", SetApprovalMode(mode="manual"))
         await host.event_bus.publish(
             ApprovalResponse(request_id=event.request_id, approved=True, session_id=event.session_id)
         )
 
-    async def _switch_to_bypass_while_idle(event: WorkflowNodeStateChanged) -> None:
-        nonlocal switched
-        if not switched and event.node_id == "a" and event.activation_id == "a@iter#1" and event.state == "completed":
-            switched = True
-            await host.event_bus.publish(SetApprovalMode(mode="bypass", persist=False), raise_handler_errors=True)
+    async def _switch_while_idle(event: WorkflowNodeStateChanged) -> None:
+        if (
+            change.result is None
+            and event.node_id == "a"
+            and event.activation_id == "a@iter#1"
+            and event.state == "completed"
+        ):
+            await _switch("idle", change)
 
     await host.event_bus.subscribe(ApprovalRequest, _on_approval)
-    await host.event_bus.subscribe(WorkflowNodeStateChanged, _switch_to_bypass_while_idle)
+    await host.event_bus.subscribe(WorkflowNodeStateChanged, _switch_while_idle)
     try:
         await confirm(host, "live_approval")
         result, _events = await asyncio.wait_for(
@@ -811,15 +832,16 @@ async def test_loop_agent_live_approval_mode_switch_while_idle_takes_effect_on_n
         )
     finally:
         await host.event_bus.unsubscribe(ApprovalRequest, _on_approval)
-        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _switch_to_bypass_while_idle)
+        await host.event_bus.unsubscribe(WorkflowNodeStateChanged, _switch_while_idle)
         await host.shutdown()
 
     assert result.outcome is RunOutcome.COMPLETED
     assert result.outputs[0].value.text == "r2:iter2-ok"
-    assert switched is True
-    # Strictly ONE approval prompt (for Iter 1); Iter 2 ran under BYPASS without prompting!
+    assert change.result is not None
+    assert applications == {"active": 1, "idle": 1}
+    assert change.result.warning_codes == (("prejudge_unavailable",) if initial is ApprovalMode.BYPASS else ())
     assert len(approvals_seen) == 1
-    assert approvals_seen[0].args == {"label": "iter1"}
+    assert approvals_seen[0].args == {"label": "iter1" if initial is ApprovalMode.MANUAL else "iter2"}
 
 
 @pytest.mark.parametrize("trigger", ["run_timeout", "engine_shutdown"])

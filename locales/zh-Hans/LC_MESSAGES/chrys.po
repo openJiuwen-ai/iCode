@@ -7038,6 +7038,20 @@ msgstr "智能体运行时无法切换智能体"
 msgid "tui.config.agent.switched"
 msgstr "已切换到 {label}"
 
+#. English: Default saved. CHRYS_DEFAULT_APPROVAL_MODE keeps the effective
+#. default at {mode}.
+#. chrys-meta={"fingerprint":"f6baf1f3d7a1d4124038bde026796fae35572649af9ff57b4c2d79ccda5889fa","multiline":false,"placeholders":["mode"]}
+#: src/chrys/app/tui/screens/main/config_actions.py
+msgid "tui.config.approval.env"
+msgstr "已保存默认值。环境变量 CHRYS_DEFAULT_APPROVAL_MODE 使实际默认模式保持为 {mode}。"
+
+#. English: Approval mode changed for this session. The default could not be
+#. saved.
+#. chrys-meta={"fingerprint":"77a667d36f7c88e93d32e235a041a3b752bb8490ef30aa3042cc4f602dc5d0ef","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/config_actions.py
+msgid "tui.config.approval.save_failed"
+msgstr "当前会话的审批模式已切换，默认值未能保存。"
+
 #. English: Unknown approval mode. Choose manual, auto, or bypass.
 #. chrys-meta={"fingerprint":"844a5d2ff3ce633001be07f061daa8bb7d581aeccb7961248f57a78b05d5dfd6","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/config_actions.py

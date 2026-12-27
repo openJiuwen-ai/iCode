@@ -990,7 +990,7 @@ async def test_a_mode_change_during_node_construction_reaches_its_sub_agents(
 
     async def create_approval(owner: Conversation, inputs: ApprovalInputs) -> ApprovalMiddleware:
         # The sub-agent registry captured the launch mode already; the parts do not exist yet.
-        await host.event_bus.publish(SetApprovalMode(mode="manual", persist=False), raise_handler_errors=True)
+        await host.event_bus.publish(SetApprovalMode(mode="manual"), raise_handler_errors=True)
         return await real_create_approval(owner, inputs)
 
     async def build_kernel_node(

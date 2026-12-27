@@ -53,7 +53,7 @@ async def test_approval_change_does_not_wait_for_the_workflow_owner_to_close(
             await execution
         assert closing.is_set()
         async with capture_event_sequence(host.event_bus, ApprovalModeUpdated) as updates:
-            await host.event_bus.publish(SetApprovalMode(mode="auto", persist=False), raise_handler_errors=True)
+            await host.event_bus.publish(SetApprovalMode(mode="auto"), raise_handler_errors=True)
             assert [(event.session_id, event.mode) for event in updates] == [(host.session_id, "auto")]
             assert host.engine.approval_mode is ApprovalMode.AUTO
             assert not execution.done()

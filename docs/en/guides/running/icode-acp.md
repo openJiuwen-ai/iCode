@@ -55,5 +55,6 @@ Append any of these options after `acp`:
   - Agent questions require client support for the `_chrys/request_input` extension request (exposed as `chrys/request_input` in SDKs that auto-prefix underscores), bounded by `--ask-user-timeout`.
   - Approval requests wait indefinitely by default; to auto-decline unanswered requests, configure a [human approval timeout](../configuration/approval.md#set-the-human-approval-timeout).
 - **Session settings and full reload**:
+  - Each successful `session/set_mode` sends one `current_mode_update`, even during a turn or when selecting the same mode again. Pending approval requests still need their own response.
   - Switching a session's approval mode or model in the client does not modify local iCode config; using iCode's extension requests to edit settings, agents, or model profiles writes to local config.
   - If the client supports full reload, you can pick up edited settings, agent/model profiles, memory, skills, hooks, and MCP connections for the current session without restarting the server (TUI-only themes and shortcuts are unaffected). A model chosen for the session (or set via `CHRYS_MODEL_PROFILE`) is kept unless its profile was removed, in which case iCode falls back to the default; on reload failure, the session continues with its previous configuration.

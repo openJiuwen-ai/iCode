@@ -961,7 +961,7 @@ async def test_auto_formal_executes_the_tool_and_records_its_judgement(
         freeze_process_env()
         persist({"approval.auto_review": "formal", "model.profile.active": "mock-profile"})
         await ctx.bus.publish(SettingsReload(), raise_handler_errors=True)
-        await ctx.bus.publish(SetApprovalMode(mode="auto", persist=False), raise_handler_errors=True)
+        await ctx.bus.publish(SetApprovalMode(mode="auto"), raise_handler_errors=True)
         assert ctx.engine.current.loaded.approval_judge._auto_review == "formal"
         if reload_during_review:
             bound_judge = ctx.engine.current.loaded.approval_judge
@@ -1344,7 +1344,7 @@ async def test_send_now_invalidates_the_old_formal_review(tmp_path, monkeypatch)
         freeze_process_env()
         persist({"approval.auto_review": "formal", "model.profile.active": "mock-profile"})
         await ctx.bus.publish(SettingsReload(), raise_handler_errors=True)
-        await ctx.bus.publish(SetApprovalMode(mode="auto", persist=False), raise_handler_errors=True)
+        await ctx.bus.publish(SetApprovalMode(mode="auto"), raise_handler_errors=True)
         await ctx.bus.subscribe(ApprovalReviewed, record_verdict)
         run_task = asyncio.create_task(ctx.send_message("Review the old operation."))
         await old_entered.wait()

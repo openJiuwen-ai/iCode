@@ -118,6 +118,7 @@ from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.session_host import Cancelled, EndTurn, Errored, Refused, TurnOutcome
+from chrys.sdk import ApprovalMode
 from chrys.service.mutations.projection import (
     MutationPathClassifier,
     ProjectedEndpoints,
@@ -138,11 +139,10 @@ _SANDBOX_GRANT_KINDS = frozenset({"sandbox.read", "sandbox.write"})
 
 # Approval modes surfaced as standard ACP session modes (id, name, description).
 _APPROVAL_MODES: tuple[tuple[str, str, str], ...] = (
-    ("manual", "Manual", "Every tool call that requires approval shows a prompt."),
-    ("auto", "Auto", "An LLM judge evaluates calls; only flagged ones prompt."),
-    ("bypass", "Bypass", "All tool calls are auto-approved."),
+    (ApprovalMode.MANUAL.value, "Manual", "Every tool call that requires approval shows a prompt."),
+    (ApprovalMode.AUTO.value, "Auto", "An LLM judge evaluates calls; only flagged ones prompt."),
+    (ApprovalMode.BYPASS.value, "Bypass", "All tool calls are auto-approved."),
 )
-_APPROVAL_MODE_IDS = frozenset(mode_id for mode_id, _, _ in _APPROVAL_MODES)
 
 # What this server dispatches and pushes beyond the ACP spec, declared in
 # ``initialize`` so a client can branch on the running build instead of on
@@ -503,6 +503,41 @@ class ChrysAcpServer:
 
         await session.host.event_bus.subscribe(SessionTitleUpdated, _on_title_updated)
 
+    async def _watch_approval_mode(self, session: ManagedSession) -> None:
+        """One delivery path, whether or not a prompt stream is also open."""
+
+        async def deliver(event: ApprovalModeUpdated) -> None:
+            if self._client is None or session.closing:
+                return
+            # A newer change can already be live while its notification is
+            # still waiting on another listener. Each warning stays with its event.
+            mode = session.host.approval_mode.value
+            await self._client.session_update(
+                session_id=session.session_id,
+                update=acp_schema.CurrentModeUpdate(sessionUpdate="current_mode_update", currentModeId=mode),
+            )
+            if event.prejudge_warning is not None:
+                await self._send_warning(session.session_id, event.prejudge_warning)
+
+        async def on_mode(event: ApprovalModeUpdated) -> None:
+            if event.session_id != session.session_id or session.closing:
+                return
+            # Preserve inline backpressure, but let close interrupt a stalled
+            # transport before it waits for this command's mutation lock.
+            # Enqueue the update before a concurrent close can preempt delivery.
+            delivery = asyncio.create_task(deliver(event), eager_start=True)
+            session.mode_deliveries.add(delivery)
+            try:
+                await delivery
+            except asyncio.CancelledError:
+                owner = asyncio.current_task()
+                if not session.closing or (owner is not None and owner.cancelling()):
+                    raise
+            finally:
+                session.mode_deliveries.discard(delivery)
+
+        await session.host.event_bus.subscribe(ApprovalModeUpdated, on_mode)
+
     async def _watch_nested_wait_cancellations(self, session: ManagedSession) -> None:
         """Subscribe out of band so serialized prompt delivery cannot hide cancellation."""
         session_id = session.session_id
@@ -564,6 +599,7 @@ class ChrysAcpServer:
         # before the failure propagates.
         try:
             await self._watch_session_titles(session)
+            await self._watch_approval_mode(session)
             await self._watch_nested_wait_cancellations(session)
             for warning in warnings:
                 await self._send_warning(session.session_id, warning)
@@ -619,6 +655,8 @@ class ChrysAcpServer:
             if not result.reused_existing:
                 check_active()
                 await self._watch_session_titles(session)
+                check_active()
+                await self._watch_approval_mode(session)
                 check_active()
                 await self._watch_nested_wait_cancellations(session)
             if self._client is not None:
@@ -1039,23 +1077,12 @@ class ChrysAcpServer:
     async def set_session_mode(self, mode_id: str, session_id: str, **kwargs: Any) -> acp_schema.SetSessionModeResponse:
         """Set the session approval mode (standard ACP session mode)."""
         _ = kwargs
-        if mode_id not in _APPROVAL_MODE_IDS:
+        if mode_id not in ApprovalMode:
             raise invalid_params({"details": "mode_id must be manual, auto, or bypass."})
         try:
-            result = await self._manager.set_approval_mode(session_id, mode_id)
+            await self._manager.set_approval_mode(session_id, mode_id)
         except Exception as exc:
             raise _request_error(exc) from exc
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                await self._client.session_update(
-                    session_id=session_id,
-                    update=acp_schema.CurrentModeUpdate(
-                        sessionUpdate="current_mode_update", currentModeId=result.mode or mode_id
-                    ),
-                )
-            if result.prejudge_warning is not None:
-                with contextlib.suppress(Exception):
-                    await self._send_warning(session_id, result.prejudge_warning)
         return acp_schema.SetSessionModeResponse()
 
     async def set_session_model(
@@ -1709,12 +1736,6 @@ class ChrysAcpServer:
             return True
         if isinstance(event, Warning):
             await self._send_warning(event_session_id, event)
-            return True
-        if isinstance(event, ApprovalModeUpdated):
-            await client.session_update(
-                session_id=event_session_id,
-                update=acp_schema.CurrentModeUpdate(sessionUpdate="current_mode_update", currentModeId=event.mode),
-            )
             return True
         if isinstance(event, ContextCompressed):
             await client.ext_notification(

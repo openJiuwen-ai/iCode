@@ -61,6 +61,20 @@ def _queue(
     )
 
 
+async def test_edit_during_flush_of_an_immediate_write_restarts_debounce(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder = _Recorder()
+    queue = _queue(monkeypatch, recorder)
+    key = "approval.default_mode"
+    queue.schedule({key: "manual"})
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(queue.persist_immediately({key: "auto"}, bool), eager_start=True)
+        tasks.create_task(queue.flush(), eager_start=True)
+        queue.schedule({key: "bypass"})
+    if queue.save_task is not None:
+        await queue.save_task
+    assert [values[key] for values, _, _ in recorder.calls] == ["manual", "auto", "bypass"]
+
+
 async def test_settings_queue_merges_edits_into_one_write(monkeypatch: pytest.MonkeyPatch) -> None:
     recorder = _Recorder()
     queue = _queue(monkeypatch, recorder)
@@ -157,6 +171,43 @@ async def test_settings_queue_flush_surfaces_an_environmental_failure(monkeypatc
     assert [str(exc) for exc in failures] == ["locked"]
 
 
+async def test_immediate_receipt_is_taken_before_next_writer_or_flush(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder = _Recorder()
+    queue = _queue(monkeypatch, recorder)
+    key = "approval.default_mode"
+    seen = []
+
+    def receipt(saved: bool) -> str:
+        assert saved
+        seen.append(recorder.calls[-1][0][key])
+        return seen[-1]
+
+    async with asyncio.TaskGroup() as tasks:
+        async with queue._write_lock:
+            first = tasks.create_task(queue.persist_immediately({key: "auto"}, receipt), eager_start=True)
+            second = tasks.create_task(queue.persist_immediately({key: "manual"}, receipt), eager_start=True)
+            flush = tasks.create_task(queue.flush(), eager_start=True)
+        assert await flush
+        assert seen == ["auto", "manual"]
+    assert first.result() == "auto"
+    assert second.result() == "manual"
+
+
+async def test_cancelled_immediate_writer_finishes_its_dequeued_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder = _Recorder()
+    queue = _queue(monkeypatch, recorder)
+    async with queue._write_lock:
+        queue.schedule({"ui.theme": "dark"})
+        write = asyncio.create_task(
+            queue.persist_immediately({"approval.default_mode": "auto"}, bool), eager_start=True
+        )
+        write.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await write
+    await queue.flush()
+    assert [patch for patch, _, _ in recorder.calls] == [{"ui.theme": "dark"}, {"approval.default_mode": "auto"}]
+
+
 async def test_immediate_write_commits_the_pending_batch_before_later_edits(monkeypatch: pytest.MonkeyPatch) -> None:
     recorder = _Recorder()
     receipts: list[str] = []
@@ -164,7 +215,7 @@ async def test_immediate_write_commits_the_pending_batch_before_later_edits(monk
     queue = _queue(monkeypatch, recorder, on_written=lambda result: receipts.append(result.written[key]))
 
     queue.schedule({key: "manual"})
-    await queue.persist_immediately({key: "bypass"})
+    assert await queue.persist_immediately({key: "bypass"}, bool)
     queue.schedule({key: "auto"})
     assert await queue.flush()
     assert receipts == ["manual", "bypass", "auto"]
@@ -196,7 +247,7 @@ async def test_flush_joins_an_immediate_write_after_the_debounce_ends(monkeypatc
     debounce = queue.save_task
     assert debounce is not None
     async with asyncio.TaskGroup() as tasks:
-        tasks.create_task(queue.persist_immediately({key: "bypass"}), eager_start=True)
+        write = tasks.create_task(queue.persist_immediately({key: "bypass"}, bool), eager_start=True)
         await debounce
         await asyncio.wait_for(committed.wait(), DEFAULT_WAIT_TIMEOUT)
         flush = tasks.create_task(queue.flush(), eager_start=True)
@@ -205,6 +256,7 @@ async def test_flush_joins_an_immediate_write_after_the_debounce_ends(monkeypatc
         finally:
             release.set()
     assert flush.result() is True
+    assert await write
     assert [values[key] for values, _, _ in recorder.calls] == ["manual", "bypass"]
 
 

@@ -316,6 +316,27 @@ async def test_approval_mode_row_hides_bypass_and_confirms_only_the_move_to_auto
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_approval_confirmation_survives_an_intervening_default_write(confirmed: bool) -> None:
+    ports = StubPorts()
+    callbacks = []
+    ports.confirm = lambda _message, callback: callbacks.append(callback)
+    async with Host().run_test(size=(100, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        await pilot.pause()
+        row = _rows(dialog)["approval.default_mode"]
+        select = row.query_one(Select)
+        select.value = "auto"
+        await pilot.pause()
+        ports.handle.note_approval_default_written("bypass")
+        row.project()
+        callbacks.pop()(confirmed)
+        await pilot.pause()
+        assert select.value == ("auto" if confirmed else "bypass")
+        assert ports.persisted == ([{"approval.default_mode": "auto"}] if confirmed else [])
+
+
+@pytest.mark.asyncio
 async def test_dangerous_bool_confirms_when_enabling_and_reverts_when_declined() -> None:
     ports = StubPorts()
     ports.confirm_answer = False

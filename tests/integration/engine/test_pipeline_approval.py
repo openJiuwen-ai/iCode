@@ -373,7 +373,7 @@ class TestInterruptWhileTheJudgeReviews:
             MockResponse(text="never reached"),
         ]
         ctx = await make_pipeline_ctx(responses, approval_overrides={"guarded_echo": "require"})
-        await ctx.bus.publish(SetApprovalMode(mode="auto", persist=False), raise_handler_errors=True)
+        await ctx.bus.publish(SetApprovalMode(mode="auto"), raise_handler_errors=True)
         port = _DeferringApprovalPort()
         controller = ApprovalQueueController(port)
         await ctx.bus.subscribe(ApprovalRequest, controller.on_request)

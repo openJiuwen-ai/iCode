@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     # (top of file) keeps all annotations as strings, so this import never
     # executes at runtime.
     import asyncio
+    from collections.abc import Awaitable, Callable
 
     from chrys.foundation.models.workspace_operations import WorkspaceDefinitionEdit
     from chrys.service.mutations.types import RestoreResult
@@ -509,19 +510,33 @@ class SettingsReload(Event):
     """The default model was just set for the whole process: what this session settled on earlier ends."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class ApprovalDefaultWrite:
+    """Default observed by the writer before releasing the settings queue."""
+
+    saved: bool
+    effective_mode: str | None = None
+    from_env: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class ApprovalModeResult:
+    """Outcome of this request, independent of notifications or later changes."""
+
+    mode: str
+    session_id: str | None
+    revision: int = 0
+    default_write: ApprovalDefaultWrite | None = None
+    warning_codes: tuple[str, ...] = ()
+
+
 @dataclass
 class SetApprovalMode(Event):
-    """User changes the approval mode (manual/auto/bypass).
+    """Set the launch policy. Only the engine settles this command."""
 
-    The engine updates ``ApprovalMiddleware`` and echoes ``ApprovalModeUpdated``
-    so the TUI can refresh the badge from the authoritative backend state.
-    ``persist`` controls whether the mode is also written as the global default;
-    ACP session-mode changes set this false. A frontend that owns an ordered
-    settings writer can request "frontend" and save the confirmed mode itself.
-    """
-
-    mode: str = ""  # "manual" | "auto" | "bypass"
-    persist: bool | Literal["frontend"] = True
+    mode: str = ""
+    reserve_write: Callable[[str], Awaitable[ApprovalDefaultWrite]] | None = field(default=None, repr=False)
+    result: ApprovalModeResult | None = field(default=None, init=False, compare=False, repr=False)
 
 
 @dataclass
@@ -1134,10 +1149,8 @@ class ApprovalModeUpdated(Event):
     """
 
     mode: str = ""  # "manual" | "auto" | "bypass"
-    saved_as_default: bool = False
-    """This update also committed the global default for future launches."""
-    save_in_frontend: bool = False
-    """The requesting frontend owns the write for this confirmed choice."""
+    revision: int = 0
+    """Host-local order. A reentrant listener may deliver an older snapshot last."""
     prejudge_warning: Warning | None = None
 
 

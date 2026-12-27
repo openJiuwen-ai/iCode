@@ -8,6 +8,7 @@ import asyncio
 
 import pytest
 
+from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionError, ManagedSession
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings
@@ -15,6 +16,7 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentProfileSwitch,
+    ApprovalModeResult,
     ApprovalModeUpdated,
     Error,
     ModelProfileSwitched,
@@ -31,14 +33,19 @@ from chrys.foundation.events.types import (
     Warning,
     WorkspaceChange,
 )
+from chrys.foundation.platform import get_platform
+from chrys.sdk import ApprovalModes
 from chrys.service.profiles.models.schema import ModelProfile
+from tests.app.acp._server_fakes import _FakeClient
 from tests.app.acp._session_manager_fakes import (
     _CloseHost,
     _InjectHost,
     _manager,
     _StaticListStore,
 )
+from tests.app.acp._workspace_fixtures import workspace_acp as workspace_acp
 from tests.support.async_tasks import wait_for_completion
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 
 @pytest.mark.asyncio
@@ -271,6 +278,7 @@ async def test_set_approval_mode_publishes_session_scoped_event(tmp_path) -> Non
     async def _echo(event: SetApprovalMode) -> None:
         seen.append(event)
         await bus.publish(ApprovalModeUpdated(mode=event.mode, session_id="s1"))
+        event.result = ApprovalModeResult(mode=event.mode, session_id="s1")
 
     await bus.subscribe(SetApprovalMode, _echo)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
@@ -285,8 +293,141 @@ async def test_set_approval_mode_publishes_session_scoped_event(tmp_path) -> Non
     assert result.mode == "auto"
     assert len(seen) == 1
     assert seen[0].mode == "auto"
-    assert seen[0].persist is False
+    assert seen[0].reserve_write is None
     assert seen[0].session_id == "s1"
+
+
+@pytest.mark.asyncio
+async def test_reentrant_sdk_change_keeps_acp_notifications_current(workspace_acp, tmp_path) -> None:
+    session = await workspace_acp.new_session(cwd=str(tmp_path), mcp_servers=None)
+    server = ChrysAcpServer(workspace_acp, initial_vision=False)
+    client = _FakeClient()
+    server.on_connect(client)
+    bus = session.host.event_bus
+    sdk = ApprovalModes(bus, session_id=session.session_id)
+
+    async def change_again(event: ApprovalModeUpdated) -> None:
+        if event.mode == "auto":
+            await sdk.set_mode("manual")
+
+    await bus.subscribe(ApprovalModeUpdated, change_again)
+    await server._watch_approval_mode(session)
+    await server.set_session_mode("auto", session.session_id)
+    assert session.host.approval_mode.value == "manual"
+    assert [item.update.current_mode_id for item in client.updates] == ["manual", "manual"]
+
+
+@pytest.mark.asyncio
+async def test_mode_delivery_reads_live_mode_before_the_next_update_reaches_acp(workspace_acp, tmp_path) -> None:
+    session = await workspace_acp.new_session(cwd=str(tmp_path), mcp_servers=None)
+    server = ChrysAcpServer(workspace_acp, initial_vision=False)
+    client = _FakeClient()
+    server.on_connect(client)
+    bus = session.host.event_bus
+    sdk = ApprovalModes(bus, session_id=session.session_id)
+    # Leaving bypass produces a warning belonging to the first request.
+    policy = get_platform().config_dir / "prejudge.yaml"
+    policy.parent.mkdir(parents=True, exist_ok=True)
+    policy.write_text("rules: [", encoding="utf-8")
+    release = {"manual": asyncio.Event(), "bypass": asyncio.Event()}
+
+    async def hold(event: ApprovalModeUpdated) -> None:
+        await release[event.mode].wait()
+
+    await bus.subscribe(ApprovalModeUpdated, hold)
+    await server._watch_approval_mode(session)
+    async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(server.set_session_mode("manual", session.session_id), eager_start=True)
+        assert session.host.approval_mode.value == "manual" and not first.done()
+        second = tasks.create_task(sdk.set_mode("bypass"), eager_start=True)
+        assert session.host.approval_mode.value == "bypass" and not second.done()
+        release["manual"].set()
+        await first
+        assert not second.done()
+        assert [item.update.current_mode_id for item in client.updates] == ["bypass"]
+        release["bypass"].set()
+    assert [item.update.current_mode_id for item in client.updates] == ["bypass", "bypass"]
+    assert [notice["code"] for method, notice in client.ext_notifications if method == "chrys/warning"] == [
+        "prejudge_unavailable"
+    ]
+    assert second.result().warning_codes == ()
+
+
+@pytest.mark.asyncio
+async def test_cancelling_mode_caller_interrupts_the_listener(workspace_acp, tmp_path) -> None:
+    session = await workspace_acp.new_session(cwd=str(tmp_path), mcp_servers=None)
+    bus = session.host.event_bus
+    sdk = ApprovalModes(bus, session_id=session.session_id)
+    blocked = asyncio.get_running_loop().create_future()
+
+    async def hold(_event: ApprovalModeUpdated) -> None:
+        await blocked
+
+    await bus.subscribe(ApprovalModeUpdated, hold)
+    async with asyncio.TaskGroup() as tasks:
+        caller = tasks.create_task(sdk.set_mode("manual"), eager_start=True)
+        assert session.host.approval_mode.value == "manual" and not caller.done()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+    assert blocked.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_sdk_rejects_mode_changes_while_acp_close_drains_a_prompt(workspace_acp, tmp_path) -> None:
+    server = ChrysAcpServer(workspace_acp, initial_vision=False)
+    client = _FakeClient()
+    server.on_connect(client)
+    sid = (await server.new_session(cwd=str(tmp_path))).session_id
+    session = workspace_acp.get(sid)
+    sdk = ApprovalModes(session.host.event_bus, session_id=sid)
+    await server.set_session_mode("manual", sid)
+
+    async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks, session.prompt_lock:
+        closing = tasks.create_task(server.close_session(sid), eager_start=True)
+        assert session.closing and not closing.done()
+        assert session.host.engine.current.loaded is not None
+        with pytest.raises(RuntimeError, match="active session"):
+            await sdk.set_mode("bypass")
+        assert session.host.approval_mode.value == "manual"
+
+    assert session.host.engine.current.loaded is None
+    assert [u.update.current_mode_id for u in client.updates if u.update.session_update == "current_mode_update"] == [
+        "manual"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_immediately", [True, False])
+async def test_close_interrupts_mode_delivery_to_a_stalled_client(
+    workspace_acp, tmp_path, close_immediately: bool
+) -> None:
+    modes: list[str] = []
+    started = asyncio.Event()
+    blocked = asyncio.Event()
+
+    class Client(_FakeClient):
+        async def session_update(self, **kwargs):
+            modes.append(kwargs["update"].current_mode_id)
+            started.set()
+            if not close_immediately and len(modes) == 1:
+                await blocked.wait()
+
+    session = await workspace_acp.new_session(cwd=str(tmp_path), mcp_servers=None)
+    sid = session.session_id
+    server = ChrysAcpServer(workspace_acp, initial_vision=False)
+    server.on_connect(Client())
+    await server._watch_approval_mode(session)
+
+    async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks:
+        tasks.create_task(server.set_session_mode("auto", sid))
+        if not close_immediately:
+            await started.wait()
+            assert session.mutation_lock.locked()
+            await ApprovalModes(session.host.event_bus, session_id=sid).set_mode("bypass")
+        tasks.create_task(server.close_session(sid))
+    assert modes == (["auto"] if close_immediately else ["auto", "bypass"])
+    assert session.host.engine.current.loaded is None
 
 
 @pytest.mark.asyncio
@@ -298,7 +439,7 @@ async def test_concurrent_approval_mode_updates_resolve_independently(tmp_path) 
     async def _echo(event: SetApprovalMode) -> None:
         await asyncio.sleep(0)
         seen.append(event.mode)
-        await bus.publish(ApprovalModeUpdated(mode=event.mode, session_id="s1"))
+        event.result = ApprovalModeResult(mode=event.mode, session_id="s1")
 
     await bus.subscribe(SetApprovalMode, _echo)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]

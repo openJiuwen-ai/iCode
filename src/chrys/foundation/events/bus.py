@@ -53,14 +53,25 @@ class EventBus:
         self._handlers: dict[type[Event], list[Callable[..., Awaitable[None]]]] = defaultdict(list)
         self._streams: list[_EventStream] = []
 
-    async def publish(self, event: Event, *, raise_handler_errors: bool = False) -> None:
-        """Publish an event to all subscribers."""
+    async def publish(
+        self, event: Event, *, raise_handler_errors: bool = False, isolate_handler_cancellation: bool = False
+    ) -> None:
+        """Publish inline to all subscribers.
+
+        With isolation, a handler's cancelled dependency counts as a handler
+        error. Cancellation of the publishing task always propagates.
+        """
         event_type = type(event)
         failures: list[Exception] = []
         for handler in list(self._handlers.get(event_type, [])):
             try:
                 await handler(event)
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    owner = asyncio.current_task()
+                    if not isolate_handler_cancellation or owner is None or owner.cancelling():
+                        raise
+                    exc = RuntimeError(f"EventBus handler cancelled for {event_type.__name__}")
                 failures.append(exc)
                 logger.exception("EventBus handler failed for %s", event_type.__name__)
         for stream in list(self._streams):

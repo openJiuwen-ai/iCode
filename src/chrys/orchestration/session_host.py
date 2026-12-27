@@ -463,7 +463,6 @@ class ChrysSessionHost:
             async_subagents=async_subagents,
             auto_memory_host=auto_memory_host,
         )
-        self._approval_mode = self._engine.session.approval_mode
 
     @property
     def event_bus(self) -> EventBus:
@@ -502,8 +501,8 @@ class ChrysSessionHost:
 
     @property
     def approval_mode(self) -> ApprovalMode:
-        """Initial approval mode used when the engine was built."""
-        return self._approval_mode
+        """Live mode, including session-only changes made after startup."""
+        return self._engine.approval_mode
 
     @property
     def vision_enabled(self) -> bool:

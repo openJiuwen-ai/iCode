@@ -8,12 +8,11 @@ import asyncio
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from unittest.mock import MagicMock, create_autospec
 
 import pytest
 
-import chrys.orchestration.engine.engine as engine_module
 from chrys.foundation.config.settings import (
     Settings,
 )
@@ -46,6 +45,7 @@ from chrys.orchestration.engine.assembly import assemble_agent_engine
 from chrys.orchestration.engine.state import lifecycle_permits
 from chrys.orchestration.engine.workspaces import MembershipWrite, WorkspacePlan
 from chrys.orchestration.sub_agents.tools import SubAgentTools
+from chrys.sdk import ApprovalDefaultWrite, ApprovalModes
 from chrys.service.agent_middleware.control.approval import ApprovalMiddleware
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.profiles.agents.schema import (
@@ -367,6 +367,155 @@ async def test_workspace_change_derives_settings_from_the_new_root(
     assert engine.settings is replacement_settings
 
 
+async def test_sdk_rejects_unbound_stale_and_closed_requests_before_writing() -> None:
+    bus = EventBus()
+    engine = assemble_agent_engine(bus, settings=Settings())
+    engine.session.session_id = "sid"
+    sdk = ApprovalModes(bus, session_id="sid")
+    with pytest.raises(PermissionError):
+        await sdk.set_mode("auto", save_default=True)
+    with pytest.raises(RuntimeError, match="active session"):
+        await sdk.set_mode("auto")
+    await bus.subscribe(SetApprovalMode, engine._on_set_approval_mode)
+    with pytest.raises(RuntimeError, match="active session"):
+        await sdk.set_mode("auto")
+    install_loaded_agent(engine, bindings=_ApprovalTarget())
+    assert (await sdk.set_mode("manual")).session_id == "sid"
+    with pytest.raises(RuntimeError, match="active session"):
+        await ApprovalModes(bus, session_id="other").set_mode("auto")
+    engine.session.shutting_down = True
+    with pytest.raises(RuntimeError, match="active session"):
+        await sdk.set_mode("bypass")
+    assert engine.approval_mode is ApprovalMode.MANUAL
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+async def test_sdk_restores_runtime_before_any_write_on_failed_propagation(
+    monkeypatch: pytest.MonkeyPatch, rollback_fails: bool
+) -> None:
+    bus = EventBus()
+    engine = assemble_agent_engine(bus, settings=Settings())
+    executor = _ApprovalTarget()
+    install_loaded_agent(engine, bindings=executor)
+    await bus.subscribe(SetApprovalMode, engine._on_set_approval_mode)
+    failed = create_autospec(
+        engine.workflows.set_approval_mode,
+        side_effect=[ValueError("failed"), ValueError("rollback") if rollback_fails else None],
+    )
+    monkeypatch.setattr(engine.workflows, "set_approval_mode", failed)
+    writer = MagicMock()
+    sdk = ApprovalModes(bus, reserve_write=writer)
+    with pytest.raises(RuntimeError if rollback_fails else ValueError):
+        await sdk.set_mode("auto", save_default=True)
+    assert engine.session.shutting_down is rollback_fails
+    assert engine.approval_mode is ApprovalMode.MANUAL
+    assert executor.modes == [ApprovalMode.AUTO, ApprovalMode.MANUAL]
+    writer.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["synchronous", "asynchronous", "cancelled"])
+async def test_sdk_writer_exception_returns_partial_success(failure: str) -> None:
+    bus = EventBus()
+    engine = assemble_agent_engine(bus, settings=Settings())
+    await bus.subscribe(SetApprovalMode, engine._on_set_approval_mode)
+    updates: list[str] = []
+
+    async def observe(event: ApprovalModeUpdated) -> None:
+        updates.append(event.mode)
+
+    def fail(mode: str) -> asyncio.Future[ApprovalDefaultWrite]:
+        if failure == "synchronous":
+            raise OSError("write failed")
+        write = asyncio.get_running_loop().create_future()
+        if failure == "cancelled":
+            write.cancel()
+        else:
+            write.set_exception(OSError("write failed"))
+        return write
+
+    await bus.subscribe(ApprovalModeUpdated, observe)
+    result = await ApprovalModes(bus, reserve_write=fail).set_mode("auto", save_default=True)
+    assert engine.approval_mode is ApprovalMode.AUTO
+    assert updates == ["auto"]
+    assert result.default_write == ApprovalDefaultWrite(saved=False)
+    assert result.warning_codes == ("approval_default_save_failed",)
+
+
+async def test_sdk_failed_write_reports_its_own_mode_even_after_a_later_change() -> None:
+    bus = EventBus()
+    engine = assemble_agent_engine(bus, settings=Settings())
+    await bus.subscribe(SetApprovalMode, engine._on_set_approval_mode)
+    write = asyncio.get_running_loop().create_future()
+    writer = MagicMock(return_value=write)
+    sdk = ApprovalModes(bus, reserve_write=writer)
+    async with asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(sdk.set_mode("auto", save_default=True), eager_start=True)
+        assert engine.approval_mode is ApprovalMode.AUTO
+        assert not first.done()
+        second = await sdk.set_mode("bypass")
+        write.set_result(ApprovalDefaultWrite(saved=False))
+    writer.assert_called_once_with("auto")
+    assert second.mode == "bypass"
+    assert second.default_write is None
+    receipt = first.result()
+    assert 0 < receipt.revision < second.revision
+    assert receipt.mode == "auto"
+    assert receipt.default_write == ApprovalDefaultWrite(saved=False)
+    assert receipt.warning_codes == ("approval_default_save_failed",)
+    assert engine.approval_mode is ApprovalMode.BYPASS
+
+
+async def test_cancelled_sdk_caller_drains_the_accepted_write() -> None:
+    bus = EventBus()
+    engine = assemble_agent_engine(bus, settings=Settings())
+    await bus.subscribe(SetApprovalMode, engine._on_set_approval_mode)
+    write = asyncio.get_running_loop().create_future()
+    sdk = ApprovalModes(bus, reserve_write=lambda _mode: write)
+    task = asyncio.create_task(sdk.set_mode("auto", save_default=True), eager_start=True)
+    assert engine.approval_mode is ApprovalMode.AUTO
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done() and not write.cancelled()
+    write.set_result(ApprovalDefaultWrite(saved=True, effective_mode="auto"))
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert write.result().saved
+
+
+async def test_observer_failure_cannot_undo_a_settled_approval_command() -> None:
+    bus = EventBus()
+    engine = assemble_agent_engine(bus, settings=Settings())
+
+    async def broken_observer(_event: SetApprovalMode) -> None:
+        raise RuntimeError("observer failed")
+
+    await bus.subscribe(SetApprovalMode, engine._on_set_approval_mode)
+    await bus.subscribe(SetApprovalMode, broken_observer)
+    receipt = await ApprovalModes(bus).set_mode("bypass")
+    assert receipt.mode == engine.approval_mode.value == "bypass"
+
+
+async def test_echo_alone_cannot_settle_an_sdk_command() -> None:
+    bus = EventBus()
+
+    async def echo(event: SetApprovalMode) -> None:
+        await bus.publish(ApprovalModeUpdated(mode=event.mode, session_id=event.session_id))
+
+    await bus.subscribe(SetApprovalMode, echo)
+    with pytest.raises(RuntimeError, match="active session"):
+        await ApprovalModes(bus, session_id="sid").set_mode("auto")
+
+
+def _writer(engine):
+    def write(mode: str):
+        engine.settings_handle.note_approval_default_written(mode)
+        outcome = asyncio.get_running_loop().create_future()
+        outcome.set_result(ApprovalDefaultWrite(saved=True, effective_mode=engine.settings.default_approval_mode))
+        return outcome
+
+    return MagicMock(side_effect=write)
+
+
 async def test_set_approval_mode_updates_runtime_targets_and_persists_bypass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -389,30 +538,26 @@ async def test_set_approval_mode_updates_runtime_targets_and_persists_bypass(
     # Live workflow nodes are the fourth runtime target; the coordinator forwards to them.
     workflow_nodes = create_autospec(engine.workflows.set_approval_mode)
     monkeypatch.setattr(engine.workflows, "set_approval_mode", workflow_nodes)
-    persisted: list[str] = []
-
-    def persist_mode(mode: str) -> None:
-        persisted.append(mode)
-
-    monkeypatch.setattr(engine_module, "persist_approval_mode", persist_mode)
-
-    await engine._on_set_approval_mode(SetApprovalMode(mode="bypass"))
+    writer = _writer(engine)
+    await bus.subscribe(SetApprovalMode, engine._on_set_approval_mode)
+    receipt = await ApprovalModes(bus, reserve_write=writer).set_mode("bypass", save_default=True)
+    assert receipt.default_write == ApprovalDefaultWrite(saved=True, effective_mode="bypass")
 
     assert engine.session.approval_mode is ApprovalMode.BYPASS
     assert executor.modes == [ApprovalMode.BYPASS]
     assert sub_agents._approval_mode is ApprovalMode.BYPASS
     assert live_approval.approval_mode is ApprovalMode.BYPASS
     workflow_nodes.assert_called_once_with(ApprovalMode.BYPASS)
-    assert persisted == ["bypass"]
+    writer.assert_called_once_with("bypass")
     assert engine.settings.default_approval_mode == "bypass"
-    assert [(event.mode, event.session_id, event.saved_as_default) for event in events] == [("bypass", "sid", True)]
+    assert [(event.mode, event.session_id) for event in events] == [("bypass", "sid")]
 
 
 @pytest.mark.parametrize("mode", [ApprovalMode.MANUAL, ApprovalMode.AUTO])
 @pytest.mark.parametrize("failure", ["yaml", "rule", "grammar"])
-@pytest.mark.parametrize("persist", [False, True, "frontend"])
+@pytest.mark.parametrize("persist", [False, True])
 async def test_failed_prejudge_load_does_not_interrupt_approval_mode_propagation(
-    monkeypatch: pytest.MonkeyPatch, mode: ApprovalMode, failure: str, persist: bool | Literal["frontend"]
+    monkeypatch: pytest.MonkeyPatch, mode: ApprovalMode, failure: str, persist: bool
 ) -> None:
     from chrys.service.approval import prejudge_v2
 
@@ -431,8 +576,7 @@ async def test_failed_prejudge_load_does_not_interrupt_approval_mode_propagation
     bus = EventBus()
     engine = assemble_agent_engine(bus, settings=Settings(), initial_approval_mode=ApprovalMode.BYPASS)
     engine.session.session_id = "sid"
-    persist_mode = create_autospec(engine_module.persist_approval_mode, return_value=None)
-    monkeypatch.setattr(engine_module, "persist_approval_mode", persist_mode)
+    persist_mode = _writer(engine)
     tool = FunctionTool(name="bash")
     set_tool_kind(tool, KIND_SHELL)
     policy = ApprovalPolicy(ApprovalConfig(default="require"), tools=[tool])
@@ -468,15 +612,17 @@ async def test_failed_prejudge_load_does_not_interrupt_approval_mode_propagation
     try:
         # EventBus swallows handler errors: verify every target and a real
         # approval request, rather than just that publish() returned.
-        await bus.publish(SetApprovalMode(mode=mode.value, persist=persist))
+        command = SetApprovalMode(mode=mode.value, reserve_write=persist_mode if persist else None)
+        await bus.publish(command)
+        assert command.result is not None
+        assert command.result.warning_codes == ("prejudge_unavailable",)
         assert engine.session.approval_mode is mode
         assert main.approval_mode is mode
         assert child.approval_mode is mode
         assert sub_agents._approval_mode is mode
         workflow_nodes.assert_called_once_with(mode)
         assert [event.mode for event in updates] == [mode.value]
-        assert updates[0].saved_as_default is (persist is True)
-        assert updates[0].save_in_frontend is (persist == "frontend")
+        assert (command.result.default_write is not None) is persist
         if persist is True:
             persist_mode.assert_called_once_with(mode.value)
             assert engine.settings.default_approval_mode == mode.value
@@ -501,17 +647,13 @@ async def test_failed_prejudge_load_does_not_interrupt_approval_mode_propagation
         await bus.unsubscribe(ApprovalRequest, reject)
 
 
-async def test_setting_the_approval_mode_moves_its_provenance_with_the_value(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_setting_the_approval_mode_moves_its_provenance_with_the_value() -> None:
     """A live write is still a write: the layer that won has to change too."""
     bus = EventBus()
     loaded = LoadedSettings(settings=Settings(default_approval_mode="manual"), provenance={})
     engine = assemble_agent_engine(bus, loaded_settings=loaded)
     engine.session.session_id = "sid"
-    monkeypatch.setattr(engine_module, "persist_approval_mode", lambda _mode: None)
-
-    await engine._on_set_approval_mode(SetApprovalMode(mode="auto"))
+    await engine._on_set_approval_mode(SetApprovalMode(mode="auto", reserve_write=_writer(engine)))
 
     assert engine.settings.default_approval_mode == "auto"
     assert engine.loaded_settings.settings is engine.settings
@@ -529,16 +671,14 @@ async def test_changing_the_active_mode_preserves_a_default_sealed_by_the_enviro
     bus = EventBus()
     engine = assemble_agent_engine(bus, loaded_settings=loaded)
     engine.session.session_id = "sid"
-    monkeypatch.setattr(engine_module, "persist_approval_mode", lambda _mode: None)
-
-    await engine._on_set_approval_mode(SetApprovalMode(mode="auto"))
+    await engine._on_set_approval_mode(SetApprovalMode(mode="auto", reserve_write=_writer(engine)))
 
     assert engine.session.approval_mode is ApprovalMode.AUTO
     assert engine.settings.default_approval_mode == "manual"
     assert "approval.default_mode" in engine.loaded_settings.sealed_keys
 
 
-async def test_set_approval_mode_can_skip_global_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_set_approval_mode_can_skip_global_persistence() -> None:
     events: list[ApprovalModeUpdated] = []
     bus = EventBus()
     await bus.subscribe(ApprovalModeUpdated, lambda event: collect_events(events, event))
@@ -549,39 +689,30 @@ async def test_set_approval_mode_can_skip_global_persistence(monkeypatch: pytest
     sub_agents = _ApprovalTarget()
     install_loaded_agent(engine, bindings=executor)  # type: ignore[assignment]
     install_loaded_agent(engine, sub_agent_tools=sub_agents)  # type: ignore[assignment]
-    persisted: list[str] = []
-
-    def persist_mode(mode: str) -> None:
-        persisted.append(mode)
-
-    monkeypatch.setattr(engine_module, "persist_approval_mode", persist_mode)
-
-    await engine._on_set_approval_mode(SetApprovalMode(mode="bypass", persist=False))
-
+    writer = _writer(engine)
+    await bus.subscribe(SetApprovalMode, engine._on_set_approval_mode)
+    sdk = ApprovalModes(bus, reserve_write=writer)
+    await sdk.set_mode("bypass")
     assert engine.session.approval_mode is ApprovalMode.BYPASS
     assert executor.modes == [ApprovalMode.BYPASS]
     assert sub_agents.modes == [ApprovalMode.BYPASS]
-    assert persisted == []
+    writer.assert_not_called()
     assert settings.default_approval_mode == "manual"
-    assert [(event.mode, event.session_id, event.saved_as_default) for event in events] == [("bypass", "sid", False)]
+    assert [(event.mode, event.session_id) for event in events] == [("bypass", "sid")]
 
 
-async def test_set_approval_mode_ignores_invalid_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_set_approval_mode_ignores_invalid_mode() -> None:
     events: list[ApprovalModeUpdated] = []
     bus = EventBus()
     await bus.subscribe(ApprovalModeUpdated, lambda event: collect_events(events, event))
     engine = assemble_agent_engine(bus, settings=Settings())
-    persisted: list[str] = []
-
-    def persist_mode(mode: str) -> None:
-        persisted.append(mode)
-
-    monkeypatch.setattr(engine_module, "persist_approval_mode", persist_mode)
-
-    await engine._on_set_approval_mode(SetApprovalMode(mode="unknown"))
-
+    writer = _writer(engine)
+    await bus.subscribe(SetApprovalMode, engine._on_set_approval_mode)
+    sdk = ApprovalModes(bus, reserve_write=writer)
+    with pytest.raises(ValueError):
+        await sdk.set_mode("unknown", save_default=True)
     assert engine.session.approval_mode is ApprovalMode.MANUAL
-    assert persisted == []
+    writer.assert_not_called()
     assert events == []
 
 

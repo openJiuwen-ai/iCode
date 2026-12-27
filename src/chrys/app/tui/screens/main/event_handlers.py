@@ -8,7 +8,7 @@ import contextlib
 import json
 import logging
 import os
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -269,8 +269,6 @@ class BackendEventCallbacks:
     refresh_notification_settings: Callable[[], None]
     refresh_trajectory_verify_commands: Callable[[], None]
     settings_reloaded: Callable[[], None]
-    approval_default_saved: Callable[[str], None]
-    save_approval_default: Callable[[str], Awaitable[None]]
     apply_delegation: Callable[[InvocationEvent], bool] = lambda _event: False
     has_paused_delegation: Callable[[], bool] = lambda: False
     can_open_dialog: Callable[[], bool] = lambda: True
@@ -355,6 +353,7 @@ class BackendEventHandler:
         self._services = services
         self._view = view
         self._callbacks = callbacks
+        self._approval_revision = 0
         self._locale_controller = locale_controller
         self._dialog_gateway = UiGateway(
             view,
@@ -1862,16 +1861,22 @@ class BackendEventHandler:
 
     async def on_approval_mode_updated(self, event: ApprovalModeUpdated) -> None:
         """Sync the header badge + local cache from the backend's mode."""
-        if event.saved_as_default:
-            self._callbacks.approval_default_saved(event.mode)
+        if not self._callbacks.accept_approval_update(event):
+            return
+        # A newer choice can already be live even if its caller is cancelled
+        # before the corresponding update reaches this screen.
+        provider = self._services.engine_provider
+        if provider is not None:
+            live = provider().approval_update()
+            if live.revision > event.revision:
+                event = live
         try:
             mode = ApprovalMode(event.mode)
         except ValueError:
             return
-        if self._callbacks.accept_approval_update(event):
+        if event.revision >= self._approval_revision:
+            self._approval_revision = event.revision
             self._show_approval_mode(mode)
-        if event.save_in_frontend:
-            await self._callbacks.save_approval_default(mode.value)
 
     def _show_approval_mode(self, mode: ApprovalMode) -> None:
         s = self

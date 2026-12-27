@@ -9,6 +9,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.events.types import ApprovalModeUpdated
 from chrys.foundation.models.execution_validity import ExecutionValidity, ExecutionValidityLatch
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
@@ -80,6 +81,7 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         )
         # Launch policy survives session resets and is never restored from checkpoints.
         self.approval_mode = approval_mode or ApprovalMode.MANUAL
+        self.approval_revision = 0
         # The surface this launch serves. Opening or saving a session never
         # records it; a turn does, through ``mark_surface``.
         self.surface = surface
@@ -140,6 +142,12 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         # Monotonic session-level execution validity; invalidated synchronously on
         # shutdown, teardown, reset, or session restore.
         self._execution_validity_latch = ExecutionValidityLatch()
+
+    def approval_update(self) -> ApprovalModeUpdated:
+        """Capture the launch policy before publishing to asynchronous observers."""
+        return ApprovalModeUpdated(
+            mode=self.approval_mode.value, session_id=self.session_id, revision=self.approval_revision
+        )
 
     @property
     def new_session_agent(self) -> str:

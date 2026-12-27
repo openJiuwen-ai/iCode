@@ -216,7 +216,10 @@ Approval mode uses ACP's native session-mode mechanism, not an extension:
 - `session/new` / `session/load` advertise `modes` (`SessionModeState`):
   available `manual` / `auto` / `bypass` + the current mode.
 - `set_session_mode(mode_id, session_id)` switches it.
-- Changes are pushed as the standard `current_mode_update` (`session/update`).
+- A successful `session/set_mode` has an empty result. On a healthy connection
+  it emits one standard `current_mode_update` (`session/update`) per call, including
+  repeated selections and changes during a turn. Use the response to settle
+  the request. Notifications refresh the view and have no request ID.
 
 The switch is **per-session**: it updates the live approval middleware and does
 not write the global settings-document default. `session/set_config_option` can

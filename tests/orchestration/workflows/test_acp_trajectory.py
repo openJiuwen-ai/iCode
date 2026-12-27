@@ -88,7 +88,7 @@ workflow = wf.build()
     host = make_host(tmp_path, project=project, profiles=[external], allow_user_interaction=True)
 
     async def set_manual(event: WorkflowRunAccepted) -> None:
-        await host.event_bus.publish(SetApprovalMode(mode="manual", persist=False))
+        await host.event_bus.publish(SetApprovalMode(mode="manual"))
 
     async def approve(event: ApprovalRequest) -> None:
         await host.event_bus.publish(
