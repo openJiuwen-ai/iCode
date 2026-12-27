@@ -42,6 +42,7 @@ from tests.app.acp._session_manager_fakes import (
     _manager,
     _StaticListStore,
 )
+from tests.app.acp._workspace_fixtures import workspace_acp as workspace_acp
 from tests.support.async_tasks import wait_for_completion
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
@@ -293,6 +294,50 @@ async def test_set_approval_mode_publishes_session_scoped_event(tmp_path) -> Non
     assert seen[0].mode == "auto"
     assert seen[0].reserve_write is None
     assert seen[0].session_id == "s1"
+
+
+@pytest.mark.asyncio
+async def test_reentrant_sdk_change_keeps_acp_notifications_current(workspace_acp, tmp_path) -> None:
+    session = await workspace_acp.new_session(cwd=str(tmp_path), mcp_servers=None)
+    server = ChrysAcpServer(workspace_acp, initial_vision=False)
+    client = _FakeClient()
+    server.on_connect(client)
+    bus = session.host.event_bus
+    sdk = ApprovalModes(bus, session_id=session.session_id)
+
+    async def change_again(event: ApprovalModeUpdated) -> None:
+        if event.mode == "auto":
+            await sdk.set_mode("manual")
+
+    await bus.subscribe(ApprovalModeUpdated, change_again)
+    await server._watch_approval_mode(session)
+    await server.set_session_mode("auto", session.session_id)
+    assert session.host.approval_mode.value == "manual"
+    assert [item.update.current_mode_id for item in client.updates] == ["manual", "manual"]
+
+
+@pytest.mark.asyncio
+async def test_sdk_rejects_mode_changes_while_acp_close_drains_a_prompt(workspace_acp, tmp_path) -> None:
+    server = ChrysAcpServer(workspace_acp, initial_vision=False)
+    client = _FakeClient()
+    server.on_connect(client)
+    sid = (await server.new_session(cwd=str(tmp_path))).session_id
+    session = workspace_acp.get(sid)
+    sdk = ApprovalModes(session.host.event_bus, session_id=sid)
+    await server.set_session_mode("manual", sid)
+
+    async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks, session.prompt_lock:
+        closing = tasks.create_task(server.close_session(sid), eager_start=True)
+        assert session.closing and not closing.done()
+        assert session.host.engine.current.loaded is not None
+        with pytest.raises(RuntimeError, match="active session"):
+            await sdk.set_mode("bypass")
+        assert session.host.approval_mode.value == "manual"
+
+    assert session.host.engine.current.loaded is None
+    assert [u.update.current_mode_id for u in client.updates if u.update.session_update == "current_mode_update"] == [
+        "manual"
+    ]
 
 
 @pytest.mark.asyncio

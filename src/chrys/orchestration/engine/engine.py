@@ -215,6 +215,7 @@ class AgentEngine:
         self._hook_confirmations = hook_confirmations
         self._sandbox_hold = sandbox_hold
         self._subscribed = False
+        self._approval_changes_closed = False
         self._release_task: asyncio.Task[None] | None = None
         self._inflight_transitions: set[int] = set()
 
@@ -498,6 +499,10 @@ class AgentEngine:
     def approval_mode(self) -> ApprovalMode:
         """Live approval mode (updated by ``SetApprovalMode``)."""
         return self._session.approval_mode
+
+    def stop_approval_mode_changes(self) -> None:
+        """Refuse new SDK commands while the host drains work before shutdown."""
+        self._approval_changes_closed = True
 
     @property
     def recovered_from_sidecar(self) -> bool:
@@ -942,7 +947,7 @@ class AgentEngine:
 
     async def _on_set_approval_mode(self, event: SetApprovalMode) -> None:
         """Update the active approval mode on the running middleware."""
-        if self._session.shutting_down:
+        if self._approval_changes_closed or self._session.shutting_down:
             return
         # A launch-wide choice also covers workflow-only hosts with no chat
         # agent. An explicitly scoped request requires a live chat instance.

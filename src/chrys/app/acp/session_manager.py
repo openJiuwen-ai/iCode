@@ -505,6 +505,8 @@ class ManagedSession:
 
     def begin_close(self) -> None:
         self.closing = True
+        # Local SDK calls can reach the live engine without the ACP mutation lock.
+        self.host.engine.stop_approval_mode_changes()
         for delivery in self.mode_deliveries:
             delivery.cancel()
         for stop in self.workspace_preflight_stops:
