@@ -437,7 +437,6 @@ class ManagedSession:
 
     session_id: str
     cwd: str
-    profile_name: str
     host: ChrysSessionHost
     # Per-session auto-title generator; the bridge forwards its
     # ``SessionTitleUpdated`` events as ACP ``session_info_update``.
@@ -477,6 +476,12 @@ class ManagedSession:
     # drops a segment from history to ask for it again tells the client to
     # drop its messages.
     answer_message_ids: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    @property
+    def profile_name(self) -> str:
+        """The installed agent can follow a rename during any rebuild."""
+        profile = self.host.engine.agent_profile
+        return profile.name if profile else ""
 
     @property
     def turns_reserved(self) -> bool:
@@ -1110,7 +1115,6 @@ class AcpSessionManager:
             managed = ManagedSession(
                 session_id=session_id,
                 cwd=resolved_cwd,
-                profile_name=profile.name,
                 host=host,
                 title_updater=title_updater,
             )
@@ -1196,7 +1200,6 @@ class AcpSessionManager:
             managed = ManagedSession(
                 session_id=canonical_id,
                 cwd=resolved_cwd,
-                profile_name=host.engine.current_profile_snapshot().to_profile or meta.agent_profile,
                 host=host,
                 title_updater=title_updater,
             )
@@ -1598,17 +1601,15 @@ class AcpSessionManager:
                 # Invalid profiles publish an Error rather than ProfileSwitched, so reject
                 # here instead of waiting out the 60s timeout for an event that never comes.
                 raise _agent_profile_not_found(profile_name, self._agent_registry)
-            if session.profile_name == profile.name:
+            if session.host.engine.profile_in_force(profile):
                 return session.host.engine.current_profile_snapshot()
-            result = await self._await_runtime_mutation_locked(
+            return await self._await_runtime_mutation_locked(
                 session,
                 AgentProfileSwitch(profile_name=profile.name, session_id=session.host.session_id),
                 ProfileSwitched,
                 timeout_message=f"Timed out waiting for profile switch: {profile.name}",
                 failure_message="Profile switch failed.",
             )
-            session.profile_name = result.to_profile or profile.name
-            return result
 
     async def _await_runtime_mutation_locked(
         self,
@@ -1812,8 +1813,6 @@ class AcpSessionManager:
             if before is None or handle.base is before:
                 raise
             unfinished = str(exc)
-        # The rebuild may have fallen back from an agent whose file went away.
-        session.profile_name = session.host.engine.current_profile_snapshot().to_profile or session.profile_name
         try:
             async with asyncio.timeout_at(deadline):
                 await asyncio.to_thread(self._refresh_default_settings, strict=True)

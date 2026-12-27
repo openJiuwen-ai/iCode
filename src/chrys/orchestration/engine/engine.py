@@ -483,6 +483,10 @@ class AgentEngine:
             return KIND_SUB_AGENT
         return ""
 
+    def profile_in_force(self, target: AgentProfile) -> bool:
+        """Whether selecting this definition would leave the installed runtime unchanged."""
+        return self._controls.profile_in_force(target)
+
     def current_profile_snapshot(self) -> ProfileSwitched:
         """Build a no-op ``ProfileSwitched`` reflecting the live runtime.
 

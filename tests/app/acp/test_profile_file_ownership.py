@@ -331,7 +331,8 @@ def test_delete_persists_owned_cascade_without_saving_builtin_or_deleted_self_re
 
     assert not (user_dir / "Child.yaml").exists()
     assert not registry.get("Parent").sub_agents.agents
-    assert "Child" not in [ref.profile for ref in builtin.sub_agents.agents]
+    assert "Child" not in [ref.profile for ref in registry.get("Code").sub_agents.agents]
+    assert "Child" in [ref.profile for ref in builtin.sub_agents.agents]
     assert builtin_path.read_bytes() == before
     fresh = AgentProfileRegistry()
     fresh.load_all(user_dir=user_dir)

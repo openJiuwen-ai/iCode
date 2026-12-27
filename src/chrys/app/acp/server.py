@@ -2138,11 +2138,12 @@ class ChrysAcpServer:
         engine = session.host.engine
         details = engine.runtime_details
         model = details.model
+        profile = engine.agent_profile
         usage = engine.usage_publisher.make_usage_event(session_id=session_id)
         return {
             "sessionId": session_id,
             "agentProfile": session.profile_name,
-            "displayName": session.profile_name,
+            "displayName": (profile.display_name or profile.name) if profile else "",
             "modelProfileId": model.profile_id,
             "maxContextTokens": model.max_context_tokens,
             "inputTokens": usage.input_tokens,

@@ -227,7 +227,7 @@ async def test_fresh_prompt_and_rollback_share_one_turn_count(
     await engine.event_bus.subscribe(RollbackResult, lambda event: collect_events(results, event))
     if entry == "acp":
         manager = _manager(str(tmp_path), store)
-        manager._sessions[sid] = ManagedSession(sid, str(tmp_path), profile.name, _HostView(engine))  # type: ignore[arg-type]
+        manager._sessions[sid] = ManagedSession(sid, str(tmp_path), _HostView(engine))  # type: ignore[arg-type]
         server = ChrysAcpServer(manager, initial_vision=False)
         server.on_connect(_FakeClient())
         await server.ext_method(

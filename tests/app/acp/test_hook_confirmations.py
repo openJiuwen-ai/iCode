@@ -594,7 +594,6 @@ async def test_a_session_closes_its_confirmations_however_the_rest_of_its_shutdo
     session = ManagedSession(
         session_id=_SESSION,
         cwd="/workspace",
-        profile_name="Code",
         host=_FailingHost(bus),  # type: ignore[arg-type]
         title_updater=_FailingTitles(),  # type: ignore[arg-type]
         hook_confirmations=adapter,

@@ -460,7 +460,6 @@ async def _real_rollback_server(
     session = ManagedSession(
         session_id=engine.session_id,
         cwd=str(workspace),
-        profile_name=profile.name,
         host=_EngineHost(engine),  # type: ignore[arg-type]
     )
     manager._sessions[session.session_id] = session

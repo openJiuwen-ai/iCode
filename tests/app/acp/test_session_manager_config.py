@@ -501,7 +501,6 @@ def test_get_config_options_with_a_session_id_adds_that_sessions_scope(
     manager._sessions["s1"] = ManagedSession(
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_SettingsScopeHost(session_loaded),  # type: ignore[arg-type]
     )
 

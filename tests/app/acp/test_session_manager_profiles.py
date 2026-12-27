@@ -1026,7 +1026,6 @@ def _manager_with_active_session(model_registry: ModelProfileRegistry, cwd: Path
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(cwd),
-        profile_name="Code",
         host=_InjectHost(EventBus(), is_turn_active=False),  # ty: ignore[invalid-argument-type]
     )
     return manager

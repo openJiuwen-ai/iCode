@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -217,6 +217,68 @@ async def test_the_report_does_not_claim_which_settings_took_effect(acp: Acp) ->
     assert "controls.reload_done" in lines
     assert "controls.reload_applied" not in lines
     assert lines["controls.settings_restart_required"] == "Not applied by this reload: ui.chat.image_graphics"
+
+
+@pytest.mark.parametrize("change", ["replace", "rename", "rename-on-option"])
+async def test_ordinary_reload_tracks_the_running_agent_until_an_explicit_pick(acp: Acp, change: str) -> None:
+    session = await acp.open("one")
+    engine = session.host.engine
+    other = await acp.open("other")
+    original = engine.agent_profile
+    assert original is not None and original.id
+    client = _FakeClient()
+    acp.server.on_connect(client)
+
+    expected = original
+    if change != "replace":
+        expected = replace(original, name="Renamed", display_name="Original", instructions="Stay active.")
+        save_agent(expected)
+    replacement = replace(original, id="c0ffee000002", instructions="Use the new agent.")
+    save_agent(replacement)
+
+    if change == "rename-on-option":
+        await acp.set_option(session, "rollback_snapshots_keep", "7")
+    else:
+        await acp.reload(session)
+
+    assert engine.agent_profile.id == original.id
+    assert engine.current.manifest.profile_instructions == expected.instructions
+    assert engine.current_profile_snapshot().to_profile == expected.name
+    (update,) = [payload for method, payload in client.ext_notifications if method == "chrys/runtime_update"]
+    assert update["sessionId"] == session.session_id
+    assert update["runtime"]["agentProfile"] == session.profile_name == expected.name
+    assert update["runtime"]["displayName"] == (expected.display_name or expected.name)
+
+    reply = await acp.server.ext_method(
+        "session/switch_agent", {"sessionId": session.session_id, "agentProfile": replacement.id}
+    )
+    assert reply["toProfile"] == session.profile_name == AGENT
+    assert engine.agent_profile.id == replacement.id
+    assert engine.current.manifest.profile_instructions == replacement.instructions
+    runtime = acp.server._runtime_payload(session.session_id)
+    assert runtime["agentProfile"] == runtime["displayName"] == AGENT
+    assert other.host.engine.agent_profile.id == original.id
+    assert acp.server._runtime_payload(other.session_id)["agentProfile"] == original.name
+
+
+async def test_explicit_pick_applies_edits_and_child_removal_to_the_same_agent(acp: Acp) -> None:
+    session = await acp.open("one")
+    engine = session.host.engine
+    original = engine.agent_profile
+    acp.manager.write_agent_profile({"name": "Child", "sub_agent_only": True})
+    data = acp.manager.read_agent_profile(AGENT)
+    data["instructions"] = "Delegate the task."
+    data["sub_agents"] = {"agents": [{"profile": "Child", "tool_name": "delegate"}]}
+    acp.manager.write_agent_profile(data)
+    await acp.manager.switch_agent(session.session_id, AGENT)
+    assert engine.agent_profile.id == original.id
+    assert engine.current.manifest.profile_instructions == "Delegate the task."
+    assert "delegate" in engine.current_profile_snapshot().sub_agent_tool_names
+
+    acp.manager.delete_agent_profile("Child")
+    assert "delegate" in engine.current_profile_snapshot().sub_agent_tool_names
+    await acp.manager.switch_agent(session.session_id, AGENT)
+    assert "delegate" not in engine.current_profile_snapshot().sub_agent_tool_names
 
 
 async def test_the_agent_a_full_reload_fell_back_to_is_the_one_the_client_is_told(acp: Acp) -> None:

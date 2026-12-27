@@ -54,7 +54,6 @@ async def test_set_workspace_rejects_nonexistent_dir(tmp_path) -> None:
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -72,7 +71,6 @@ async def test_switch_agent_rejects_unknown_profile(tmp_path) -> None:
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_CloseHost(),
     )
 
@@ -88,6 +86,7 @@ async def test_switch_agent_same_profile_is_noop(tmp_path) -> None:
     host.event_bus = EventBus()  # type: ignore[attr-defined]
     # The live engine snapshot carries the current runtime so the no-op response
     # does not blank out the client's model/tool/skill state.
+    host.engine.agent_profile = manager._agent_registry.get("Code")
     host.engine.snapshot = ProfileSwitched(
         from_profile="Code",
         to_profile="Code",
@@ -111,7 +110,6 @@ async def test_switch_agent_same_profile_is_noop(tmp_path) -> None:
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=host,
     )
 
@@ -145,7 +143,6 @@ async def test_switch_agent_surfaces_rebuild_failure(tmp_path) -> None:
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Bootstrap",
         host=_InjectHost(bus, is_turn_active=False),  # type: ignore[arg-type]
     )
 
@@ -159,7 +156,6 @@ async def test_inject_rejects_when_no_active_turn(tmp_path) -> None:
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(EventBus(), is_turn_active=False),  # type: ignore[arg-type]
     )
 
@@ -185,7 +181,6 @@ async def test_inject_publishes_user_inject_when_active(tmp_path) -> None:
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -220,7 +215,6 @@ async def test_rollback_ignores_non_fatal_restore_warnings(tmp_path) -> None:
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(bus, is_turn_active=False),  # type: ignore[arg-type]
     )
 
@@ -254,7 +248,6 @@ async def test_rollback_refusal_warning_fails_request(
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(bus, is_turn_active=False),  # type: ignore[arg-type]
     )
 
@@ -276,7 +269,6 @@ async def test_set_approval_mode_publishes_session_scoped_event(tmp_path) -> Non
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -304,7 +296,6 @@ async def test_concurrent_approval_mode_updates_resolve_independently(tmp_path) 
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -329,7 +320,6 @@ async def test_set_model_profile_surfaces_rebuild_failure(tmp_path) -> None:
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -352,7 +342,6 @@ async def test_set_workspace_surfaces_rebuild_failure(tmp_path) -> None:
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -379,7 +368,7 @@ async def test_reload_settings_keeps_the_shared_registry_until_a_renamed_child_i
     before = registry.snapshot()
     bus = EventBus()
     manager._sessions["s1"] = ManagedSession(
-        session_id="s1", cwd=str(tmp_path), profile_name="Alpha", host=_InjectHost(bus, is_turn_active=True)
+        session_id="s1", cwd=str(tmp_path), host=_InjectHost(bus, is_turn_active=True)
     )
     builds = []
 
@@ -416,7 +405,6 @@ async def test_reload_settings_surfaces_rebuild_failure(tmp_path) -> None:
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -440,7 +428,6 @@ async def test_reload_settings_surfaces_handler_error(tmp_path) -> None:
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -465,7 +452,6 @@ async def test_reload_settings_awaits_completion_event(monkeypatch: pytest.Monke
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -497,7 +483,6 @@ async def test_concurrent_model_switches_resolve_independently(tmp_path) -> None
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
         cwd=str(tmp_path),
-        profile_name="Code",
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
     manager._model_registry.register(ModelProfile(id="a", name="A"))
@@ -519,9 +504,7 @@ async def test_rollback_error_contains_readable_files_and_syncs_only_a_reached_t
 
     manager = _manager(str(tmp_path), _StaticListStore([]))
     bus = EventBus()
-    session = ManagedSession(
-        session_id="s1", cwd=str(tmp_path), profile_name="Code", host=_InjectHost(bus, is_turn_active=False)
-    )
+    session = ManagedSession(session_id="s1", cwd=str(tmp_path), host=_InjectHost(bus, is_turn_active=False))
     manager._sessions["s1"] = session
     synchronized = []
 

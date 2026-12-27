@@ -345,7 +345,7 @@ class RuntimeControls:
             await self._bus.publish(prejudge_warning)
         await self._bus.publish(updated)
 
-    def _profile_in_force(self, target: AgentProfile) -> bool:
+    def profile_in_force(self, target: AgentProfile) -> bool:
         """A native pick installs the requested definition. Plugin builds refresh their own root."""
         current = self._session.agent_profile
         if current is None or self._current.loaded is None:
@@ -382,25 +382,25 @@ class RuntimeControls:
 
         permit = await self._permits.acquire_rebuild_permit(token)
         if isinstance(permit, RebuildPermitDenied):
-            active = self._profile_in_force(new_profile)
+            active = self.profile_in_force(new_profile)
             if await self._publish_profile_satisfied_or_denied(active, permit, token.session_id):
                 self._record_new_session_agent(event, new_profile)
                 event.applied = True
             return
         try:
-            if self._profile_in_force(new_profile):
+            if self.profile_in_force(new_profile):
                 await self._bus.publish(self._profile_switched_snapshot(permit.token.session_id))
             elif self._current.loaded is None:
                 await self._lifecycle.start_with_rebuild_permit(permit, new_profile, operation="switch")
                 await self._bus.publish(self._profile_switched_snapshot(permit.token.session_id))
             else:
                 await self._lifecycle.reload_with_rebuild_permit(permit, new_profile, operation="switch")
-            event.applied = self._profile_in_force(new_profile)
+            event.applied = self.profile_in_force(new_profile)
         finally:
             try:
                 # Whenever the requested agent is in force, also when it already
                 # was or a step after the commit failed: the pick stands.
-                if self._profile_in_force(new_profile):
+                if self.profile_in_force(new_profile):
                     self._record_new_session_agent(event, new_profile)
             finally:
                 self._permits.release_rebuild_permit(permit)
@@ -479,7 +479,7 @@ class RuntimeControls:
             elif model_for_agent(self._model_registry, settings, target) == model.id:
                 # It runs there anyway (the agent's own, or the session's already): nothing to ask for.
                 model = None
-        wants_agent = agent is not None and not self._profile_in_force(agent)
+        wants_agent = agent is not None and not self.profile_in_force(agent)
         wants_model = model is not None and model.id != self._settings_handle.settings.model_profile
         if not wants_agent and not wants_model:
             event.applied = True
@@ -508,7 +508,7 @@ class RuntimeControls:
                     self._session.agent_profile = current
                 event.applied = (
                     committed
-                    and self._profile_in_force(target)
+                    and self.profile_in_force(target)
                     and (model is None or self._settings_handle.settings.model_profile == model.id)
                 )
             finally:
