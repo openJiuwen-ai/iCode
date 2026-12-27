@@ -90,7 +90,7 @@ def agents_main(argv: list[str] | None = None) -> int:
     model_registry = ModelProfileRegistry()
     agent_registry.load_all()
     model_registry.load_all()
-    discover_profiles(_profile_workdir(), agent_registry, model_registry)
+    discover_profiles(profile_workdir(), agent_registry, model_registry)
 
     profiles = sorted(
         agent_registry.list_profiles(include_sub_agent_only=True),
@@ -124,7 +124,7 @@ def models_main(argv: list[str] | None = None) -> int:
     settings = _prepare_runtime()
     registry = ModelProfileRegistry()
     registry.load_all()
-    discover_profiles(_profile_workdir(), None, registry)
+    discover_profiles(profile_workdir(), None, registry)
 
     active = resolve_model_profile_selector(registry, settings.model_profile) if settings.model_profile else None
     active_id = active.id if active is not None else ""
@@ -142,7 +142,7 @@ def models_main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _profile_workdir() -> Path | None:
+def profile_workdir() -> Path | None:
     """Limit discovery to user scope if the launch directory was deleted."""
     try:
         return Path.cwd()

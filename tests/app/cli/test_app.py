@@ -151,6 +151,23 @@ def test_chrys_rsi_dispatches_to_rsi_subcommand(monkeypatch) -> None:
     assert calls == [["list", "--json"]]
 
 
+def test_chrys_usage_dispatches_to_usage_subcommand_without_sandbox(monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_usage_main(argv: list[str] | None = None) -> int:
+        calls.append(list(argv or []))
+        return 15
+
+    import chrys.app.cli.usage as usage_module
+
+    monkeypatch.setattr(usage_module, "main", fake_usage_main)
+    monkeypatch.setattr(sys, "argv", ["chrys", "usage", "--range", "week", "--json"])
+
+    assert cli_app.main() == 15
+    assert calls == [["--range", "week", "--json"]]
+    assert "usage" in cli_app._UNSANDBOXED_COMMANDS
+
+
 def test_chrys_hidden_tui_subprocess_dispatches_to_tui(monkeypatch) -> None:
     calls: list[list[str]] = []
 
