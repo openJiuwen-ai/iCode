@@ -724,6 +724,9 @@ async def test_abortable_sender_close_settles_in_flight_and_queued_sends():
     drain_release = asyncio.Event()
 
     class _BlockingWriter:
+        def is_closing(self) -> bool:
+            return False
+
         def write(self, _data: bytes) -> None:
             return None
 
@@ -786,6 +789,9 @@ async def test_abortable_sender_write_error_settles_queued_sends(
     fail_drain = asyncio.Event()
 
     class _FailingWriter:
+        def is_closing(self) -> bool:
+            return False
+
         def write(self, _data: bytes) -> None:
             return None
 
@@ -806,8 +812,9 @@ async def test_abortable_sender_write_error_settles_queued_sends(
         await wait_for(lambda: first.done() and second.done(), description="failed sends settled")
         results = await asyncio.gather(first, second, return_exceptions=True)
         assert isinstance(results[0], expected_type)
-        assert results[1] is None
-        await sender.send({"seq": 3})
+        assert isinstance(results[1], ConnectionError)
+        with pytest.raises(ConnectionError):
+            await sender.send({"seq": 3})
     finally:
         fail_drain.set()
         for pending_task in (first, second):
@@ -930,3 +937,54 @@ def test_abortable_sender_sdk_contract_pin():
     from acp.task.sender import _PendingSend
 
     assert tuple(field.name for field in dataclasses.fields(_PendingSend)) == ("payload", "future")
+
+
+@pytest.mark.parametrize("limit", ["timeout", "frames", "bytes", "closed"])
+async def test_stalled_pipe_disconnects_even_after_the_first_send_is_cancelled(monkeypatch, limit):
+    from acp.task.supervisor import TaskSupervisor
+
+    from chrys.app.acp import transport
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    errors = []
+
+    class Writer:
+        def is_closing(self):
+            return limit == "closed"
+
+        def write(self, data):
+            assert data == b'{"n":1}\n'
+
+        async def drain(self):
+            entered.set()
+            await release.wait()
+
+    supervisor = TaskSupervisor(source="test")
+    if limit == "timeout":
+        monkeypatch.setattr(transport, "_WRITE_TIMEOUT", 0.1)
+    if limit == "frames":
+        monkeypatch.setattr(transport, "_MAX_SENDERS", 1)
+    if limit == "bytes":
+        monkeypatch.setattr(transport, "DEFAULT_STDIO_BUFFER_LIMIT_BYTES", 15)
+    sender = transport.AbortableMessageSender(Writer(), supervisor, on_failure=errors.append)
+    try:
+        if limit != "closed":
+            task = asyncio.create_task(sender.send({"n": 1}))
+            await entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert sender._pending_bytes == 8
+        with pytest.raises(ConnectionError):
+            await sender.send({"n": 2})
+        await wait_for(lambda: not sender._pending, description="all write reservations released")
+        assert sender._pending_bytes == 0
+        assert len(errors) == 1 and isinstance(errors[0], ConnectionError)
+        with pytest.raises(ConnectionError):
+            await sender.send({"n": 3})
+        assert len(errors) == 1
+    finally:
+        release.set()
+        await sender.close()
+        await supervisor.shutdown()
