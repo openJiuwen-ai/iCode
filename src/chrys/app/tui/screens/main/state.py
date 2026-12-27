@@ -182,6 +182,13 @@ class RunState:
         return self.final_reply_generation == self.generation
 
 
+@dataclass(frozen=True, slots=True)
+class PendingAgentEdit:
+    """A saved edit awaiting application. Without a switch, reload the current agent."""
+
+    switch_to: AgentProfile | None = None
+
+
 @dataclass
 class RuntimeState:
     """Active runtime metadata shown by the main screen."""
@@ -203,11 +210,16 @@ class RuntimeState:
     """
     hook_render_pending: bool = False
     """A render of the last snapshot is queued: later snapshots in the same pump only replace what it reads."""
-    # Keep the identity chosen at commit, even if an older registry maps its name to a different ID.
-    # The engine switch waits for the modal to close (``on_agent_config_result``):
-    # switching sooner would tear down the live agent while the modal's panels
-    # still reference the old profile object.
-    pending_active_switch: AgentProfile | None = None
+    pending_agent_edit: PendingAgentEdit | None = None
+
+    @property
+    def pending_agent_switch(self) -> AgentProfile | None:
+        return self.pending_agent_edit.switch_to if self.pending_agent_edit else None
+
+    def defer_agent_edit(self, switch_to: AgentProfile | None = None) -> PendingAgentEdit:
+        """Remember the latest choice before a directory read or engine request can fail."""
+        self.pending_agent_edit = PendingAgentEdit(switch_to)
+        return self.pending_agent_edit
 
     def keep_hook_snapshot_of(self, session_id: str) -> None:
         """Forget every session's hook snapshot but *session_id*'s."""

@@ -1043,6 +1043,7 @@ class RuntimeControls:
                 )
                 if shadowed:
                     report.append(_RELOAD_SHADOWED.bind(keys=DisplaySequence(tuple(shadowed))))
+            event.applied = True
             await self._publish_settings_reloaded(tuple(report), manual=event.manual)
         finally:
             self._permits.release_rebuild_permit(permit)

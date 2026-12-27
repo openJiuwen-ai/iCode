@@ -477,6 +477,10 @@ class AgentProfileRegistry:
                 logger.warning("Failed to load builtin agent profile %s: %s", path.name, e)
         return loaded
 
+    def main_after_edit(self, preferred: AgentProfile | None) -> AgentProfile | None:
+        """Follow a saved identity across renames, selecting a fallback only if necessary."""
+        return resolve_new_session_profile(self, preferred or "", DEFAULT_AGENT_PROFILE)
+
     def reload_main_after_edit(self, preferred: AgentProfile | None) -> AgentProfile | None:
         """Resolve the committed choice against one complete, current directory view."""
         from chrys.service.profiles.agents.serializer import profile_directory_lock
@@ -486,7 +490,7 @@ class AgentProfileRegistry:
             # Startup's best-effort load can mask a failed scan as an empty
             # directory. Keep the running registry intact on failure instead.
             view._load_user_files(self.directory, previous=self)
-            selected = resolve_new_session_profile(view, preferred or "", DEFAULT_AGENT_PROFILE)
+            selected = view.main_after_edit(preferred)
             self.install_reload(view)
             return selected
 

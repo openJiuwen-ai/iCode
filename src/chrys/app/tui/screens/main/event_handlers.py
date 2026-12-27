@@ -1014,7 +1014,7 @@ class BackendEventHandler:
 
         session_dirs_changed = self._services.apply_workspace(self._state.workspace, event)
         if session_changed:
-            self._state.runtime.pending_active_switch = None
+            self._state.runtime.pending_agent_edit = None
             # The list was the previous session's: its commands ended with it.
             self._state.runtime.background_tasks = None
         s.main_usage_source_id = event.session_id or ""

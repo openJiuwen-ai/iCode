@@ -509,6 +509,8 @@ class SettingsReload(Event):
     """With ``manual``: the model this reload selects stays with this session, as ACP's hosts share one pointer."""
     follow_process_model: bool = False
     """The default model was just set for the whole process: what this session settled on earlier ends."""
+    applied: bool = field(default=False, compare=False)
+    """Set by the engine once the reloaded settings are installed."""
 
 
 @dataclass

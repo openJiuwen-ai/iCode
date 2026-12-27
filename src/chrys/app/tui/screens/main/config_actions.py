@@ -419,16 +419,19 @@ class RuntimeConfigController:
         if self._state.transition_busy:
             self._view.notify(_AGENT_CONFIG_LOADING.bind(), title=_BUSY_TITLE.bind(), severity="warning")
             return
-        if self._services.agent_registry is None:
+        registry = self._services.agent_registry
+        if registry is None:
             return
         from chrys.app.tui.screens.agents.config import AgentsConfigScreen
 
-        pending = self._state.runtime.pending_active_switch
-        active_name = pending.name if pending else self.resolve_profile_name()
+        read_only = self._config_read_only()
+        pending = self._state.runtime.pending_agent_switch
+        target = registry.main_after_edit(pending) if pending else None
+        active_name = target.name if target else self.resolve_profile_name()
         kwargs = {"initial_tab": tab} if tab is not None else {}
         self._view.push_screen(
             AgentsConfigScreen(
-                self._services.agent_registry,
+                registry,
                 current_profile=self._state.runtime.profile,
                 initial_profile=active_name,
                 plugin_id=plugin_id,
@@ -442,20 +445,21 @@ class RuntimeConfigController:
                 workspace_cwd=self._state.workspace_marker.current_cwd or None,
                 workspace_roots=list(self._state.workspace.roots),
                 on_saved=self.on_agent_config_saved,
-                read_only=self._config_read_only(),
+                read_only=read_only,
                 **kwargs,
             ),
-            self._start_agent_config_result,
+            None if read_only else self._start_agent_config_result,
         )
 
     def on_agent_config_saved(self, new_display: str | None, switch_to: AgentProfile | None) -> None:
         """Handle a mid-modal Save from AgentsConfigScreen."""
+        runtime = self._state.runtime
         if switch_to is not None:
-            self._state.runtime.pending_active_switch = switch_to
+            runtime.defer_agent_edit(switch_to)
         # A deferred switch may still fail. Only its confirmation can update
         # the running agent's label. Display-only edits need no switch.
-        if new_display is not None and self._state.runtime.pending_active_switch is None:
-            self._state.runtime.profile = new_display
+        if new_display is not None and runtime.pending_agent_switch is None:
+            runtime.profile = new_display
             self._callbacks.set_profile_display(new_display)
             self._callbacks.update_subtitle()
             with contextlib.suppress(Exception):
@@ -474,16 +478,18 @@ class RuntimeConfigController:
 
     async def on_agent_config_result(self, result: str) -> None:
         """Handle agent config modal result — reload and optionally switch."""
-        pending_switch = self._state.runtime.pending_active_switch
-
-        if not result and pending_switch is None:
-            return
         from chrys.foundation.events.types import AgentProfileSwitch, SettingsReload
 
+        runtime = self._state.runtime
+        if not result and runtime.pending_agent_edit is None:
+            return
+
+        previous = runtime.pending_agent_switch
+        edit = runtime.defer_agent_edit(previous)
         registry = self._services.agent_registry
         if registry is not None:
             current = self.resolve_profile_name()
-            preferred = pending_switch or registry.get(current)
+            preferred = previous or registry.get(current)
             try:
                 profile = registry.reload_main_after_edit(preferred)
             except OSError as exc:
@@ -491,24 +497,24 @@ class RuntimeConfigController:
                 return
             if profile is None:
                 self._view.notify(_NO_MAIN_AGENTS.bind(), title=_AGENT_TITLE.bind(), severity="warning", timeout=5)
-                self._callbacks.debug("AgentConfig", "no main-eligible profiles remain")
                 return
-            if pending_switch is not None or result == "switched" or profile.name != current:
-                switch = AgentProfileSwitch(profile_name=profile.name, source="fallback")
-                await self._services.bus.publish(switch)
-                if not switch.applied:
-                    return
-                if self._state.runtime.pending_active_switch is pending_switch:
-                    self._state.runtime.pending_active_switch = None
-                if pending_switch is None or pending_switch.name != profile.name:
-                    label = profile.display_name or profile.name
-                    self._view.notify(_AGENT_SWITCHED.bind(label=label), title=_AGENT_TITLE.bind())
-                self._callbacks.debug("AgentConfig", f"switched → {profile.name}")
-                return
+            if previous is not None or result == "switched" or profile.name != current:
+                # A plain save can also discover a rename or replacement.
+                edit = runtime.defer_agent_edit(profile)
 
-        await self._services.bus.publish(SettingsReload())
-        self._view.notify(_CONFIGURATION_UPDATED.bind(), title=_SETTINGS_TITLE.bind())
-        self._callbacks.debug("AgentConfig", result)
+        target = edit.switch_to
+        command = AgentProfileSwitch(profile_name=target.name, source="fallback") if target else SettingsReload()
+        await self._services.bus.publish(command)
+        if not command.applied or runtime.pending_agent_edit is not edit:
+            return
+        runtime.pending_agent_edit = None
+
+        if target is None:
+            self._view.notify(_CONFIGURATION_UPDATED.bind(), title=_SETTINGS_TITLE.bind())
+        elif previous is None or previous.name != target.name:
+            label = target.display_name or target.name
+            self._view.notify(_AGENT_SWITCHED.bind(label=label), title=_AGENT_TITLE.bind())
+        self._callbacks.debug("AgentConfig", target.name if target else "updated")
 
     def start_approval_mode_change(self, arg: str) -> object:
         """Run :meth:`set_approval_mode` in a screen worker."""
