@@ -15,7 +15,8 @@ from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.service.profiles.agents import edits
 from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
 from chrys.service.profiles.agents.loader import load_profile_from_yaml
-from chrys.service.profiles.agents.registry import AgentProfileRegistry
+from chrys.service.profiles.agents.registration import registered_sub_agents, validate_sub_agent_aliases
+from chrys.service.profiles.agents.registry import AgentProfileRegistry, resolve_launch_profile
 from chrys.service.profiles.agents.schema import AgentProfile, SubAgentRef, SubAgentsConfig
 from chrys.service.profiles.agents.serializer import save_profile
 from tests.support.secure_files import plant_owner_only_bytes
@@ -160,6 +161,42 @@ def test_deleted_name_can_be_reused_only_while_free(tmp_path: Path, reoccupied: 
         assert registry.get("Child") is None
 
 
+def test_two_editors_cannot_retire_both_builtin_main_agents(tmp_path: Path) -> None:
+    first = AgentProfileRegistry()
+    second = AgentProfileRegistry()
+    first.load_all(tmp_path)
+    second.load_all(tmp_path)
+    editor = AgentProfileEdits(second)
+    AgentProfileEdits(first).save([("Code", replace(first.get("Code"), sub_agent_only=True))])
+    with pytest.raises(ProfileEditConflict):
+        editor.save([("QA", replace(second.get("QA"), sub_agent_only=True))])
+    fresh = AgentProfileRegistry()
+    fresh.load_all(tmp_path)
+    assert resolve_launch_profile(fresh, "Code") == fresh.get("QA")
+
+
+def test_loaded_versions_follow_normalized_filenames(tmp_path: Path) -> None:
+    for file, name in (("A", "B"), ("B", "A")):
+        plant_owner_only_bytes(tmp_path / f"{file}.yaml", f"name: {name}\nid: 0123456789a{name.lower()}\n".encode())
+    registry = AgentProfileRegistry()
+    registry.load_user_profiles(tmp_path)
+    AgentProfileEdits(registry).save([("A", replace(registry.get("A"), display_name="Edited"))])
+    assert load_profile_from_yaml(tmp_path / "A.yaml").display_name == "Edited"
+
+
+def test_delete_uses_a_main_agent_still_eligible_on_disk(tmp_path: Path) -> None:
+    for name in ("First", "Second", "Third"):
+        save_profile(AgentProfile(name=name), target_dir=tmp_path)
+    registry = AgentProfileRegistry()
+    registry.load_user_profiles(tmp_path)
+    editor = AgentProfileEdits(registry)
+    save_profile(replace(registry.get("Second"), sub_agent_only=True), target_dir=tmp_path)
+    assert editor.delete("First").name == "Third"
+    with pytest.raises(ProfileEditConflict):
+        editor.delete("Third")
+    assert (tmp_path / "Third.yaml").is_file()
+
+
 def test_builtin_id_removed_after_opening_conflicts(tmp_path: Path) -> None:
     registry = AgentProfileRegistry()
     registry.load_all(tmp_path)
@@ -206,16 +243,20 @@ def test_invalid_deep_builtin_override_does_not_prevent_editing_another_profile(
 
 
 @pytest.mark.parametrize("change", ["extra-field", "typed-metadata"])
-def test_external_changes_lost_by_normalization_are_conflicts(tmp_path: Path, change: str) -> None:
+@pytest.mark.parametrize("before_open", [False, True])
+def test_external_changes_lost_by_normalization_are_conflicts(tmp_path: Path, change: str, before_open: bool) -> None:
     child = AgentProfile(name="Child", id="0123456789ab", metadata={"priority": 1})
     path = save_profile(child, target_dir=tmp_path)
     registry = AgentProfileRegistry()
     registry.load_user_profiles(tmp_path)
-    editor = AgentProfileEdits(registry)
+    if not before_open:
+        editor = AgentProfileEdits(registry)
     if change == "typed-metadata":
         save_profile(replace(child, metadata={"priority": True}), target_dir=tmp_path)
     else:
         plant_owner_only_bytes(path, b"future_setting: external\n")
+    if before_open:
+        editor = AgentProfileEdits(registry)
     newer = path.read_bytes()
     with pytest.raises(ProfileEditConflict, match="Child"):
         editor.save([("Child", replace(child, display_name="My child"))])
@@ -391,3 +432,28 @@ def test_managed_parent_blocks_removing_a_native_child(tmp_path: Path, operation
     assert not (tmp_path / "Helper.yaml").exists()
     assert registry.get("Child") is not None
     assert registry.managed[parent.name].sub_agents.agents[0].profile == "Child"
+
+
+def test_prompt_backup_preserves_child_tool_when_renamed_to_a_reserved_name(tmp_path: Path) -> None:
+    registry = AgentProfileRegistry()
+    registry.load_builtins()
+    child = AgentProfile(name="Child", id="0123456789ab")
+    code = replace(registry.get("Code"), sub_agents=_parent("Child").sub_agents)
+    save_profile(child, target_dir=tmp_path)
+    registry.save(code, target_dir=tmp_path, user_dir=tmp_path)
+    registry.load_user_profiles(tmp_path)
+    editor = AgentProfileEdits(registry)
+    save_profile(replace(code, instructions="Custom prompt"), target_dir=tmp_path)
+    editor.save(
+        [
+            ("Child", replace(child, name="web_search")),
+            ("Code", replace(code, sub_agents=SubAgentsConfig())),
+        ]
+    )
+    fresh = AgentProfileRegistry()
+    fresh.load_all(tmp_path)
+    for view in (registry, fresh):
+        backup = view.get("Code-Modified")
+        entries = registered_sub_agents(backup, view)
+        validate_sub_agent_aliases(entries)
+        assert [(ref.tool_name, target.id) for ref, target in entries] == [("Child", child.id)]

@@ -21,6 +21,7 @@ from chrys.service.profiles.agents.loader import (
     load_profile_from_yaml,
     scan_profile_dir,
 )
+from chrys.service.profiles.file_scan import profile_fingerprint
 
 if TYPE_CHECKING:
     from chrys.service.profiles.agents.schema import AgentProfile
@@ -57,6 +58,7 @@ class AgentProfileRegistrySnapshot:
     builtin_profiles: dict[str, AgentProfile]
     user_dir: Path | None
     sources: dict[Path, str] = field(default_factory=dict)
+    source_fingerprints: dict[str, str] = field(default_factory=dict)
 
 
 def legacy_profile_id(name: str) -> str:
@@ -211,6 +213,7 @@ class AgentProfileRegistry:
         self._builtin_profiles: dict[str, AgentProfile] = {}
         self._user_dir: Path | None = None
         self.sources: dict[Path, str] = {}
+        self.source_fingerprints: dict[str, str] = {}
         self.revision = 0
         self.prompt_backups: list[str] = []
 
@@ -245,6 +248,7 @@ class AgentProfileRegistry:
     def install_reload(self, view: AgentProfileRegistry) -> None:
         self._profiles = view._profiles
         self.sources = view.sources
+        self.source_fingerprints = view.source_fingerprints
         self.prompt_backups = view.prompt_backups
         self._enforce_builtin_prompt_invariant()
         self.revision += 1
@@ -310,7 +314,7 @@ class AgentProfileRegistry:
             occupied.update(name_key(path.stem) for path in self.directory.iterdir())
         return copy_profile(profile, allocate_identity(profile, occupied, {p.id for p in profiles}))
 
-    def register(self, profile: AgentProfile, *, source: Path | None = None) -> None:
+    def register(self, profile: AgentProfile, *, source: Path | None = None, fingerprint: str | None = None) -> None:
         """Register an agent profile definition."""
         self.enforce_builtin_prompts(profile)
         conflicts = _profile_id_matches(
@@ -327,6 +331,10 @@ class AgentProfileRegistry:
                 names,
             )
         self._profiles[profile.name] = profile
+        if fingerprint is None:
+            self.source_fingerprints.pop(profile.name, None)
+        else:
+            self.source_fingerprints[profile.name] = fingerprint
         if source is not None:
             self.sources[source] = profile.name
         elif self._user_dir is not None:
@@ -340,6 +348,7 @@ class AgentProfileRegistry:
             builtin_profiles=deepcopy(self._builtin_profiles),
             user_dir=self._user_dir,
             sources=self.sources.copy(),
+            source_fingerprints=self.source_fingerprints.copy(),
         )
 
     def restore(self, snapshot: AgentProfileRegistrySnapshot) -> None:
@@ -348,6 +357,7 @@ class AgentProfileRegistry:
         self._builtin_profiles = deepcopy(snapshot.builtin_profiles)
         self._user_dir = snapshot.user_dir
         self.sources = snapshot.sources.copy()
+        self.source_fingerprints = snapshot.source_fingerprints.copy()
         self._enforce_builtin_prompt_invariant()
         self.revision += 1
 
@@ -479,12 +489,13 @@ class AgentProfileRegistry:
         except OSError as exc:
             logger.warning("Could not update agent profiles; loading without writes: %s", exc)
             registered = 0
-            for path, profile in scan_profile_dir(target).loaded:
+            scan = scan_profile_dir(target)
+            for path, profile in scan.loaded:
                 canonical = target / f"{profile.name}.yaml"
                 # Noncanonical files must first be normalized by a writable load:
                 # otherwise an editor would save/delete a different file.
                 if _is_canonical_profile_file(path, canonical):
-                    self.register(profile, source=path)
+                    self.register(profile, source=path, fingerprint=scan.fingerprints[path])
                     registered += 1
             return registered
 
@@ -514,15 +525,24 @@ class AgentProfileRegistry:
                 scan = scan_profile_dir(target)
                 if scan.directory_error:
                     raise scan.directory_error
-                loaded = self.canonicalize_profile_files(scan.loaded, target)
+
+                def move(source: Path, destination: Path) -> None:
+                    # Versions follow files through renames, including swaps.
+                    source.rename(destination)
+                    scan.fingerprints[destination] = scan.fingerprints.pop(source)
+
+                loaded = self.canonicalize_profile_files(scan.loaded, target, move=move)
                 try:
                     if self.migrate_builtin_prompts():
                         scan = scan_profile_dir(target)
-                        loaded = self.canonicalize_profile_files(scan.loaded, target)
+                        loaded = self.canonicalize_profile_files(scan.loaded, target, move=move)
                 except (OSError, ValueError) as exc:
                     logger.warning("Builtin prompt backup is pending; original files were preserved: %s", exc)
-                for _, profile in loaded:
-                    self._migrate_legacy_id_if_needed(profile, target)
+                for path, profile in loaded:
+                    if not profile.id:
+                        self._migrate_legacy_id_if_needed(profile, target)
+                        if profile.id:
+                            scan.fingerprints[path] = profile_fingerprint(path)
                 self._drop_retired_plan_refs((profile for _, profile in loaded), scan, target)
         elif scan.invalid:
             # This path only explains why Plan cleanup is deferred; it cannot write.
@@ -543,7 +563,7 @@ class AgentProfileRegistry:
                 )
             else:
                 seen.add(key)
-            self.register(p, source=source)
+            self.register(p, source=source, fingerprint=scan.fingerprints.get(source))
             registered += 1
         return registered
 
@@ -830,6 +850,7 @@ class AgentProfileRegistry:
             ]
             try:
                 path = self.save(profile, target_dir=user_dir)
+                scan.fingerprints[path] = profile_fingerprint(path)
             except (OSError, ValueError) as exc:
                 logger.warning(
                     "Dropped agent profile %r's references to the removed Plan sub-agent for this run but could "
@@ -862,6 +883,7 @@ class AgentProfileRegistry:
         if existed:
             self.revision += 1
             self.sources = {path: key for path, key in self.sources.items() if key != name}
+            self.source_fingerprints.pop(name, None)
         if existed and cascade:
             self._remove_sub_agent_refs(name)
         return existed

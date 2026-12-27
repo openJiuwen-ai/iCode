@@ -76,17 +76,20 @@ def _restore_file(path: Path, original: bytes | None, published: str | None) -> 
         atomic_write_owner_only_bytes(path, original)
 
 
-def _write_updated_refs(path: Path, original: bytes, profile: AgentProfile) -> str:
+def _write_updated_refs(path: Path, original: bytes, profile: AgentProfile, *, backup: bool) -> str:
     # Preserve unknown settings in untouched parents, including old prompt backups.
     data = read_profile_mapping(decode_bytes(original, errors="strict"))
     if profile.id and not data.get("id"):
         data["id"] = profile.id
     # YAML aliases may share any of these containers with unrelated settings.
     section = data["sub_agents"]
-    agents = [
-        {**entry, "profile": ref.profile}
-        for entry, ref in zip(section["agents"], profile.sub_agents.agents, strict=True)
-    ]
+    agents = []
+    for entry, ref in zip(section["agents"], profile.sub_agents.agents, strict=True):
+        updated = {**entry, "profile": ref.profile}
+        # A migrated prompt still calls its tools by the original aliases.
+        if backup and entry["profile"] != ref.profile and not ref.tool_name:
+            updated["tool_name"] = entry["profile"]
+        agents.append(updated)
     data["sub_agents"] = {**section, "agents": agents}
     text = dump_yaml(data)
     atomic_write_owner_only_text(path, text)
@@ -108,7 +111,12 @@ class AgentProfileEdits:
             # Hosts may inject profiles directly without passing a source path.
             stored.update(name for name in self._original if self._path(name).is_file())
 
-        self._fingerprints = {name: profile_fingerprint(self._path(name)) for name in stored & self._original.keys()}
+        # Use the version read with the profile. A file may already have
+        # changed between application startup and opening the editor.
+        self._fingerprints = {
+            name: registry.source_fingerprints.get(name) or profile_fingerprint(self._path(name))
+            for name in stored & self._original.keys()
+        }
         self._pending_backups: set[str] = set()
 
     def _settings(self, profile: AgentProfile) -> dict[str, Any]:
@@ -128,7 +136,7 @@ class AgentProfileEdits:
 
     def _check(
         self, sources: set[str], updates: list[AgentProfile], removed: set[str], new_ids: set[str]
-    ) -> dict[str, str | None]:
+    ) -> tuple[dict[str, str | None], AgentProfile | None]:
         """Verify files to write and the identities their references still depend on."""
         targets = {profile.name for profile in updates}
         children = {ref.profile for profile in updates for ref in profile.sub_agents.agents} - targets
@@ -198,22 +206,45 @@ class AgentProfileEdits:
         if missing:
             raise ProfileEditConflict(min(missing))
 
-        return {name: checked[owners[name_key(name)]] for name in occupied}
+        # A second editor may have retired the fallback shown in the draft.
+        # Choose its replacement from the same locked view used to authorize the edit.
+        fallback = None
+        retiring = {p.name for p in self._registry.list_profiles(include_managed=False)} & (
+            removed | {p.name for p in updates if p.sub_agent_only}
+        )
+        if retiring:
+            base = self._registry.reload_base()
+            live = {p.name: p for p in base.list_profiles(include_sub_agent_only=True, include_managed=False)}
+            # A duplicate may be quarantined on reload. It cannot be relied on
+            # as the only remaining main agent.
+            disk = {p.name: p for _, p in scan.loaded}
+            if len(disk) != len(scan.loaded):
+                raise ProfileEditConflict(min(retiring))
+            live.update(disk)
+            for name in removed:
+                live.pop(name, None)
+            live.update((p.name, p) for p in updates)
+            fallback = next((p for p in live.values() if not p.sub_agent_only), None)
+            if fallback is None:
+                raise ProfileEditConflict(min(retiring))
 
-    def delete(self, name: str) -> None:
+        return {name: checked[owners[name_key(name)]] for name in occupied}, fallback
+
+    def delete(self, name: str) -> AgentProfile | None:
         with serializer.profile_directory_lock(self._directory):
             if self._registry.is_builtin(name) or name not in self._original:
                 raise ProfileEditConflict(name)
-            expected = self._check({name}, [], {name}, set())
+            expected, fallback = self._check({name}, [], {name}, set())
             self._commit([], {name}, set(), expected)
             self._forget(name)
+            return fallback
 
     def _forget(self, name: str) -> None:
         self._fingerprints.pop(name, None)
         self._pending_backups.discard(name)
         del self._original[name]
 
-    def save(self, changes: list[tuple[str | None, AgentProfile]]) -> None:
+    def save(self, changes: list[tuple[str | None, AgentProfile]]) -> AgentProfile | None:
         """Commit staged edits and their already validated parent changes."""
         with serializer.profile_directory_lock(self._directory):
             sources: set[str] = set()
@@ -275,7 +306,7 @@ class AgentProfileEdits:
                     updates.append(parent)
                     refs_only.add(name)
                     sources.add(name)
-            expected = self._check(sources, updates, set(renames), new_ids)
+            expected, fallback = self._check(sources, updates, set(renames), new_ids)
             written = self._commit(updates, set(renames), refs_only, expected)
             for name in renames:
                 self._forget(name)
@@ -285,6 +316,7 @@ class AgentProfileEdits:
                 if saved is not None:
                     self._original[name] = self._settings(saved)
             self._pending_backups.clear()
+            return fallback
 
     def _commit(
         self, updates: list[AgentProfile], renamed: set[str], refs_only: set[str], expected: dict[str, str | None]
@@ -303,7 +335,9 @@ class AgentProfileEdits:
                     profile.id = self._original[profile.name]["id"]
                 try:
                     if profile.name in refs_only and original is not None:
-                        text = _write_updated_refs(path, original, profile)
+                        text = _write_updated_refs(
+                            path, original, profile, backup=profile.name in self._pending_backups
+                        )
                     else:
                         text = serializer.profile_yaml(profile, builtin_override=builtin)
                         serializer.save_profile(
@@ -333,6 +367,6 @@ class AgentProfileEdits:
             for name in renamed:
                 registry.remove(name, cascade=False)
             for profile in saved:
-                registry.register(profile, source=self._path(profile.name))
+                registry.register(profile, source=self._path(profile.name), fingerprint=written[profile.name])
             undo.pop_all()
         return written

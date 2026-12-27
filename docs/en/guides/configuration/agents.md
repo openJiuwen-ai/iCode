@@ -30,6 +30,8 @@ While a task is running, the window opens in read-only mode. Wait for the task t
 
 All new, cloned, and edited profiles take effect only after you click **Save**; closing the window discards unsaved changes. Edits to the active agent apply to subsequent requests.
 
+The sub-agent picker follows the agent you chose even if you rename it again before saving. iCode checks that a main agent will still be available when you save or delete a profile.
+
 If another editor changes an affected profile, adds a reference to it, or takes the new filename, iCode stops the edit. Check the files, keep a copy of your unsaved changes, close the window and run `/reload` before trying again. Save and delete operations require regular files. They will leave symbolic links in place.
 
 ### Create an agent profile

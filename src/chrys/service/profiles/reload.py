@@ -117,7 +117,7 @@ class ProfileReload:
                     agent.sub_agents.agents = [ref for ref in refs if ref.profile != "Plan"]
                 if needs_id or drop_plan:
                     self._rewrites.append(agent)
-                self.agents.register(agent, source=path)
+                self.agents.register(agent, source=path, fingerprint=scan.fingerprints[path])
             for path, issue in scan.invalid.items():
                 location = f"{path} [{issue.location}]"
                 old_agent = self._old_agents.get(path)
@@ -272,6 +272,9 @@ class ProfileReload:
                     final_files = scan_agents(directory)
                     if final_files.directory_error or final_files.fingerprints != expected:
                         raise ConfigError(_STALE.bind(), hint=self.changes_hint())
+                    self.agents.source_fingerprints.update(
+                        (name, digest) for path, name in self.agents.sources.items() if (digest := expected.get(path))
+                    )
         except ConfigError as exc:
             exc.display_hint = self.changes_hint()
             raise

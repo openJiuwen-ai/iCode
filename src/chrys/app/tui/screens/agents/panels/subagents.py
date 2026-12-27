@@ -313,6 +313,10 @@ class SubAgentCard(ConfigCard):
         except Exception:
             return False
 
+    def effective_tool_name(self, cfg: dict) -> str:
+        selected = self._profile_lookup.get(cfg["profile"])
+        return cfg["tool_name"] or (selected.name if selected is not None else cfg["profile"])
+
     def validate(self) -> list[str]:
         """Validate this sub-agent entry."""
         errors: list[str] = []
@@ -324,7 +328,7 @@ class SubAgentCard(ConfigCard):
             return errors
 
         cfg = self.get_config()
-        alias = cfg["tool_name"] or cfg["profile"]
+        alias = self.effective_tool_name(cfg)
         if not valid_sub_agent_name(alias) or alias in reserved_delegation_names():
             errors.append(_render_context_error(self, display, INVALID_SUB_AGENT_ALIAS.bind()))
 
@@ -419,7 +423,7 @@ class SubAgentsConfigPanel(VerticalScroll):
         sub_agents_config: SubAgentsConfig | None = None,
         registry: AgentProfileRegistry | None = None,
         current_profile_name: str = "",
-        available_profiles: list[AgentProfile] | None = None,
+        available_profiles: list[AgentProfile] | dict[str, AgentProfile] | None = None,
         read_only: bool = False,
     ) -> None:
         from chrys.service.profiles.agents.schema import SubAgentsConfig as SAC
@@ -432,22 +436,21 @@ class SubAgentsConfigPanel(VerticalScroll):
         self._max_concurrency_overrides: list[str | None] = [None for _ref in self._config.agents]
         super().__init__()
 
-    def _available_profile_objects(self) -> list[AgentProfile]:
-        if self._available_profile_overrides is not None:
-            return self._available_profile_overrides
-        if self._registry is None:
-            return []
-        return self._registry.list_profiles(include_sub_agent_only=True, include_managed=False)
-
     def _profile_lookup(self) -> dict[str, AgentProfile]:
-        return {profile.name: profile for profile in self._available_profile_objects()}
+        profiles = self._available_profile_overrides
+        if isinstance(profiles, dict):
+            return profiles
+        if profiles is None:
+            if self._registry is None:
+                return {}
+            profiles = self._registry.list_profiles(include_sub_agent_only=True, include_managed=False)
+        return {profile.name: profile for profile in profiles}
 
     def _available_profiles(self) -> list[tuple[Text, str]]:
-        """Build list of (display, value) tuples for the profile selector."""
-        profiles = self._available_profile_objects()
+        """Choice values can differ from names while drafts are being renamed."""
         return [
-            (Text(f"{p.display_name or p.name}{' (ACP)' if p.acp is not None else ''}"), p.name)
-            for p in profiles
+            (Text(f"{p.display_name or p.name}{' (ACP)' if p.acp is not None else ''}"), key)
+            for key, p in self._profile_lookup().items()
             if p.name != self._current_profile_name
         ]
 
@@ -615,7 +618,7 @@ class SubAgentsConfigPanel(VerticalScroll):
                 cfg = card.get_config()
                 profile = cfg["profile"]
                 if profile:
-                    effective_name = cfg["tool_name"] or profile
+                    effective_name = card.effective_tool_name(cfg)
                     if effective_name in seen_tool_names:
                         errors.append(
                             render_str(

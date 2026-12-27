@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from textual.widgets import Button, Input, Select
+from textual.widgets import Button, Input, OptionList, Select
 from textual.widgets._select import SelectCurrent
 
 from chrys.foundation.platform.files import atomic_write_owner_only_text
@@ -297,6 +297,84 @@ async def test_select_new_child_during_name_swap_or_chained_rename(destination: 
         assert view.get("Other").id == "0123456789ab"
         assert view.get(destination).id == "0123456789ac"
         assert [ref.profile for ref in view.get("Other").sub_agents.agents] == [destination]
+
+
+@pytest.mark.parametrize("clone", [False, True])
+async def test_reusing_a_temporary_name_keeps_the_selected_child(clone: bool) -> None:
+    registry = _profiles()
+    parent = make_profile("Parent", id="0123456789ad", display_name="Parent Agent", description="Uses a child")
+    registry.register(parent, source=registry.save(parent))
+    async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
+
+        async def choose(key: str) -> None:
+            sidebar = screen.query_one("#ac-list", OptionList)
+            sidebar.highlighted = sidebar.get_option_index(key)
+            sidebar.action_select()
+            await wait_for(lambda: screen._selected_draft_key == key, pilot=pilot, description=f"select {key}")
+            await _wait_for_hydrated(screen, pilot)
+
+        if clone:
+            screen.query_one("#ac-clone", Button).press()
+            await _wait_for_selected_profile_name(screen, pilot, "Child-copy")
+            await _wait_for_hydrated(screen, pilot)
+        child = screen._drafts[screen._selected_draft_key]
+        child_id = child.profile.id
+        parent_key = _draft_for_original(screen, "Parent").key
+        await _rename(screen, pilot, "Temporary")
+        screen.query_one("#bc-display-name", Input).value = "Chosen child"
+        await choose(parent_key)
+        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        screen.query_one("#sa-add-btn", Button).press()
+        await _wait_for_selectors(screen, pilot, "#sa-profile-0")
+        select = screen.query_one("#sa-profile-0", Select)
+        select.value = "Temporary"
+        await wait_for(
+            lambda: str(select.query_one(SelectCurrent).label) == "Chosen child",
+            pilot=pilot,
+            description="selected the renamed child",
+        )
+        final = "Child" if clone else "Final"
+        await choose(child.key)
+        await _activate_agent_config_tab(screen, pilot, "basic")
+        await _rename(screen, pilot, final)
+        if clone:
+            # Both drafts are temporarily called Child, including the selected clone.
+            await choose(parent_key)
+            await _activate_agent_config_tab(screen, pilot, "sub-agents")
+            await _wait_for_selectors(screen, pilot, "#sa-profile-0")
+            await wait_for(
+                lambda: str(screen.query_one("#sa-profile-0", Select).query_one(SelectCurrent).label) == "Chosen child",
+                pilot=pilot,
+                description="a duplicate name does not clear the selected clone",
+            )
+            await choose(_draft_for_original(screen, "Child").key)
+            await _activate_agent_config_tab(screen, pilot, "basic")
+            await _rename(screen, pilot, "Moved")
+        await choose(_draft_for_original(screen, "Other").key)
+        await _rename(screen, pilot, "Temporary")
+        await choose(parent_key)
+        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await _wait_for_selectors(screen, pilot, "#sa-profile-0")
+        await wait_for(
+            lambda: screen.query_one("#sa-profile-0", Select).value == "Child",
+            pilot=pilot,
+            description="reopened picker follows the selected child",
+        )
+        await _submit(screen, pilot, screen.query_one("#ac-save", Button))
+        await _wait_for_hydrated(screen, pilot)
+        await _activate_agent_config_tab(screen, pilot, "basic")
+        screen.query_one("#bc-display-name", Input).value = "Edited parent"
+        save = screen.query_one("#ac-save", Button)
+        await wait_for(lambda: not save.disabled, pilot=pilot, description="second save enabled")
+        await _submit(screen, pilot, save)
+
+    reloaded = AgentProfileRegistry()
+    reloaded.load_all_readonly()
+    for view in (registry, reloaded):
+        assert view.get("Temporary").id == "0123456789ac"
+        assert view.get(final).id == child_id
+        assert view.get("Parent").display_name == "Edited parent"
+        assert [ref.profile for ref in view.get("Parent").sub_agents.agents] == [final]
 
 
 async def test_legacy_profile_without_id_when_opened_can_still_be_renamed() -> None:
