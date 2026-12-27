@@ -4,11 +4,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import dataclasses
 import math
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.errors import iter_explicit_graph
 from chrys.foundation.util.env_templates import resolve_env_template_mapping
 from chrys.service.mcp._http_transport import _HTTP_HEADERS_OVERRIDE, _HTTPMCPTool
 from chrys.service.mcp._stdio_transport import (
@@ -18,7 +18,7 @@ from chrys.service.mcp._stdio_transport import (
     _SafeStdioTool,
     _StdioFailureDiagnostics,
 )
-from chrys.service.mcp.errors import MCPToolNameValidationError
+from chrys.service.mcp.errors import MCPToolNameValidationError, mcp_error_kind
 from chrys.service.mcp.validation import (
     MCP_PROGRESSIVE_CONTROL_TOOL_NAMES,
     McpHttpUrlError,
@@ -245,21 +245,5 @@ def _stdio_failure_diagnostics_from(tool: Any) -> _StdioFailureDiagnostics:
 
 
 def _is_timeout_cause(exc: BaseException) -> bool:
-    """True if the exception chain contains an MCP/anyio read-timeout signal.
-
-    The MCP SDK's ``ClientSession.send_request`` translates an
-    ``anyio.fail_after`` timeout into ``McpError(ErrorData(code=408, ...))``.
-    For other paths (e.g. cancelled transport) we also accept plain
-    ``TimeoutError`` / ``asyncio.TimeoutError``.
-    """
-    seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
-        if isinstance(cur, (TimeoutError, asyncio.TimeoutError)):
-            return True
-        data = getattr(cur, "error", None)
-        if getattr(data, "code", None) == 408:
-            return True
-        seen.add(id(cur))
-        cur = cur.__cause__ or cur.__context__
-    return False
+    """Recognize MCP read timeouts even when transport shutdown grouped failures."""
+    return mcp_error_kind(tuple(iter_explicit_graph(exc))) == "timeout"

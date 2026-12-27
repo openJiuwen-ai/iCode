@@ -8,7 +8,6 @@ import asyncio
 import contextlib
 import logging
 import shlex
-import socket
 from collections.abc import Callable, Collection, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -82,7 +81,10 @@ from chrys.app.tui.widgets import Checkbox, ConfigAddButton, EnhancedTextArea, H
 from chrys.app.tui.widgets import EnhancedInput as Input
 from chrys.app.tui.widgets.config_card import CardListChanged, CollapsibleConfigCard
 from chrys.foundation.branding import APP_DISPLAY_NAME
-from chrys.foundation.errors import format_exception_log_summary, format_exception_traceback_for_log
+from chrys.foundation.errors import (
+    format_exception_log_summary,
+    format_exception_traceback_for_log,
+)
 from chrys.foundation.i18n import DisplayBlock, MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar, sanitize_terminal_block
 from chrys.foundation.platform import get_platform
@@ -91,10 +93,9 @@ from chrys.service.mcp.adapter import (
     DEFAULT_CONNECT_TIMEOUT_SECONDS,
     STANDARD_CAPABILITY_GROUPS,
     MCPAdapter,
-    MCPToolConfigurationError,
     format_stdio_path,
 )
-from chrys.service.mcp.errors import MCPConnectionError, StdioWorkingDirectoryError
+from chrys.service.mcp.errors import MCPConnectionError, connection_error_kind
 from chrys.service.mcp.validation import (
     MCP_PROGRESSIVE_CONTROL_TOOL_NAMES,
     is_blank_mcp_stdio_command,
@@ -2085,7 +2086,7 @@ class MCPConfigPanel(VerticalScroll):
             if current is not None and current.cancelling() > 0:
                 raise
         except Exception as exc:
-            kind = self._classify_connection_error(exc)
+            kind = connection_error_kind(exc)
             summary = format_exception_log_summary(exc)
             logger.warning("MCP connection test failed (%s): %s", kind, summary)
             if logger.isEnabledFor(logging.DEBUG):
@@ -2100,7 +2101,7 @@ class MCPConfigPanel(VerticalScroll):
                 )
             dialog.set_result(
                 success=False,
-                message=self._format_connection_error(exc, render_message=self._render_message),
+                message=self._format_connection_error(exc, kind=kind, render_message=self._render_message),
                 allow_esc=(kind == "timeout"),
             )
         else:
@@ -2119,57 +2120,14 @@ class MCPConfigPanel(VerticalScroll):
             self._set_test_button_busy(card, False)
 
     @staticmethod
-    def _exception_chain(exc: BaseException) -> list[BaseException]:
-        chain: list[BaseException] = []
-        seen: set[int] = set()
-        current: BaseException | None = exc
-        while current is not None and id(current) not in seen:
-            chain.append(current)
-            seen.add(id(current))
-            next_exc = current.__cause__ if current.__cause__ is not None else current.__context__
-            current = next_exc if isinstance(next_exc, BaseException) else None
-        return chain
-
-    @classmethod
-    def _classify_connection_error(cls, exc: BaseException) -> str:
-        chain = cls._exception_chain(exc)
-
-        if any(isinstance(err, MCPToolConfigurationError) for err in chain):
-            return "configuration"
-
-        if any(isinstance(err, StdioWorkingDirectoryError) for err in chain):
-            return "working_directory"
-
-        if any(isinstance(err, asyncio.CancelledError) for err in chain):
-            return "cancelled"
-
-        if any(isinstance(err, (TimeoutError, asyncio.TimeoutError)) for err in chain):
-            return "timeout"
-
-        with contextlib.suppress(ModuleNotFoundError):
-            import httpx
-
-            if any(isinstance(err, httpx.TimeoutException) for err in chain):
-                return "timeout"
-            if any(isinstance(err, httpx.ConnectError) for err in chain):
-                return "connect_failed"
-            if any(isinstance(err, httpx.RequestError) for err in chain):
-                return "request_failed"
-
-        if any(isinstance(err, (socket.gaierror, ConnectionRefusedError, ConnectionError)) for err in chain):
-            return "connect_failed"
-
-        return "unknown"
-
-    @classmethod
     def _format_connection_error(
-        cls,
         exc: BaseException,
         *,
+        kind: str | None = None,
         render_message: Callable[[MessageRef], str] = format_message,
     ) -> str:
         """Normalize transport/query errors into readable text for the test dialog."""
-        kind = cls._classify_connection_error(exc)
+        kind = kind or connection_error_kind(exc)
 
         raw = str(exc)
         if not isinstance(exc, MCPConnectionError):

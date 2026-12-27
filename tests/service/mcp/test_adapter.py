@@ -29,6 +29,7 @@ from chrys.service.mcp.adapter import (
     MCPToolNameValidationError,
 )
 from chrys.service.mcp.cache import MCPConnectionLease
+from chrys.service.mcp.errors import StdioWorkingDirectoryError, connection_error_kind
 from chrys.service.mcp.owned import MCPStdioTool, MCPStreamableHTTPTool, MCPTool
 from chrys.service.profiles.agents.schema import MCPServerConfig
 from tests.service.mcp._helpers import (
@@ -1057,6 +1058,19 @@ class _McpError(Exception):
         super().__init__("Timed out")
 
 
+async def test_timeout_cancellation_is_distinct_from_a_separate_cancelled_operation() -> None:
+    with pytest.raises(TimeoutError) as deadline:
+        async with asyncio.timeout(0):
+            await asyncio.Event().wait()
+
+    error = ExceptionGroup("transport", [deadline.value])
+    assert MCPAdapter._is_timeout_cause(error)
+    assert connection_error_kind(error) == "timeout"
+    mixed = BaseExceptionGroup("transport", [error, asyncio.CancelledError()])
+    assert not MCPAdapter._is_timeout_cause(mixed)
+    assert connection_error_kind(mixed) == "cancelled"
+
+
 @pytest.mark.parametrize("connection_path", ["test", "agent"])
 @pytest.mark.parametrize(
     ("make_error", "cause_type", "cause_text"),
@@ -1069,6 +1083,18 @@ class _McpError(Exception):
             id="sdk-timeout",
         ),
         pytest.param(_McpError, TimeoutError, "did not complete within 4s", id="mcp-error-408"),
+        pytest.param(
+            lambda: ExceptionGroup("transport", [OSError(), ExceptionGroup("request", [_McpError()])]),
+            TimeoutError,
+            "did not complete within 4s",
+            id="nested-mcp-error-408",
+        ),
+        pytest.param(
+            lambda: ExceptionGroup("launch failed", [TimeoutError(), StdioWorkingDirectoryError("missing")]),
+            ExceptionGroup,
+            "launch failed",
+            id="working-directory-before-timeout",
+        ),
     ],
 )
 async def test_enter_failure_is_wrapped_with_recognized_cause(
