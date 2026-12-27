@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import io
 import logging
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from chrys.app.acp.transport import AbortableMessageSender
+from chrys.app.acp.transport import AbortableMessageSender, ServerMessageStore
 from chrys.app.cli import acp as acp_cli
 from chrys.foundation.config.process_env import freeze_process_env
 from chrys.foundation.config.settings import Settings
@@ -251,6 +252,7 @@ async def test_serve_agent_speaks_the_unstable_protocol_and_always_closes(
             listening: bool = True,
             *,
             use_unstable_protocol: bool = False,
+            state_store: object = None,
             sender_factory: object = None,
         ) -> None:
             captured.update(
@@ -259,6 +261,7 @@ async def test_serve_agent_speaks_the_unstable_protocol_and_always_closes(
                 output_stream=output_stream,
                 listening=listening,
                 use_unstable_protocol=use_unstable_protocol,
+                state_store=state_store,
                 sender_factory=sender_factory,
             )
 
@@ -280,6 +283,7 @@ async def test_serve_agent_speaks_the_unstable_protocol_and_always_closes(
         await acp_cli._serve_agent(server)
 
     assert calls == ["listen", "close"]
+    assert isinstance(captured.pop("state_store"), ServerMessageStore)
     assert captured == {
         "limit": acp_cli.DEFAULT_STDIO_BUFFER_LIMIT_BYTES,
         "agent": server,
@@ -289,6 +293,23 @@ async def test_serve_agent_speaks_the_unstable_protocol_and_always_closes(
         "use_unstable_protocol": True,
         "sender_factory": AbortableMessageSender,
     }
+
+
+async def test_acp_releases_incoming_payloads_while_waiting_for_permission() -> None:
+    class Payload:
+        pass
+
+    store = ServerMessageStore()
+    permission = store.register_outgoing(1, "session/request_permission")
+    for finish in (store.complete_incoming, store.fail_incoming):
+        payload = Payload()
+        ref = weakref.ref(payload)
+        record = store.begin_incoming("session/set_mode", payload)
+        finish(record, payload)
+        del record, payload
+        assert ref() is None
+    store.resolve_outgoing(1, "allow")
+    assert await permission == "allow"
 
 
 @pytest.mark.parametrize("old_option", ["-p", "--profile"])
