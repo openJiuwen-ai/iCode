@@ -350,3 +350,82 @@ async def test_rename_changes_only_references_on_an_untouched_parent(parent: str
         await _submit(screen, pilot, screen.query_one("#ac-save", Button))
     original["sub_agents"]["agents"][0]["profile"] = "Helper"
     assert read_profile_mapping(path.read_text(encoding="utf-8")) == original
+
+
+@pytest.mark.parametrize("next_agent", ["Child", "Other"])
+async def test_second_save_uses_the_last_committed_version_of_each_agent(next_agent: str) -> None:
+    from textual.widgets import TextArea
+
+    registry = _profiles()
+    other = registry.directory / "Other.yaml"
+    async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
+        # This editor never saw the additional setting in Other.
+        newer = other.read_text(encoding="utf-8") + "future_setting: keep\n"
+        atomic_write_owner_only_text(other, newer)
+        await _activate_agent_config_tab(screen, pilot, "instructions")
+        screen.query_one("#ic-instructions", TextArea).load_text("first  \nsecond")
+        save = screen.query_one("#ac-save", Button)
+        await wait_for(lambda: not save.disabled, pilot=pilot, description="instructions edited")
+        await _submit(screen, pilot, save)
+        await _wait_for_hydrated(screen, pilot)
+        assert registry.get("Child").instructions == "first\nsecond"
+        if next_agent == "Other":
+            screen._load_profile(_draft_for_original(screen, "Other").key)
+            await _wait_for_hydrated(screen, pilot)
+        await _activate_agent_config_tab(screen, pilot, "basic")
+        screen.query_one("#bc-display-name", Input).value = "Updated"
+        await wait_for(lambda: not save.disabled, pilot=pilot, description="display name edited")
+        await _submit(screen, pilot, save)
+    assert other.read_text(encoding="utf-8") == newer
+    assert registry.get("Other").display_name == "Other Agent"
+    assert (registry.get("Child").display_name == "Updated") == (next_agent == "Child")
+
+
+@pytest.mark.parametrize("changed_backup", [False, True])
+async def test_retry_rename_after_related_prompt_backups(monkeypatch: pytest.MonkeyPatch, changed_backup: bool) -> None:
+    from chrys.service.profiles.agents.schema import SubAgentRef
+
+    registry = _profiles(parent="Code")
+    code = registry.get("Code")
+    code.sub_agents.agents.append(SubAgentRef(profile="Explore"))
+    registry.save(code)
+    async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
+        await _rename(screen, pilot)
+        for name in ("Code", "Explore"):
+            save_profile(replace(registry.get(name), instructions=f"Custom {name}"))
+        save = screen.query_one("#ac-save", Button)
+        with monkeypatch.context() as patch:
+            writes = _fail_write(patch, "Code-Modified")
+            await _submit(screen, pilot, save)
+            assert "Code-Modified" in writes
+        assert registry.get("Helper") is None
+        backup = registry.directory / "Code-Modified.yaml"
+        if changed_backup:
+            atomic_write_owner_only_text(backup, backup.read_text(encoding="utf-8") + "future_setting: keep\n")
+        before = _files(registry)
+        await _submit(screen, pilot, save)
+        if changed_backup:
+            assert _files(registry) == before
+            assert registry.get("Helper") is None
+        else:
+            assert registry.get("Helper") is not None
+            assert [ref.profile for ref in load_profile_from_yaml(backup).sub_agents.agents] == [
+                "Helper",
+                "Explore-Modified",
+            ]
+
+
+async def test_legacy_child_without_id_cannot_be_replaced_while_adding_a_reference() -> None:
+    registry = _profiles(child_id="")
+    async with open_agent_config(registry, current_profile="Other Agent") as (screen, pilot):
+        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        screen.query_one("#sa-add-btn", Button).press()
+        await _wait_for_selectors(screen, pilot, "#sa-profile-0")
+        screen.query_one("#sa-profile-0", Select).value = "Child"
+        save = screen.query_one("#ac-save", Button)
+        await wait_for(lambda: not save.disabled, pilot=pilot, description="child selected")
+        save_profile(replace(registry.get("Child"), instructions="Different agent", display_name="Replacement"))
+        before = _files(registry)
+        await _submit(screen, pilot, save)
+        assert _files(registry) == before
+        assert not registry.get("Other").sub_agents.agents

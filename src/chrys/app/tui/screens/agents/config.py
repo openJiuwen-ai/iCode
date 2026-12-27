@@ -341,6 +341,7 @@ class AgentsConfigScreen(BaseDialog[str]):
     def on_mount(self) -> None:
         if not self._composed_live:
             return
+        self._edits = AgentProfileEdits(self._registry)
         self._initialize_drafts()
         self._populate_sidebar()
         self._select_initial_profile()
@@ -377,7 +378,6 @@ class AgentsConfigScreen(BaseDialog[str]):
     def _initialize_drafts(self) -> None:
         """Seed modal-local drafts from the current registry state."""
         self._drafts.clear()
-        self._edits = AgentProfileEdits(self._registry)
         self._mcp_card_folds.clear()
         profiles = self._registry.list_profiles(include_sub_agent_only=True, include_managed=False)
         for profile in profiles:

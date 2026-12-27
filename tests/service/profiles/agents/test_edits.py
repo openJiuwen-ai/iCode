@@ -10,9 +10,11 @@ from pathlib import Path
 
 import pytest
 
+from chrys.foundation.platform import files
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.service.profiles.agents import edits
 from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
+from chrys.service.profiles.agents.loader import load_profile_from_yaml
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AgentProfile, SubAgentRef, SubAgentsConfig
 from chrys.service.profiles.agents.serializer import save_profile
@@ -256,6 +258,23 @@ def test_retargeting_an_existing_parent_preserves_unknown_yaml(tmp_path: Path) -
     assert b"profile: Helper" in path.read_bytes()
 
 
+def test_retargeting_does_not_change_aliases_of_the_original_yaml(tmp_path: Path) -> None:
+    registry, helper = _profiles(tmp_path)
+    path = tmp_path / "Parent.yaml"
+    atomic_write_owner_only_bytes(
+        path,
+        b"name: Parent\nid: 123456789abc\nsub_agents: &section\n  agents: &refs\n    - &child {profile: Child}\n"
+        b"metadata:\n  section: *section\n  refs: *refs\n  original_ref: *child\n",
+    )
+    parent = load_profile_from_yaml(path)
+    registry.register(parent, source=path)
+    draft = replace(parent, sub_agents=_parent("Helper").sub_agents)
+    AgentProfileEdits(registry).save([("Child", helper), ("Parent", draft)])
+    saved = load_profile_from_yaml(path)
+    assert saved.sub_agents.agents[0].profile == "Helper"
+    assert saved.metadata == parent.metadata
+
+
 def test_registering_builtin_does_not_mutate_the_callers_draft(tmp_path: Path) -> None:
     registry = AgentProfileRegistry()
     registry.load_all(tmp_path)
@@ -294,7 +313,37 @@ def test_an_external_change_to_a_builtin_override_is_not_overwritten(tmp_path: P
     assert path.read_bytes() == newer
 
 
-@pytest.mark.parametrize("when", ["before-publish", "before-rollback"])
+@pytest.mark.parametrize("refs_only", [False, True])
+@pytest.mark.parametrize("replaced", [False, True])
+def test_failed_post_publish_verification_restores_only_vacant_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refs_only: bool, replaced: bool
+) -> None:
+    registry, helper = _profiles(tmp_path)
+    before = registry.snapshot()
+    path = tmp_path / "Parent.yaml"
+    original = path.read_bytes()
+
+    def fail_verification(target, data, **kwargs):
+        atomic_write_owner_only_bytes(target, data, **kwargs)
+        if target == path and data != original:
+            # The owner-only writer removes its own publication on failed verification.
+            target.unlink()
+            if replaced:
+                atomic_write_owner_only_bytes(target, b"foreign")
+            raise OSError("post-publish verification failed")
+
+    monkeypatch.setattr(files, "atomic_write_owner_only_bytes", fail_verification)
+    changes = [("Parent", replace(_parent("Child"), display_name="Edited"))]
+    if refs_only:
+        changes = [("Child", helper), ("Parent", _parent("Helper"))]
+    with pytest.raises(OSError, match="post-publish verification failed"):
+        AgentProfileEdits(registry).save(changes)
+    assert path.read_bytes() == (b"foreign" if replaced else original)
+    assert not (tmp_path / "Helper.yaml").exists()
+    assert registry.snapshot() == before
+
+
+@pytest.mark.parametrize("when", ["before-publish", "after-publish", "before-rollback"])
 def test_a_new_owner_of_the_destination_survives_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
 ) -> None:
@@ -306,9 +355,12 @@ def test_a_new_owner_of_the_destination_survives_failure(
         if when == "before-publish":
             atomic_write_owner_only_bytes(destination, b"foreign")
         original(path, data, **kwargs)
+        if when == "after-publish":
+            atomic_write_owner_only_bytes(destination, b"foreign")
 
     def fail_parent(path, data):
-        atomic_write_owner_only_bytes(destination, b"foreign")
+        if when == "before-rollback":
+            atomic_write_owner_only_bytes(destination, b"foreign")
         raise OSError("Parent write failed")
 
     monkeypatch.setattr(edits.serializer, "atomic_write_owner_only_bytes", publish)
