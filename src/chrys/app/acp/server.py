@@ -1409,7 +1409,15 @@ class ChrysAcpServer:
                 raise AcpSessionError("The session workspace changed during workflow discovery.")
             return {
                 "workflows": [asdict(row) for row in rows],
-                "skipped": [{"path": item.path, "reason": item.reason} for item in skipped],
+                "skipped": [
+                    {
+                        "path": item.path,
+                        "reason": item.reason,
+                        "sourceKind": item.source_kind,
+                        "workflowId": item.workflow_id,
+                    }
+                    for item in skipped
+                ],
             }
         if method == "session/turns":
             return await self._session_turns_payload(params)

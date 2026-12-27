@@ -32,7 +32,7 @@ Direction principles:
 4. Some UI stays frontend-native even with a shared backend: editor diff rendering,
    terminal integration, file pickers, notifications, settings UI.
 5. Extensions use the `chrys/*`, `session/*`, `sub_agent/*`, `profiles/*`,
-   `providers/*`, `settings/*`, or `mcp/*` namespaces and are documented here.
+   `providers/*`, `settings/*`, `workflows/*`, or `mcp/*` namespaces and are documented here.
 
 ## Transport
 
@@ -414,6 +414,15 @@ need to handle `permission_review` or `answer_withdrawn` as protocol events.
 
 Approval mode and model switching are **not** here — they use standard ACP
 `set_session_mode` / `set_session_model` (see *Standard ACP*).
+
+### Using extensions from a Python frontend
+
+Bind `chrys.app.acp.client.SessionExtensions(agent, hello, session_id)` with the agent connection,
+its initialize response and the full id returned by new or load. Keep using the standard
+ACP library for prompt, cancel, approval mode and model selection. Check `can_rollback`
+before offering the rollback picker. Both operations must be advertised by that connection.
+Pass the returned preview to `commit_rollback` once, then inspect its receipt before refreshing
+the view. On disconnect, discard the binding and any outstanding previews.
 
 ### Read-only queries
 

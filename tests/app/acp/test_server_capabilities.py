@@ -133,3 +133,35 @@ async def test_disabled_guard_still_advertises_sandbox_protocol(monkeypatch):
     chrys = response.agent_capabilities.field_meta["chrys"]
     assert chrys["sandbox"] == {"state": "inactive", "requested": False, "mechanism": "", "reasons": []}
     assert "chrys/sandbox_denied" in chrys["notifications"]
+
+
+@pytest.mark.parametrize(
+    "chrys",
+    [
+        None,
+        {"apiVersion": 1, "methods": ["session/preview_rollback", "session/commit_rollback"]},
+        {"apiVersion": 2, "methods": ["session/rollback"]},
+        {"apiVersion": 2, "methods": ["session/preview_rollback"]},
+        {"apiVersion": 2, "methods": ["session/commit_rollback"]},
+    ],
+)
+async def test_missing_rollback_capability_never_falls_back_to_a_write(chrys):
+    from unittest.mock import AsyncMock
+
+    from acp import PROTOCOL_VERSION, schema
+
+    from chrys.app.acp.client import SessionExtensions
+    from chrys.sdk import RollbackPreview
+
+    hello = schema.InitializeResponse(
+        protocolVersion=PROTOCOL_VERSION,
+        agentCapabilities=schema.AgentCapabilities(field_meta={"chrys": chrys}),
+    )
+    agent = AsyncMock()
+    session = SessionExtensions(agent, hello, "one")
+    assert not session.can_rollback
+    with pytest.raises(NotImplementedError):
+        await session.preview_rollback(0)
+    with pytest.raises(NotImplementedError):
+        await session.commit_rollback(RollbackPreview("token", "one", 0, (), (), (), (), False))
+    agent.ext_method.assert_not_called()

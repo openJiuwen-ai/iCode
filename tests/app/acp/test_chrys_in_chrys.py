@@ -21,6 +21,7 @@ from acp.stdio import spawn_agent_process
 from textual.app import App, ComposeResult
 
 import chrys.orchestration.engine.build.builder as builder_module
+from chrys.app.acp.client import SessionExtensions
 from chrys.app.tui.theme import TuiVariableDefaultsMixin
 from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
 from chrys.foundation.config.settings import Settings
@@ -45,7 +46,7 @@ from chrys.foundation.events.types import (
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.orchestration.engine.engine import AgentEngine
 from chrys.orchestration.session_host import ChrysSessionHost
-from chrys.sdk import Cancelled, EndTurn, SetModelProfile
+from chrys.sdk import Cancelled, EndTurn, SetModelProfile, list_workflows
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import (
@@ -311,8 +312,8 @@ async def _remote_session(client: _FakeClient, home: Path, workspace: Path):
         },
         transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
     ) as (agent, _):
-        await agent.initialize(protocol_version=PROTOCOL_VERSION)
-        yield agent
+        hello = await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        yield agent, hello
 
 
 @pytest.mark.asyncio
@@ -344,8 +345,9 @@ async def test_rollback_preview_and_commit_match_local_sdk_over_real_stdio(
     try:
         for config in (home / ".chrys", home / "appdata" / "chrys"):
             _write_nested_profiles(config, base_url=model.base_url)
-        async with _remote_session(client, home, workspace) as agent:
+        async with _remote_session(client, home, workspace) as (agent, hello):
             sid = (await agent.new_session(cwd=str(workspace))).session_id
+            extensions = SessionExtensions(agent, hello, sid)
             for prompt in ("first", "second"):
                 assert isinstance(await host.turns.prompt(prompt), EndTurn)
                 assert (await agent.prompt(prompt=[text_block(prompt)], session_id=sid)).stop_reason == "end_turn"
@@ -353,36 +355,105 @@ async def test_rollback_preview_and_commit_match_local_sdk_over_real_stdio(
             update = await host.session_settings.apply(SetModelProfile(profile_id=local_id))
             assert update.applied
             await agent.set_session_model(model_id="nested-mock", session_id=sid)
-            from dataclasses import asdict
-
-            from chrys.sdk import list_workflows
 
             marker = workspace / "unexpected"
             source = workspace / ".chrys" / "workflows" / "workshop.py"
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_text(f"open({str(marker)!r}, 'w').close()", encoding="utf-8")
             local_rows, _ = await asyncio.to_thread(list_workflows, host.workflow_catalog)
-            listing = await agent.ext_method("workflows/list", {"sessionId": sid})
+            remote_rows, _ = await extensions.list_workflows()
             local_row = next(row for row in local_rows if row.id == "workshop")
-            assert next(row for row in listing["workflows"] if row["id"] == "workshop") == asdict(local_row)
+            assert next(row for row in remote_rows if row.id == "workshop") == local_row
             assert not marker.exists()
             args = {"sessionId": sid, "targetTurn": 1}
             here = await host.rollbacks.preview(1)
-            remote = await agent.ext_method("session/preview_rollback", args)
-            assert list(here.paths) == remote["paths"] == []
-            assert here.target_turn == remote["targetTurn"] == 1
+            remote = await extensions.preview_rollback(1)
+            assert here.paths == remote.paths == ()
+            assert here.target_turn == remote.target_turn == 1
+            with pytest.raises(ValueError, match="different session"):
+                await extensions.commit_rollback(here)
             with pytest.raises(RequestError):
                 await agent.ext_method("session/commit_rollback", args)
-            command = {**args, "previewId": remote["previewId"]}
             for first in (True, False):
                 receipt = await host.rollbacks.commit(here)
-                wire = await agent.ext_method("session/commit_rollback", command)
+                wire = await extensions.commit_rollback(remote)
                 assert receipt.committed is wire["committed"] is first
                 assert wire["synchronized"] is wire["reachedTarget"] is first
                 assert (receipt.error.code if receipt.error else None) == wire["errorCode"]
                 assert host.engine.current_turn_number == 1
             assert sum(m == "chrys/rollback_result" for m, _ in client.ext_notifications) == 1
             assert len(model.main_requests) == 2
+            await agent.close_session(session_id=sid)
+    finally:
+        await host.shutdown()
+        await model.close()
+
+
+@pytest.mark.asyncio
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_local_and_stdio_restore_only_the_confirmed_file_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, workspace = tmp_path / "child", tmp_path / "workspace"
+    workspace.mkdir()
+    here, there = workspace / "here.txt", workspace / "there.txt"
+
+    class WriteOnSecondTurn(_ScriptedOpenAiServer):
+        def _response_payload(self, request: dict[str, Any], index: int) -> dict[str, Any]:
+            return super()._response_payload(request, 1 if index == 2 else 3)
+
+    model = WriteOnSecondTurn(write_path=there)
+    profile = replace(workspace_engine.PROFILE, tools=ToolsConfig(builtins=["filesystem.write"]))
+    monkeypatch.setattr(workspace_engine, "PROFILE", profile)
+    loaded, profiles, models = workspace_engine.mock_workspace_runtime(
+        monkeypatch,
+        client=MockChatClient(
+            responses=[
+                MockResponse(text="first"),
+                MockResponse(
+                    tool_calls=[("write_file", "write", {"path": str(here), "content": "nested permission bridge"})]
+                ),
+                MockResponse(text="second"),
+            ]
+        ),
+    )
+    host = ChrysSessionHost(
+        profile_name=profile.name,
+        cwd=str(workspace),
+        loaded_settings=loaded,
+        agent_registry=profiles,
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "local"),
+    )
+    client = _FakeClient()
+    await model.start()
+    try:
+        for config in (home / ".chrys", home / "appdata" / "chrys"):
+            _write_nested_profiles(config, base_url=model.base_url)
+        async with _remote_session(client, home, workspace) as (agent, hello):
+            sid = (await agent.new_session(cwd=str(workspace))).session_id
+            remote = SessionExtensions(agent, hello, sid)
+            for prompt in ("first", "second"):
+                assert isinstance(await host.turns.prompt(prompt), EndTurn)
+                assert (await agent.prompt(prompt=[text_block(prompt)], session_id=sid)).stop_reason == "end_turn"
+            assert here.read_bytes() == there.read_bytes() == b"nested permission bridge"
+            local_view = await host.rollbacks.preview(1)
+            remote_view = await remote.preview_rollback(1)
+            assert local_view.paths == (str(here),)
+            assert remote_view.paths == (str(there),)
+            for first in (True, False):
+                local = await host.rollbacks.commit(local_view, revert_changes=True, selected_paths=[str(here)])
+                assert there.exists() is first
+                wire = await remote.commit_rollback(remote_view, revert_changes=True, selected_paths=[str(there)])
+                assert local.committed is wire["committed"] is first
+                if first:
+                    assert local.rollback is not None
+                    assert local.rollback.files_reverted == wire["result"]["filesReverted"] == 1
+                    assert local.rollback.save_succeeded is wire["saveSucceeded"] is True
+                    assert wire["synchronized"]
+                assert not here.exists() and not there.exists()
+            assert len(model.main_requests) == 3
+            assert sum(m == "chrys/rollback_result" for m, _ in client.ext_notifications) == 1
             await agent.close_session(session_id=sid)
     finally:
         await host.shutdown()
@@ -455,8 +526,9 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(tmp_path: Path, mo
         for config in (home / ".chrys", home / "appdata" / "chrys"):
             _write_nested_profiles(config, base_url=model.base_url)
         client = _FakeClient(permission_responder=on_remote_request)
-        async with _remote_session(client, home, workspace) as agent:
+        async with _remote_session(client, home, workspace) as (agent, hello):
             sid = (await agent.new_session(cwd=str(workspace))).session_id
+            extensions = SessionExtensions(agent, hello, sid)
             other = (await agent.new_session(cwd=str(workspace))).session_id
 
             def settings_snapshot() -> dict[Path, bytes]:
@@ -495,7 +567,7 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(tmp_path: Path, mo
 
             # Hold the retry open while two sessions share the same settings file.
             async with asyncio.TaskGroup() as tasks:
-                retry = tasks.create_task(agent.ext_method("session/retry", {"sessionId": sid}))
+                retry = tasks.create_task(extensions.retry())
                 local_result = tasks.create_task(host.turns.retry())
                 await local_retry.wait()
                 await model.waiting.wait()
