@@ -1536,6 +1536,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 yield self._btw.panel
             yield self._workflow_panel
             yield TrajectoryDashboard(
+                session_dir_for=self._session_dir_for,
                 locale_controller=self._locale_controller,
                 verify_commands=self._trajectory_verify_commands,
             )

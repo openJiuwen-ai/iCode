@@ -428,6 +428,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "tui.chat.session_json.read_error",
     "tui.chat.session_json.session_title",
     "tui.chat.session_json.title",
+    "tui.chat.session_json.too_large",
     "tui.chat.session_title",
     "tui.chat.update_available",
     "tui.chrome.approval_mode.auto",

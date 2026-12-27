@@ -20,6 +20,7 @@ from chrys.foundation.tool_result_metadata import (
     tool_output_flags,
     tool_payload_observation,
     tool_result_metadata_failure_state,
+    tool_result_metadata_is_rejected,
 )
 
 
@@ -79,6 +80,14 @@ def test_later_spill_records_artifact_without_reencoding_output() -> None:
 )
 def test_tool_result_metadata_failure_state(metadata: dict[str, object], expected: bool | None) -> None:
     assert tool_result_metadata_failure_state(metadata) is expected
+
+
+@pytest.mark.parametrize("kind", [[], {"type": "hook_denied"}])
+def test_rejection_ignores_non_string_tool_error_kind(kind: object) -> None:
+    metadata = {TOOL_ERROR_KIND_METADATA_KEY: kind}
+    assert not tool_result_metadata_is_rejected(metadata)
+    assert tool_result_metadata_failure_state(metadata) is None
+    assert tool_result_metadata_is_rejected({**metadata, "approval": "user_rejected"})
 
 
 def test_legacy_error_text_applies_to_known_unkinded_chrys_tool_names() -> None:

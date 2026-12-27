@@ -331,7 +331,8 @@ def tool_result_metadata_is_rejected(metadata: Mapping[str, Any] | None) -> bool
         return False
     if metadata.get("approval") == "user_rejected":
         return True
-    return metadata.get(TOOL_ERROR_KIND_METADATA_KEY) in REJECTION_ERROR_KINDS
+    kind = metadata.get(TOOL_ERROR_KIND_METADATA_KEY)
+    return isinstance(kind, str) and kind in REJECTION_ERROR_KINDS
 
 
 def tool_result_metadata_failure_state(metadata: Mapping[str, Any] | None) -> bool | None:

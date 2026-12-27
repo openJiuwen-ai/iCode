@@ -107,6 +107,8 @@ Deletion permanently removes the conversation history, undo snapshots, and diagn
 
 To back up or move your setup, copy the entire configuration directory.
 
+The session JSON viewer opens files up to 16 MiB. Larger sessions can still be saved and resumed. To inspect a larger file, open it directly from the session folder.
+
 ### Session temporary files
 
 The agent can save verification scripts and intermediate results in the `tmp/` folder inside your session directory. These files are still available when you resume the session. Project rollback leaves them unchanged and `/fork` skips them. **Before deleting the session, copy any files you want to keep to your project or another folder.**

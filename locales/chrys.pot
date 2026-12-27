@@ -6503,6 +6503,12 @@ msgstr ""
 msgid "tui.chat.session_json.title"
 msgstr ""
 
+#. English: Session JSON exceeds the {limit} MiB display limit.
+#. chrys-meta={"fingerprint":"810505f203c91b5e146e1403a018d4347e385f82286c26e23c50f4942ca0acee","multiline":false,"placeholders":["limit"]}
+#: src/chrys/app/tui/widgets/chat/session_json.py
+msgid "tui.chat.session_json.too_large"
+msgstr ""
+
 #. English: Session: {session_id}
 #. chrys-meta={"fingerprint":"e6e6dfdb2d65e249b008daa00de3cd67f8bd1f26899424681ab8084c7581521b","multiline":false,"placeholders":["session_id"]}
 #: src/chrys/app/tui/widgets/chat/chrome.py

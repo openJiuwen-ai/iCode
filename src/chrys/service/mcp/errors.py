@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import socket
 from collections.abc import Collection, Mapping
 from itertools import islice
 
@@ -46,6 +49,51 @@ _DIAGNOSTICS = {
     ErrorKind.RATE_LIMITED: "the server is limiting requests",
     ErrorKind.SERVER_ERROR: "the server reported an error",
 }
+
+
+def mcp_error_kind(chain: Collection[BaseException]) -> str | None:
+    """Prioritize actionable MCP problems before normalizing a timeout."""
+    if any(isinstance(err, MCPToolConfigurationError) for err in chain):
+        return "configuration"
+    if any(isinstance(err, StdioWorkingDirectoryError) for err in chain):
+        return "working_directory"
+    # The SDK may translate an anyio timeout into McpError(ErrorData(code=408)).
+    timeouts = [
+        err
+        for err in chain
+        if isinstance(err, TimeoutError) or getattr(getattr(err, "error", None), "code", None) == 408
+    ]
+    # asyncio.timeout raises TimeoutError from its own CancelledError. Only a
+    # separate cancellation (for example, a sibling in a group) takes priority.
+    causes = {id(err.__cause__) for err in timeouts if err.__cause__ is not None}
+    if any(isinstance(err, asyncio.CancelledError) and id(err) not in causes for err in chain):
+        return "cancelled"
+    return "timeout" if timeouts else None
+
+
+def connection_error_kind(exc: BaseException) -> str:
+    """Include transport failures in the connection test's diagnostic."""
+    chain = list(iter_explicit_graph(exc))
+    if isinstance(exc, MCPConnectionError) and exc.cause is not None and exc.__cause__ is None:
+        # The adapter can also hand back a wrapped cause without raising it.
+        chain.extend(iter_explicit_graph(exc.cause))
+    if kind := mcp_error_kind(chain):
+        return kind
+
+    with contextlib.suppress(ModuleNotFoundError):
+        import httpx
+
+        if any(isinstance(err, httpx.TimeoutException) for err in chain):
+            return "timeout"
+        if any(isinstance(err, httpx.ConnectError) for err in chain):
+            return "connect_failed"
+        if any(isinstance(err, httpx.RequestError) for err in chain):
+            return "request_failed"
+
+    if any(isinstance(err, (socket.gaierror, ConnectionRefusedError, ConnectionError)) for err in chain):
+        return "connect_failed"
+
+    return "unknown"
 
 
 def mcp_failure_diagnostic(error: BaseException) -> str:

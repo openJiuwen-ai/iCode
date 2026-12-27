@@ -39,6 +39,7 @@ from chrys.service.mcp.adapter import (
     MCPToolNameCollisionError,
     MCPToolNameValidationError,
 )
+from chrys.service.mcp.errors import StdioWorkingDirectoryError
 from tests.app.tui.screens._agent_config_support import press_and_answer_confirm
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
@@ -1319,6 +1320,18 @@ async def test_test_connect_button_shows_markdown_report_dialog() -> None:
         assert not app.notifications
 
 
+def test_connection_error_classifies_nested_exception_group() -> None:
+    timeout = TimeoutError()
+    nested = ExceptionGroup("transport", [ConnectionRefusedError(), ExceptionGroup("request", [timeout])])
+    outer = MCPConnectionError("srv", "stdio", nested)
+    assert MCPConfigPanel._format_connection_error(outer).startswith("Connection test timed out.")
+
+    grouped = ExceptionGroup("stdio", [nested, ExceptionGroup("launch", [StdioWorkingDirectoryError("missing")])])
+    wrapped = RuntimeError("startup failed")
+    wrapped.__cause__ = grouped
+    assert MCPConfigPanel._format_connection_error(wrapped).startswith("The server's working directory cannot be used.")
+
+
 def test_connection_error_marks_external_controls_without_changing_exception() -> None:
     raw = "server\x1b]52;c;VEVTVA==\x1b\\\u202e\u200b\nfailed"
     error = RuntimeError(raw)
@@ -1619,7 +1632,8 @@ async def test_test_connect_button_strips_tabpane_noise_from_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_test_connect_button_shows_timeout_dialog() -> None:
+@pytest.mark.parametrize("nested", [False, True])
+async def test_test_connect_button_shows_timeout_dialog(nested: bool) -> None:
     app = _MCPPanelApp()
     async with app.run_test(size=(120, 40)) as pilot:
         panel = MCPConfigPanel([])
@@ -1629,13 +1643,17 @@ async def test_test_connect_button_shows_timeout_dialog() -> None:
         card = await _add_mcp_card(panel, pilot)
         card.query_one("#mcp-cmd-0", TextArea).text = "python -V"
 
-        panel.test_adapter.test_connection = AsyncMock(side_effect=TimeoutError("request timed out"))  # type: ignore[method-assign]
+        error = TimeoutError("request timed out")
+        cause = ExceptionGroup("group", [ExceptionGroup("inner", [error])]) if nested else error
+        panel.test_adapter.test_connection = AsyncMock(side_effect=cause)  # type: ignore[method-assign]
 
         card.query_one("#mcp-test-btn-0").press()
         dialog = await _wait_for_test_dialog(app, pilot, success=False)
 
         message = _dialog_message(dialog)
         assert "Connection test timed out." in message
+        await pilot.press("escape")
+        assert app.screen is not dialog
 
 
 @pytest.mark.asyncio

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import sys
@@ -28,6 +29,7 @@ from chrys.foundation.i18n import DisplayPath, Localizer
 from chrys.orchestration.engine.session_lifecycle import _RESTORE_SESSION_CWD_MISSING
 from chrys.orchestration.session_host import HeadlessRunError
 from tests.app.cli.test_run import FakeHost, _patch_runtime
+from tests.support.symlinks import symlink_or_skip
 
 _MISSING_WITH_WORKDIR = (
     "The current directory no longer exists; cd to an existing directory or pass -C with an absolute path."
@@ -132,6 +134,90 @@ def test_launch_cwd_message_when_getcwd_raises(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(launch_cwd, "os", _shadow_os(getcwd))
 
     assert launch_cwd.launch_cwd_missing_message(workdir_flag=False) == _MISSING_WITHOUT_WORKDIR
+
+
+@pytest.mark.parametrize("command", ["run", "acp"])
+@pytest.mark.parametrize("error", [PermissionError, NotADirectoryError])
+def test_cwd_reports_resolution_error(
+    command: str,
+    error: type[OSError],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = tmp_path / "denied"
+    original = Path.resolve
+
+    def denied(path: Path, strict: bool = False) -> Path:
+        if path == target and strict:
+            raise error("Cannot inspect workdir")
+        return original(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", denied)
+    if command == "run":
+        rc = run_cli.main(["hello", "-a", "Headless", "-C", str(target)])
+    else:
+        rc = acp_cli.main(["-C", str(target)])
+
+    assert rc == 1
+    result = capsys.readouterr()
+    assert result.out == ""
+    if error is NotADirectoryError:
+        assert result.err == f"Error: Working directory is not a directory: {target}\n"
+    else:
+        assert result.err == "Error: Cannot inspect workdir\n"
+
+
+@pytest.mark.parametrize(
+    ("command", "operation"),
+    [("acp", "resolve"), ("run", "resolve"), ("run", "chdir"), ("run-json", "resolve"), ("run-json", "chdir")],
+)
+def test_workdir_timeout_preserves_filesystem_diagnostic(
+    command: str, operation: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path.resolve()
+    timeout = TimeoutError(errno.ETIMEDOUT, "Cannot access workdir", str(target))
+    original_resolve = Path.resolve
+
+    def resolve(path: Path, strict: bool = False) -> Path:
+        if path == target and strict:
+            raise timeout
+        return original_resolve(path, strict=strict)
+
+    def chdir(path: str) -> None:
+        assert path == str(target)
+        raise timeout
+
+    if operation == "resolve":
+        monkeypatch.setattr(Path, "resolve", resolve)
+    else:
+        monkeypatch.setattr(os, "chdir", chdir)
+    if command == "acp":
+        rc = acp_cli.main(["-C", str(target)])
+    else:
+        flags = ["--json"] if command == "run-json" else []
+        rc = run_cli.main(["hello", "-a", "Headless", "-C", str(target), *flags])
+    result = capsys.readouterr()
+    assert rc == 1
+    assert result.out == ""
+    if command == "run-json":
+        assert json.loads(result.err) == {"error": str(timeout), "code": "error"}
+    else:
+        assert result.err == f"Error: {timeout}\n"
+
+
+def test_cwd_resolves_directory_links_without_changing_acp_process_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "work"
+    folder.mkdir()
+    alias = tmp_path / "alias"
+    symlink_or_skip(alias, folder, target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    assert launch_cwd.resolve_workdir(str(alias)) == str(folder.resolve())
+    assert Path.cwd() == tmp_path.resolve()
+    assert run_cli._apply_cwd(str(alias)) == str(folder.resolve())
+    assert Path.cwd() == folder.resolve()
 
 
 # --- icode run ----------------------------------------------------------------

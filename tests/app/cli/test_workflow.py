@@ -221,6 +221,15 @@ def test_list_prints_one_row_per_workflow(monkeypatch: pytest.MonkeyPatch, capsy
     assert calls == [{"config_dir": calls[0]["config_dir"], "workdir": Path.cwd()}]
 
 
+def test_list_failure_keeps_json_stderr(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setattr(headless.prepare_runtime, "side_effect", OSError("Settings unavailable"))
+
+    assert workflow_cli.main(["list", "--json"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert json.loads(captured.err) == {"code": "error", "error": "Settings unavailable"}
+
+
 def test_list_json(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     _patch_discovery(
         monkeypatch,

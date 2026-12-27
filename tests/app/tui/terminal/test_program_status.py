@@ -34,6 +34,7 @@ from chrys.foundation.events.types import (
     InvocationMessage,
     InvocationPaused,
     InvocationResumed,
+    InvocationSettled,
     QuestionToUser,
     SessionReady,
     SessionRestored,
@@ -659,6 +660,32 @@ async def test_two_paused_agents_block_until_both_resolve(monkeypatch: pytest.Mo
     await bus.publish(InvocationAborted(origin=_sub_agent_origin("p2"), agent_name="QA"))
 
     assert writes[-1] == _WORKING
+
+
+@pytest.mark.parametrize("other_id", ["shared", "other"])
+async def test_async_settlements_release_only_the_matching_pause(
+    monkeypatch: pytest.MonkeyPatch, other_id: str
+) -> None:
+    bus, writes = await _make_reporter(monkeypatch)
+    first = _sub_agent_origin("shared")
+    second = InvocationOrigin("sub_agent", "s1", other_id, _sub_agent_origin("parent"))
+    stale = InvocationOrigin("sub_agent", "s1", "shared", _turn_origin("previous"))
+    await _publish_all(
+        bus,
+        (
+            ExecutionChanged(snapshot=ExecutionSnapshot("turn")),
+            InvocationPaused(origin=first, agent_name="Explore"),
+            InvocationPaused(origin=second, agent_name="QA"),
+            InvocationSettled(origin=stale, status="cancelled"),
+        ),
+    )
+    assert writes[-1] == _seq(f"state=blocked:app=iCode:{_msg('Explore failed - retry or abort')}")
+    await bus.publish(InvocationSettled(origin=first, status="cancelled"))
+    assert writes[-1] == _seq(f"state=blocked:app=iCode:{_msg('QA failed - retry or abort')}")
+    await bus.publish(InvocationSettled(origin=second, status="completed"))
+    assert writes[-1] == _WORKING
+    await bus.publish(InvocationMessage(origin=_turn_origin(), is_final=True))
+    assert writes[-1] == _DONE
 
 
 async def test_cascade_aborted_sub_agent_then_idle(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -11,6 +11,7 @@ Otherwise, a missing cwd stops the command with a single error message.
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -59,6 +60,20 @@ def launch_cwd_missing_message(*, workdir_flag: bool, workdir: str = "") -> str 
         else "cd to an existing directory."
     )
     return f"The current directory no longer exists; {hint}"
+
+
+def resolve_workdir(cwd: str) -> str:
+    """Validate an explicit -C path without changing the process directory."""
+    try:
+        resolved = Path(cwd).expanduser().resolve(strict=True)
+        mode = resolved.stat().st_mode
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Working directory does not exist: {cwd}") from exc
+    except NotADirectoryError as exc:
+        raise NotADirectoryError(f"Working directory is not a directory: {cwd}") from exc
+    if not stat.S_ISDIR(mode):
+        raise NotADirectoryError(f"Working directory is not a directory: {resolved}")
+    return os.fspath(resolved)
 
 
 def resolve_workspace_selector(selector: str, *, exact_id_first: bool = True) -> tuple[Workspace, RegistrySnapshot]:

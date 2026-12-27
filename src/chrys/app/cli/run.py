@@ -14,7 +14,12 @@ from pathlib import Path
 
 from chrys.app.cli import headless
 from chrys.app.cli.headless import PreparedRuntime
-from chrys.app.cli.launch_cwd import LAUNCH_CWD_MISSING_CODE, launch_cwd_missing_message, open_launch_workspace
+from chrys.app.cli.launch_cwd import (
+    LAUNCH_CWD_MISSING_CODE,
+    launch_cwd_missing_message,
+    open_launch_workspace,
+    resolve_workdir,
+)
 from chrys.app.cli.progress import ProgressWriter, RunContext, TurnProgress, guarded, progress_console
 from chrys.app.cli.runtime_parsers import build_run_parser as build_parser
 from chrys.app.features.buddy.lifecycle import on_successful_turn as on_buddy_successful_turn
@@ -196,17 +201,9 @@ def _turn_progress(args: argparse.Namespace, host: ChrysSessionHost, prepared: P
 def _apply_cwd(cwd: str | None) -> str | None:
     if not cwd:
         return None
-    path = Path(cwd).expanduser()
-    try:
-        resolved = path.resolve(strict=True)
-    except OSError as exc:
-        message = f"Working directory does not exist: {cwd}"
-        raise FileNotFoundError(message) from exc
-    if not resolved.is_dir():
-        message = f"Working directory is not a directory: {resolved}"
-        raise NotADirectoryError(message)
+    resolved = resolve_workdir(cwd)
     os.chdir(resolved)
-    return os.fspath(resolved)
+    return resolved
 
 
 def _read_task_file(task: str) -> str:
@@ -255,11 +252,16 @@ def _resolve_prompt(args: argparse.Namespace) -> str:
 
 async def run_command(args: argparse.Namespace, holder: PreparedRuntimeHolder) -> int:
     """Execute parsed ``chrys run`` args."""
-    if args.workspace is not None:
-        selected, snapshot, cwd = open_launch_workspace(args.workspace)
-    else:
-        selected = snapshot = None
-        cwd = _apply_cwd(args.cwd)
+    try:
+        if args.workspace is not None:
+            selected, snapshot, cwd = open_launch_workspace(args.workspace)
+        else:
+            selected = snapshot = None
+            cwd = _apply_cwd(args.cwd)
+    except TimeoutError as exc:
+        # A filesystem timeout while entering the workdir predates the agent run.
+        headless.write_error(headless.exception_message(exc), as_json=args.json)
+        return 1
     prompt = _resolve_prompt(args)
     session_id = args.session or ""
     # An explicit workspace supplies the settings root.
