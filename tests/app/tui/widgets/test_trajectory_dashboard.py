@@ -329,7 +329,9 @@ async def test_session_data_is_only_json_content_and_obeys_lifecycle_order(
 async def test_session_data_opens_the_active_sessions_canonical_flat_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("chrys.service.state.store.resolve_sessions_dir", lambda: tmp_path)
+    from chrys.service.state import store as state_store
+
+    monkeypatch.setattr(state_store, "resolve_sessions_dir", lambda **_: tmp_path)
     store = JsonFileStateStore()
     identity = "12345678-abcd-4111-8222-123456789abc"
     await store.save_session(identity, {}, title="Visible flat checkpoint")
@@ -344,16 +346,17 @@ async def test_session_data_opens_the_active_sessions_canonical_flat_file(
     with FileLock(store.active_lock_path(identity), timeout=0):
         async with open_dashboard(trajectory, size=(120, 30), session_id=identity) as (dashboard, pilot):
             panel = dashboard.query_one(SessionJsonPanel)
-            read_bytes = Path.read_bytes
+            open_checkpoint = state_store.open_binary_read_with_retry
 
-            def denied(path: Path) -> bytes:
+            def denied(path: Path):
                 if path == flat:
                     raise PermissionError("archive temporarily unavailable")
-                return read_bytes(path)
+                return open_checkpoint(path)
 
             with monkeypatch.context() as patch:
-                patch.setattr(Path, "read_bytes", denied)
+                patch.setattr(state_store, "open_binary_read_with_retry", denied)
                 await pilot.click("#session-data")
+                await pilot.app.workers.wait_for_complete()
                 assert panel._status == "Error reading session file: archive temporarily unavailable"
                 assert panel.session_path == "" and not panel.is_loading
                 await pilot.click("#overview")
@@ -467,7 +470,7 @@ async def test_session_data_load_overlays_the_shared_loading_indicator(
     path = tmp_path / "events.jsonl"
     _write_operations(path)
     session_file = tmp_path / "session.json"
-    session_file.write_text(json.dumps({"value": 1}), encoding="utf-8")
+    session_file.write_text(json.dumps({"meta": {"session_id": "session"}, "state": {"value": 1}}), encoding="utf-8")
     started = asyncio.Event()
     release = asyncio.Event()
     original_load = SessionJsonPanel._load_worker

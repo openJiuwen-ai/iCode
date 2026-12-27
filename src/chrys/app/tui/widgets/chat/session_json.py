@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -30,9 +31,11 @@ from chrys.app.tui.widgets.syntax_theme import TransparentPygmentsTheme
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.util.session_ids import session_short_id
+from chrys.service.state.session_catalog import FileSignature, file_signature
 from chrys.service.state.store import JsonFileStateStore
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from textual.events import Click
@@ -40,6 +43,11 @@ if TYPE_CHECKING:
 
     from chrys.app.tui.i18n import LocaleController
 
+# Match the TUI diagnostic log's per-file budget, independently of restore.
+_DISPLAY_LIMIT_MIB = 16
+_SESSION_JSON_TOO_LARGE = msg(
+    "tui.chat.session_json.too_large", fallback="Session JSON exceeds the {limit} MiB display limit."
+)
 _SESSION_JSON_TITLE = msg("tui.chat.session_json.title", fallback="Session JSON")
 _SESSION_JSON_NOT_FOUND = msg("tui.chat.session_json.not_found", fallback="No session file found.")
 _SESSION_JSON_LOADING = msg("tui.chat.session_json.loading", fallback="Loading…")
@@ -96,14 +104,21 @@ class SessionJsonPanel(ScrollView):
             super().__init__()
             self.loading = loading
 
-    def __init__(self, *, locale_controller: LocaleController | None = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        locale_controller: LocaleController | None = None,
+        session_dir_for: Callable[[str], Path | None] | None = None,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self._locale_controller = locale_controller
+        self._session_dir_for = session_dir_for
         self._loading = False
         self._session_id: str = ""
         self._session_path: str = ""
         self._formatted_json: str = ""
-        self._file_mtime: float = 0.0
+        self._file_signature: FileSignature | None = None
         self._last_theme_key: tuple[bool, str | None] | None = None
         self._text_lines: list[Text] = []
         self._plain_lines: list[str] = []
@@ -197,7 +212,7 @@ class SessionJsonPanel(ScrollView):
         self._content_generation += 1
         self._set_loading(False)
         self._formatted_json = ""
-        self._file_mtime = 0.0
+        self._file_signature = None
         self._last_theme_key = None
         self._text_lines = []
         self._plain_lines = []
@@ -257,8 +272,8 @@ class SessionJsonPanel(ScrollView):
 
     def _resolve_session_path(self, session_id: str) -> Path | None:
         """Resolve the on-disk session JSON path for the given session ID."""
-        store = JsonFileStateStore()
-        return store.resolve_session_file(session_id)
+        directory = self._session_dir_for(session_id) if self._session_dir_for else None
+        return JsonFileStateStore.checkpoint_display_path(session_id, session_dir=directory)
 
     def set_status(self, message: str) -> None:
         """Show a single-line status message instead of JSON content."""
@@ -279,14 +294,13 @@ class SessionJsonPanel(ScrollView):
     def load_session(self, session_id: str) -> None:
         """Load and display the JSON for the given session ID.
 
-        Skips duplicate loads while the viewer remains open and the file mtime
+        Skips duplicate loads while the viewer remains open and the file signature
         is unchanged. Hiding deliberately releases the formatted content and
-        mtime, so reopening performs a fresh load.
+        signature, so reopening performs a fresh load.
         """
         problem = None
         try:
             path = self._resolve_session_path(session_id)
-            mtime = path.stat().st_mtime if path is not None else 0.0
         except FileNotFoundError, NotADirectoryError:
             path = None
         except OSError as exc:
@@ -296,7 +310,7 @@ class SessionJsonPanel(ScrollView):
             self._session_id = session_id
             self._session_path = ""
             self._formatted_json = ""
-            self._file_mtime = 0.0
+            self._file_signature = None
             self._update_border_title()
             self.border_subtitle = ""
             self.set_status(self._render_message(problem or _SESSION_JSON_NOT_FOUND.bind()))
@@ -306,7 +320,8 @@ class SessionJsonPanel(ScrollView):
         if (
             session_id == self._session_id
             and str(path) == self._session_path
-            and mtime == self._file_mtime
+            and self._file_signature is not None
+            and file_signature(path) == self._file_signature
             and self._formatted_json
             and self._text_lines
             and not self._status
@@ -314,7 +329,8 @@ class SessionJsonPanel(ScrollView):
             return
 
         self._session_id = session_id
-        self._file_mtime = mtime
+        self._file_signature = None
+        self._formatted_json = ""
         self._session_path = str(path)
         self._update_border_title()
         self.border_subtitle = Text(self._session_path)
@@ -367,24 +383,40 @@ class SessionJsonPanel(ScrollView):
         max_w = max(widths) if widths else 0
         return result_lines, plain_lines, widths, max_w
 
+    @staticmethod
+    def _read_formatted(path: Path, session_id: str) -> tuple[FileSignature, str]:
+        signature, data = JsonFileStateStore.read_checkpoint_for_display(
+            path, session_id, max_bytes=_DISPLAY_LIMIT_MIB * 1024 * 1024
+        )
+        return signature, json.dumps(data, indent=2, ensure_ascii=False)
+
     async def _load_worker(self, path: Path, dark: bool, gutter_color: str | None, generation: int) -> None:
         """Background worker: read, format, highlight, then update the widget."""
         try:
-            raw_text = await asyncio.to_thread(path.read_text, encoding="utf-8")
-            raw = json.loads(raw_text)
-            formatted = json.dumps(raw, indent=2, ensure_ascii=False)
+            signature, formatted = await asyncio.to_thread(self._read_formatted, path, self._session_id)
             text_lines, plain_lines, widths, max_w = await asyncio.to_thread(
                 self._highlight, formatted, dark, gutter_color
             )
         except Exception as e:
             if self._can_commit_worker(generation):
                 self._set_loading(False)
-                self._set_status(self._render_message(_SESSION_JSON_READ_ERROR.bind(error=str(e))))
+                if isinstance(e, OSError) and e.errno == errno.EFBIG:
+                    problem = _SESSION_JSON_TOO_LARGE.bind(limit=_DISPLAY_LIMIT_MIB)
+                else:
+                    self._session_path = ""
+                    self.border_subtitle = ""
+                    problem = (
+                        _SESSION_JSON_NOT_FOUND.bind()
+                        if isinstance(e, FileNotFoundError)
+                        else _SESSION_JSON_READ_ERROR.bind(error=str(e))
+                    )
+                self._set_status(self._render_message(problem))
             return
 
         if not self._can_commit_worker(generation):
             return
         self._set_loading(False)
+        self._file_signature = signature
         self._formatted_json = formatted
         self._last_theme_key = (dark, gutter_color)
         self._status = ""

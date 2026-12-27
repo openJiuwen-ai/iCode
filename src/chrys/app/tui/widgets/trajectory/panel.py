@@ -188,9 +188,11 @@ class TrajectoryDashboard(Container):
         *,
         locale_controller: LocaleController | None = None,
         verify_commands: str = DEFAULT_TRAJECTORY_VERIFY_COMMANDS,
+        session_dir_for: Callable[[str], Path | None] | None = None,
     ) -> None:
         super().__init__()
         self._locale_controller = locale_controller
+        self._session_dir_for = session_dir_for
         self._verify_commands = verify_commands
         self.foreground = False
         self.active_tab = DashboardTab.OVERVIEW
@@ -253,7 +255,7 @@ class TrajectoryDashboard(Container):
             open_session_folder=self.open_session_folder,
             copy_session_path=self.copy_session_path,
         )
-        yield SessionJsonPanel(locale_controller=self._locale_controller)
+        yield SessionJsonPanel(locale_controller=self._locale_controller, session_dir_for=self._session_dir_for)
 
     def on_mount(self) -> None:
         if self._locale_controller is not None:

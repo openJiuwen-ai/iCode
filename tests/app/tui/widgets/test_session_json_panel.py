@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -84,3 +86,157 @@ async def test_session_json_loads_and_rehighlights_with_user_theme_colors(tmp_pa
             app.theme = "custom"
             await wait_for(lambda: panel._last_theme_key == (True, secondary), pilot=pilot)
             assert panel._text_lines[0].get_style_at_offset(console, 1).color == Color.parse(secondary).rich_color
+
+
+async def test_checkpoint_version_matches_file_opened_after_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "session.json"
+    path.write_text('{"sample": "old"}', encoding="utf-8")
+    replacement = tmp_path / "new.json"
+    replacement.write_bytes('{"sample": "新"}\r\n'.encode())
+    first_read = True
+    original_open = Path.open
+
+    def replace_before_open(self, *args, **kwargs):
+        nonlocal first_read
+        if self == path and first_read:
+            first_read = False
+            replacement.replace(path)
+        return original_open(self, *args, **kwargs)
+
+    async with SessionJsonPanelApp().run_test() as pilot:
+        panel = pilot.app.query_one(SessionJsonPanel)
+        panel.display = True
+        monkeypatch.setattr(panel, "_resolve_session_path", lambda _session_id: path)
+        monkeypatch.setattr(Path, "open", replace_before_open)
+        panel.load_session("sample")
+        await pilot.app.workers.wait_for_complete()
+        assert "新" in panel._formatted_json
+        generation = panel._content_generation
+        panel.load_session("sample")
+        await pilot.app.workers.wait_for_complete()
+        assert panel._content_generation == generation
+
+        # Replacing a file can preserve both size and modification time.
+        stamp = path.stat().st_mtime_ns
+        replacement.write_bytes('{"sample": "中"}\r\n'.encode())
+        os.utime(replacement, ns=(stamp, stamp))
+        replacement.replace(path)
+        panel.load_session("sample")
+        await pilot.app.workers.wait_for_complete()
+        assert "中" in panel._formatted_json
+
+
+@pytest.mark.parametrize("grow_during_read", [False, True])
+async def test_checkpoint_refuses_oversized_file_before_decoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grow_during_read: bool
+) -> None:
+    from chrys.service.state import store
+
+    path = tmp_path / "session.json"
+    with path.open("wb") as stream:
+        stream.write(b"\xff")
+        if not grow_during_read:
+            stream.truncate(16 * 1024 * 1024 + 1)
+
+    reads = []
+
+    @contextmanager
+    def watch_read(path):
+        with path.open("rb") as stream:
+            original_read = stream.read
+
+            def read(size=-1):
+                reads.append(size)
+                if grow_during_read:
+                    with path.open("r+b") as writer:
+                        writer.truncate(16 * 1024 * 1024 + 1)
+                return original_read(size)
+
+            monkeypatch.setattr(stream, "read", read)
+            yield stream
+
+    monkeypatch.setattr(store, "open_binary_read_with_retry", watch_read)
+    async with SessionJsonPanelApp().run_test() as pilot:
+        panel = pilot.app.query_one(SessionJsonPanel)
+        panel.display = True
+        monkeypatch.setattr(panel, "_resolve_session_path", lambda _session_id: path)
+        panel.load_session("sample")
+        await pilot.app.workers.wait_for_complete()
+        assert "16 MiB" in panel._status
+        assert not panel._formatted_json
+        assert reads == ([2] if grow_during_read else [])
+
+
+@pytest.mark.parametrize("case", ["oversized", "matching", "foreign", "primary"])
+async def test_checkpoint_preview_never_migrates_or_reads_legacy_unbounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from chrys.service.state import _session_files, store
+    from tests.service.state._store_helpers import write_legacy_envelope
+
+    monkeypatch.setattr(store, "resolve_sessions_dir", lambda **_: tmp_path)
+    session_id = "12345678-abcd-4111-8222-123456789abc"
+    flat = tmp_path / "12345678abcd.json"
+    primary = tmp_path / "12345678abcd" / "session.json"
+    if case == "oversized":
+        with flat.open("wb") as stream:
+            stream.truncate(17 * 1024 * 1024)
+    else:
+        owner = session_id[:-1] + "0" if case == "foreign" else session_id
+        write_legacy_envelope(flat, owner, title="old title")
+    if case == "primary":
+        write_legacy_envelope(primary, session_id, title="folder title")
+    monkeypatch.setattr(_session_files, "read_bytes_with_retry", lambda path: pytest.fail(f"unbounded read of {path}"))
+    async with SessionJsonPanelApp().run_test() as pilot:
+        panel = pilot.app.query_one(SessionJsonPanel)
+        panel.display = True
+        panel.load_session(session_id)
+        await pilot.app.workers.wait_for_complete()
+        if case == "oversized":
+            assert "16 MiB" in panel._status
+        elif case == "foreign":
+            assert not panel._formatted_json and panel._status
+        else:
+            assert ("folder title" if case == "primary" else "old title") in panel._formatted_json
+    assert flat.exists()
+    assert primary.exists() == (case == "primary")
+
+
+async def test_session_data_keeps_the_active_store_when_custom_root_becomes_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.foundation.config import settings
+    from chrys.service.state.store import JsonFileStateStore
+    from tests.service.state._store_helpers import write_legacy_envelope
+    from tests.support.tui_app_harness import make_chrys_app
+
+    custom = tmp_path / "custom"
+    monkeypatch.setenv(settings.SESSION_ROOT_DIR_ENV_VAR, str(custom))
+    session_id = "12345678-abcd-4111-8222-123456789abc"
+    stale = write_legacy_envelope(custom / "sessions" / "12345678abcd.json", session_id, title="stale")
+    temporary_file = settings.tempfile.TemporaryFile
+
+    def deny_custom_writes(*args, **kwargs):
+        if kwargs.get("dir") == stale.parent:
+            raise PermissionError("read-only sessions directory")
+        return temporary_file(*args, **kwargs)
+
+    with monkeypatch.context() as startup:
+        startup.setattr(settings.tempfile, "TemporaryFile", deny_custom_writes)
+        runtime = JsonFileStateStore()
+    active = write_legacy_envelope(runtime.session_dir(session_id).parent / stale.name, session_id, title="active")
+    assert active != stale
+    app = make_chrys_app(tmp_path, state_store=runtime)
+    async with app.run_test(size=(120, 32)) as pilot:
+        app.screen.chat_session_id = session_id
+        await pilot.pause()
+        assert app.screen._view_adapter.current_chat_session_id() == session_id
+        await pilot.press("f12")
+        await pilot.click("#session-data")
+        await app.workers.wait_for_complete()
+        panel = app.screen.query_one(SessionJsonPanel)
+        assert panel.session_path == str(active)
+        assert '"active"' in panel._formatted_json
+    assert active.exists() and stale.exists()

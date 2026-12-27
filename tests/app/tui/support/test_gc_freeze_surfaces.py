@@ -336,7 +336,7 @@ def test_session_json_hide_releases_content_and_after_hook_renews_lru() -> None:
     panel = SessionJsonPanel()
     panel.display = True
     panel._formatted_json = "x" * 1_000
-    panel._file_mtime = 10.0
+    panel._file_signature = (1, 2, 3)
     panel._last_theme_key = (True, "#ffffff")
     panel._text_lines = [Text("value")]
     panel._plain_lines = ["value"]
@@ -353,7 +353,7 @@ def test_session_json_hide_releases_content_and_after_hook_renews_lru() -> None:
 
     assert panel.gc_freeze_block_reason() is None
     assert panel._formatted_json == ""
-    assert panel._file_mtime == 0.0
+    assert panel._file_signature is None
     assert panel._last_theme_key is None
     assert panel._text_lines == []
     assert panel._plain_lines == []
@@ -492,7 +492,7 @@ async def test_session_json_shell_suspension_allows_in_flight_load_commit(
         if call_count == 1:
             started.set()
             await release.wait()
-            return '{"value": 1}'
+            return (1, 2, 3), '{\n  "value": 1\n}'
         return [Text("new")], ["new"], [3], 3
 
     monkeypatch.setattr(session_json_module.asyncio, "to_thread", _to_thread)
@@ -560,7 +560,7 @@ async def test_session_json_hide_during_load_prevents_stale_commit(
         if call_count == 1:
             started.set()
             await release.wait()
-            return '{"value": 1}'
+            return (1, 2, 3), '{\n  "value": 1\n}'
         return [Text("new")], ["new"], [3], 3
 
     monkeypatch.setattr(session_json_module.asyncio, "to_thread", _to_thread)
