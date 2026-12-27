@@ -45,7 +45,7 @@ from chrys.foundation.events.types import (
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.orchestration.engine.engine import AgentEngine
 from chrys.orchestration.session_host import ChrysSessionHost
-from chrys.sdk import ApprovalModes, Cancelled, EndTurn
+from chrys.sdk import Cancelled, EndTurn, SetModelProfile
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import (
@@ -349,6 +349,10 @@ async def test_rollback_preview_and_commit_match_local_sdk_over_real_stdio(
             for prompt in ("first", "second"):
                 assert isinstance(await host.turns.prompt(prompt), EndTurn)
                 assert (await agent.prompt(prompt=[text_block(prompt)], session_id=sid)).stop_reason == "end_turn"
+            local_id = models.list_ids()[0]
+            update = await host.session_settings.apply(SetModelProfile(profile_id=local_id))
+            assert update.applied
+            await agent.set_session_model(model_id="nested-mock", session_id=sid)
             from dataclasses import asdict
 
             from chrys.sdk import list_workflows
@@ -419,7 +423,7 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(tmp_path: Path, mo
     )
     await host.start()
     local = host.engine
-    sdk = ApprovalModes(local.event_bus, session_id=local.session_id)
+    sdk = host.approval_modes
     generation = local.build_generation
     initial_default = local.settings.default_approval_mode
     model = _ScriptedOpenAiServer(write_path=remote_path)

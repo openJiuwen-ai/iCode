@@ -108,7 +108,15 @@ from chrys.orchestration.session_host import (
     agent_profile_not_found,
     collect_workspace_warnings,
 )
-from chrys.sdk import ApprovalMode, ApprovalModeResult, ApprovalModes, RollbackPreview, SessionRollbacks
+from chrys.sdk import (
+    ApprovalMode,
+    ApprovalModeResult,
+    ApprovalModes,
+    RollbackPreview,
+    SessionRollbacks,
+    SessionSettings,
+    SettingsChange,
+)
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mutations.types import RestoreOutcome, exclusion_reason_label
 from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
@@ -443,10 +451,7 @@ class ManagedSession:
     # Shows the session's hook confirmations to the client; set by the server as the session is set up,
     # closed with the session whatever else its shutdown runs into.
     hook_confirmations: AcpSessionHookConfirmations | None = None
-    # Serializes runtime-control mutations (model/workspace/profile/settings) so
-    # two concurrent requests on one session can't each resolve from the other's
-    # completion event — ``_await_runtime_mutation_locked`` correlates only by session id
-    # and result type, which is ambiguous under overlap.
+    # Order changes and protect teardown while a runtime rebuild or replay is active.
     mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Prompts serialize per session, not process-wide. Lifecycle operations
     # acquire this lock before shutdown so a host cannot be torn down while a
@@ -1621,8 +1626,6 @@ class AcpSessionManager:
                 # ACP clients can pass a listed native name that looks like a plugin ID.
                 profile = self._agent_registry.get(profile_name)
             if profile is None:
-                # Invalid profiles publish an Error rather than ProfileSwitched, so reject
-                # here instead of waiting out the 60s timeout for an event that never comes.
                 raise _agent_profile_not_found(profile_name, self._agent_registry)
             if session.host.engine.profile_in_force(profile):
                 return session.host.engine.current_profile_snapshot()
@@ -1630,58 +1633,31 @@ class AcpSessionManager:
                 session,
                 AgentProfileSwitch(profile_name=profile.name, session_id=session.host.session_id),
                 ProfileSwitched,
-                timeout_message=f"Timed out waiting for profile switch: {profile.name}",
                 failure_message="Profile switch failed.",
             )
 
     async def _await_runtime_mutation_locked(
         self,
         session: ManagedSession,
-        command: Event,
+        command: SettingsChange,
         result_type: type[_RuntimeEventT],
         *,
-        timeout_message: str,
         failure_message: str,
-        timeout: float | None = 60,
         warnings: list[Warning] | None = None,
     ) -> _RuntimeEventT:
-        """Publish under the session mutation lock and collect the result, failure, and optional warnings."""
-        bus = session.host.event_bus
-        sid = session.host.session_id
-        loop = asyncio.get_running_loop()
-
-        future: asyncio.Future[_RuntimeEventT] = loop.create_future()
-
-        async def _on_result(event: _RuntimeEventT) -> None:
-            if event.session_id == sid and not future.done():
-                future.set_result(event)
-
-        async def _on_error(event: Error) -> None:
-            if event.session_id == sid and not future.done():
-                future.set_exception(AcpSessionError(event.message or event.code or failure_message))
-
-        async def _on_load_failed(event: AgentLoadFailed) -> None:
-            if event.session_id == sid and not future.done():
-                future.set_exception(AcpSessionError(event.message or failure_message))
-
-        async def _on_warning(event: Warning) -> None:
-            if event.session_id == sid and warnings is not None:
-                warnings.append(event)
-
-        await bus.subscribe(result_type, _on_result)
-        await bus.subscribe(Error, _on_error)
-        await bus.subscribe(AgentLoadFailed, _on_load_failed)
-        await bus.subscribe(Warning, _on_warning)
-        try:
-            await bus.publish(command)
-            return await asyncio.wait_for(future, timeout=timeout)
-        except TimeoutError as exc:
-            raise AcpSessionError(timeout_message) from exc
-        finally:
-            await bus.unsubscribe(result_type, _on_result)
-            await bus.unsubscribe(Error, _on_error)
-            await bus.unsubscribe(AgentLoadFailed, _on_load_failed)
-            await bus.unsubscribe(Warning, _on_warning)
+        """Adapt the shared receipt to ACP errors and the caller's warning collector."""
+        settings = SessionSettings(session.host.event_bus, session_id=session.host.session_id)
+        receipt = await settings.apply(command)
+        if warnings is not None:
+            warnings.extend(receipt.warnings)
+        result = receipt.result
+        if isinstance(result, result_type):
+            return result
+        if isinstance(result, Error):
+            raise AcpSessionError(result.message or result.code or failure_message)
+        if isinstance(result, AgentLoadFailed):
+            raise AcpSessionError(result.message or failure_message)
+        raise AcpSessionError(failure_message)
 
     async def set_model_profile(self, session_id: str, profile_id: str) -> ModelProfileSwitched:
         """Switch the active model for this session while preserving the saved default."""
@@ -1695,7 +1671,6 @@ class AcpSessionManager:
                 session,
                 SetModelProfile(profile_id=profile_id, session_id=session.session_id),
                 ModelProfileSwitched,
-                timeout_message=f"Timed out waiting for model switch: {profile_id}",
                 failure_message="Model switch failed.",
             )
 
@@ -1790,7 +1765,6 @@ class AcpSessionManager:
             session,
             SettingsReload(follow_process_model=follow_process_model),
             SettingsReloaded,
-            timeout_message="Timed out waiting for settings reload.",
             failure_message="Settings reload failed.",
             warnings=warnings,
         )
@@ -1822,10 +1796,7 @@ class AcpSessionManager:
                     session,
                     SettingsReload(manual=True, session_scoped_model=True, session_id=session.host.session_id),
                     SettingsReloaded,
-                    timeout_message="Timed out waiting for full settings reload.",
                     failure_message="Full settings reload failed.",
-                    # The request's deadline is the only one: this one would start after the publish.
-                    timeout=None,
                     warnings=warnings,
                 )
         except TimeoutError as exc:

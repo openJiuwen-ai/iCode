@@ -99,11 +99,11 @@ from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
 from chrys.orchestration.workflows.catalog import WorkflowCatalog
 from chrys.orchestration.workflows.preview import PreparedWorkflow
 from chrys.orchestration.workflows.runner import WorkflowRunResult
+from chrys.sdk import ApprovalModes, SessionRollbacks, SessionSettings, SessionTurns, TurnInputs
 from chrys.sdk import Cancelled as Cancelled
 from chrys.sdk import EndTurn as EndTurn
 from chrys.sdk import Errored as Errored
 from chrys.sdk import Refused as Refused
-from chrys.sdk import SessionRollbacks, SessionTurns, TurnInputs
 from chrys.sdk import TurnOutcome as TurnOutcome
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.profiles.agents.loader import read_profile_dir
@@ -436,6 +436,14 @@ class ChrysSessionHost:
             async_subagents=async_subagents,
             auto_memory_host=auto_memory_host,
         )
+
+    @property
+    def approval_modes(self) -> ApprovalModes:
+        return ApprovalModes(self._bus, session_id=self.session_id)
+
+    @property
+    def session_settings(self) -> SessionSettings:
+        return SessionSettings(self._bus, session_id=self.session_id)
 
     @property
     def rollbacks(self) -> SessionRollbacks:

@@ -6,23 +6,32 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from chrys.foundation.events.types import (
+    AgentLoadFailed,
+    AgentProfileSwitch,
     ApprovalDefaultWrite,
     ApprovalModeResult,
     Error,
     Event,
+    ModelProfileSwitched,
+    ProfileSwitched,
     SessionOnlySwitch,
     SessionTransitionResult,
     SetApprovalMode,
+    SetModelProfile,
+    SettingsReload,
+    SettingsReloaded,
     UserInjectCancel,
     UserInjectSteer,
     UserInterrupt,
     UserMessage,
     UserRetry,
     UserRollback,
+    Warning,
 )
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mutations.rollback_preview import RollbackPreview
@@ -35,6 +44,7 @@ if TYPE_CHECKING:
     from chrys.service.workflows.discovery import SkippedSource
 
 __all__ = [
+    "AgentProfileSwitch",
     "ApprovalDefaultWrite",
     "ApprovalMode",
     "ApprovalModeResult",
@@ -46,7 +56,12 @@ __all__ = [
     "RetryUnavailable",
     "RollbackPreview",
     "SessionRollbacks",
+    "SessionSettings",
     "SessionTurns",
+    "SetModelProfile",
+    "SettingsChange",
+    "SettingsReceipt",
+    "SettingsReload",
     "TurnInputs",
     "TurnObserver",
     "TurnOutcome",
@@ -256,3 +271,65 @@ def list_workflows(catalog: WorkflowCatalog) -> tuple[list[WorkflowSummary], tup
         WorkflowSummary(source.workflow_id, source.source_kind, source.layout, title, source.canonical_path)
         for source, title, _ in catalog.titled_sources(discovery)
     ], discovery.skipped
+
+
+type SettingsChange = AgentProfileSwitch | SetModelProfile | SettingsReload
+type SettingsUpdate = ProfileSwitched | ModelProfileSwitched | SettingsReloaded
+_settings_request: ContextVar[str | None] = ContextVar("settings_request", default=None)
+
+
+@dataclass(frozen=True)
+class SettingsReceipt:
+    """The first terminal reply and warnings produced by this rebuild only."""
+
+    result: SettingsUpdate | Error | AgentLoadFailed | None
+    warnings: tuple[Warning, ...]
+    applied: bool
+    refreshed_agent: tuple[str, str] | None
+
+
+class SessionSettings:
+    """Correlate a rebuild with its inline reply, including work it awaits in child tasks."""
+
+    def __init__(self, bus: EventBus, *, session_id: str | None = None) -> None:
+        self._bus = bus
+        self._session_id = session_id
+
+    async def apply(self, command: SettingsChange) -> SettingsReceipt:
+        if isinstance(command, AgentProfileSwitch):
+            expected = ProfileSwitched
+        elif isinstance(command, SetModelProfile):
+            expected = ModelProfileSwitched
+        else:
+            expected = SettingsReloaded
+        result: SettingsUpdate | Error | AgentLoadFailed | None = None
+        warnings: list[Warning] = []
+
+        async def collect(event: SettingsUpdate | Error | AgentLoadFailed | Warning) -> None:
+            nonlocal result
+            if _settings_request.get() != command.event_id:
+                return
+            if self._session_id is not None and self._session_id != event.session_id:
+                return
+            if isinstance(event, Warning):
+                warnings.append(event)
+            elif result is None:
+                result = event
+
+        topics = (expected, Error, AgentLoadFailed, Warning)
+        with _settings_request.set(command.event_id):
+            for topic in topics:
+                await self._bus.subscribe(topic, collect)
+            try:
+                await self._bus.publish(command)
+            finally:
+                for topic in topics:
+                    await self._bus.unsubscribe(topic, collect)
+        return SettingsReceipt(
+            result,
+            tuple(warnings),
+            applied=isinstance(result, ModelProfileSwitched)
+            if isinstance(command, SetModelProfile)
+            else command.applied,
+            refreshed_agent=command.refreshed_agent if isinstance(command, SettingsReload) else None,
+        )

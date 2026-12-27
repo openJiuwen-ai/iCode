@@ -4201,6 +4201,11 @@
       "SessionRollbacks.preview": [
         ["awaitable", "await self._preview(target_turn)", "unresolved"]
       ],
+      "SessionSettings.apply": [
+        ["awaitable", "await self._bus.subscribe(topic, collect)", "unresolved"],
+        ["awaitable", "await self._bus.publish(command)", "unresolved"],
+        ["awaitable", "await self._bus.unsubscribe(topic, collect)", "unresolved"]
+      ],
       "SessionTurns._execute": [
         ["async_context", "async with aclosing(self._run(command))", "unresolved"],
         ["async_iteration", "async for item in events", "unresolved"],

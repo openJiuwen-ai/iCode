@@ -687,3 +687,28 @@ async def test_rollback_error_contains_readable_files_and_syncs_only_a_reached_t
     assert "/kept.txt: left unchanged" in detail
     assert "/peer.txt: excluded —" in detail and "peer_modified_since" not in detail
     assert len(synchronized) == int(reached)
+
+
+async def test_a_background_error_cannot_settle_a_model_change_in_the_same_session(tmp_path):
+    manager = _manager(str(tmp_path), _StaticListStore([]))
+    bus = EventBus()
+    manager._sessions["s1"] = ManagedSession(
+        session_id="s1", cwd=str(tmp_path), host=_InjectHost(bus, is_turn_active=False)
+    )
+    manager._model_registry.register(ModelProfile(id="chosen", name="Chosen"))
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def rebuild(event: SetModelProfile) -> None:
+        entered.set()
+        await resume.wait()
+        await bus.publish(ModelProfileSwitched(session_id="s1", model_profile_id=event.profile_id))
+
+    await bus.subscribe(SetModelProfile, rebuild)
+    async with asyncio.TaskGroup() as tasks:
+        switch = tasks.create_task(manager.set_model_profile("s1", "chosen"))
+        await entered.wait()
+        try:
+            await bus.publish(Error(session_id="s1", message="unrelated background failure"))
+        finally:
+            resume.set()
+    assert switch.result().model_profile_id == "chosen"

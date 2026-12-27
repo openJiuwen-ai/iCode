@@ -15,7 +15,7 @@ from chrys.app.tui.screens.main.model_indicator import model_lock_notice
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, PendingAgentEdit
 from chrys.foundation.config.errors import config_error_display
 from chrys.foundation.i18n import msg
-from chrys.sdk import ApprovalMode, ApprovalModes
+from chrys.sdk import AgentProfileSwitch, ApprovalMode, ApprovalModes, SessionSettings, SettingsReload
 
 _BUSY_TITLE = msg("tui.config.title.busy", fallback="Busy")
 _MODEL_LOCKED_TITLE = msg("tui.config.title.model_locked", fallback="Model Locked")
@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from chrys.app.tui.notifications import NotificationService
     from chrys.app.tui.screens.main.ports import ProfileDescriptionProvider, RuntimeConfigView, StartWorker
     from chrys.app.tui.screens.main.settings_coordinator import SettingsCoordinator
-    from chrys.foundation.events.types import AgentProfileSwitch, SessionOnlySwitch, SettingsReload
+    from chrys.foundation.events.types import SessionOnlySwitch
     from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
 
@@ -217,7 +217,6 @@ class RuntimeConfigController:
         """Pick managed models for this session only. Native picks also update the default."""
         if self._services.execution_busy() or self._state.transition_busy:
             return
-        from chrys.foundation.events.types import SettingsReload
         from chrys.service.profiles.models.env_bridge import activate_model_profile
 
         if ":model/" in profile_id:
@@ -246,11 +245,11 @@ class RuntimeConfigController:
         """Only a full rescan or a confirmed target can settle an outstanding agent edit."""
         runtime = self._state.runtime
         edit = runtime.pending_agent_edit
-        await self._services.bus.publish(command)
-        if not command.applied or edit is None:
+        receipt = await SessionSettings(self._services.bus).apply(command)
+        if not receipt.applied or edit is None:
             return
         target = edit.target
-        refreshed = target is not None and command.refreshed_agent == (target.name, target.id)
+        refreshed = target is not None and receipt.refreshed_agent == (target.name, target.id)
         if command.manual or (edit.action != "scan" and refreshed):
             runtime.confirm_agent_edit(edit)
 
@@ -262,7 +261,6 @@ class RuntimeConfigController:
         """Publish an AgentProfileSwitch event to the backend."""
         if self._state.run.agent_running or self._state.transition_busy or self._services.execution_busy():
             return
-        from chrys.foundation.events.types import AgentProfileSwitch
 
         await self._apply_agent_choice(AgentProfileSwitch(profile_name=profile_name))
         self._callbacks.user_picked()
@@ -272,8 +270,8 @@ class RuntimeConfigController:
         """A successful picker or editor command settles the pending choice it superseded."""
         runtime = self._state.runtime
         edit = runtime.pending_agent_edit
-        await self._services.bus.publish(command)
-        return command.applied and runtime.confirm_agent_edit(edit)
+        receipt = await SessionSettings(self._services.bus).apply(command)
+        return receipt.applied and runtime.confirm_agent_edit(edit)
 
     def _config_read_only(self) -> bool:
         """Whether a config dialog opening now is read-only: a turn runs, or a send in flight will start one.
@@ -344,7 +342,6 @@ class RuntimeConfigController:
         """
         if not result:
             return
-        from chrys.foundation.events.types import SettingsReload
 
         registry = self._services.model_registry
         if registry is not None:
@@ -506,7 +503,6 @@ class RuntimeConfigController:
     async def on_agent_config_result(self, result: str) -> None:
         """Handle agent config modal result — reload and optionally switch."""
         from chrys.foundation.config.errors import ConfigError
-        from chrys.foundation.events.types import AgentProfileSwitch, SettingsReload
 
         runtime = self._state.runtime
         if not result and runtime.pending_agent_edit is None:
