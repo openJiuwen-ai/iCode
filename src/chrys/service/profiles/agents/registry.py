@@ -1046,14 +1046,11 @@ class AgentProfileRegistry:
         ]
 
     def _remove_sub_agent_refs(self, name: str) -> None:
-        """Remove all sub-agent references to *name* from other profiles and persist changes."""
+        """Update the in-memory view only. The edit transaction owns all file changes."""
         for profile in self.profiles_referencing(name):
             # An engine may still be running this exact definition with its original tools.
             updated = deepcopy(profile)
             updated.sub_agents.agents = [a for a in updated.sub_agents.agents if a.profile != name]
-            if not self.is_builtin(updated.name):
-                self.save(updated)
-                self.source_fingerprints.pop(updated.name, None)
             self._profiles[updated.name] = updated
 
     def load_all(self, user_dir: Path | None = None) -> int:

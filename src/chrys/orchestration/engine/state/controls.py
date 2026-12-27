@@ -352,7 +352,19 @@ class RuntimeControls:
             return False
         if is_managed_agent_name(target.name):
             return current.name == target.name and current.id == target.id
-        return current is target
+        if current is not target:
+            return False
+        # A child can be edited without replacing its parent. Detached parents
+        # keep their installed children through a model-only rebuild.
+        registry = self._agent_registry
+        children = self._current.loaded.child_profiles
+        if children is None or registry is None or registry.get(target.name) is not target:
+            return True
+        return all(
+            children.get(ref.profile) is registry.get(ref.profile)
+            for ref in target.sub_agents.agents
+            if not is_managed_agent_name(ref.profile)
+        )
 
     async def on_profile_switch(self, event: AgentProfileSwitch) -> None:
         """Handle agent profile switch — preserves conversation history."""

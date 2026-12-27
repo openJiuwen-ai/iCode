@@ -77,7 +77,7 @@ def _restore_file(path: Path, original: bytes | None, published: str | None) -> 
         atomic_write_owner_only_bytes(path, original)
 
 
-def _write_updated_refs(path: Path, original: bytes, profile: AgentProfile, *, backup: bool) -> str:
+def _write_updated_refs(path: Path, original: bytes, profile: AgentProfile, *, backup: bool, unlink: str | None) -> str:
     # Preserve unknown settings in untouched parents, including old prompt backups.
     data = read_profile_mapping(decode_bytes(original, errors="strict"))
     if profile.id and not data.get("id"):
@@ -86,6 +86,8 @@ def _write_updated_refs(path: Path, original: bytes, profile: AgentProfile, *, b
     section = data["sub_agents"]
     agents = []
     for entry, ref in zip(section["agents"], profile.sub_agents.agents, strict=True):
+        if ref.profile == unlink:
+            continue
         updated = {**entry, "profile": ref.profile}
         # A migrated prompt still calls its tools by the original aliases.
         if backup and entry["profile"] != ref.profile and not ref.tool_name:
@@ -100,9 +102,9 @@ def _write_updated_refs(path: Path, original: bytes, profile: AgentProfile, *, b
 class AgentProfileEdits:
     """One editor snapshot. Advance only the entries actually committed by this editor."""
 
-    def __init__(self, registry: AgentProfileRegistry) -> None:
+    def __init__(self, registry: AgentProfileRegistry, *, directory: Path | None = None) -> None:
         self._registry = registry
-        self._directory = registry.directory
+        self._directory = directory or registry.directory
         self._original = {
             profile.name: self._settings(profile)
             for profile in registry.list_profiles(include_sub_agent_only=True, include_managed=False)
@@ -114,7 +116,7 @@ class AgentProfileEdits:
 
         # Use the version read with the profile. A file may already have
         # changed between application startup and opening the editor.
-        versions = registry.source_fingerprints
+        versions = registry.source_fingerprints if self._directory == registry.directory else {}
         self._fingerprints = {
             name: versions[name] if name in versions else profile_fingerprint(self._path(name))
             for name in stored & self._original.keys()
@@ -137,7 +139,13 @@ class AgentProfileEdits:
         return self._directory / f"{name}.yaml"
 
     def _check(
-        self, sources: set[str], updates: list[AgentProfile], removed: set[str], new_ids: set[str]
+        self,
+        sources: set[str],
+        updates: list[AgentProfile],
+        removed: set[str],
+        new_ids: set[str],
+        *,
+        unlink_parents: set[str] | None = None,
     ) -> tuple[dict[str, str | None], AgentProfile | None]:
         """Verify files to write and the identities their references still depend on."""
         targets = {profile.name for profile in updates}
@@ -146,16 +154,24 @@ class AgentProfileEdits:
         if missing:
             raise ProfileEditConflict(min(missing))
         inputs = sources | (children & self._original.keys())
-        affected = {name_key(name) for name in inputs | targets}
+        # Only a new destination reserves every spelling. A delete on a
+        # case-sensitive volume must leave a distinct, differently cased owner alone.
+        destinations = {name_key(name) for name in targets}
+
+        def affected(name: str) -> bool:
+            return name in inputs or name_key(name) in destinations
+
         occupied = {name for name in inputs | targets if _regular_file(self._path(name))}
         scan = scan_profile_dir(self._directory)
         if scan.directory_error:
             raise scan.directory_error
         for path in scan.invalid:
-            if name_key(path.stem) in affected:
+            if affected(path.stem):
                 raise ProfileEditConflict(path.stem)
         if removed:
             for parent in self._registry.list_profiles(include_sub_agent_only=True):
+                if unlink_parents and parent.name in unlink_parents:
+                    continue
                 if parent.name not in sources and any(ref.profile in removed for ref in parent.sub_agents.agents):
                     raise ProfileEditConflict(parent.name)
         checked: dict[str, str | None] = {}
@@ -163,7 +179,7 @@ class AgentProfileEdits:
             name = profile.name
             if profile.id in new_ids:
                 raise ProfileEditConflict(name)
-            if name_key(path.stem) in affected or name_key(name) in affected:
+            if affected(path.stem) or affected(name):
                 if (
                     name not in inputs
                     or name in checked
@@ -199,14 +215,15 @@ class AgentProfileEdits:
                 raise ProfileEditConflict(name)
         # A caseless volume may resolve a filename the scanner did not list
         # (e.g. Helper.YAML). Every occupied slot needs a confirmed owner.
+        missing = (inputs & self._fingerprints.keys()) - checked.keys()
+        if missing:
+            raise ProfileEditConflict(min(missing))
         owners = {name_key(name): name for name in checked}
         for name in occupied - checked.keys():
             owner = owners.get(name_key(name))
             if owner is None or not self._path(name).samefile(self._path(owner)):
                 raise ProfileEditConflict(name)
-        missing = (inputs & self._fingerprints.keys()) - checked.keys()
-        if missing:
-            raise ProfileEditConflict(min(missing))
+            checked[name] = checked[owner]
 
         # A second editor may have retired the fallback shown in the draft.
         # Choose its replacement from the same locked view used to authorize the edit.
@@ -236,15 +253,19 @@ class AgentProfileEdits:
             if fallback is None:
                 raise ProfileEditConflict(min(retiring))
 
-        return {name: checked[owners[name_key(name)]] for name in occupied}, fallback
+        return checked, fallback
 
-    def delete(self, name: str) -> AgentProfile | None:
+    def delete(self, name: str, *, cascade: bool = False) -> AgentProfile | None:
+        """Editors require an explicit unlink. ACP removes the references in the same transaction."""
         with serializer.profile_directory_lock(self._directory):
             if self._registry.is_builtin(name) or name not in self._original:
                 raise ProfileEditConflict(name)
-            expected, fallback = self._check({name}, [], {name}, set())
-            self._commit([], {name}, set(), expected)
-            self._forget(name)
+            parents = self._registry.profiles_referencing(name) if cascade else []
+            # A packaged template has no user file to change. An override does.
+            stored = [p for p in parents if not self._registry.is_builtin(p.name) or p.name in self._fingerprints]
+            sources = {name, *(p.name for p in stored)}
+            expected, fallback = self._check(sources, [], {name}, set(), unlink_parents={p.name for p in parents})
+            self._commit(deepcopy(stored), {name}, sources, expected, unlink=name if cascade else None)
             return fallback
 
     def _forget(self, name: str) -> None:
@@ -315,20 +336,19 @@ class AgentProfileEdits:
                     refs_only.add(name)
                     sources.add(name)
             expected, fallback = self._check(sources, updates, set(renames), new_ids)
-            written = self._commit(updates, set(renames), refs_only, expected)
-            for name in renames:
-                self._forget(name)
-            self._fingerprints.update(written)
-            for name in written:
-                saved = self._registry.get(name)
-                if saved is not None:
-                    self._original[name] = self._settings(saved)
+            self._commit(updates, set(renames), refs_only, expected)
             self._pending_backups.clear()
             return fallback
 
     def _commit(
-        self, updates: list[AgentProfile], renamed: set[str], refs_only: set[str], expected: dict[str, str | None]
-    ) -> dict[str, str | None]:
+        self,
+        updates: list[AgentProfile],
+        renamed: set[str],
+        refs_only: set[str],
+        expected: dict[str, str | None],
+        *,
+        unlink: str | None = None,
+    ) -> None:
         registry = self._registry
         written: dict[str, str | None] = {}
         saved: list[AgentProfile] = []
@@ -342,9 +362,11 @@ class AgentProfileEdits:
                 if builtin and not profile.id:
                     profile.id = self._original[profile.name]["id"]
                 try:
-                    if profile.name in refs_only and original is not None:
+                    if profile.name in refs_only:
+                        if original is None:
+                            raise ProfileEditConflict(profile.name)
                         text = _write_updated_refs(
-                            path, original, profile, backup=profile.name in self._pending_backups
+                            path, original, profile, backup=profile.name in self._pending_backups, unlink=unlink
                         )
                     else:
                         text = serializer.profile_yaml(profile, builtin_override=builtin)
@@ -373,8 +395,12 @@ class AgentProfileEdits:
                     undo.callback(_restore_file, path, original, None)
             undo.callback(registry.restore, registry.snapshot())
             for name in renamed:
-                registry.remove(name, cascade=False)
+                registry.remove(name, cascade=name == unlink)
             for profile in saved:
                 registry.register(profile, source=self._path(profile.name), fingerprint=written[profile.name])
             undo.pop_all()
-        return written
+        for name in renamed:
+            self._forget(name)
+        self._fingerprints.update(written)
+        for profile in saved:
+            self._original[profile.name] = self._settings(profile)

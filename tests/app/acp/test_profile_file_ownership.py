@@ -340,6 +340,48 @@ def test_delete_persists_owned_cascade_without_saving_builtin_or_deleted_self_re
     assert not fresh.get("Parent").sub_agents.agents
 
 
+@pytest.mark.parametrize("failure", ["unlink", "replaced", "new-parent"])
+def test_delete_keeps_the_child_and_builtin_override_together_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    platform = platform_with_config_dir(tmp_path)
+    monkeypatch.setattr("chrys.foundation.platform.get_platform", lambda: platform)
+    directory = tmp_path / "agents"
+    child = save_profile(AgentProfile(name="Child", id="child-id"), target_dir=directory)
+    parent = directory / "Code.yaml"
+    parent.write_text(
+        "name: Code\nid: b011c0de0001\nsub_agents:\n  agents:\n    - profile: Child\nextra_key: preserve\n",
+        encoding="utf-8",
+    )
+    registry = AgentProfileRegistry()
+    registry.load_all(directory)
+    manager = _acp_manager(registry)
+    snapshot = registry.snapshot()
+    if failure == "replaced":
+        parent.write_text("name: Other\nid: other-id\n", encoding="utf-8")
+    if failure == "new-parent":
+        save_profile(
+            AgentProfile(name="Late", id="late-id", sub_agents=SubAgentsConfig(agents=[SubAgentRef(profile="Child")])),
+            target_dir=directory,
+        )
+    before = {path: path.read_bytes() for path in directory.glob("*.yaml")}
+    unlink = Path.unlink
+
+    def unlink_except_child(path: Path, *, missing_ok: bool = False) -> None:
+        if path == child:
+            assert b"Child" not in parent.read_bytes()
+            assert b"extra_key" in parent.read_bytes()
+            raise PermissionError("child is busy")
+        unlink(path, missing_ok=missing_ok)
+
+    if failure == "unlink":
+        monkeypatch.setattr(Path, "unlink", unlink_except_child)
+    with pytest.raises(PermissionError if failure == "unlink" else AcpSessionError):
+        manager.delete_agent_profile("Child")
+    assert registry.snapshot() == snapshot
+    assert {path: path.read_bytes() for path in directory.glob("*.yaml")} == before
+
+
 @pytest.mark.parametrize("parent_names", [("Parent",), ("foo", "Foo")])
 def test_delete_refuses_to_recreate_missing_cascade_parents(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, parent_names: tuple[str, ...]

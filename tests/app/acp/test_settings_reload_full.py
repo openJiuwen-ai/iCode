@@ -275,9 +275,40 @@ async def test_explicit_pick_applies_edits_and_child_removal_to_the_same_agent(a
     assert engine.current.manifest.profile_instructions == "Delegate the task."
     assert "delegate" in engine.current_profile_snapshot().sub_agent_tool_names
 
+    child = acp.manager.read_agent_profile("Child")
+    child["instructions"] = "Review the changes."
+    acp.manager.write_agent_profile(child)
+    await acp.manager.switch_agent(session.session_id, AGENT)
+    installed = engine.current.loaded
+    assert installed.child_profiles.get("Child").instructions == "Review the changes."
+    await acp.manager.switch_agent(session.session_id, AGENT)
+    assert engine.current.loaded is installed
+
     acp.manager.delete_agent_profile("Child")
     assert "delegate" in engine.current_profile_snapshot().sub_agent_tool_names
     await acp.manager.switch_agent(session.session_id, AGENT)
+    assert "delegate" not in engine.current_profile_snapshot().sub_agent_tool_names
+
+
+async def test_deleted_child_stays_detached_from_builtin_override_after_name_reuse(acp: Acp) -> None:
+    session = await acp.open("one")
+    engine = session.host.engine
+    acp.manager.write_agent_profile({"name": "Child", "sub_agent_only": True})
+    code = acp.manager.read_agent_profile("Code")
+    code["display_name"] = "My Code"
+    code["sub_agents"] = {"agents": [{"profile": "Child", "tool_name": "delegate"}]}
+    acp.manager.write_agent_profile(code)
+    await acp.manager.switch_agent(session.session_id, "Code")
+    assert "delegate" in engine.current_profile_snapshot().sub_agent_tool_names
+
+    acp.manager.delete_agent_profile("Child")
+    await acp.manager.switch_agent(session.session_id, "Code")
+    assert "delegate" not in engine.current_profile_snapshot().sub_agent_tool_names
+
+    acp.manager.write_agent_profile({"name": "Child", "sub_agent_only": True})
+    await acp.reload(session)
+    assert engine.agent_profile.name == "Code"
+    assert engine.agent_profile.display_name == "My Code"
     assert "delegate" not in engine.current_profile_snapshot().sub_agent_tool_names
 
 

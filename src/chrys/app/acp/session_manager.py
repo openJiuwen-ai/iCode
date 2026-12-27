@@ -113,6 +113,7 @@ from chrys.orchestration.session_host import (
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mutations.types import RestoreOutcome, exclusion_reason_label
+from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
 from chrys.service.profiles.agents.loader import AgentProfileLoadError, is_filename_safe_profile_name
 from chrys.service.profiles.agents.loader import load_profile_from_yaml as load_agent_profile_from_yaml
 from chrys.service.profiles.agents.loader import read_profile_dir as read_agent_profile_dir
@@ -772,10 +773,13 @@ class AcpSessionManager:
                         )
                         raise AcpSessionError(msg)
                     self._require_agent_profile_file_owner(parent.name, parent_owner)
-        deleted = delete_agent_profile(name)
-        if deleted:
-            self._agent_registry.remove(name)
-        return {"name": name, "deleted": deleted}
+        try:
+            AgentProfileEdits(self._agent_registry, directory=_agent_profile_directory()).delete(name, cascade=True)
+        except ProfileEditConflict as exc:
+            raise AcpSessionError(
+                f"Cannot verify ownership of agent profile file for {exc.name!r}. Reload and retry."
+            ) from exc
+        return {"name": name, "deleted": True}
 
     def reset_agent_profile(self, name: str) -> dict[str, object]:
         """Reset a built-in agent while retaining Skills, MCP, Memory, and Extensions settings."""
