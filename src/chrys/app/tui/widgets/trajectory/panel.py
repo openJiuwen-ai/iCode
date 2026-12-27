@@ -188,9 +188,11 @@ class TrajectoryDashboard(Container):
         *,
         locale_controller: LocaleController | None = None,
         verify_commands: str = DEFAULT_TRAJECTORY_VERIFY_COMMANDS,
+        session_dir_for: Callable[[str], Path | None] | None = None,
     ) -> None:
         super().__init__()
         self._locale_controller = locale_controller
+        self._session_dir_for = session_dir_for
         self._verify_commands = verify_commands
         self.foreground = False
         self.active_tab = DashboardTab.OVERVIEW
@@ -253,7 +255,7 @@ class TrajectoryDashboard(Container):
             open_session_folder=self.open_session_folder,
             copy_session_path=self.copy_session_path,
         )
-        yield SessionJsonPanel(locale_controller=self._locale_controller)
+        yield SessionJsonPanel(locale_controller=self._locale_controller, session_dir_for=self._session_dir_for)
 
     def on_mount(self) -> None:
         if self._locale_controller is not None:
@@ -425,7 +427,13 @@ class TrajectoryDashboard(Container):
     @on(SessionJsonPanel.LoadStateChanged)
     def _on_session_json_load_state_changed(self, event: SessionJsonPanel.LoadStateChanged) -> None:
         event.stop()
+        if self._shell_restore_foreground:
+            # Keep the suspended viewer's result. Returning from the shell
+            # syncs visibility and labels against the completed load.
+            return
         self._sync_content_visibility()
+        if self.session_json_visible:
+            self._update_border_labels()
 
     def _sync_content_visibility(self) -> None:
         if not self.is_mounted:
@@ -519,9 +527,9 @@ class TrajectoryDashboard(Container):
         if not self._session_id:
             self.border_subtitle = Text("")
             return
-        if self.active_tab is DashboardTab.SESSION_DATA and self._path is not None:
+        if self.active_tab is DashboardTab.SESSION_DATA:
             opened = self.query_one(SessionJsonPanel).session_path if self._session_json_loaded else ""
-            self.border_subtitle = Text(surrogate_safe_text(opened or str(self._path.parents[1] / "session.json")))
+            self.border_subtitle = Text(surrogate_safe_text(opened))
             return
         subtitle = self._precision_legend()
         subtitle.append(" · ")

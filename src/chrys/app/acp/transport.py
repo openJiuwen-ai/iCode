@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""ACP server output teardown must not wait for a departed client to read."""
+"""ACP server transport lifetime and output teardown."""
 
 from __future__ import annotations
 
@@ -8,8 +8,19 @@ import asyncio
 import json
 from typing import Any
 
+from acp.task import InMemoryMessageStateStore
 from acp.task.sender import MessageSender, _PendingSend
+from acp.task.state import IncomingMessage
 from acp.task.supervisor import TaskSupervisor
+
+
+class ServerMessageStore(InMemoryMessageStateStore):
+    """Keep the SDK's outgoing correlation without its unbounded incoming history."""
+
+    def begin_incoming(self, method: str, params: Any) -> IncomingMessage:
+        # The dispatcher owns this record until completion. The handler receives
+        # the original params directly, so no second reference is needed here.
+        return IncomingMessage(method=method, params=None)
 
 
 class AbortableMessageSender(MessageSender):

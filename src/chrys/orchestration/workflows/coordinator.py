@@ -220,11 +220,12 @@ class WorkflowCoordinator:
         tracker = owner.session.mutation_tracker
         return tracker.serialize() if tracker is not None else None
 
-    def set_approval_mode(self, mode: ApprovalMode) -> None:
+    def set_approval_mode(self, mode: ApprovalMode) -> Path | None:
         """Synchronize live nodes with the engine's launch policy without session I/O."""
         active = self._active
         if active is not None and active.runner is not None:
-            active.runner.set_approval_mode(mode)
+            return active.runner.set_approval_mode(mode)
+        return None
 
     @asynccontextmanager
     async def _session_owner(

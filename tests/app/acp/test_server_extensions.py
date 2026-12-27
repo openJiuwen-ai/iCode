@@ -20,6 +20,7 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     AgentLoadProgress,
     AgentRuntimeDetails,
+    ApprovalModeResult,
     ApprovalModeUpdated,
     CompactionFinished,
     CompactionStarted,
@@ -567,6 +568,7 @@ async def test_set_session_mode_routes_to_manager_and_emits_current_mode_update(
     server = ChrysAcpServer(manager, initial_vision=False)  # type: ignore[arg-type]
     server.on_connect(client)
 
+    await server._watch_approval_mode(manager.get("s1"))
     result = await server.set_session_mode(mode_id="auto", session_id="s1")
 
     assert manager.approval_modes == [("s1", "auto")]
@@ -592,15 +594,20 @@ async def test_set_session_mode_reports_unavailable_prejudge() -> None:
     warning = Warning(code="prejudge_unavailable", message="Fix prejudge.yaml and restart iCode", session_id="s1")
 
     class Manager(_FakeManager):
-        async def set_approval_mode(self, session_id: str, mode: str) -> ApprovalModeUpdated:
-            return ApprovalModeUpdated(mode=mode, session_id=session_id, prejudge_warning=warning)
+        async def set_approval_mode(self, session_id: str, mode: str) -> ApprovalModeResult:
+            update = ApprovalModeUpdated(mode=mode, session_id=session_id, prejudge_warning=warning)
+            await self.get(session_id).host.event_bus.publish(update)
+            return ApprovalModeResult(mode=mode, session_id=session_id)
 
     client = _FakeClient()
-    server = ChrysAcpServer(Manager(_FakeHost(event_bus=EventBus())), initial_vision=False)  # type: ignore[arg-type]
+    manager = Manager(_FakeHost(event_bus=EventBus()))
+    server = ChrysAcpServer(manager, initial_vision=False)  # type: ignore[arg-type]
     server.on_connect(client)
+    await server._watch_approval_mode(manager.get("s1"))
 
     await server.set_session_mode(mode_id="manual", session_id="s1")
 
+    await server._handle_chrys_extension_event("s1", warning)
     assert client.updates[0].update.current_mode_id == "manual"
     assert client.ext_notifications == [
         ("chrys/warning", {"code": warning.code, "message": warning.message, "sessionId": "s1"})

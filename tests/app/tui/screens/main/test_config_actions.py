@@ -36,7 +36,6 @@ from chrys.foundation.events.types import (
     AgentRuntimeDetails,
     ProfileSwitched,
     RuntimeModelDetails,
-    SetApprovalMode,
     SettingsReload,
 )
 from chrys.foundation.i18n import Localizer
@@ -44,7 +43,6 @@ from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 from tests.app.tui.screens._model_config_support import _model_config_result_events
-from tests.support.event_capture import capture_event_sequence
 from tests.support.tui_helpers import discard_worker
 from tests.support.waiting import wait_for
 
@@ -116,6 +114,7 @@ def _settings_coordinator() -> object:
 
 def _callbacks() -> RuntimeConfigCallbacks:
     return RuntimeConfigCallbacks(
+        approvals=AsyncMock(),
         start_worker=discard_worker,
         set_profile_display=lambda _profile: None,
         update_subtitle=lambda: None,
@@ -1014,13 +1013,9 @@ def test_view_adapter_open_runtime_details_pushes_runtime_details_dialog() -> No
 class _CoordinatorStub:
     def __init__(self) -> None:
         self.attached: list[object] = []
-        self.external_writes: list[tuple[str, object]] = []
 
     def attach_dialog(self, dialog: object) -> None:
         self.attached.append(dialog)
-
-    def note_external_write(self, key: str, value: object) -> None:
-        self.external_writes.append((key, value))
 
 
 def test_open_settings_pushes_the_dialog_on_the_requested_tab_and_attaches_it() -> None:
@@ -1045,22 +1040,39 @@ def test_open_settings_pushes_the_dialog_on_the_requested_tab_and_attaches_it() 
 
 
 @pytest.mark.parametrize("requested", ["manual", "auto", "bypass"])
-async def test_set_approval_mode_waits_for_confirmation_before_updating_settings(requested: str) -> None:
-    coordinator = _CoordinatorStub()
+async def test_set_approval_mode_requests_one_ordered_write_and_reports_env_override(requested: str) -> None:
+    from chrys.sdk import ApprovalDefaultWrite, ApprovalModeResult
+
+    view = _View()
+    callbacks = _callbacks()
+    callbacks.approvals.set_mode.return_value = ApprovalModeResult(
+        mode=requested,
+        session_id="s1",
+        default_write=ApprovalDefaultWrite(saved=True, effective_mode="auto", from_env=True),
+    )
     controller = RuntimeConfigController(
         state=MainScreenState(),
         services=MainScreenServices(bus=EventBus()),
-        view=cast(Any, _View()),
-        callbacks=replace(_callbacks(), settings_coordinator=lambda: cast(Any, coordinator)),
+        view=cast(Any, view),
+        callbacks=callbacks,
     )
+    await controller.set_approval_mode(requested)
+    callbacks.approvals.set_mode.assert_awaited_once_with(requested, save_default=True)
+    assert [severity for _, _, severity, _ in view.notifications] == ["warning"]
 
-    async with capture_event_sequence(controller._services.bus, SetApprovalMode) as events:
-        await controller.set_approval_mode(requested)
-    # The chat session carries the choice for the whole launch, so it is the one that is saved.
-    assert len(events) == 1
-    assert (events[0].mode, events[0].session_id, events[0].persist) == (requested, None, "frontend")
 
-    assert coordinator.external_writes == []
+async def test_closed_approval_binding_reports_an_error_without_crashing_the_worker() -> None:
+    callbacks = _callbacks()
+    callbacks.approvals.set_mode.side_effect = RuntimeError("session is closed")
+    view = _View()
+    controller = RuntimeConfigController(
+        state=MainScreenState(),
+        services=MainScreenServices(bus=EventBus()),
+        view=cast(Any, view),
+        callbacks=callbacks,
+    )
+    await controller.set_approval_mode("auto")
+    assert [severity for _, _, severity, _ in view.notifications] == ["error"]
 
 
 async def test_unknown_approval_mode_warns_without_switching_or_saving() -> None:
@@ -1073,9 +1085,8 @@ async def test_unknown_approval_mode_warns_without_switching_or_saving() -> None
     controller = RuntimeConfigController(
         state=state, services=MainScreenServices(bus=bus), view=cast(Any, view), callbacks=_callbacks()
     )
-    async with capture_event_sequence(bus, SetApprovalMode) as events:
-        await controller.set_approval_mode("manuall")
-    assert not events
+    await controller.set_approval_mode("manuall")
+    controller._callbacks.approvals.set_mode.assert_not_awaited()
     assert [severity for _, _, severity, _ in view.notifications] == ["warning"]
 
 

@@ -396,7 +396,7 @@ async def test_a_judge_without_a_model_of_its_own_runs_on_its_nodes_model(
     registry.register(bound)
 
     async def judge_this_run(event: WorkflowRunAccepted) -> None:
-        await host.event_bus.publish(SetApprovalMode(mode="auto", persist=False))
+        await host.event_bus.publish(SetApprovalMode(mode="auto"))
 
     await host.event_bus.subscribe(WorkflowRunAccepted, judge_this_run)
     try:

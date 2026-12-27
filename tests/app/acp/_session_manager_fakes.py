@@ -53,6 +53,9 @@ class _PinnableEngine:
     def pin_ask_user_timeout(self) -> None:
         self.timeout_pinned = True
 
+    def stop_approval_mode_changes(self) -> None:
+        pass
+
     def current_profile_snapshot(self) -> ProfileSwitched:
         return self.snapshot if self.snapshot is not None else ProfileSwitched()
 

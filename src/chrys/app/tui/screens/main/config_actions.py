@@ -14,9 +14,8 @@ from typing import TYPE_CHECKING, Literal
 from chrys.app.tui.screens.main.model_indicator import model_lock_notice
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, PendingAgentEdit
 from chrys.foundation.config.errors import config_error_display
-from chrys.foundation.events.types import SetApprovalMode
 from chrys.foundation.i18n import msg
-from chrys.service.approval.policy import ApprovalMode
+from chrys.sdk import ApprovalMode, ApprovalModes
 
 _BUSY_TITLE = msg("tui.config.title.busy", fallback="Busy")
 _MODEL_LOCKED_TITLE = msg("tui.config.title.model_locked", fallback="Model Locked")
@@ -45,6 +44,14 @@ _NO_MAIN_AGENTS = msg(
     "tui.config.agent.no_main_profiles",
     fallback="No main agent profiles available — add one to continue.",
 )
+APPROVAL_SAVE_FAILED = msg(
+    "tui.config.approval.save_failed",
+    fallback="Approval mode changed for this session. The default could not be saved.",
+)
+_APPROVAL_ENV = msg(
+    "tui.config.approval.env",
+    fallback="Default saved. CHRYS_DEFAULT_APPROVAL_MODE keeps the effective default at {mode}.",
+)
 _UNKNOWN_APPROVAL_MODE = msg(
     "tui.config.approval.unknown_mode",
     fallback="Unknown approval mode. Choose manual, auto, or bypass.",
@@ -66,6 +73,7 @@ if TYPE_CHECKING:
 class RuntimeConfigCallbacks:
     """Screen-owned effects required by runtime/config actions."""
 
+    approvals: ApprovalModes
     start_worker: StartWorker
     set_profile_display: Callable[[str], None]
     update_subtitle: Callable[[], None]
@@ -540,14 +548,19 @@ class RuntimeConfigController:
         return self._callbacks.start_worker(partial(self.set_approval_mode, arg))
 
     async def set_approval_mode(self, arg: str) -> None:
-        """Publish SetApprovalMode for the requested approval mode.
-
-        The engine applies the mode to chat and workflow execution for the whole launch.
-        """
-
+        """Switch the launch policy and remember the confirmed choice."""
         try:
             target = resolve_approval_mode(arg, self._state.runtime.approval_mode)
         except ValueError:
             self._view.notify(_UNKNOWN_APPROVAL_MODE.bind(), title=_SETTINGS_TITLE.bind(), severity="warning")
             return
-        await self._services.bus.publish(SetApprovalMode(mode=target.value, persist="frontend"))
+        try:
+            result = await self._callbacks.approvals.set_mode(target.value, save_default=True)
+        except Exception as exc:
+            self._view.notify(config_error_display(exc), title=_SETTINGS_TITLE.bind(), severity="error")
+            return
+        write = result.default_write
+        if write is not None and write.saved and write.from_env and write.effective_mode is not None:
+            self._view.notify(
+                _APPROVAL_ENV.bind(mode=write.effective_mode), title=_SETTINGS_TITLE.bind(), severity="warning"
+            )

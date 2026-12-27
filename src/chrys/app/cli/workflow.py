@@ -219,21 +219,14 @@ def _cell(value: str) -> Text:
 
 def _validate_main(args: argparse.Namespace) -> int:
     """``workflow validate``: once the runtime is prepared, stdout carries a full report whatever happens."""
-    try:
-        runtime = headless.prepare_runtime()
-        headless.write_pending_warnings(runtime, as_json=args.json)
-        workspace = Path.cwd()
-        report = asyncio.run(
-            validate_workflow_path(
-                args.path, config_dir=get_platform().config_dir, workspace=workspace, settings=runtime.settings
-            )
+    runtime = headless.prepare_runtime()
+    headless.write_pending_warnings(runtime, as_json=args.json)
+    workspace = Path.cwd()
+    report = asyncio.run(
+        validate_workflow_path(
+            args.path, config_dir=get_platform().config_dir, workspace=workspace, settings=runtime.settings
         )
-    except KeyboardInterrupt:
-        headless.write_error("Interrupted by user.", as_json=args.json, code="interrupted")
-        return EXIT_INTERRUPTED
-    except Exception as exc:
-        headless.write_error(headless.exception_message(exc), as_json=args.json)
-        return 1
+    )
     if args.json:
         sys.stdout.write(json.dumps(_report_json(report), ensure_ascii=True) + "\n")
     else:
@@ -591,14 +584,14 @@ def main(argv: list[str] | None = None) -> int:
     if (missing_cwd := launch_cwd_missing_message(workdir_flag=False)) is not None:
         headless.write_error(missing_cwd, as_json=args.json, code=LAUNCH_CWD_MISSING_CODE)
         return 1
-    if args.command == "list":
-        return _list_command(args)
-    if args.command == "validate":
-        return _validate_main(args)
-    headless.report_sandbox(as_json=args.json)
-    if args.timeout is not None and not (math.isfinite(args.timeout) and args.timeout > 0):
-        parser.error("--timeout must be a positive number of seconds")
     try:
+        if args.command == "list":
+            return _list_command(args)
+        if args.command == "validate":
+            return _validate_main(args)
+        headless.report_sandbox(as_json=args.json)
+        if args.timeout is not None and not (math.isfinite(args.timeout) and args.timeout > 0):
+            parser.error("--timeout must be a positive number of seconds")
         with hangup_as_interrupt():
             return asyncio.run(_run_command(args))
     except WorkflowRunTimeoutError as exc:

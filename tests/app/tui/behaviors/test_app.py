@@ -23,7 +23,7 @@ from chrys.foundation.config.settings import DEFAULT_THEME, Settings, persist_ap
 from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandle, load_settings
 from chrys.foundation.config.spec import Source
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.events.types import SettingsReload, Warning
+from chrys.foundation.events.types import ApprovalModeUpdated, SettingsReload, Warning
 from chrys.foundation.i18n import Localizer
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.state.store import JsonFileStateStore
@@ -134,7 +134,10 @@ async def test_approval_default_in_settings_follows_the_last_successful_write(
         if scenario == "permission-denied":
             monkeypatch.setattr("chrys.app.tui.screens.main.settings_persistence.persist", deny_write)
 
+        assert app.settings_handle.approval_default_from_env is env_pinned
+        failures = main._settings_failures_reported
         await main._config_actions.set_approval_mode("bypass")
+        assert main._settings_failures_reported - failures == int(scenario == "permission-denied")
         main._config_actions.open_settings("safety")
         await pilot.pause()
 
@@ -152,6 +155,118 @@ async def test_approval_default_in_settings_follows_the_last_successful_write(
         assert next_launch.file_values["default_approval_mode"] == (
             "auto" if scenario == "permission-denied" else "bypass"
         )
+
+
+async def test_approval_badge_before_session_ready(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = await _approval_app(tmp_path, monkeypatch)
+    async with app.run_test():
+        main = app._main_screen
+        assert main is not None and not main.chat_session_id
+        app._engine.session.session_id = "pending"
+        await main._config_actions.set_approval_mode("bypass")
+        assert main.header_approval_mode is ApprovalMode.BYPASS
+        await main._services.bus.publish(ApprovalModeUpdated(mode="manual", session_id="unrelated"))
+        assert main.header_approval_mode is ApprovalMode.BYPASS
+
+
+async def test_cancelled_approval_worker_still_reports_a_failed_write_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def deny_write(*_args, **_kwargs):
+        raise PermissionError("settings write denied")
+
+    app = await _approval_app(tmp_path, monkeypatch)
+    async with app.run_test():
+        main = app._main_screen
+        assert main is not None
+        monkeypatch.setattr("chrys.app.tui.screens.main.settings_persistence.persist", deny_write)
+        async with main._settings_persistence()._write_lock:
+            task = asyncio.create_task(main._config_actions.set_approval_mode("bypass"), eager_start=True)
+            assert main.header_approval_mode is ApprovalMode.BYPASS
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert main._settings_failures_reported == 1
+        assert app.settings_save_failure is not None
+
+
+async def test_reentrant_mode_change_cannot_rewind_the_approval_badge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = await _approval_app(tmp_path, monkeypatch)
+
+    async def change_again(event: ApprovalModeUpdated) -> None:
+        if event.mode == "auto":
+            await approvals.set_mode("bypass")
+
+    # An earlier listener can apply a second choice before the screen sees the first.
+    await app._bus.subscribe(ApprovalModeUpdated, change_again)
+    async with app.run_test():
+        main = app._main_screen
+        assert main is not None
+        approvals = main._config_actions._callbacks.approvals
+        receipt = await approvals.set_mode("auto")
+        assert receipt.mode == "auto"
+        assert main.header_approval_mode is ApprovalMode.BYPASS
+
+
+async def test_delayed_approval_update_shows_the_live_mode_after_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+
+    app = await _approval_app(tmp_path, monkeypatch)
+    release = {mode: asyncio.Event() for mode in ("manual", "bypass")}
+
+    async def delay_update(event: ApprovalModeUpdated) -> None:
+        if event.revision:
+            await release[event.mode].wait()
+
+    await app._bus.subscribe(ApprovalModeUpdated, delay_update)
+    async with app.run_test():
+        main = app._main_screen
+        assert main is not None
+        approvals = main._config_actions._callbacks.approvals
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(approvals.set_mode("manual"), eager_start=True)
+            second = tasks.create_task(approvals.set_mode("bypass"), eager_start=True)
+            assert app._engine.approval_mode is ApprovalMode.BYPASS
+            release["manual"].set()
+            assert (await first).mode == "manual"
+            second.cancel()
+        assert second.cancelled()
+        assert main.header_approval_mode is main._state.runtime.approval_mode is ApprovalMode.BYPASS
+
+
+async def test_approval_write_receipt_survives_a_later_successful_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+
+    app = await _approval_app(tmp_path, monkeypatch)
+    async with app.run_test():
+        main = app._main_screen
+        assert main is not None
+        approvals = main._config_actions._callbacks.approvals
+        waiting, release = asyncio.Event(), asyncio.Event()
+
+        async def hold_first_update(event: ApprovalModeUpdated) -> None:
+            if event.mode == "auto":
+                waiting.set()
+                await release.wait()
+
+        await main._services.bus.subscribe(ApprovalModeUpdated, hold_first_update)
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(approvals.set_mode("auto", save_default=True))
+            await waiting.wait()
+            try:
+                last = await approvals.set_mode("manual", save_default=True)
+            finally:
+                release.set()
+        assert first.result().default_write.effective_mode == "auto"
+        assert last.default_write.effective_mode == "manual"
+        assert main.header_approval_mode is ApprovalMode.MANUAL
+        assert load_settings().settings.default_approval_mode == "manual"
 
 
 @pytest.mark.parametrize("edit_again", [False, True], ids=["panel-then-command", "panel-command-panel"])

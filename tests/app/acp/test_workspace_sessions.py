@@ -22,7 +22,7 @@ from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionError
 from chrys.foundation.config.settings_store import load_settings
 from chrys.foundation.config.user_settings import user_settings_path
-from chrys.foundation.events.types import WorkspaceUpdated
+from chrys.foundation.events.types import ApprovalModeUpdated, SetApprovalMode, WorkspaceUpdated
 from chrys.foundation.util.lock import FileLock
 from chrys.orchestration.engine import workspaces as engine_workspaces
 from chrys.orchestration.engine.build import builder
@@ -564,6 +564,30 @@ async def _acp_connection(workspace_acp, monkeypatch):
         for writer in (client_output, agent_output):
             writer.close()
         await asyncio.gather(client_output.wait_closed(), agent_output.wait_closed())
+
+
+@pytest.mark.parametrize("event_type", [SetApprovalMode, ApprovalModeUpdated])
+async def test_cancelled_listener_does_not_drop_mode_response_or_update(workspace_acp, tmp_path, acp_wire, event_type):
+    server, request = acp_wire
+    session = await workspace_acp.new_session(cwd=str(tmp_path), mcp_servers=None)
+    bus = session.host.event_bus
+    cancelled = asyncio.get_running_loop().create_future()
+    cancelled.cancel()
+    observed = []
+
+    async def listener(event):
+        observed.append(event.mode)
+        await cancelled
+
+    await bus.subscribe(event_type, listener)
+    await server._watch_approval_mode(session)
+    reply, notices = await request("session/set_mode", sessionId=session.session_id, modeId="manual")
+    assert observed == ["manual"]
+    assert reply["result"] == {}
+    assert [n["params"]["update"] for n in notices if n["method"] == "session/update"] == [
+        {"sessionUpdate": "current_mode_update", "currentModeId": "manual"}
+    ]
+    assert session.host.approval_mode is ApprovalMode.MANUAL
 
 
 async def test_acp_workspace_commands_update_the_live_session_without_a_turn(

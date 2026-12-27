@@ -141,6 +141,25 @@ async def test_raise_handler_errors_fans_out_before_reraising() -> None:
 
 
 @pytest.mark.asyncio
+async def test_handler_cancellation_isolation_is_opt_in() -> None:
+    bus = EventBus()
+    receipt = asyncio.get_running_loop().create_future()
+    receipt.cancel()
+
+    async def handler(_event: UserMessage) -> None:
+        await receipt
+
+    await bus.subscribe(UserMessage, handler)
+    event = UserMessage(text="hello")
+    with pytest.raises(asyncio.CancelledError):
+        await bus.publish(event)
+    async with bus.stream(UserMessage) as stream:
+        with pytest.raises(RuntimeError, match="handler cancelled"):
+            await bus.publish(event, isolate_handler_cancellation=True, raise_handler_errors=True)
+        assert await asyncio.wait_for(anext(stream), timeout=1) is event
+
+
+@pytest.mark.asyncio
 async def test_stream_queue_is_unbounded_and_lossless() -> None:
     """A slow stream consumer retains every event in order — never drops.
 

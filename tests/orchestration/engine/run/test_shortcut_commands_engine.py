@@ -1093,7 +1093,7 @@ async def test_a_retry_resends_the_stored_expansion_and_the_judge_reads_the_type
         approval=_JUDGED,
     )
     engine = started.engine
-    await engine.event_bus.publish(SetApprovalMode(mode="auto", persist=False), raise_handler_errors=True)
+    await engine.event_bus.publish(SetApprovalMode(mode="auto"), raise_handler_errors=True)
     message = _shortcut_message(typed, _user_shortcut(started, "check", typed))
 
     await _send(started, message)
@@ -1135,7 +1135,7 @@ async def test_a_stop_after_the_commands_and_before_the_model_keeps_the_typed_te
         approval=_JUDGED,
     )
     engine = started.engine
-    await engine.event_bus.publish(SetApprovalMode(mode="auto", persist=False), raise_handler_errors=True)
+    await engine.event_bus.publish(SetApprovalMode(mode="auto"), raise_handler_errors=True)
     entered, release = threading.Event(), threading.Event()
     capture = runner_module.capture_snapshot_writer
 
@@ -1197,7 +1197,7 @@ async def test_the_typed_text_record_survives_a_retry_replay_and_its_failure_fal
         approval=_JUDGED,
     )
     engine = started.engine
-    await engine.event_bus.publish(SetApprovalMode(mode="auto", persist=False), raise_handler_errors=True)
+    await engine.event_bus.publish(SetApprovalMode(mode="auto"), raise_handler_errors=True)
 
     def openers() -> list[tuple[str, object]]:
         return [(m.text, m.additional_properties.get(_TYPED_TEXT_KEY)) for m in _user_messages(engine.history_messages)]

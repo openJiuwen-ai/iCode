@@ -336,7 +336,7 @@ def test_session_json_hide_releases_content_and_after_hook_renews_lru() -> None:
     panel = SessionJsonPanel()
     panel.display = True
     panel._formatted_json = "x" * 1_000
-    panel._file_mtime = 10.0
+    panel._file_signature = (1, 2, 3)
     panel._last_theme_key = (True, "#ffffff")
     panel._text_lines = [Text("value")]
     panel._plain_lines = ["value"]
@@ -353,7 +353,7 @@ def test_session_json_hide_releases_content_and_after_hook_renews_lru() -> None:
 
     assert panel.gc_freeze_block_reason() is None
     assert panel._formatted_json == ""
-    assert panel._file_mtime == 0.0
+    assert panel._file_signature is None
     assert panel._last_theme_key is None
     assert panel._text_lines == []
     assert panel._plain_lines == []
@@ -424,7 +424,7 @@ async def test_real_session_json_to_thread_payload_drops_while_frozen(
         pass
 
     path = tmp_path / "session.json"
-    path.write_text('{"value": [1, 2, 3]}', encoding="utf-8")
+    path.write_text('{"meta":{"session_id":"sample"},"state":{"value":[1,2,3]}}', encoding="utf-8")
     original_highlight = SessionJsonPanel._highlight
     loop = asyncio.get_running_loop()
     _pool_runs_calls_in_turn()
@@ -444,13 +444,16 @@ async def test_real_session_json_to_thread_payload_drops_while_frozen(
     monkeypatch.setattr(SessionJsonPanel, "_highlight", staticmethod(_blocked_highlight))
     panel = SessionJsonPanel()
     panel.display = True
+    panel._session_id = "sample"
     panel._content_generation = 1
     task = asyncio.create_task(panel._load_worker(path, True, None, 1))
-    await started.wait()
-
-    gc.collect()
-    gc.freeze()
     try:
+        await wait_for(lambda task=task: started.is_set() or task.done(), description="session JSON highlight started")
+        if task.done():
+            await task
+        assert started.is_set(), panel._status
+        gc.collect()
+        gc.freeze()
         panel.hide_session_json()
         if cancelled:
             task.cancel()
@@ -492,7 +495,7 @@ async def test_session_json_shell_suspension_allows_in_flight_load_commit(
         if call_count == 1:
             started.set()
             await release.wait()
-            return '{"value": 1}'
+            return (1, 2, 3), '{\n  "value": 1\n}'
         return [Text("new")], ["new"], [3], 3
 
     monkeypatch.setattr(session_json_module.asyncio, "to_thread", _to_thread)
@@ -560,7 +563,7 @@ async def test_session_json_hide_during_load_prevents_stale_commit(
         if call_count == 1:
             started.set()
             await release.wait()
-            return '{"value": 1}'
+            return (1, 2, 3), '{\n  "value": 1\n}'
         return [Text("new")], ["new"], [3], 3
 
     monkeypatch.setattr(session_json_module.asyncio, "to_thread", _to_thread)
@@ -571,6 +574,7 @@ async def test_session_json_hide_during_load_prevents_stale_commit(
     release.set()
     await task
 
+    assert call_count == 1  # Do not start highlighting a hidden checkpoint.
     assert panel._formatted_json == ""
     assert panel._text_lines == []
     assert panel._plain_lines == []

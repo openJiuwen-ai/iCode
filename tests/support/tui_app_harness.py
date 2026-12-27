@@ -14,6 +14,7 @@ from chrys.app.tui.notifications import service as notification_service
 from chrys.app.tui.notifications.drivers import default_notification_driver
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
+from chrys.foundation.events.types import ApprovalModeUpdated
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.state.store import JsonFileStateStore
@@ -41,6 +42,9 @@ class ShutdownOnlyEngine:
     session_generation = 0
     mutation_coordinator = None
     mutation_tracker = None
+
+    def approval_update(self) -> ApprovalModeUpdated:
+        return ApprovalModeUpdated(mode=self.approval_mode.value)
 
     def execution(self) -> ExecutionSnapshot:
         return ExecutionSnapshot("idle")

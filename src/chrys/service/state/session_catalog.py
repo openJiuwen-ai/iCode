@@ -72,6 +72,11 @@ def file_signature(path: str | os.PathLike[str]) -> FileSignature | None:
         stat = os.stat(path)
     except OSError:
         return None
+    return signature_from_stat(stat)
+
+
+def signature_from_stat(stat: os.stat_result) -> FileSignature:
+    """Use the same cache key for a path lookup and an already open file."""
     return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
 
 

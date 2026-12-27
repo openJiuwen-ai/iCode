@@ -10,11 +10,14 @@ import json
 import shutil
 import sys
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+from acp import PROTOCOL_VERSION, RequestError, schema, text_block
+from acp.stdio import spawn_agent_process
 from textual.app import App, ComposeResult
 
 import chrys.orchestration.engine.build.builder as builder_module
@@ -23,6 +26,7 @@ from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
+    ApprovalModeUpdated,
     ApprovalRequest,
     ApprovalResponse,
     AskUserResponse,
@@ -35,10 +39,14 @@ from chrys.foundation.events.types import (
     InvocationToolCallResult,
     InvocationToolCallStart,
     QuestionToUser,
+    TurnStarted,
+    UserInterrupt,
     UserMessage,
+    UserRetry,
 )
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.orchestration.engine.engine import AgentEngine
+from chrys.sdk import ApprovalModes
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import (
@@ -54,8 +62,11 @@ from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.session import sub_agent_logs
 from chrys.service.state.store import JsonFileStateStore
+from tests.app.acp._server_fakes import _FakeClient
+from tests.support import workspace_engine
 from tests.support.platform_fakes import platform_with_config_dir
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, wait_for, with_wait_deadline
+from tests.support.workspace_engine import workspace_case as workspace_case
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -65,6 +76,8 @@ class _ScriptedOpenAiServer:
 
     def __init__(self, *, write_path: Path) -> None:
         self._write_path = write_path
+        self.waiting = asyncio.Event()
+        self.release: asyncio.Event | None = None
         self.requests: list[dict[str, Any]] = []
         self.main_requests: list[dict[str, Any]] = []
         self.errors: list[BaseException] = []
@@ -106,7 +119,12 @@ class _ScriptedOpenAiServer:
             self.requests.append(request)
             if request.get("tools"):
                 self.main_requests.append(request)
-                payload = self._response_payload(request, len(self.main_requests))
+                if self.release is None:
+                    payload = self._response_payload(request, len(self.main_requests))
+                else:
+                    self.waiting.set()
+                    await self.release.wait()
+                    payload = self._side_response_payload(len(self.requests))
             else:
                 payload = self._side_response_payload(len(self.requests))
             encoded = json.dumps(payload, separators=(",", ":")).encode()
@@ -276,6 +294,161 @@ def _write_nested_profiles(config_dir: Path, *, base_url: str) -> None:
     )
 
 
+@pytest.mark.asyncio
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_approval_modes_match_local_sdk_over_real_stdio(
+    tmp_path: Path, workspace_case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the same choices while idle, waiting for permission and retrying."""
+    home, workspace = tmp_path / "child", tmp_path / "workspace"
+    workspace.mkdir()
+    local_path, remote_path = workspace / "local.txt", workspace / "remote.txt"
+    profile = replace(
+        workspace_engine.PROFILE,
+        tools=ToolsConfig(builtins=["filesystem.write"]),
+        approval=ApprovalConfig(default="require", user_can_override=False),
+    )
+    monkeypatch.setattr(workspace_engine, "PROFILE", profile)
+    local = await workspace_case(
+        workspace,
+        client=MockChatClient(
+            responses=[
+                MockResponse(tool_calls=[("write_file", "first", {"path": str(local_path), "content": "test"})]),
+                MockResponse(text="done"),
+            ]
+        ),
+    )
+    sdk = ApprovalModes(local.event_bus, session_id=local.session_id)
+    generation = local.build_generation
+    initial_default = local.settings.default_approval_mode
+    model = _ScriptedOpenAiServer(write_path=remote_path)
+    local_asked, remote_asked = asyncio.Event(), asyncio.Event()
+    local_retry, release_retry, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    observed: list[str] = []
+
+    async def record(event: ApprovalModeUpdated) -> None:
+        observed.append(event.mode)
+
+    async def on_request(_event: ApprovalRequest) -> None:
+        local_asked.set()
+
+    async def on_remote_request(_session_id, _tool_call):
+        remote_asked.set()
+        await cancelled.wait()
+        return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
+
+    async def hold_retry(event: TurnStarted) -> None:
+        if event.is_retry:
+            local_retry.set()
+            await release_retry.wait()
+
+    await local.event_bus.subscribe(ApprovalModeUpdated, record)
+    await local.event_bus.subscribe(ApprovalRequest, on_request)
+    await local.event_bus.subscribe(TurnStarted, hold_retry)
+    await model.start()
+    try:
+        for config in (home / ".chrys", home / "appdata" / "chrys"):
+            _write_nested_profiles(config, base_url=model.base_url)
+        client = _FakeClient(permission_responder=on_remote_request)
+        async with spawn_agent_process(
+            client,
+            sys.executable,
+            "-m",
+            "chrys.app.cli.app",
+            "acp",
+            "-a",
+            "RemoteSmoke",
+            cwd=workspace,
+            env={
+                "CHRYS_SESSION_TITLE_AUTO": "0",
+                "HOME": str(home),
+                "USERPROFILE": str(home),
+                "APPDATA": str(home / "appdata"),
+            },
+            transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
+        ) as (agent, _):
+            await agent.initialize(protocol_version=PROTOCOL_VERSION)
+            sid = (await agent.new_session(cwd=str(workspace))).session_id
+            other = (await agent.new_session(cwd=str(workspace))).session_id
+
+            def settings_snapshot() -> dict[Path, bytes]:
+                return {path: path.read_bytes() for path in home.rglob("settings.yaml")}
+
+            initial = settings_snapshot()
+
+            async def switch(mode: str) -> None:
+                result = await sdk.set_mode(mode)
+                assert result.default_write is None
+                assert result.mode == local.approval_mode.value == mode
+                await agent.set_session_mode(mode_id=mode, session_id=sid)
+                assert settings_snapshot() == initial
+
+            await switch("manual")
+            with pytest.raises(ValueError):
+                await sdk.set_mode("invalid")
+            with pytest.raises(RequestError) as invalid:
+                await agent.set_session_mode(mode_id="invalid", session_id=sid)
+            assert invalid.value.code == -32602
+            # A pending decision belongs to its request even after switching to bypass.
+            async with asyncio.TaskGroup() as tasks:
+                prompt = tasks.create_task(agent.prompt(prompt=[text_block("hello")], session_id=sid))
+                await local.event_bus.publish(UserMessage(text="hello"), raise_handler_errors=True)
+                await local_asked.wait()
+                await remote_asked.wait()
+                for mode in ("manual", "bypass", "bypass"):
+                    await switch(mode)
+                assert not prompt.done() and local.is_turn_active
+                model.release = release_retry
+                await local.event_bus.publish(UserInterrupt(), raise_handler_errors=True)
+                await agent.cancel(session_id=sid)
+                await local.wait_for_run_task()
+            cancelled.set()
+            assert prompt.result().stop_reason == "cancelled" and local.can_retry
+
+            # Hold the retry open while two sessions share the same settings file.
+            async with asyncio.TaskGroup() as tasks:
+                retry = tasks.create_task(agent.ext_method("session/retry", {"sessionId": sid}))
+                tasks.create_task(local.event_bus.publish(UserRetry(), raise_handler_errors=True))
+                await local_retry.wait()
+                await model.waiting.wait()
+                try:
+                    await switch("bypass")
+                    await asyncio.gather(switch("auto"), agent.set_session_mode(mode_id="bypass", session_id=other))
+                    await switch("auto")
+                finally:
+                    release_retry.set()
+            await local.wait_for_run_task()
+            assert retry.result()["stopReason"] == "end_turn"
+            restored = await agent.load_session(session_id=sid, cwd=str(workspace))
+            assert restored.modes.current_mode_id == local.approval_mode.value == "auto"
+            peer = await agent.load_session(session_id=other, cwd=str(workspace))
+            assert peer.modes.current_mode_id == "bypass"
+            await switch("manual")
+            await agent.close_session(session_id=other)
+            await agent.close_session(session_id=sid)
+            with pytest.raises(RequestError):
+                await agent.set_session_mode(mode_id="auto", session_id=sid)
+        assert not model.errors
+
+        def modes(session_id: str) -> list[str]:
+            return [
+                item.update.current_mode_id
+                for item in client.updates
+                if item.session_id == session_id and item.update.session_update == "current_mode_update"
+            ]
+
+        assert modes(sid) == observed == ["manual", "manual", "bypass", "bypass", "bypass", "auto", "auto", "manual"]
+        assert modes(other) == ["bypass"]
+        assert settings_snapshot() == initial
+        assert local.build_generation == generation
+        assert local.settings.default_approval_mode == initial_default
+        assert not local_path.exists() and not remote_path.exists()
+    finally:
+        cancelled.set()
+        release_retry.set()
+        await model.close()
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("delegated", [True, False], ids=["async", "legacy-sync"])
 @pytest.mark.asyncio
@@ -307,6 +480,7 @@ async def test_chrys_acp_sub_agent_bridges_card_permission_question_result_and_u
 
     for event_type in (
         InvocationMessage,
+        ApprovalModeUpdated,
         ApprovalRequest,
         QuestionToUser,
         InvocationStarted,

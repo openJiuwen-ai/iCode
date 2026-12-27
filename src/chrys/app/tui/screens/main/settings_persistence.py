@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping
 from typing import Any
 
 from chrys.foundation.config.settings_store import (
@@ -85,7 +85,7 @@ class SettingsPersistenceQueue:
         self.save_generation += 1
         self.flush_requested = False
         task = self.save_task
-        if task is not None and not task.done():
+        if task is not None and not task.done() and not task.cancelling():
             return
         task = asyncio.create_task(self._save_loop())
         self.save_task = task
@@ -134,19 +134,37 @@ class SettingsPersistenceQueue:
         self.flush_requested = False
         await self._write_in_order(patch, lock_timeout=self._flush_lock_timeout_seconds)
 
-    async def persist_immediately(self, values: Mapping[str, Any]) -> None:
-        """Write a confirmed choice after older edits, in its own transaction."""
+    @contextlib.asynccontextmanager
+    async def _after_pending_edits(self) -> AsyncGenerator[None]:
+        """Reserve a position before yielding, keeping the batch and its receipt together."""
         self.save_generation += 1
-        await self._write_in_order(self._take_pending(), immediate_values=values)
+        patch = self._take_pending()
+        async with self._write_lock:
+            if patch is not None:
+                await self._persist_patch(*patch)
+            yield
+
+    async def persist_immediately[T](self, values: Mapping[str, Any], receipt: Callable[[bool], T]) -> T:
+        """Take a receipt before the next writer can change the effective settings."""
+
+        async def commit() -> T:
+            async with self._after_pending_edits():
+                result = await self._persist_patch(values, (), report_failure=False)
+                return receipt(result is not None and result.ok)
+
+        return await finish_close(asyncio.create_task(commit(), eager_start=True))
 
     async def _write_in_order(
         self,
-        patch: tuple[dict[str, Any], tuple[str, ...]] | None,
+        patch: tuple[dict[str, Any], tuple[str, ...]],
         *,
-        immediate_values: Mapping[str, Any] | None = None,
         lock_timeout: float | None = None,
     ) -> None:
-        await finish_close(self._start_write(patch, immediate_values=immediate_values, lock_timeout=lock_timeout))
+        async def commit() -> None:
+            async with self._write_lock:
+                await self._persist_patch(*patch, lock_timeout=lock_timeout)
+
+        await finish_close(asyncio.create_task(commit(), eager_start=True))
 
     def schedule_cleanup_edit(
         self,
@@ -160,36 +178,13 @@ class SettingsPersistenceQueue:
         Only the write owns the queue. A receipt that needs confirmation
         releases it before the panel can schedule a second attempt.
         """
-        self.save_generation += 1
-        self._start_write(
-            self._take_pending(), immediate_values=values, cleanup_receipt=on_receipt, confirmed=confirmed
-        ).add_done_callback(self._on_save_done)
 
-    def _start_write(
-        self,
-        patch: tuple[dict[str, Any], tuple[str, ...]] | None,
-        *,
-        immediate_values: Mapping[str, Any] | None = None,
-        lock_timeout: float | None = None,
-        cleanup_receipt: Callable[[PersistResult | None], None] | None = None,
-        confirmed: ConfirmedIdleCleanup | None = None,
-    ) -> asyncio.Task[None]:
         async def commit() -> None:
-            async with self._write_lock:
-                if patch is not None:
-                    values, removals = patch
-                    await self._persist_patch(values, removals, lock_timeout=lock_timeout)
-                if immediate_values is None:
-                    return
-                receipt = await self._persist_patch(
-                    immediate_values, (), review_cleanup=cleanup_receipt is not None, confirmed=confirmed
-                )
-            if cleanup_receipt is not None:
-                cleanup_receipt(receipt)
+            async with self._after_pending_edits():
+                result = await self._persist_patch(values, (), review_cleanup=True, confirmed=confirmed)
+            on_receipt(result)
 
-        # Reserve the lock in edit order. Once a patch leaves the pending map,
-        # its write and receipt must finish even if its UI worker is cancelled.
-        return asyncio.create_task(commit(), eager_start=True)
+        asyncio.create_task(commit(), eager_start=True).add_done_callback(self._on_save_done)
 
     async def _persist_patch(
         self,
@@ -199,6 +194,7 @@ class SettingsPersistenceQueue:
         lock_timeout: float | None = None,
         review_cleanup: bool = False,
         confirmed: ConfirmedIdleCleanup | None = None,
+        report_failure: bool = True,
     ) -> PersistResult | None:
         """Write one merged patch to the user settings document."""
         try:
@@ -211,7 +207,8 @@ class SettingsPersistenceQueue:
         except Exception as exc:
             self.failures += 1
             self._logger.warning("Failed to save settings", exc_info=True)
-            self._notify_failure(exc)
+            if report_failure:
+                self._notify_failure(exc)
             return None
         if review_cleanup and result.cleanup_confirmation:
             return result
@@ -220,7 +217,10 @@ class SettingsPersistenceQueue:
             # store refused, and the whole batch stayed out of the file. Always
             # surfaced, flush included — silence here is the panel showing an
             # edit that never landed.
-            self.report_rejection(result)
+            if report_failure:
+                self.report_rejection(result)
+            else:
+                self.failures += 1
         else:
             self._on_written(result)
         return result

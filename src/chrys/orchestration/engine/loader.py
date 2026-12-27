@@ -23,7 +23,6 @@ from chrys.foundation.events.types import (
     AgentLoadFinished,
     AgentLoadProgress,
     AgentLoadStarted,
-    ApprovalModeUpdated,
     ProfileSwitched,
     SessionReady,
     Warning,
@@ -648,9 +647,7 @@ class AgentLoader:
                 working_dirs=[directory.path for directory in session_workdirs(self._session.workspace)],
             ),
         )
-        await self._bus.publish(
-            ApprovalModeUpdated(mode=self._session.approval_mode.value, session_id=self._session.session_id)
-        )
+        await self._bus.publish(self._session.approval_update())
 
         # Fire ``session_start`` hooks after the engine is fully ready and
         # the UI has its ``SessionReady`` event.  Hooks are observers here:

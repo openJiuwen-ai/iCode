@@ -45,6 +45,7 @@ from chrys.foundation.events.types import (
     InvocationMessage,
     InvocationPaused,
     InvocationResumed,
+    InvocationSettled,
     QuestionToUser,
     SessionReady,
     SessionRestored,
@@ -61,7 +62,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable
 
     from chrys.foundation.events.bus import EventBus
-    from chrys.foundation.events.types import Event
+    from chrys.foundation.events.types import Event, InvocationEvent
+    from chrys.foundation.models.invocations import InvocationOrigin
 
 type ProgramState = Literal["idle", "working", "done", "blocked", "error"]
 
@@ -194,7 +196,7 @@ class ProgramStatusReporter:
         self._approvals: dict[str, str] = {}
         self._judging: dict[str, str] = {}
         self._questions: dict[str, str] = {}
-        self._paused_agents: dict[str, str] = {}
+        self._paused_agents: dict[InvocationOrigin, str] = {}
         self._workflow_asks: dict[str, _WorkflowAsk] = {}
         self._retry_nodes: dict[tuple[str, str], str] = {}
         # What the lease holds, what the finished run left, and whether the
@@ -220,9 +222,10 @@ class ProgramStatusReporter:
             (AskUserResponse, self.on_ask_user_response),
             (AskUserTimedOut, self.on_ask_user_timed_out),
             (InvocationPaused, self.on_invocation_paused),
-            (InvocationResumed, self.on_invocation_resumed),
-            (InvocationAborted, self.on_invocation_aborted),
-            (InvocationCascadeAborted, self.on_invocation_cascade_aborted),
+            (InvocationResumed, self._release_pause),
+            (InvocationAborted, self._release_pause),
+            (InvocationCascadeAborted, self._release_pause),
+            (InvocationSettled, self._release_pause),
             (WorkflowNodeAskUser, self.on_workflow_node_ask_user),
             (WorkflowNodeAnswered, self.on_workflow_node_answered),
             (WorkflowNodeStateChanged, self.on_workflow_node_state_changed),
@@ -367,20 +370,14 @@ class ProgramStatusReporter:
         # The sub-agent's parent tool call waits with it, so the whole run
         # blocks on this decision; kind stays absent because the protocol's
         # ``question`` means the user must type an answer, which this is not.
-        self._paused_agents[event.origin.invocation_id] = _pause_message(event)
+        self._paused_agents[event.origin] = _pause_message(event)
         self._refresh()
 
-    async def on_invocation_resumed(self, event: InvocationResumed) -> None:
-        self._paused_agents.pop(event.origin.invocation_id, None)
-        self._refresh()
-
-    async def on_invocation_aborted(self, event: InvocationAborted) -> None:
-        self._paused_agents.pop(event.origin.invocation_id, None)
-        self._refresh()
-
-    async def on_invocation_cascade_aborted(self, event: InvocationCascadeAborted) -> None:
-        self._paused_agents.pop(event.origin.invocation_id, None)
-        self._refresh()
+    async def _release_pause(self, event: InvocationEvent) -> None:
+        # Async cancellation can settle a child directly. Local invocation ids
+        # can be reused under different parents or in later turns.
+        if self._paused_agents.pop(event.origin, None) is not None:
+            self._refresh()
 
     async def on_workflow_node_ask_user(self, event: WorkflowNodeAskUser) -> None:
         self._workflow_asks[event.request_id] = _WorkflowAsk(

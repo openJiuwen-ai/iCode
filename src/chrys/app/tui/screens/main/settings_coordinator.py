@@ -405,12 +405,6 @@ class SettingsCoordinator:
         """A batch did not land: rows snap back to what is in force."""
         self._reproject_dialog()
 
-    def note_external_write(self, key: str, value: Any) -> None:
-        """Another writer persisted *key*; project it like our own write."""
-        if key in self._panel_keys and self._specs[key].apply is not Apply.LIVE:
-            self._desired[key] = value
-        self._reproject_dialog()
-
     def on_reloaded(self) -> None:
         """``SettingsReloaded`` arrived, from our finalize task or elsewhere."""
         if self._finalize_task is not None and asyncio.current_task() is self._finalize_task:

@@ -66,7 +66,6 @@ from chrys.foundation.errors.display import with_display_hint
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentProfileSwitch,
-    ApprovalModeUpdated,
     Error,
     Event,
     InvocationAbortRequested,
@@ -75,7 +74,6 @@ from chrys.foundation.events.types import (
     ProfileSwitched,
     RollbackResult,
     SessionTransitionResult,
-    SetApprovalMode,
     SetModelProfile,
     SettingsReload,
     SettingsReloaded,
@@ -110,7 +108,7 @@ from chrys.orchestration.session_host import (
     agent_profile_not_found,
     collect_workspace_warnings,
 )
-from chrys.service.approval.policy import ApprovalMode
+from chrys.sdk import ApprovalMode, ApprovalModeResult, ApprovalModes
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mutations.types import RestoreOutcome, exclusion_reason_label
 from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
@@ -468,6 +466,7 @@ class ManagedSession:
     workspace_preflight_stops: set[asyncio.Event] = field(default_factory=set)
     # Latest workspace identity the user saw under each name in this conversation.
     shown_workspaces: dict[str, Workspace] = field(default_factory=dict)
+    mode_deliveries: set[asyncio.Task[None]] = field(default_factory=set)
     closing: bool = False
     close_task: asyncio.Task[None] | None = None
     delete_requested: bool = False
@@ -512,6 +511,10 @@ class ManagedSession:
 
     def begin_close(self) -> None:
         self.closing = True
+        # Local SDK calls can reach the live engine without the ACP mutation lock.
+        self.host.engine.stop_approval_mode_changes()
+        for delivery in self.mode_deliveries:
+            delivery.cancel()
         for stop in self.workspace_preflight_stops:
             stop.set()
         if self.workspace_stop is not None:
@@ -1569,28 +1572,11 @@ class AcpSessionManager:
         session = self.get(session_id)
         await session.host.event_bus.publish(SleepSkip(call_id=call_id))
 
-    async def set_approval_mode(self, session_id: str, mode: str) -> ApprovalModeUpdated:
-        """Set the runtime approval mode and wait for backend confirmation."""
+    async def set_approval_mode(self, session_id: str, mode: str) -> ApprovalModeResult:
+        """Keep admission and retirement under the same guard as other mutations."""
         session = self.get(session_id)
-        bus = session.host.event_bus
-
         async with self._mutating_session(session):
-            loop = asyncio.get_running_loop()
-            result_future: asyncio.Future[ApprovalModeUpdated] = loop.create_future()
-
-            async def _on_updated(event: ApprovalModeUpdated) -> None:
-                if event.session_id == session.host.session_id and event.mode == mode and not result_future.done():
-                    result_future.set_result(event)
-
-            await bus.subscribe(ApprovalModeUpdated, _on_updated)
-            try:
-                await bus.publish(SetApprovalMode(mode=mode, persist=False, session_id=session.host.session_id))
-                return await asyncio.wait_for(result_future, timeout=5)
-            except TimeoutError as exc:
-                msg = f"Timed out waiting for approval mode update: {mode}"
-                raise AcpSessionError(msg) from exc
-            finally:
-                await bus.unsubscribe(ApprovalModeUpdated, _on_updated)
+            return await ApprovalModes(session.host.event_bus, session_id=session_id).set_mode(mode)
 
     async def switch_agent(self, session_id: str, profile_name: str) -> ProfileSwitched:
         """Switch the active session to another agent profile."""

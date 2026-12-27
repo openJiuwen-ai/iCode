@@ -37,6 +37,10 @@ from ._workflow_support import WorkflowEngine, open_workflow, save_workflow_sess
 pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
 
 
+async def _accept_mode(command: events.SetApprovalMode) -> None:
+    command.result = events.ApprovalModeResult(mode=command.mode, session_id="chat")
+
+
 async def test_preview_and_start_share_workspace_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     workspace = make_workdir(tmp_path)
     monkeypatch.chdir(workspace)
@@ -76,10 +80,12 @@ async def test_workflow_shares_the_launch_approval_badge_and_its_errors_stay_sco
         # Only the engine launch policy updates the badge, in either app mode.
         await bus.publish(events.ApprovalModeUpdated(mode="manual", session_id="workflow"))
         assert main.header_approval_mode is ApprovalMode.AUTO
+        await bus.subscribe(events.SetApprovalMode, _accept_mode)
         async with capture_event_sequence(bus, events.SetApprovalMode) as changes:
             await main._config_actions.start_approval_mode_change("bypass").wait()
             assert len(changes) == 1
-            assert (changes[0].mode, changes[0].session_id, changes[0].persist) == ("bypass", None, "frontend")
+            assert (changes[0].mode, changes[0].session_id) == ("bypass", None)
+            assert changes[0].reserve_write is not None
             # The echo updates the shared badge without sending another mode request.
             await bus.publish(events.ApprovalModeUpdated(mode="bypass", session_id="chat"))
             assert len(changes) == 1
@@ -130,6 +136,7 @@ async def test_the_badge_keeps_the_launch_mode_while_workflow_drafts_carry_only_
         assert badge.display and badge.region.width > 0
         # The mode chosen in chat, not the saved default, is the mode in workflow mode too.
         assert main.header_approval_mode is ApprovalMode.AUTO
+        await bus.subscribe(events.SetApprovalMode, _accept_mode)
         async with capture_event_sequence(bus, events.SetApprovalMode) as changes:
             await click_when_settled(pilot, badge)
             # The menu fills its options in on_mount, after the empty list is already queryable.
@@ -143,7 +150,8 @@ async def test_the_badge_keeps_the_launch_mode_while_workflow_drafts_carry_only_
             await pilot.press("enter")
             await wait_for(lambda: app.screen is main and len(changes) == 1, pilot=pilot)
             # The choice goes to the chat session, which carries it for the launch, saved default included.
-            assert (changes[0].mode, changes[0].session_id, changes[0].persist) == (mode.value, None, "frontend")
+            assert (changes[0].mode, changes[0].session_id) == (mode.value, None)
+            assert changes[0].reserve_write is not None
         await bus.publish(events.ApprovalModeUpdated(mode=mode.value, session_id="chat"))
         assert main.header_approval_mode is mode
         if not selected:

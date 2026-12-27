@@ -22,11 +22,12 @@ from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from chrys.foundation.config.settings import Settings, persist_approval_mode
+from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandle
 from chrys.foundation.events.types import (
     AgentProfileSwitch,
     AgentRuntimeDetails,
+    ApprovalModeUpdated,
     BackgroundTaskStop,
     Error,
     InvocationAborted,
@@ -215,6 +216,7 @@ class AgentEngine:
         self._hook_confirmations = hook_confirmations
         self._sandbox_hold = sandbox_hold
         self._subscribed = False
+        self._approval_changes_closed = False
         self._release_task: asyncio.Task[None] | None = None
         self._inflight_transitions: set[int] = set()
 
@@ -502,6 +504,14 @@ class AgentEngine:
     def approval_mode(self) -> ApprovalMode:
         """Live approval mode (updated by ``SetApprovalMode``)."""
         return self._session.approval_mode
+
+    def approval_update(self) -> ApprovalModeUpdated:
+        """Read the current mode and revision, including changes still awaiting delivery."""
+        return self._session.approval_update()
+
+    def stop_approval_mode_changes(self) -> None:
+        """Refuse new SDK commands while the host drains work before shutdown."""
+        self._approval_changes_closed = True
 
     @property
     def recovered_from_sidecar(self) -> bool:
@@ -946,12 +956,15 @@ class AgentEngine:
 
     async def _on_set_approval_mode(self, event: SetApprovalMode) -> None:
         """Update the active approval mode on the running middleware."""
-        if event.session_id is not None and event.session_id != self._session.session_id:
+        if self._approval_changes_closed or self._session.shutting_down:
             return
-        await self._controls.on_set_approval_mode(
-            event,
-            persist_approval_mode_fn=persist_approval_mode,
-        )
+        # A launch-wide choice also covers workflow-only hosts with no chat
+        # agent. An explicitly scoped request requires a live chat instance.
+        if event.session_id is not None and (
+            event.session_id != self._session.session_id or self._current.loaded is None
+        ):
+            return
+        await self._controls.on_set_approval_mode(event)
 
     async def _on_set_model_profile(self, event: SetModelProfile) -> None:
         """Switch the active model profile for this session only."""

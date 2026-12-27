@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import os as os
@@ -96,6 +97,7 @@ from chrys.service.state.session_catalog import (
     SessionCatalogFile,
     file_signature,
     is_recordable,
+    signature_from_stat,
 )
 from chrys.service.state.session_listing import (
     SESSION_PAGE_SIZE,
@@ -647,6 +649,45 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         so this may raise the I/O and lock errors migration raises.
         """
         return self._resolve_session_file(session_id)
+
+    @staticmethod
+    def checkpoint_display_path(session_id: str, *, session_dir: Path | None = None) -> Path | None:
+        """Use the active store's directory even if a startup fallback is now writable."""
+        short_id = _session_short_id(session_id)
+        if session_dir is None:
+            session_dir = resolve_sessions_dir(create=False) / short_id
+        # Path.exists() hides I/O errors and could expose a stale legacy file.
+        for path in (session_dir / SESSION_FILE_NAME, session_dir.parent / f"{short_id}.json"):
+            try:
+                path.stat()
+            except FileNotFoundError:
+                continue
+            return path
+        return None
+
+    @classmethod
+    def read_checkpoint_for_display(cls, path: Path, session_id: str, *, max_bytes: int) -> tuple[FileSignature, Any]:
+        """Read a bounded preview and the signature of the file actually opened."""
+        with open_binary_read_with_retry(path) as stream:
+            before = os.fstat(stream.fileno())
+            if before.st_size > max_bytes:
+                raise OSError(errno.EFBIG, os.strerror(errno.EFBIG))
+            payload = stream.read(before.st_size + 1)
+            after = os.fstat(stream.fileno())
+        if after.st_size > max_bytes or len(payload) > max_bytes:
+            raise OSError(errno.EFBIG, os.strerror(errno.EFBIG))
+        signature = signature_from_stat(before)
+        if len(payload) != before.st_size or signature_from_stat(after) != signature:
+            raise OSError(errno.EAGAIN, "Session file changed during read")
+        data = json.loads(payload.decode("utf-8"))
+        # Legacy files require a valid checkpoint. A primary file can be
+        # inspected even with damaged state, but its metadata still identifies it.
+        flat = path.name == f"{_session_short_id(session_id)}.json"
+        candidate = {"meta": data.get("meta")} if not flat and isinstance(data, dict) else data
+        identity = cls._checkpoint_session_id(validated_checkpoint(candidate))
+        if not same_session_id(identity, session_id):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+        return signature, data
 
     @staticmethod
     def _read_checkpoint_json(path: Path) -> dict[str, Any] | None:

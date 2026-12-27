@@ -8,7 +8,6 @@ import argparse
 import asyncio
 import logging
 import sys
-from pathlib import Path
 from typing import cast
 
 import acp as acp_sdk
@@ -18,8 +17,8 @@ from acp.stdio import stdio_streams
 
 from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionManager
-from chrys.app.acp.transport import AbortableMessageSender
-from chrys.app.cli.launch_cwd import launch_cwd_missing_message
+from chrys.app.acp.transport import AbortableMessageSender, ServerMessageStore
+from chrys.app.cli.launch_cwd import launch_cwd_missing_message, resolve_workdir
 from chrys.app.cli.runtime_parsers import build_acp_parser as build_parser
 from chrys.app.features.buddy.lifecycle import on_successful_turn as on_buddy_successful_turn
 from chrys.foundation.config.settings import Settings, resolve_sessions_dir
@@ -67,19 +66,6 @@ def _prepare_runtime() -> tuple[LoadedSettings, tuple[Warning, ...]]:
     return bootstrap.loaded, tuple(startup_warnings)
 
 
-def _resolve_cwd(cwd: str) -> str:
-    path = Path(cwd).expanduser()
-    try:
-        resolved = path.resolve(strict=True)
-    except OSError as exc:
-        msg = f"Working directory does not exist: {cwd}"
-        raise FileNotFoundError(msg) from exc
-    if not resolved.is_dir():
-        msg = f"Working directory is not a directory: {resolved}"
-        raise NotADirectoryError(msg)
-    return str(resolved)
-
-
 def _initial_vision(
     *,
     settings: Settings,
@@ -95,7 +81,7 @@ def _initial_vision(
 
 async def run_command(args: argparse.Namespace) -> int:
     """Execute parsed ``chrys acp`` args."""
-    process_cwd = _resolve_cwd(args.cwd) if args.cwd else None
+    process_cwd = resolve_workdir(args.cwd) if args.cwd else None
     loaded, startup_warnings = _prepare_runtime()
     # ACP clients own the ask_user interaction lifetime, so default to no
     # backend timeout; a positive --ask-user-timeout opts back into a bound.
@@ -160,6 +146,7 @@ async def _serve_agent(server: ChrysAcpServer) -> None:
         reader,
         listening=False,
         use_unstable_protocol=True,
+        state_store=ServerMessageStore(),
         sender_factory=AbortableMessageSender,
     )
     try:
