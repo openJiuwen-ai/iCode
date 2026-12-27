@@ -13,7 +13,7 @@ import re
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from math import isfinite
 from pathlib import Path
@@ -117,7 +117,17 @@ from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_i
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
 from chrys.foundation.util.once_close import finish_close
-from chrys.sdk import ApprovalMode, Cancelled, EndTurn, Errored, Refused, RetryUnavailable, TurnObserver, TurnOutcome
+from chrys.sdk import (
+    ApprovalMode,
+    Cancelled,
+    EndTurn,
+    Errored,
+    Refused,
+    RetryUnavailable,
+    TurnObserver,
+    TurnOutcome,
+    list_workflows,
+)
 from chrys.service.mutations.projection import (
     MutationPathClassifier,
     ProjectedEndpoints,
@@ -167,6 +177,7 @@ ACP_EXTENSION_METHODS: tuple[str, ...] = (
     "session/set_config_option",
     "session/set_workspace",
     "session/history",
+    "workflows/list",
     "session/turns",
     "session/retry",
     "profiles/agents/list",
@@ -1389,6 +1400,17 @@ class ChrysAcpServer:
             if transcript is None:
                 return {"sessionId": canonical_id, "turns": [], "messages": [], "compressedBlocks": []}
             return session_history_payload(canonical_id, transcript)
+        if method == "workflows/list":
+            session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
+            session = self._manager.get(session_id)
+            catalog = session.host.workflow_catalog
+            rows, skipped = await asyncio.to_thread(list_workflows, catalog)
+            if self._manager.get(session_id) is not session or session.host.workflow_catalog is not catalog:
+                raise AcpSessionError("The session workspace changed during workflow discovery.")
+            return {
+                "workflows": [asdict(row) for row in rows],
+                "skipped": [{"path": item.path, "reason": item.reason} for item in skipped],
+            }
         if method == "session/turns":
             return await self._session_turns_payload(params)
         if method == "session/retry":

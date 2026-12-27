@@ -319,13 +319,10 @@ class WorkflowBrowser:
 
     def _selection_rows(self, catalog: WorkflowCatalog) -> tuple[list[WorkflowRow], str]:
         discovery = catalog.discover()
-        ledger = catalog.ledger()
-        rows = []
-        for source, shadowed in [
-            *((source, False) for source in discovery.sources),
-            *((item.source, True) for item in discovery.shadowed),
-        ]:
-            rows.append(WorkflowRow(source, catalog.title(source, ledger=ledger) or "", shadowed=shadowed))
+        rows = [
+            WorkflowRow(source, title, shadowed=shadowed)
+            for source, title, shadowed in catalog.titled_sources(discovery, include_shadowed=True)
+        ]
         rows.extend(
             WorkflowRow(warning, "", shadowed=discovery.find(warning.workflow_id) is not None)
             for warning in discovery.skipped

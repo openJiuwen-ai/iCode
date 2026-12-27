@@ -91,6 +91,17 @@ class WorkflowCatalog:
     def discover(self) -> Discovery:
         return discover_workflows(config_dir=self.config_dir, workdir=self.workdir)
 
+    def titled_sources(
+        self, discovery: Discovery, *, include_shadowed: bool = False
+    ) -> Iterable[tuple[WorkflowSource, str, bool]]:
+        """Resolve titles once per listing, without executing workflow source."""
+        ledger = self.ledger()
+        for source in discovery.sources:
+            yield source, self.title(source, ledger=ledger) or "", False
+        if include_shadowed:
+            for hidden in discovery.shadowed:
+                yield hidden.source, self.title(hidden.source, ledger=ledger) or "", True
+
     def has_plugins(self) -> bool:
         from chrys.service.plugins.state import state_file_path
 

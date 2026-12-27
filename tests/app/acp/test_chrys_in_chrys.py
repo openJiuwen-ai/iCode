@@ -349,6 +349,19 @@ async def test_rollback_preview_and_commit_match_local_sdk_over_real_stdio(
             for prompt in ("first", "second"):
                 assert isinstance(await host.turns.prompt(prompt), EndTurn)
                 assert (await agent.prompt(prompt=[text_block(prompt)], session_id=sid)).stop_reason == "end_turn"
+            from dataclasses import asdict
+
+            from chrys.sdk import list_workflows
+
+            marker = workspace / "unexpected"
+            source = workspace / ".chrys" / "workflows" / "workshop.py"
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text(f"open({str(marker)!r}, 'w').close()", encoding="utf-8")
+            local_rows, _ = await asyncio.to_thread(list_workflows, host.workflow_catalog)
+            listing = await agent.ext_method("workflows/list", {"sessionId": sid})
+            local_row = next(row for row in local_rows if row.id == "workshop")
+            assert next(row for row in listing["workflows"] if row["id"] == "workshop") == asdict(local_row)
+            assert not marker.exists()
             args = {"sessionId": sid, "targetTurn": 1}
             here = await host.rollbacks.preview(1)
             remote = await agent.ext_method("session/preview_rollback", args)

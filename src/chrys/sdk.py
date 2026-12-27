@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from chrys.foundation.events.bus import EventBus
+    from chrys.orchestration.workflows.catalog import WorkflowCatalog
+    from chrys.service.workflows.discovery import SkippedSource
 
 __all__ = [
     "ApprovalDefaultWrite",
@@ -48,6 +50,8 @@ __all__ = [
     "TurnInputs",
     "TurnObserver",
     "TurnOutcome",
+    "WorkflowSummary",
+    "list_workflows",
 ]
 
 
@@ -232,3 +236,23 @@ class SessionRollbacks:
         if command.result is None:
             raise RuntimeError("Rollback returned no result.")
         return command.result
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowSummary:
+    """A discoverable workflow without its entry bytes or plugin configuration."""
+
+    id: str
+    source: str
+    layout: str
+    title: str
+    path: str
+
+
+def list_workflows(catalog: WorkflowCatalog) -> tuple[list[WorkflowSummary], tuple[SkippedSource, ...]]:
+    """Report active choices and discovery diagnostics without previewing user code."""
+    discovery = catalog.discover()
+    return [
+        WorkflowSummary(source.workflow_id, source.source_kind, source.layout, title, source.canonical_path)
+        for source, title, _ in catalog.titled_sources(discovery)
+    ], discovery.skipped

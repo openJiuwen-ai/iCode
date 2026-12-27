@@ -11,7 +11,7 @@ import logging
 import math
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Final
 
@@ -47,11 +47,8 @@ from chrys.orchestration.workflows.coordinator import REJECT_NOT_CONFIRMED
 from chrys.orchestration.workflows.preview import PreparedWorkflow, WorkflowPreviewError
 from chrys.orchestration.workflows.runner import WorkflowRunResult
 from chrys.orchestration.workflows.validation import Diagnostic, ValidationReport, validate_workflow_path
-from chrys.service.approval.policy import ApprovalMode
-from chrys.service.workflows.discovery import (
-    SOURCE_KIND_BUILTIN,
-    Discovery,
-)
+from chrys.sdk import ApprovalMode, WorkflowSummary, list_workflows
+from chrys.service.workflows.discovery import SOURCE_KIND_BUILTIN
 from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED, RunOutcome
 from chrys.service.workflows.store import read_run_output
@@ -140,59 +137,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-@dataclass(frozen=True, slots=True)
-class _WorkflowRow:
-    workflow_id: str
-    source_kind: str
-    layout: str
-    path: str
-    title: str
-
-
-def _rows(catalog: WorkflowCatalog, discovery: Discovery) -> list[_WorkflowRow]:
-    """List builtin and confirmed user titles without executing workflow code."""
-    ledger = catalog.ledger()
-    return [
-        _WorkflowRow(
-            source.workflow_id,
-            source.source_kind,
-            source.layout,
-            source.canonical_path,
-            catalog.title(source, ledger=ledger) or "",
-        )
-        for source in discovery.sources
-    ]
-
-
 def _list_command(args: argparse.Namespace) -> int:
     prepared = headless.prepare_runtime()
     headless.write_pending_warnings(prepared, as_json=args.json)
     catalog = WorkflowCatalog(config_dir=get_platform().config_dir, workdir=Path.cwd())
-    discovery = catalog.discover()
-    for skipped in discovery.skipped:
+    rows, diagnostics = list_workflows(catalog)
+    for skipped in diagnostics:
         headless.write_warning(f"Skipped {skipped.path}: {skipped.reason}", as_json=args.json, code="workflow_skipped")
-    rows = _rows(catalog, discovery)
     if args.json:
-        headless.write_json(
-            {
-                "workflows": [
-                    {
-                        "id": row.workflow_id,
-                        "source": row.source_kind,
-                        "layout": row.layout,
-                        "title": row.title,
-                        "path": row.path,
-                    }
-                    for row in rows
-                ]
-            }
-        )
+        headless.write_json({"workflows": [asdict(row) for row in rows]})
         return 0
     _print_workflows(rows)
     return 0
 
 
-def _print_workflows(rows: list[_WorkflowRow]) -> None:
+def _print_workflows(rows: list[WorkflowSummary]) -> None:
     console = display.stdout_console()
     if not rows:
         console.print(Text("No workflows found."))
@@ -204,8 +163,8 @@ def _print_workflows(rows: list[_WorkflowRow]) -> None:
     table.add_column("Path", overflow="fold")
     for row in rows:
         table.add_row(
-            _cell(row.workflow_id),
-            Text(row.source_kind),
+            _cell(row.id),
+            Text(row.source),
             _cell(row.title or "-"),
             _cell(row.path),
         )
