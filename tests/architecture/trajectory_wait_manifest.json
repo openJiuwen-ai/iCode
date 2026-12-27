@@ -2920,7 +2920,7 @@
         ["async_context", "async with self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY)", "unresolved"],
         ["async_iteration", "async for event in stream", "unresolved"],
         ["awaitable", "await producer", "unresolved"],
-        ["awaitable", "await interrupt", "unresolved"],
+        ["wrapper", "await finish_close(interrupt)", "unresolved", "chrys.foundation.util.once_close.finish_close"],
         ["awaitable", "await producer", "unresolved"],
         ["wrapper", "await self.cancel_current_turn()", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.cancel_current_turn"],
         ["shield", "await asyncio.shield(producer)", "unresolved"]

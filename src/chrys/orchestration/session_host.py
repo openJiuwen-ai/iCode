@@ -92,6 +92,7 @@ from chrys.foundation.models.workspace import Workspace, session_workdirs
 from chrys.foundation.models.workspace_operations import WorkspaceOperation
 from chrys.foundation.platform import get_platform
 from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine.assembly import assemble_agent_engine
 from chrys.orchestration.engine.engine import AgentEngine
 from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
@@ -415,6 +416,7 @@ class ChrysSessionHost:
         self._run_lock = asyncio.Lock()
         self._inputs = TurnInputs(self._bus)
         self._cancel_requested = False
+        self._reader_cancel: Callable[[], bool] | None = None
         self._last_turn_outcome: TurnOutcome | None = None
         self._engine = assemble_agent_engine(
             self._bus,
@@ -647,7 +649,8 @@ class ChrysSessionHost:
     async def cancel_current_turn(self) -> None:
         """Interrupt the active turn without waiting for the admission lock."""
         self._cancel_requested = True
-        await self._inputs.cancel(self.session_id)
+        if self._reader_cancel is None or not self._reader_cancel():
+            await self._inputs.cancel(self.session_id)
 
     async def _turn_events(self, command: UserMessage | UserRetry) -> AsyncGenerator[Event | TurnOutcome]:
         if self._run_lock.locked():
@@ -684,6 +687,19 @@ class ChrysSessionHost:
             error: Error | None = None
             question: QuestionToUser | None = None
             interrupt: asyncio.Task[None] | None = None
+            reader = asyncio.current_task()
+
+            def interrupt_reader() -> bool:
+                # An observer is the only consumer. Awaiting a cascade that emits
+                # to a full queue here would wait for this very callback to return.
+                nonlocal interrupt
+                if asyncio.current_task() is not reader:
+                    return False
+                if interrupt is None:
+                    interrupt = asyncio.create_task(self._inputs.cancel(self.session_id))
+                return True
+
+            self._reader_cancel = interrupt_reader
             try:
                 async for event in stream:
                     if not self._event_belongs_to_session(event, self.session_id, self._restore_session_id):
@@ -697,14 +713,14 @@ class ChrysSessionHost:
                     elif isinstance(event, QuestionToUser) and question is None:
                         question = event
                         if not self._allow_user_interaction:
-                            # The interrupt can itself emit events on this stream.
-                            interrupt = asyncio.create_task(self._inputs.cancel(self.session_id))
+                            interrupt_reader()
                     yield event
                 await producer
             finally:
+                self._reader_cancel = None
                 stream.finish()
                 if interrupt is not None:
-                    await interrupt
+                    await finish_close(interrupt)
                 if not producer.done():
                     if not admitted:
                         producer.cancel()
@@ -712,7 +728,8 @@ class ChrysSessionHost:
                             await producer
                     else:
                         try:
-                            await self.cancel_current_turn()
+                            if interrupt is None:
+                                await self.cancel_current_turn()
                             await asyncio.shield(producer)
                         finally:
                             self._observe_or_defer_task_exception(producer)

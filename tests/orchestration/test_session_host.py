@@ -1187,12 +1187,12 @@ async def test_session_host_retries_the_failed_turn_with_the_note_in_history(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exit_kind", ["cancel", "observer_error", "complete"])
+@pytest.mark.parametrize("exit_kind", ["cancel", "observer_error", "complete", "observer_cancel"])
 async def test_sdk_owns_one_result_and_drains_or_interrupts_a_backlogged_turn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exit_kind: str
 ) -> None:
     from chrys.foundation.events.types import UserInterrupt, Warning
-    from chrys.sdk import EndTurn, RetryUnavailable
+    from chrys.sdk import Cancelled, EndTurn, RetryUnavailable
 
     client = MockChatClient(responses=[MockResponse(text="done"), MockResponse(text="again")])
     _patch_runtime(monkeypatch, [client], [])
@@ -1215,12 +1215,18 @@ async def test_sdk_owns_one_result_and_drains_or_interrupts_a_backlogged_turn(
 
     async def interrupt(event: UserInterrupt) -> None:
         interrupted.append(event.session_id)
+        if exit_kind == "observer_cancel":
+            # A cancellation can publish while the stream has no free slots.
+            for _ in range(66):
+                await host.event_bus.publish(Warning(session_id=host.session_id, code="interrupted"))
 
     async def observe(event: Event) -> None:
         if isinstance(event, Warning) and event.code == "probe":
             received.append(int(event.message))
             entered.set()
             await release.wait()
+            if exit_kind == "observer_cancel" and len(received) == 1:
+                await host.turns.cancel()
             if exit_kind == "observer_error":
                 raise LookupError("consumer left")
 
@@ -1243,6 +1249,10 @@ async def test_sdk_owns_one_result_and_drains_or_interrupts_a_backlogged_turn(
                 assert await task == EndTurn(final_text="done")
                 assert received == produced == list(range(256))
                 assert not interrupted
+            elif exit_kind == "observer_cancel":
+                assert isinstance(await asyncio.wait_for(task, timeout=3), Cancelled)
+                assert interrupted == [host.session_id]
+                assert received == produced
             else:
                 with pytest.raises(asyncio.CancelledError if exit_kind == "cancel" else LookupError):
                     await task
