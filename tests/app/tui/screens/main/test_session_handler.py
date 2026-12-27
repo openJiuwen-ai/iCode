@@ -12,21 +12,25 @@ from types import SimpleNamespace
 from unittest.mock import create_autospec
 
 import pytest
+from textual.widgets import Static
 
 from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.screens.main.session_handlers import RestoreRequest
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, RunState
 from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotRef, file_snapshot_inline_char_limit
 from chrys.app.tui.widgets.chat.messages import ErrorMessage, UserMessage
+from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     Error,
+    ProfileSwitched,
     SessionClear,
     SessionFork,
     SessionForked,
     SessionNew,
+    SessionReady,
     SessionRestore,
     UserRollback,
 )
@@ -39,6 +43,8 @@ from chrys.service.llm.clients import create_client
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource
+from chrys.service.profiles.agents.registry import AgentProfileRegistry
+from chrys.service.profiles.agents.schema import AgentProfile
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.workspaces.registry import RegistrySnapshot
 from tests.support.event_capture import capture_event_sequence, capture_events
@@ -51,6 +57,34 @@ from tests.support.tui_helpers import (
     workspace_session_rows,
 )
 from tests.support.waiting import wait_for
+
+
+async def test_same_name_replacement_refreshes_profile_without_a_chat_marker(tmp_path: Path) -> None:
+    registry = AgentProfileRegistry()
+    registry.register(AgentProfile(name="Alpha", id="0123456789ab", display_name="Review", description="Review code"))
+    app = make_chrys_app(tmp_path / "state", agent_registry=registry)
+    async with app.run_test(size=(120, 40)):
+        screen = app.screen
+        assert isinstance(screen, MainScreen)
+        bus = screen._services.bus
+        await bus.publish(SessionReady(agent_profile="Alpha", display_name="Review"), raise_handler_errors=True)
+        screen._sessions.set_has_messages(True)
+        chat = screen.query_one(ChatPanel)
+        assert chat.profile_name == "Review"
+        registry.register(
+            AgentProfile(name="Alpha", id="0123456789ac", display_name="Develop", description="Write code")
+        )
+        await bus.publish(
+            ProfileSwitched(
+                from_profile="Alpha", to_profile="Alpha", from_display_name="Review", to_display_name="Develop"
+            ),
+            raise_handler_errors=True,
+        )
+        assert screen._state.runtime.profile == chat.profile_name == "Develop"
+        tag = screen.query_one("#profile-tag", Static)
+        assert tag.render().plain == "Develop"
+        assert str(tag.tooltip) == "Develop\nWrite code"
+        assert screen._state.profile_marker.seq == 0
 
 
 @pytest.mark.parametrize("action", ["rollback", "resume", "new", "clear", "restore-workspace"])

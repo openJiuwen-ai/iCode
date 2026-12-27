@@ -217,6 +217,11 @@ class AgentProfileEdits:
         if retiring:
             base = self._registry.reload_base()
             live = {p.name: p for p in base.list_profiles(include_sub_agent_only=True, include_managed=False)}
+            # Reload keeps unreadable overrides. Their pristine templates
+            # cannot vouch for an eligible replacement on disk.
+            for path in scan.invalid:
+                if name := self._registry.sources.get(path):
+                    live.pop(name, None)
             # A noncanonical file may override a builtin or be quarantined.
             # Count only overrides already at their registered paths.
             disk = {p.name: p for path, p in scan.loaded if _is_canonical_profile_file(path, self._path(p.name))}

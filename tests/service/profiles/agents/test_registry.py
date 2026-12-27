@@ -181,6 +181,24 @@ def test_reload_main_after_edit_requires_a_locked_complete_scan(
         assert (tmp_path / "Spare.yaml").is_file()
 
 
+@pytest.mark.parametrize("name", ["Alpha", "Code"])
+def test_reload_after_unrelated_edit_keeps_invalid_main_and_its_fingerprint(tmp_path: Path, name: str) -> None:
+    path = tmp_path / f"{name}.yaml"
+    path.write_text(f"name: {name}\nid: 0123456789ab\ndisplay_name: Customized\n", encoding="utf-8")
+    registry = AgentProfileRegistry()
+    registry.load_all(tmp_path)
+    main = registry.get(name)
+    fingerprint = registry.source_fingerprints[name]
+    path.write_text("name: [", encoding="utf-8")
+    registry.save(AgentProfile(name="Spare", id="abcdef012345"))
+
+    assert registry.reload_main_after_edit(main) == main
+    assert registry.get(name) == main
+    assert registry.sources[path] == name
+    assert registry.source_fingerprints[name] == fingerprint
+    assert registry.get("Spare") is not None
+
+
 def test_snapshot_restore_restores_registry_metadata(tmp_path: Path) -> None:
     reg = AgentProfileRegistry()
     reg.load_all(user_dir=tmp_path)

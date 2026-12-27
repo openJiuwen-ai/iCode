@@ -372,6 +372,9 @@ class RuntimeControls:
             return
 
         def already_active() -> bool:
+            # A start names the target before its build can fail.
+            if self._current.loaded is None:
+                return False
             current = self._session.agent_profile
             # Closing the editor can replace a definition even when its name
             # and ID survive. A fallback must install that registry revision.
@@ -383,16 +386,17 @@ class RuntimeControls:
         if isinstance(permit, RebuildPermitDenied):
             if await self._publish_profile_satisfied_or_denied(already_active(), permit, token.session_id):
                 self._record_new_session_agent(event, new_profile)
+                event.applied = True
             return
         try:
-            if self._current.loaded is not None and already_active():
+            if already_active():
                 await self._bus.publish(self._profile_switched_snapshot(permit.token.session_id))
-                return
-            if self._current.loaded is None:
+            elif self._current.loaded is None:
                 await self._lifecycle.start_with_rebuild_permit(permit, new_profile, operation="switch")
                 await self._bus.publish(self._profile_switched_snapshot(permit.token.session_id))
-                return
-            await self._lifecycle.reload_with_rebuild_permit(permit, new_profile, operation="switch")
+            else:
+                await self._lifecycle.reload_with_rebuild_permit(permit, new_profile, operation="switch")
+            event.applied = already_active()
         finally:
             try:
                 # Whenever the requested agent is in force, also when it already

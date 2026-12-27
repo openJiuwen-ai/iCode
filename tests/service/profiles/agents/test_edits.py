@@ -194,6 +194,20 @@ def test_retiring_main_ignores_a_conflicting_spare(tmp_path: Path, valid_canonic
         assert not (tmp_path / "Code.yaml").exists()
 
 
+def test_unreadable_builtin_override_cannot_authorize_removal_of_the_last_main(tmp_path: Path) -> None:
+    registry = AgentProfileRegistry()
+    registry.load_all(tmp_path)
+    code = registry.save(replace(registry.get("Code"), sub_agent_only=True))
+    registry.save(AgentProfile(name="Spare", id="0123456789ab"))
+    registry.load_user_profiles(tmp_path)
+    editor = AgentProfileEdits(registry)
+    registry.save(replace(registry.get("QA"), sub_agent_only=True))
+    code.write_text("name: [", encoding="utf-8")
+    with pytest.raises(ProfileEditConflict, match="Spare"):
+        editor.delete("Spare")
+    assert (tmp_path / "Spare.yaml").is_file()
+
+
 def test_loaded_versions_follow_normalized_filenames(tmp_path: Path) -> None:
     for file, name in (("A", "B"), ("B", "A")):
         plant_owner_only_bytes(tmp_path / f"{file}.yaml", f"name: {name}\nid: 0123456789a{name.lower()}\n".encode())

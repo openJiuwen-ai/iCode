@@ -121,12 +121,7 @@ class ProfileReload:
                 self.agents.register(agent, source=path, fingerprint=scan.fingerprints[path])
             for path, issue in scan.invalid.items():
                 location = f"{path} [{issue.location}]"
-                old_agent = self._old_agents.get(path)
-                if old_agent is not None and not any(p.name == old_agent.name for _, p in scan.loaded):
-                    self.agents.register(old_agent, source=path)
-                    # Keep the definition and its baseline together. An unknown
-                    # baseline must not be inferred from a later repair.
-                    self.agents.source_fingerprints[old_agent.name] = self._old_fingerprints.get(old_agent.name)
+                if self.agents.retain_invalid(path, self._old_agents.get(path), self._old_fingerprints):
                     kept.append(location)
                 else:
                     skipped.append(location)

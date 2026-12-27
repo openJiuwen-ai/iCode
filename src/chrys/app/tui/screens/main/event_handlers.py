@@ -954,7 +954,7 @@ class BackendEventHandler:
     async def on_agent_load_failed(self, event: AgentLoadFailed) -> None:
         s = self
         label = event.display_name or event.agent_profile
-        if label and not (event.operation == "settings_reload" and self._state.runtime.details_confirmed):
+        if label and not (event.operation in _SOFT_AGENT_LOAD_OPERATIONS and self._state.runtime.details_confirmed):
             s.profile = label
             with contextlib.suppress(Exception):
                 s.update_subtitle()
@@ -1014,6 +1014,7 @@ class BackendEventHandler:
 
         session_dirs_changed = self._services.apply_workspace(self._state.workspace, event)
         if session_changed:
+            self._state.runtime.pending_active_switch = None
             # The list was the previous session's: its commands ended with it.
             self._state.runtime.background_tasks = None
         s.main_usage_source_id = event.session_id or ""

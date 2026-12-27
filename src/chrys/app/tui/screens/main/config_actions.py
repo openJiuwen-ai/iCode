@@ -423,7 +423,8 @@ class RuntimeConfigController:
             return
         from chrys.app.tui.screens.agents.config import AgentsConfigScreen
 
-        active_name = self.resolve_profile_name()
+        pending = self._state.runtime.pending_active_switch
+        active_name = pending.name if pending else self.resolve_profile_name()
         kwargs = {"initial_tab": tab} if tab is not None else {}
         self._view.push_screen(
             AgentsConfigScreen(
@@ -449,13 +450,17 @@ class RuntimeConfigController:
 
     def on_agent_config_saved(self, new_display: str | None, switch_to: AgentProfile | None) -> None:
         """Handle a mid-modal Save from AgentsConfigScreen."""
-        if new_display is not None:
+        if switch_to is not None:
+            self._state.runtime.pending_active_switch = switch_to
+        # A deferred switch may still fail. Only its confirmation can update
+        # the running agent's label. Display-only edits need no switch.
+        if new_display is not None and self._state.runtime.pending_active_switch is None:
             self._state.runtime.profile = new_display
             self._callbacks.set_profile_display(new_display)
             self._callbacks.update_subtitle()
             with contextlib.suppress(Exception):
                 self._view.set_chat_profile(new_display)
-            lookup_name = switch_to.name if switch_to is not None else self.resolve_profile_name()
+            lookup_name = self.resolve_profile_name()
             desc = (
                 self._profile_descriptions.get_profile_description(lookup_name)
                 if self._profile_descriptions is not None
@@ -464,16 +469,12 @@ class RuntimeConfigController:
             with contextlib.suppress(Exception):
                 self._view.set_status_profile(new_display, description=desc)
 
-        if switch_to is not None:
-            self._state.runtime.pending_active_switch = switch_to
-
     def _start_agent_config_result(self, result: str) -> None:
         self._callbacks.start_worker(partial(self.on_agent_config_result, result))
 
     async def on_agent_config_result(self, result: str) -> None:
         """Handle agent config modal result — reload and optionally switch."""
         pending_switch = self._state.runtime.pending_active_switch
-        self._state.runtime.pending_active_switch = None
 
         if not result and pending_switch is None:
             return
@@ -493,7 +494,12 @@ class RuntimeConfigController:
                 self._callbacks.debug("AgentConfig", "no main-eligible profiles remain")
                 return
             if pending_switch is not None or result == "switched" or profile.name != current:
-                await self._services.bus.publish(AgentProfileSwitch(profile_name=profile.name, source="fallback"))
+                switch = AgentProfileSwitch(profile_name=profile.name, source="fallback")
+                await self._services.bus.publish(switch)
+                if not switch.applied:
+                    return
+                if self._state.runtime.pending_active_switch is pending_switch:
+                    self._state.runtime.pending_active_switch = None
                 if pending_switch is None or pending_switch.name != profile.name:
                     label = profile.display_name or profile.name
                     self._view.notify(_AGENT_SWITCHED.bind(label=label), title=_AGENT_TITLE.bind())

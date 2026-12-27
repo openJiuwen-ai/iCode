@@ -435,6 +435,8 @@ class AgentProfileSwitch(Event):
     source: Literal["user", "fallback"] = "user"
     """``user``: the user's own pick, which new sessions also start on. ``fallback``: a
     frontend replacing the session's agent after its profile was deleted, renamed or retired."""
+    applied: bool = field(default=False, init=False, compare=False)
+    """Set by the engine when the requested agent is in force."""
 
 
 @dataclass

@@ -593,8 +593,10 @@ async def test_same_name_fallback_installs_the_edited_agent(
     target = replace(original, id=target_id, instructions="Updated instructions.")
     started.agents.register(target)
 
-    await _publish(engine, AgentProfileSwitch(profile_name="Alpha", source="fallback"))
+    switch = AgentProfileSwitch(profile_name="Alpha", source="fallback")
+    await _publish(engine, switch)
 
+    assert switch.applied is True
     assert engine.session.agent_profile is not None and engine.session.agent_profile.id == target.id
     assert engine.current.manifest.profile_instructions == target.instructions
     assert engine.session.launch_agent == target
@@ -611,9 +613,28 @@ async def test_superseded_same_name_fallback_does_not_confirm_a_stale_build(
         return RebuildPermitDenied(reason="superseded", code="runtime_mutation_superseded", message="Newer build")
 
     monkeypatch.setattr(engine.permits, "acquire_rebuild_permit", superseded)
+    switch = AgentProfileSwitch(profile_name="Code", source="fallback")
     async with capture_event_sequence(engine.event_bus, ProfileSwitched, Error) as seen:
-        await _publish(engine, AgentProfileSwitch(profile_name="Code", source="fallback"))
+        await _publish(engine, switch)
+    assert switch.applied is False
     assert len(seen) == 1 and isinstance(seen[0], Error) and seen[0].code == "runtime_mutation_superseded"
+
+
+@pytest.mark.parametrize("running", [False, True])
+async def test_failed_fallback_does_not_confirm_the_switch(
+    agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, running: bool
+) -> None:
+    started = await _start(agent_engine, monkeypatch, tmp_path, launch=running)
+    engine = started.engine
+    if not running:
+        await engine.prepare()
+    started.clients.fail_builds = 1
+    switch = AgentProfileSwitch(profile_name="QA", source="fallback")
+    async with capture_event_sequence(engine.event_bus, AgentLoadFailed) as failures:
+        await engine.event_bus.publish(switch)
+    assert failures
+    assert switch.applied is False
+    assert engine.session.new_session_agent == ("Code" if running else "")
 
 
 async def test_fallback_after_renaming_both_agents_keeps_the_launch_agent(

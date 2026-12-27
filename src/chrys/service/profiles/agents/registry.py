@@ -485,7 +485,7 @@ class AgentProfileRegistry:
             view = self.reload_base()
             # Startup's best-effort load can mask a failed scan as an empty
             # directory. Keep the running registry intact on failure instead.
-            view._load_user_files(self.directory)
+            view._load_user_files(self.directory, previous=self)
             selected = resolve_new_session_profile(view, preferred or "", DEFAULT_AGENT_PROFILE)
             self.install_reload(view)
             return selected
@@ -519,7 +519,16 @@ class AgentProfileRegistry:
                     registered += 1
             return registered
 
-    def _load_user_files(self, target: Path) -> int:
+    def retain_invalid(self, path: Path, previous: AgentProfile | None, fingerprints: dict[str, str | None]) -> bool:
+        """Keep a temporarily unreadable definition unless a valid file now supplies it."""
+        if previous is None or previous.name in self.sources.values():
+            return False
+        self.register(previous, source=path)
+        # An unknown baseline must not be inferred from a later repair.
+        self.source_fingerprints[previous.name] = fingerprints.get(previous.name)
+        return True
+
+    def _load_user_files(self, target: Path, *, previous: AgentProfileRegistry | None = None) -> int:
         from chrys.service.profiles.agents.serializer import profile_directory_lock
 
         scan = scan_profile_dir(target)
@@ -589,6 +598,11 @@ class AgentProfileRegistry:
                 seen.add(key)
             self.register(p, source=source, fingerprint=scan.fingerprints.get(source))
             registered += 1
+        if previous is not None:
+            for path in scan.invalid:
+                name = previous.sources.get(path)
+                if name is not None:
+                    self.retain_invalid(path, previous.get(name), previous.source_fingerprints)
         return registered
 
     def canonicalize_profile_files(
