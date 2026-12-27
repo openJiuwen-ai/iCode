@@ -25,7 +25,7 @@ from chrys.orchestration.session_host import ChrysSessionHost
 from chrys.orchestration.workflows.preview import WorkflowPreview
 from chrys.orchestration.workflows.runner import WorkflowRunResult
 from chrys.service.approval.policy import ApprovalMode
-from chrys.service.llm.mock import MockChatClient
+from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.plugins.plan import apply_plan, plan_install
 from chrys.service.plugins.runtime import read_catalog
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
@@ -54,6 +54,14 @@ def hold_workflow_deadline(monkeypatch: pytest.MonkeyPatch, timeout: float) -> a
 
     monkeypatch.setattr(asyncio, "sleep", create_autospec(real_sleep, side_effect=sleep))
     return expire
+
+
+def start_child(prompt: str, call_id: str = "call-1", profile: str = "Child") -> tuple[str, str, dict[str, Any]]:
+    return "sub_agent", call_id, {"action": "start", "profile": profile, "prompt": prompt}
+
+
+def sleep_for_child(call_id: str = "await-child", seconds: int = 30) -> MockResponse:
+    return MockResponse(tool_calls=[("sleep", call_id, {"seconds": seconds})])
 
 
 def patch_runtime(

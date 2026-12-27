@@ -270,7 +270,7 @@ agent(
 | `tools.web_search`、`tools.web_fetch` | 应用网络搜索与网页读取设置 |
 | `approval` | 沿用[工具审批规则](../guides/configuration/approval.md) |
 | `compaction` | 应用上下文压缩配置 |
-| `sub_agents` | 注册子智能体工具；子智能体失败时直接将错误返回给当前节点模型 |
+| `sub_agents` | 提供统一的 [`sub_agent` 工具](tool-kinds-and-names.md#子智能体工具名称)。每次节点执行独立管理子任务，完成或失败后自动向节点模型汇报。 |
 | `skills` | 加载 Skill 并提供 `load_skill` 工具 |
 | `memory` | 加载配置的记忆文件或目录 |
 

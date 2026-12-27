@@ -39,6 +39,7 @@ from chrys.service.profiles.agents.schema import (
     SubAgentRef,
     SubAgentsConfig,
     ToolsConfig,
+    valid_sub_agent_name,
 )
 from chrys.service.profiles.coercion import coerce_bool
 from chrys.service.profiles.file_scan import (
@@ -121,13 +122,13 @@ def _text_field(raw: object, field: str) -> str:
     return raw
 
 
-def _positive_int_field(raw: object, field: str, *, default: int) -> int:
+def _positive_int_field(raw: object, field: str, *, default: int | None = None) -> int:
     """Parse a positive integer field; a missing value keeps ``default``.
 
     ``type(raw) is int`` rejects YAML booleans, which would otherwise read as
     ``1``; a zero or negative value is rejected the same way.
     """
-    if raw is None:
+    if raw is None and default is not None:
         return default
     if type(raw) is not int or raw <= 0:
         msg = f"Agent profile field '{field}' must be a positive integer; got {raw!r}"
@@ -727,27 +728,49 @@ def _parse_memory(raw: object) -> MemoryConfig:
     )
 
 
+def _validate_sub_agent_ref(ref: SubAgentRef, index: int) -> None:
+    path = f"sub_agents.agents[{index}]"
+    for key, value in (("profile", ref.profile), ("tool_name", ref.tool_name)):
+        if key == "tool_name" and value == "":
+            continue
+        if not valid_sub_agent_name(value):
+            field = f"{path}.{key}"
+            raise AgentProfileLoadError(
+                f"Agent profile field '{field}' must be a nonblank single line without surrounding whitespace",
+                field=field,
+            )
+    if not isinstance(ref.tool_description, str):
+        field = f"{path}.tool_description"
+        raise AgentProfileLoadError(f"Agent profile field '{field}' must be a string", field=field)
+    _positive_int_field(ref.max_concurrency, f"{path}.max_concurrency")
+
+
+def validate_sub_agents(config: SubAgentsConfig) -> None:
+    """Check programmatically supplied profiles before looking up any children."""
+    _positive_int_field(config.max_total_concurrency, "sub_agents.max_total_concurrency")
+    for index, ref in enumerate(config.agents):
+        _validate_sub_agent_ref(ref, index)
+
+
 def _parse_sub_agents(raw: object) -> SubAgentsConfig:
     if raw is None:
         return SubAgentsConfig()
     raw_map = _mapping_section(raw, "sub_agents")
-    agents = [
-        SubAgentRef(
-            profile=entry["profile"],
+    total = _positive_int_field(
+        raw_map.get("max_total_concurrency", DEFAULT_SUB_AGENT_CONCURRENCY), "sub_agents.max_total_concurrency"
+    )
+    agents: list[SubAgentRef] = []
+    for index, raw_entry in enumerate(_list_section(raw_map.get("agents", []), "sub_agents.agents")):
+        entry = _mapping_entry(raw_entry, "sub_agents.agents")
+        ref = SubAgentRef(
+            profile=entry.get("profile", ""),
             tool_name=entry.get("tool_name", ""),
             tool_description=entry.get("tool_description", ""),
             max_concurrency=entry.get("max_concurrency", DEFAULT_SUB_AGENT_CONCURRENCY),
         )
-        for entry in (
-            _mapping_entry(raw_entry, "sub_agents.agents")
-            for raw_entry in _list_section(raw_map.get("agents", []), "sub_agents.agents")
-        )
-        if "profile" in entry
-    ]
-    return SubAgentsConfig(
-        max_total_concurrency=raw_map.get("max_total_concurrency", DEFAULT_SUB_AGENT_CONCURRENCY),
-        agents=agents,
-    )
+        _validate_sub_agent_ref(ref, index)
+        agents.append(ref)
+    return SubAgentsConfig(max_total_concurrency=total, agents=agents)
 
 
 def load_profile_from_yaml(path: Path) -> AgentProfile:

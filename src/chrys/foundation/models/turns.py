@@ -3,7 +3,7 @@
 """Canonical turn-boundary resolution for session message histories.
 
 A **real turn** starts at a user message the user actually submitted as a new
-prompt (the *opener*).  Two other kinds of user message appear mid-turn and
+prompt (the *opener*).  Three other kinds of user message appear mid-turn and
 must never open a turn:
 
 - **Injected** (``HistoryMarkerKind.INJECTED_KEY``): user-authored input that
@@ -12,6 +12,8 @@ must never open a turn:
 - **Continuation** (``HistoryMarkerKind.CONTINUATION_KEY``): the synthetic
   ``"continue"`` nudge the orchestration sends to resume an interrupted run.  Never
   user-authored; normally removed post-run.
+- **Sub-agent notice** (``HistoryMarkerKind.SUB_AGENT_NOTICE_KEY``): a report
+  or reminder delivered to the parent while its current turn is in progress.
 
 Design rule: turn-boundary resolution and injected/continue classification go
 through this module and the ``HistoryMarkerKind`` constants — no ad-hoc
@@ -26,12 +28,13 @@ This module is foundation tier: structural typing only, no kernel import.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from chrys.foundation.models.history_markers import TURN_INDEX_KEY, HistoryMarkerKind
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Iterable, Sequence
 
 UserMessageKind = Literal["opener", "injected", "continuation"]
 
@@ -47,6 +50,42 @@ class SupportsTurnMessage(Protocol):
 
     @property
     def additional_properties(self) -> dict[str, Any]: ...
+
+
+def _user_properties(msg: SupportsTurnMessage | Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Read both live messages and archived JSON without interpreting their text."""
+    if isinstance(msg, Mapping):
+        if msg.get("role") != "user":
+            return None
+        props = msg.get("additional_properties")
+        return props if isinstance(props, Mapping) else {}
+    return msg.additional_properties if msg.role == "user" else None
+
+
+def sub_agent_notice(msg: SupportsTurnMessage | Mapping[str, Any]) -> Literal["report", "reminder"] | None:
+    """Only the host's message marker identifies a delegation notice."""
+    props = _user_properties(msg)
+    kind = props.get(HistoryMarkerKind.SUB_AGENT_NOTICE_KEY) if props else None
+    if kind == "report":
+        return "report"
+    if kind == "reminder":
+        return "reminder"
+    return None
+
+
+def is_human_user_message(msg: SupportsTurnMessage | Mapping[str, Any]) -> bool:
+    """Include user prompts and mid-turn guidance, excluding internal user-role records."""
+    props = _user_properties(msg)
+    return props is not None and not (
+        props.get(HistoryMarkerKind.KEY)
+        or props.get(HistoryMarkerKind.CONTINUATION_KEY)
+        or props.get(HistoryMarkerKind.SUB_AGENT_NOTICE_KEY)
+    )
+
+
+def sub_agent_reminder_id(item_id: str) -> str:
+    """The same display key is used when rendering, replaying or withdrawing a reminder."""
+    return f"subagent-{item_id}"
 
 
 def is_mid_turn_user_message(msg: SupportsTurnMessage) -> bool:

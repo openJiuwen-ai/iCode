@@ -37,8 +37,15 @@ from typing import TYPE_CHECKING, Literal
 from acp import schema as acp_schema
 from acp.helpers import update_tool_call
 
-from chrys.app.acp.bridge import acp_tool_kind
-from chrys.foundation.events.types import HookConfirmationRequest, HookConfirmationResponse, HookConfirmationWithdrawn
+from chrys.app.acp.bridge import acp_tool_kind, with_chrys_metadata
+from chrys.foundation.events.types import (
+    ApprovalRequest,
+    HookConfirmationRequest,
+    HookConfirmationResponse,
+    HookConfirmationWithdrawn,
+    InvocationSettled,
+    InvocationStarted,
+)
 from chrys.foundation.models.hook_confirmations import HookArgumentChange, HookConfirmationAnswer
 from chrys.foundation.util.once_close import OnceClose, finish_close
 
@@ -61,7 +68,33 @@ def confirmation_tool_call_id(request_id: str) -> str:
     return f"hook-confirm-{request_id}"
 
 
-def confirmation_tool_call(event: HookConfirmationRequest) -> acp_schema.ToolCallUpdate:
+def child_permission_identity(
+    event: ApprovalRequest | HookConfirmationRequest, aliases: dict[str, str] | None
+) -> tuple[str, dict[str, str]]:
+    """The hook run and a nested tool id are not delegation identities."""
+    if event.origin is None or event.origin.kind != "sub_agent":
+        return "", {}
+    run_id = event.origin.invocation_id
+    aliases = aliases or {}
+    alias = aliases.get(run_id) or event.caller_name or "Sub-agent"
+    short = run_id[:6]
+    if any(other != run_id and other.startswith(short) for other in aliases):
+        short = run_id
+    return f"{alias} · {short} — ", {"runId": run_id, "profile": alias}
+
+
+async def settle_permission_card(
+    client: Client, session_id: str, tool_call_id: str, status: Literal["completed", "failed"]
+) -> None:
+    """Bound the final update so a hung client cannot keep the turn alive."""
+    with contextlib.suppress(Exception):
+        async with asyncio.timeout(_SETTLE_CARD_TIMEOUT_SECONDS):
+            await client.session_update(session_id=session_id, update=update_tool_call(tool_call_id, status=status))
+
+
+def confirmation_tool_call(
+    event: HookConfirmationRequest, aliases: dict[str, str] | None = None
+) -> acp_schema.ToolCallUpdate:
     """The question a request puts to the client; title and content each say it all.
 
     The title names what is asked about (the tool and its arguments, what changed when asked
@@ -100,11 +133,13 @@ def confirmation_tool_call(event: HookConfirmationRequest) -> acp_schema.ToolCal
         raw_input = None
     source_name = "working directory" if event.hook_source == "workdir" else event.hook_source
     source = f" ({source_name} hook)" if source_name else ""
-    body = f"{asks}{source}\n\n{detail}"
+    prefix, owner = child_permission_identity(event, aliases)
+    body = f"{prefix}{asks}{source}\n\n{detail}"
     return acp_schema.ToolCallUpdate(
         toolCallId=confirmation_tool_call_id(event.request_id),
         # One line: a reason a hook wrote may hold line breaks.
-        title=" ".join(title.split()),
+        title=prefix + " ".join(title.split()),
+        field_meta=with_chrys_metadata(None, owner) if owner else None,
         kind=kind,
         status="pending",
         rawInput=raw_input,
@@ -199,11 +234,15 @@ class AcpSessionHookConfirmations:
         self._session_id = session_id
         self._bus = bus
         self._client = client
+        self.aliases: dict[str, str] = {}
         self._questions: dict[str, _Question] = {}
         self._closed = False
         self._close_once = OnceClose(self._close)
 
     async def subscribe(self) -> None:
+        # A child may ask before the turn stream consumes its start. Record its alias directly.
+        await self._bus.subscribe(InvocationStarted, self._on_start)
+        await self._bus.subscribe(InvocationSettled, self._on_settlement)
         await self._bus.subscribe(HookConfirmationRequest, self._on_request)
         await self._bus.subscribe(HookConfirmationWithdrawn, self._on_withdrawn)
 
@@ -218,6 +257,8 @@ class AcpSessionHookConfirmations:
 
     async def _close(self) -> None:
         self._closed = True
+        await self._bus.unsubscribe(InvocationStarted, self._on_start)
+        await self._bus.unsubscribe(InvocationSettled, self._on_settlement)
         await self._bus.unsubscribe(HookConfirmationRequest, self._on_request)
         await self._bus.unsubscribe(HookConfirmationWithdrawn, self._on_withdrawn)
         questions = list(self._questions.values())
@@ -229,6 +270,14 @@ class AcpSessionHookConfirmations:
         for question in questions:
             if not question.answered and not question.withdrawn:
                 await self._answer(question, "frontend_unavailable")
+
+    async def _on_start(self, event: InvocationStarted) -> None:
+        if event.asynchronous and event.origin.session_id == self._session_id:
+            self.aliases[event.origin.invocation_id] = event.tool_name
+
+    async def _on_settlement(self, event: InvocationSettled) -> None:
+        if event.origin.session_id == self._session_id:
+            self.aliases.pop(event.origin.invocation_id, None)
 
     async def _on_request(self, event: HookConfirmationRequest) -> None:
         if self._closed or event.session_id != self._session_id or not event.claim.try_claim():
@@ -249,7 +298,7 @@ class AcpSessionHookConfirmations:
             question.task.cancel()
 
     async def _ask(self, question: _Question) -> None:
-        tool_call = confirmation_tool_call(question.event)
+        tool_call = confirmation_tool_call(question.event, self.aliases)
         answer: HookConfirmationAnswer
         try:
             response = await self._client().request_permission(
@@ -294,16 +343,7 @@ class AcpSessionHookConfirmations:
         if question.settling is None:
             tool_call_id = confirmation_tool_call_id(question.event.request_id)
             question.settling = asyncio.create_task(
-                self._send_card_status(tool_call_id, status),
+                settle_permission_card(self._client(), self._session_id, tool_call_id, status),
                 name=f"chrys.acp.hook_confirmation.settle.{question.event.request_id}",
             )
         await finish_close(question.settling)
-
-    async def _send_card_status(self, tool_call_id: str, status: Literal["completed", "failed"]) -> None:
-        # Bounded: it runs while the question winds down, and a hung client must not hold up an answer or a close.
-        with contextlib.suppress(Exception):
-            async with asyncio.timeout(_SETTLE_CARD_TIMEOUT_SECONDS):
-                await self._client().session_update(
-                    session_id=self._session_id,
-                    update=update_tool_call(tool_call_id, status=status),
-                )

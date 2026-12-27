@@ -314,3 +314,18 @@ def test_recorded_payload_carries_no_message_text() -> None:
     record_context_revision(make_context(sink), messages)
 
     assert all(secret not in repr(draft.payload) for draft in sink.drafts)
+
+
+def test_sub_agent_notices_count_as_history_instead_of_the_users_request() -> None:
+    from chrys.kernel.delegation import _notice
+
+    sink = FakeSink()
+    messages = [
+        _message("user", item_id=new_analytics_id(), tokens=11),
+        _annotate(_notice("report", "report"), 23),
+        _annotate(_notice("reminder", "pending"), 5),
+    ]
+    record_context_revision(make_context(sink), messages)
+    buckets = sink.only(EventType.CONTEXT_REVISION_RECORDED).payload["token_buckets"]
+    assert buckets[BUCKET_CURRENT_USER] == 11
+    assert buckets[BUCKET_LIVE_HISTORY] == 28

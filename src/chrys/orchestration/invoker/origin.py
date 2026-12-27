@@ -15,12 +15,15 @@ protocols; frontend consumers select the existing projection by origin.kind.
 from __future__ import annotations
 
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.events.types import Event, InvocationEvent
+from chrys.foundation.events.types import Event, InvocationEvent, InvocationRetryAttempt
+from chrys.foundation.i18n import msg
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.invocations import current_invocation_origin as current_invocation_origin
+
+_SUB_AGENT_RETRY = msg("sub_agent.retrying", fallback="Retrying subagent execution.")
 
 invocation_routing_key: ContextVar[str] = ContextVar("invocation_routing_key", default="")
 
@@ -35,6 +38,7 @@ class BoundEmitter:
 
     bus: EventBus | None
     origin: InvocationOrigin
+    delegated: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.origin, InvocationOrigin):
@@ -45,6 +49,17 @@ class BoundEmitter:
             raise ValueError("Event session does not match its bound origin")
         if isinstance(event, InvocationEvent) and event.origin != self.origin:
             raise ValueError("Event origin does not match its bound publisher")
+        if self.delegated and isinstance(event, InvocationRetryAttempt):
+            # Failed provider requests can include an unreviewed response.
+            display = _SUB_AGENT_RETRY.bind()
+            message = _SUB_AGENT_RETRY.fallback
+            event = replace(
+                event,
+                message=message,
+                display_message=display,
+                display_hint=None,
+                detail="",
+            )
         if self.bus is not None:
             await self.bus.publish(event)
 

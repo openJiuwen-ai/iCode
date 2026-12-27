@@ -434,17 +434,7 @@ class TurnBindings:
     async def _publish_hosted_operation(self, operation: PresentationSinkOperation, *, emitter: BoundEmitter) -> None:
         """Map one provider-neutral presentation operation onto EventBus events."""
         if isinstance(operation, FinalTextOp):
-            await emitter.publish(
-                InvocationMessage(
-                    origin=emitter.origin,
-                    text=operation.text,
-                    is_final=True,
-                    structured_output_completed=operation.structured_output_completed,
-                    segment_id=operation.answer_segment_id,
-                    **self._assistant_message_event_kwargs(),
-                    session_id=self._session_id,
-                )
-            )
+            await self._publish_final(operation, emitter)
             return
 
         view = operation.view
@@ -562,7 +552,7 @@ class TurnBindings:
         def take_consumed() -> list[Message]:
             messages = self._injection.drain_consumed_injection_messages()
             for message in messages:
-                self.approval.consume_guidance(read_analytics_item_id(message.additional_properties))
+                self.approval.consume_guidance(read_analytics_item_id(message.additional_properties), message.text)
             return messages
 
         client_kwargs["consumed_injection_message_probe"] = ConsumedInjectionMessageProbe(
@@ -899,15 +889,24 @@ class TurnBindings:
         if self._response_has_hosted_contents(result) and self._hosted_bridge is not None:
             await self._hosted_bridge.reconcile_accepted(result.messages, final=True)
             return
-        final_text = self._extract_final_text(result)
-        event_kwargs = self._assistant_message_event_kwargs()
-        await self._emitter.publish(
+        last = result.messages[-1] if result.messages else None
+        segment_id = last_answer_segment_id(last.contents) if last and last.role == "assistant" else None
+        await self._publish_final(
+            FinalTextOp(self._extract_final_text(result), answer_segment_id=segment_id), self._emitter
+        )
+
+    async def _publish_final(self, operation: FinalTextOp, emitter: BoundEmitter) -> None:
+        # Finishing content or reconciling hosted cards may have yielded to an interrupt.
+        if self._interrupt.is_interrupted or self.backend.active_abort_cause is not None:
+            return
+        await emitter.publish(
             InvocationMessage(
-                origin=self._emitter.origin,
-                text=final_text,
+                origin=emitter.origin,
+                text=operation.text,
                 is_final=True,
-                segment_id=last_answer_segment_id(result.messages[-1].contents) if result.messages else None,
-                **event_kwargs,
+                structured_output_completed=operation.structured_output_completed,
+                segment_id=operation.answer_segment_id,
+                **self._assistant_message_event_kwargs(),
                 session_id=self._session_id,
             )
         )
@@ -1065,7 +1064,7 @@ class TurnBindings:
         ``AgentResponse.text`` concatenates ALL messages from the tool loop.
         This method returns only the final LLM output after all tool calls.
         """
-        if not result.messages:
+        if not result.messages or result.messages[-1].role != "assistant":
             return ""
         last_msg = result.messages[-1]
         return "".join(c.text for c in last_msg.contents if c.type == "text" and c.text)

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import contextlib
-import re
 from typing import TYPE_CHECKING
 
 from rich.markup import escape
@@ -18,15 +17,14 @@ from textual.widgets import Button, Label
 from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.app.tui.screens.agents.validation_messages import (
     CONTEXT_ERROR,
-    DUPLICATE_SUB_AGENT_PROFILE,
     DUPLICATE_SUB_AGENT_TOOL,
     FIELD_POSITIVE_INTEGER,
     FIELD_VALID_INTEGER,
+    INVALID_SUB_AGENT_ALIAS,
     MAX_CONCURRENCY_FIELD,
     MAX_TOTAL_CONCURRENCY_FIELD,
     PROFILE_SELECTION_REQUIRED,
     SUB_AGENT_CONTEXT,
-    TOOL_NAME_IDENTIFIER,
 )
 from chrys.app.tui.screens.agents.validation_messages import (
     MAX_TOTAL_CONCURRENCY as _MAX_TOTAL_CONCURRENCY,
@@ -35,7 +33,8 @@ from chrys.app.tui.widgets import ConfigAddButton, EnhancedTextArea, HatchedEmpt
 from chrys.app.tui.widgets import EnhancedInput as Input
 from chrys.app.tui.widgets.config_card import ConfigCard
 from chrys.foundation.i18n import DisplayBlock, MessageRef, msg
-from chrys.service.profiles.agents.schema import DEFAULT_SUB_AGENT_CONCURRENCY
+from chrys.service.profiles.agents.schema import DEFAULT_SUB_AGENT_CONCURRENCY, valid_sub_agent_name
+from chrys.service.tools.names import reserved_delegation_names
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
@@ -61,8 +60,8 @@ _DEFAULTS_TO_DESCRIPTION = msg(
 _NO_DESCRIPTION = msg("tui.agent_config.subagents.no_description", fallback="No description")
 _SUB_AGENT = msg("tui.agent_config.subagents.sub_agent", fallback="Sub-Agent")
 _PROFILE = msg("tui.agent_config.subagents.profile", fallback="Profile")
-_TOOL_NAME = msg("tui.agent_config.subagents.tool_name", fallback="Tool Name")
-_TOOL_DESCRIPTION = msg("tui.agent_config.subagents.tool_description", fallback="Tool Description")
+_TOOL_NAME = msg("tui.agent_config.subagents.tool_name", fallback="Invocation Alias")
+_TOOL_DESCRIPTION = msg("tui.agent_config.subagents.tool_description", fallback="Profile Description")
 _MAX_CONCURRENCY = msg("tui.agent_config.subagents.max_concurrency", fallback="Max Concurrency")
 _SUB_AGENTS = msg("tui.agent_config.subagents.title", fallback="Sub-Agents")
 _DESCRIPTION = msg(
@@ -286,7 +285,7 @@ class SubAgentCard(ConfigCard):
 
         tool_name = self._tool_name
         with contextlib.suppress(NoMatches):
-            tool_name = self.query_one(f"#sa-tool-name-{self._index}", Input).value.strip()
+            tool_name = self.query_one(f"#sa-tool-name-{self._index}", Input).value
 
         tool_description = self._tool_description
         with contextlib.suppress(NoMatches):
@@ -324,12 +323,10 @@ class SubAgentCard(ConfigCard):
             errors.append(_render_context_error(self, display, PROFILE_SELECTION_REQUIRED.bind()))
             return errors
 
-        try:
-            tool_name = self.query_one(f"#sa-tool-name-{self._index}", Input).value.strip()
-            if tool_name and not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", tool_name):
-                errors.append(_render_context_error(self, display, TOOL_NAME_IDENTIFIER.bind()))
-        except Exception:
-            pass
+        cfg = self.get_config()
+        alias = cfg["tool_name"] or cfg["profile"]
+        if not valid_sub_agent_name(alias) or alias in reserved_delegation_names():
+            errors.append(_render_context_error(self, display, INVALID_SUB_AGENT_ALIAS.bind()))
 
         try:
             mc_text = self.query_one(f"#sa-max-conc-{self._index}", Input).value.strip()
@@ -574,27 +571,14 @@ class SubAgentsConfigPanel(VerticalScroll):
             await self._rebuild_cards()
 
     def get_config(self) -> SubAgentsConfig:
-        """Read current widget state into a SubAgentsConfig.
-
-        Cards without a profile selected are silently dropped.
-        """
+        """Keep incomplete rows in the draft so validation can identify them after a tab switch."""
         from chrys.service.profiles.agents.schema import SubAgentsConfig as SAC
 
         max_total = self._config.max_total_concurrency
         with contextlib.suppress(ValueError, Exception):
             max_total = int(self.query_one("#sa-max-total", Input).value.strip())
 
-        # Mount-race fallback: the panel is freshly (re)mounted and not
-        # every SubAgentCard has reached the DOM yet — Windows CI hits
-        # this when Save fires immediately after Clone. _config.agents is
-        # the synchronously-maintained structural source of truth (seeded
-        # at __init__, kept in sync by _on_add / _on_remove), so use it
-        # whenever the card view is incomplete. The user cannot have
-        # edited what is not visible, so falling back loses no edits.
-        # Blank profiles are still silently dropped to match the
-        # cards-mounted path.
-        agents = [ref for ref in self._collect_agent_refs() if ref.profile]
-        return SAC(max_total_concurrency=max_total, agents=agents)
+        return SAC(max_total_concurrency=max_total, agents=self._collect_agent_refs())
 
     def validate(self) -> list[str]:
         """Validate all sub-agent entries."""
@@ -624,7 +608,6 @@ class SubAgentsConfigPanel(VerticalScroll):
         except Exception:
             pass
 
-        seen_profiles: set[str] = set()
         seen_tool_names: set[str] = set()
         for card in self.query(SubAgentCard):
             errors.extend(card.validate())
@@ -632,14 +615,6 @@ class SubAgentsConfigPanel(VerticalScroll):
                 cfg = card.get_config()
                 profile = cfg["profile"]
                 if profile:
-                    if profile in seen_profiles:
-                        errors.append(
-                            render_str(
-                                localizer,
-                                DUPLICATE_SUB_AGENT_PROFILE.bind(name=DisplayBlock(profile)),
-                            )
-                        )
-                    seen_profiles.add(profile)
                     effective_name = cfg["tool_name"] or profile
                     if effective_name in seen_tool_names:
                         errors.append(

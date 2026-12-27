@@ -13,8 +13,10 @@ import pytest
 import chrys.orchestration.sub_agents.tools as sub_agent_module
 import chrys.service.mcp._connection as mcp_connection_module
 import chrys.service.skills.discovery as discovery_module
+from chrys.orchestration.session_host import WorkflowRunRejectedError
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.schema import MCPServerConfig, SkillsConfig, SubAgentRef, SubAgentsConfig
+from chrys.service.workflows.admission import REJECT_MANIFEST_INVALID
 from tests.orchestration.workflows._hosting import (
     confirm,
     make_host,
@@ -22,6 +24,8 @@ from tests.orchestration.workflows._hosting import (
     make_workdir,
     patch_runtime,
     run,
+    sleep_for_child,
+    start_child,
     write_workflow,
 )
 from tests.service.mcp.test_cache import _FakeMCPTool
@@ -114,13 +118,14 @@ async def test_node_and_children_share_one_initialization_and_next_activation_re
                 tool_calls=[
                     ("remote", "node-remote", {"value": "node connection works"}),
                     ("load_skill", "changed-skill", {"skill_name": "demo"}),
-                    ("Child0", "delegate", {"prompt": "use the remote tool"}),
+                    start_child("use the remote tool", "delegate", "Child0"),
                 ]
             ),
+            sleep_for_child(),
             MockResponse(text="second run done"),
         ]
     )
-    patch_runtime(monkeypatch, [MockChatClient(responses=[]), first, second])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), first, second], builtin_tools=True)
     children = _child_clients(monkeypatch)
     good = _FakeMCPTool(name="shared")
     bad = _FakeMCPTool(name="shared", enter_error=RuntimeError("synthetic connection failure"))
@@ -144,7 +149,11 @@ async def test_node_and_children_share_one_initialization_and_next_activation_re
         assert factory.call_count == 1
         assert shared_scans() == 1
         assert len(children) == 3
-        assert {"Child0", "Child1", "Child2", "load_skill"} <= _tools_sent(first)
+        assert {"sub_agent", "load_skill"} <= _tools_sent(first)
+        aliases = {"Child0", "Child1", "Child2"}
+        assert not (aliases & _tools_sent(first))
+        reminder = "\n".join(message.text for message in first.call_history[0][0])
+        assert all(alias in reminder for alias in aliases)
         assert ("remote" in _tools_sent(first)) is not first_connection_fails
         assert "Initial instructions." in _tool_result_text(first)
 
@@ -160,7 +169,7 @@ async def test_node_and_children_share_one_initialization_and_next_activation_re
         assert factory.call_count == (2 if first_connection_fails else 1)
         assert shared_scans() == 2
         assert len(children) == 6
-        assert {"Child0", "Child1", "Child2", "load_skill", "remote"} <= _tools_sent(second)
+        assert {"sub_agent", "load_skill", "remote"} <= _tools_sent(second)
         assert "Changed instructions." in _tool_result_text(second)
         assert "node connection works" in _tool_result_text(second)
         assert "child connection works" in _tool_result_text(children[3])
@@ -168,3 +177,29 @@ async def test_node_and_children_share_one_initialization_and_next_activation_re
     finally:
         await host.shutdown()
     assert good.exit_count == 1
+
+
+@pytest.mark.parametrize("alias", ["Child0", "sub_agent"])
+async def test_node_rejects_conflicting_aliases_before_preparing_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alias: str
+) -> None:
+    parent = make_profile("Worker")
+    parent.sub_agents = SubAgentsConfig(
+        agents=[SubAgentRef(profile="Child0"), SubAgentRef(profile="Child1", tool_name=alias)]
+    )
+    node = MockChatClient(responses=[])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node], builtin_tools=True)
+    children = _child_clients(monkeypatch)
+    project = make_workdir(tmp_path)
+    write_workflow(project, "initialization", _WORKFLOW)
+    host = make_host(
+        tmp_path, project=project, profiles=[make_profile(), parent, make_profile("Child0"), make_profile("Child1")]
+    )
+    try:
+        await confirm(host, "initialization")
+        with pytest.raises(WorkflowRunRejectedError, match=alias) as rejected:
+            await run(host, "initialization")
+        assert rejected.value.event.error == REJECT_MANIFEST_INVALID
+    finally:
+        await host.shutdown()
+    assert not children and node.call_count == 0

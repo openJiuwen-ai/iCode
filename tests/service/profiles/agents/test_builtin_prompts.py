@@ -397,17 +397,22 @@ def test_migration_fingerprints_original_encoding(tmp_path):
     assert registry.get("Code").instructions == registry.get_builtin_template("Code").instructions
 
 
-def test_migration_preserves_ignored_reference_mappings_without_misaligning_children(tmp_path):
+def test_migration_preserves_invalid_source_until_missing_reference_is_repaired(tmp_path):
     (tmp_path / "Code.yaml").write_text(
         "name: Code\ninstructions: old prompt\nsub_agents:\n  agents:\n"
         "    - {tool_name: ignored-without-profile}\n    - {profile: Explore}\n"
     )
     (tmp_path / "Explore.yaml").write_text("name: Explore\ninstructions: old explore\n")
+    source = tmp_path / "Code.yaml"
+    original = source.read_text()
+    builtin_registry(tmp_path)
+    assert source.read_text() == original
+    assert not (tmp_path / "Code-Modified.yaml").exists()
+
+    source.write_text(original.replace("    - {tool_name: ignored-without-profile}\n", ""))
     registry = builtin_registry(tmp_path)
-    refs = read_profile_mapping((tmp_path / "Code-Modified.yaml").read_text())["sub_agents"]["agents"]
-    assert refs[0] == {"tool_name": "ignored-without-profile"}
-    assert refs[1]["profile"] == "Explore-Modified"
-    assert registry.get("Code-Modified").sub_agents.agents[0].tool_name == "Explore"
+    assert registry.get("Code-Modified").instructions == "old prompt"
+    assert registry.get("Code-Modified").sub_agents.agents[0].profile == "Explore"
 
 
 def test_another_process_cannot_migrate_while_editor_owns_directory(tmp_path):

@@ -27,6 +27,7 @@ _FIXED_CHRYS_TOOL_NAMES = frozenset(
         "list_workspace_dirs",
         "read_file",
         "sleep",
+        "sub_agent",
         "todo_write",
         "view_image",
         "write_file",
@@ -73,3 +74,8 @@ def taken_names_for_extensions(tools: Iterable[FunctionTool], web: WebTools, mcp
     if mcp is not None:
         names.update(mcp.tool_namespace)
     return names
+
+
+def reserved_delegation_names() -> set[str]:
+    """Web aliases have kind-level approval rules even when their tool is disabled."""
+    return chrys_reserved_tool_names() | {"web_search", "web_fetch"}

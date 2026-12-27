@@ -69,6 +69,7 @@ from chrys.service.agent_middleware._metadata_keys import (
 )
 from chrys.service.agent_middleware.control.approval_hooks import await_approval_with_hooks
 from chrys.service.agent_middleware.control.hook_commit import prepare_and_commit_tool_execution
+from chrys.service.agent_middleware.events.delegation import DelegationTool
 from chrys.service.agent_middleware.events.hook_dispatch import (
     apply_before_tool_hooks,
     get_call_id,
@@ -339,6 +340,7 @@ class ApprovalRetrySnapshot:
     decisions: tuple[dict[str, str], ...]
     guidance_turn: str | None = None
     guidance_refs: tuple[str | None, ...] = ()
+    user_messages: tuple[str, ...] = ()
 
 
 class InvocationPublisher(Protocol):
@@ -538,9 +540,11 @@ class ApprovalMiddleware(FunctionMiddleware):
         self._guidance_turn = turn_id
         self._guidance_refs = refs
 
-    def consume_guidance(self, item_id: str | None) -> None:
+    def consume_guidance(self, item_id: str | None, text: str = "") -> None:
         if item_id not in self._guidance_refs:
             self._guidance_refs.append(item_id)
+            if self._guidance_turn is not None:
+                self._turn_context.append(text)
 
     def _authorization(
         self, context: FunctionInvocationContext, action: dict | None, source: str, outcome: str
@@ -570,7 +574,9 @@ class ApprovalMiddleware(FunctionMiddleware):
 
     def append_user_message(self, text: str) -> None:
         """Append a current-turn user message for later approval judge context."""
-        self._turn_context.append(text)
+        # Bound chat turns consume input by item ID when a provider request actually includes it.
+        if self._guidance_turn is None:
+            self._turn_context.append(text)
 
     def remove_user_message(self, text: str) -> None:
         """Remove the most recent occurrence of *text* from judge context.
@@ -578,7 +584,8 @@ class ApprovalMiddleware(FunctionMiddleware):
         Used when a queued injection is cancelled after its text was already
         appended, so later approval requests do not cite withdrawn input.
         """
-        self._turn_context.remove(text)
+        if self._guidance_turn is None:
+            self._turn_context.remove(text)
 
     @property
     def _user_message(self) -> str:
@@ -729,9 +736,9 @@ class ApprovalMiddleware(FunctionMiddleware):
     async def publish(self, event: Event) -> None:
         await self._bus.publish(event)
 
-    def refuse(self, context: FunctionInvocationContext, message: str) -> None:
+    def refuse(self, context: FunctionInvocationContext, message: str, *, source: str = "sandbox") -> None:
         context.metadata[_APPROVAL_REJECTED_KEY] = True
-        context.metadata[_REJECTION_SOURCE_KEY] = "sandbox"
+        context.metadata[_REJECTION_SOURCE_KEY] = source
         context.metadata[_REJECTION_MESSAGE_KEY] = message.removeprefix("Error: ")
         context.result = message
 
@@ -771,6 +778,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                     raise asyncio.CancelledError("sandbox approval no longer pending")
                 await self._bus.publish(
                     ApprovalRequest(
+                        origin=self._publisher.origin if self._publisher is not None else None,
                         request_id=request_id,
                         call_id=get_call_id(context),
                         tool_name=tool_name,
@@ -822,7 +830,8 @@ class ApprovalMiddleware(FunctionMiddleware):
         validity = pass_binding.validity if pass_binding is not None else ALWAYS_VALID
         validity.require_valid()
 
-        tool_name = context.function.name
+        delegation = context.function if isinstance(context.function, DelegationTool) else None
+        tool_name = delegation.alias if delegation is not None else context.function.name
         call_id = get_call_id(context)
         tool_order = get_tool_invocation_order(context)
 
@@ -847,6 +856,18 @@ class ApprovalMiddleware(FunctionMiddleware):
             raw_args = {}
         parsed_args = cast("dict[str, Any]", raw_args) if isinstance(raw_args, dict) else {}
 
+        if delegation is not None:
+            if not delegation.matches(parsed_args):
+                self.refuse(
+                    context,
+                    "Error: Only the subagent prompt may be edited. Provide a nonblank task.",
+                    source="approval_invalidated",
+                )
+                return
+            if delegation.target is None:
+                # Controls and unresolved targets cannot start an invocation.
+                await call_next()
+                return
         fs_writer = FilesystemTools.writer_of(context.function) if tool_kind == KIND_FILESYSTEM_WRITE else None
         file_targets: ApprovedTargets | None = None
         external_write = False
@@ -899,7 +920,11 @@ class ApprovalMiddleware(FunctionMiddleware):
             sensitive_filesystem_write |= tmp_review["sensitive"]
             if not sensitive_filesystem_write and tmp_review["operation"] in {"write", "edit"}:
                 decision = _decision(
-                    request_id="", tool_name=tool_name, status="auto_approved", call_id=call_id, tool_order=tool_order
+                    request_id="",
+                    tool_name=context.function.name,
+                    status="auto_approved",
+                    call_id=call_id,
+                    tool_order=tool_order,
                 )
                 decision["scope"] = "session_tmp"
                 self._decisions.append(decision)
@@ -1015,7 +1040,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                     self._decisions.append(
                         _decision(
                             request_id="",
-                            tool_name=tool_name,
+                            tool_name=context.function.name,
                             status="prejudge_approved",
                             call_id=call_id,
                             tool_order=tool_order,
@@ -1035,7 +1060,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                     self._decisions.append(
                         _decision(
                             request_id="",
-                            tool_name=tool_name,
+                            tool_name=context.function.name,
                             status="auto_approved",
                             call_id=call_id,
                             tool_order=tool_order,
@@ -1068,7 +1093,11 @@ class ApprovalMiddleware(FunctionMiddleware):
             if git_write:
                 validity.require_valid()
                 decision = _decision(
-                    request_id="", tool_name=tool_name, status="auto_approved", call_id=call_id, tool_order=tool_order
+                    request_id="",
+                    tool_name=context.function.name,
+                    status="auto_approved",
+                    call_id=call_id,
+                    tool_order=tool_order,
                 )
                 if self._reuse is not None and tool_name in BASELINE_TOOLS:
                     action = await run_abandonable("icode-write-observation", self._reuse.action, context)
@@ -1107,7 +1136,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                 self._decisions.append(
                     _decision(
                         request_id="",
-                        tool_name=tool_name,
+                        tool_name=context.function.name,
                         status="auto_approved",
                         call_id=call_id,
                         tool_order=tool_order,
@@ -1122,7 +1151,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             self._decisions.append(
                 _decision(
                     request_id="",
-                    tool_name=tool_name,
+                    tool_name=context.function.name,
                     status="bypass_approved",
                     call_id=call_id,
                     tool_order=tool_order,
@@ -1146,7 +1175,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             if reuse.grant_ids or reuse.baseline_ids:
                 decision = _decision(
                     request_id="",
-                    tool_name=tool_name,
+                    tool_name=context.function.name,
                     status="baseline_approved" if reuse.baseline_ids else "reuse_approved",
                     call_id=call_id,
                     tool_order=tool_order,
@@ -1189,7 +1218,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         request_id = uuid4().hex[:_SHORT_ID_LEN]
         decision = _decision(
             request_id=request_id,
-            tool_name=tool_name,
+            tool_name=context.function.name,
             status="approval_pending",
             call_id=call_id,
             tool_order=tool_order,
@@ -1261,6 +1290,7 @@ class ApprovalMiddleware(FunctionMiddleware):
 
                     await self._bus.publish(
                         ApprovalRequest(
+                            origin=self._publisher.origin if self._publisher is not None else None,
                             request_id=request_id,
                             call_id=call_id,
                             tool_name=tool_name,
@@ -1310,6 +1340,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                         with side_call_scope(ActorRole.APPROVAL_JUDGE):
                             judge_task = asyncio.create_task(
                                 self._approval_arbiter.judge(
+                                    origin=self._publisher.origin if self._publisher is not None else None,
                                     request_id=request_id,
                                     judge=self._approval_judge,
                                     judge_input=ApprovalJudgeInput(
@@ -1417,6 +1448,15 @@ class ApprovalMiddleware(FunctionMiddleware):
             if approved:
                 if modified_args:
                     context.arguments = {**parsed_args, **modified_args}
+                    if delegation is not None and not delegation.matches(context.arguments):
+                        attempt.finalize_blocked("post_approval_hook_blocked")
+                        decision["status"] = "hook_rewrite_rejected"
+                        self.refuse(
+                            context,
+                            "Error: Only the subagent prompt may be edited. Provide a nonblank task.",
+                            source="approval_invalidated",
+                        )
+                        return
                     if fs_writer is not None and context.arguments.get("path") == request_args.get("path"):
                         context.arguments["path"] = parsed_args.get("path")
                     approved_edit_snapshot = json.dumps(context.arguments, sort_keys=True, default=str)
@@ -1452,8 +1492,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                     final_args = context.arguments if isinstance(context.arguments, dict) else modified_args
                     if (
                         not hook_blocked
-                        and self._prejudge.mode == "enforce"
-                        and tool_kind == KIND_SHELL
+                        and (delegation is not None or (self._prejudge.mode == "enforce" and tool_kind == KIND_SHELL))
                         and json.dumps(final_args, sort_keys=True, default=str) != approved_edit_snapshot
                     ):
                         attempt.finalize_blocked("post_approval_hook_blocked")
@@ -1662,7 +1701,10 @@ class ApprovalMiddleware(FunctionMiddleware):
     def snapshot_retry_state(self) -> ApprovalRetrySnapshot:
         """Capture completed decisions that must survive a later retry."""
         return ApprovalRetrySnapshot(
-            tuple(dict(decision) for decision in self._decisions), self._guidance_turn, tuple(self._guidance_refs)
+            tuple(dict(decision) for decision in self._decisions),
+            self._guidance_turn,
+            tuple(self._guidance_refs),
+            tuple(self._turn_context.user_messages),
         )
 
     def restore_retry_state(self, snapshot: ApprovalRetrySnapshot) -> None:
@@ -1670,6 +1712,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         self._decisions = [dict(decision) for decision in snapshot.decisions]
         if self._guidance_turn == snapshot.guidance_turn:
             self._guidance_refs[:] = snapshot.guidance_refs
+            self._turn_context.replace(list(snapshot.user_messages))
 
     def reset(self) -> None:
         """Clear per-run state; defensively expire any grants from a prior turn."""

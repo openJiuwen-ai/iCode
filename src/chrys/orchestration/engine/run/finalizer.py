@@ -203,7 +203,7 @@ class TurnFinalizer:
         partial_answer, loaded.bindings.state.partial_answer = loaded.bindings.state.partial_answer, ()
         self._repair_ended_pass(approval_decisions, partial_answer, metadata_start_index)
         self._persist_history_metadata(approval_decisions=[], metadata_start_index=metadata_start_index, failed=True)
-        withdrawn = self._history.remove_trailing_answer()
+        withdrawn = self._history.prepare_local_resume()
         loaded.bindings.backend.cancel_context_delivery()
         # History now holds the pass's loop messages: a checkpoint must not merge copies of them again.
         recorder.reset()
@@ -330,6 +330,11 @@ class TurnFinalizer:
         )
         if loaded.consumed_injections:
             self._history.persist_consumed_injections(loaded.consumed_injections)
+            if failed:
+                # Steer or Stop may cut off the reply before the loop registers its inputs.
+                # Keep the next pass's approval context aligned with the history it resumes.
+                for item in loaded.consumed_injections:
+                    loaded.bindings.approval.consume_guidance(item.analytics_item_id, item.text)
             loaded.consumed_injections.clear()
         # A poll can confirm a rolled-back input before a later tool call
         # fails. Restore its record even when the service handle is discarded.
@@ -359,14 +364,10 @@ class TurnFinalizer:
                         status_code=HistoryMarkerKind.STATUS_EXECUTION_FAILED,
                     )
                 self._fsm.try_transition(Trigger.RUN_FAILED)
-            # A failed/interrupted Responses turn can leave KernelConversation
-            # holding a service id from an incomplete provider-side state. Drop it
-            # so retry/resume replays local recovery history instead of skipping it.
-            loaded.bindings.backend.service_session_id = ""
-            # A bare retry can still poll a pending response without replaying the input.
-            loaded.reminder_middleware.clear_service_catalogs(
-                pending_token=loaded.bindings.inputs.pending_continuation_token
-            )
+            # Only a poll still owns the original creation request and its confirmed prefix.
+            if loaded.bindings.inputs.pending_continuation_token is None:
+                loaded.bindings.backend.service_session_id = ""
+                loaded.reminder_middleware.clear_service_catalogs()
         else:
             self._history.remove_all_status_markers()
             self._fsm.try_transition(Trigger.RUN_COMPLETED)

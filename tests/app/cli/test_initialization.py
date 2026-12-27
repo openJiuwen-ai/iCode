@@ -86,7 +86,8 @@ def test_run_command_shares_failed_initialization_and_next_launch_recovers(
     assert json.loads(output.out)["result"] == "initial done"
     assert connect.call_count == scan.call_count == 1
     assert child_factory.call_count == 3
-    assert {"Child0", "Child1", "Child2", "load_skill"} <= _tools_sent(initial)
+    assert {"sub_agent", "load_skill"} <= _tools_sent(initial)
+    assert not {"Child0", "Child1", "Child2"} & _tools_sent(initial)
     assert "remote" not in _tools_sent(initial)
 
     connect.return_value = good
@@ -101,3 +102,47 @@ def test_run_command_shares_failed_initialization_and_next_launch_recovers(
     assert "headless tool works" in _tool_result_text(recovered)
     assert "Changed instructions." in _tool_result_text(recovered)
     assert good.exit_count == 1
+
+
+@pytest.mark.parametrize("mode", ["text", "json", "quiet"])
+def test_run_only_publishes_the_parent_final_after_a_delegation(
+    tmp_path: Path, saved_initialization: Path, monkeypatch: pytest.MonkeyPatch, capsys, mode
+) -> None:
+    from chrys.service.tools.builtins.sleep import sleep
+
+    install_tools(monkeypatch, [sleep])
+    parent = MockChatClient(
+        responses=[
+            MockResponse(
+                tool_calls=[("sub_agent", "start", {"action": "start", "profile": "Child0", "prompt": "Review"})]
+            ),
+            MockResponse(text="Draft pending review"),
+            MockResponse(tool_calls=[("sleep", "pause", {"seconds": 2})]),
+            MockResponse(text="Reviewed answer"),
+        ]
+    )
+    children = [MockChatClient(responses=[MockResponse(text="Private child prose")]) for _ in range(3)]
+    monkeypatch.setattr(
+        builder_module, "create_client", create_autospec(builder_module.create_client, return_value=parent)
+    )
+    monkeypatch.setattr(
+        child_module, "create_client", create_autospec(child_module.create_client, side_effect=children)
+    )
+    monkeypatch.setattr(
+        connection_module,
+        "_create_mcp_tool",
+        create_autospec(connection_module._create_mcp_tool, return_value=_FakeMCPTool(name="shared")),
+    )
+    flags = {"text": [], "json": ["--json"], "quiet": ["--quiet"]}[mode]
+    assert run_cli.main(["review", "--agent", "Worker", "--workdir", str(tmp_path), *flags]) == 0
+    output = capsys.readouterr()
+    answer = json.loads(output.out)["result"] if mode == "json" else output.out.strip()
+    assert answer == "Reviewed answer"
+    assert "Private child prose" not in output.out + output.err
+    assert "Draft pending review" not in output.out
+    assert sum(child.call_count for child in children) == 1
+    assert any("Private child prose" in msg.text for msg in parent.call_history[-1][0])
+    if mode == "text":
+        assert "Child0" in output.err and "✓" in output.err
+    else:
+        assert not output.err

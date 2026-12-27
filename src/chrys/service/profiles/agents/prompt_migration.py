@@ -208,10 +208,8 @@ def _make_plan(
         backup.pop("_builtin_prompts_managed", None)
         sub_agents = backup.get("sub_agents")
         if isinstance(sub_agents, dict) and isinstance(refs := sub_agents.get("agents"), list):
-            # The loader skips mappings without a profile and ignores all child
-            # refs for ACP profiles. Keep those raw entries in the backup too.
-            parsed_refs = (ref for ref in refs if isinstance(ref, dict) and "profile" in ref)
-            for ref, copied in zip(parsed_refs, duplicate.sub_agents.agents, strict=False):
+            # ACP profiles ignore child refs. Leave those raw entries in the backup.
+            for ref, copied in zip(refs, duplicate.sub_agents.agents, strict=False):
                 if ref.get("profile") in names:
                     ref.update(
                         profile=copied.profile, tool_name=copied.tool_name, tool_description=copied.tool_description

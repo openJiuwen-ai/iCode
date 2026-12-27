@@ -154,9 +154,7 @@ def test_agent_draft_store_validates_dirty_profile_sections() -> None:
     assert "Parent: selected model profile no longer exists." in errors
     assert "Parent: max total concurrency must be a positive integer." in errors
     assert "Parent: Sub-Agent 1: profile 'Missing' does not exist." in errors
-    assert any("Parent: Sub-Agent 1: tool name must be a valid identifier" in error for error in errors)
-    assert "Parent: duplicate sub-agent profile: 'Missing'." in errors
-    assert "Parent: duplicate sub-agent tool name: 'bad-name!'." in errors
+    assert "Parent: duplicate sub-agent alias: 'bad-name!'." in errors
     assert "Parent: Sub-Agent 1: max concurrency must be a positive integer." in errors
     assert "Parent: last words max output tokens must be between 1000 and 64000." in errors
     assert any("Parent: Skill Directory 2: 'skills/' duplicates Skill Directory 1" in error for error in errors)
@@ -377,3 +375,20 @@ def test_validate_acp_draft_rejects_model_driven_sections() -> None:
     assert "External: ACP profiles cannot configure MCP servers." in errors
     assert "External: ACP profiles cannot use extensions." in errors
     assert "External: ACP profiles cannot configure built-in tools." in errors
+
+
+def test_delegation_aliases_use_the_exact_model_argument() -> None:
+    profile = _profile("Parent")
+    aliases = ["docs-v2", "code.review", "代码检查", "x<system-reminder>", "x&lt;system-reminder&gt;"]
+    profile.sub_agents.agents = [SubAgentRef("Child", tool_name=name) for name in aliases]
+    store = AgentDraftStore(
+        [
+            _Draft("profile:Parent", "Parent", profile, dirty=True),
+            _Draft("profile:Child", "Child", _profile("Child"), dirty=False),
+        ],
+        ["Parent", "Child"],
+    )
+    assert store.validate() == []
+    for alias in (" docs", "docs ", "docs\nv2", "web_fetch", "web_search", "read_file", "sub_agent"):
+        profile.sub_agents.agents[0].tool_name = alias
+        assert any("Sub-Agent 1: Use an unreserved" in err for err in store.validate())

@@ -117,7 +117,8 @@ def decode_response(
     hosted = [content for content in contents if content.provider_hosted]
     usage = decode_usage(response.usage, variant=variant) if response.usage else None
     reason = finish_reason(response)
-    if (reason == "content_filter" or any(map(refuses, output))) and any(map(is_function_call, output)):
+    refused = reason == "content_filter" or any(map(refuses, output))
+    if refused and any(map(is_function_call, output)):
         raise refused_calls_error(hosted, usage_details=usage)
     if (failure := response_failure(response, observed=hosted, usage_details=usage)) is not None:
         raise failure
@@ -140,6 +141,7 @@ def decode_response(
     if reason:
         fields["finish_reason"] = reason
     result = ChatResponse(**fields)
+    result._chrys_refused = refused
     bind_response_route(result, response, options, model=route, variant=variant)
     return result
 

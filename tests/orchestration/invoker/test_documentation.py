@@ -52,12 +52,17 @@ async def test_custom_agents_receive_routing_and_read_docs_only_on_demand(
             MockResponse(
                 tool_calls=[
                     (
-                        "Explore",
+                        "sub_agent",
                         "delegate",
-                        {"prompt": f"Read the iCode compression docs using the topic index at {index}"},
+                        {
+                            "action": "start",
+                            "profile": "Explore",
+                            "prompt": f"Read the iCode compression docs using the topic index at {index}",
+                        },
                     )
                 ]
             ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
             MockResponse(text="Documented behavior"),
         ],
         child=[
@@ -79,7 +84,7 @@ async def test_custom_agents_receive_routing_and_read_docs_only_on_demand(
         await engine.event_bus.publish(UserMessage(text="How does iCode compression work?"))
         await await_run_task_chain(engine, turn_state=engine.turns.turn_state, expect_installed=True)
         assert not engine.current.require_loaded().bindings.state.run_failed
-        assert main.call_count == 2 and child.call_count == 3
+        assert main.call_count == child.call_count == 3
         assert [(event.caller_name, event.tool_name) for event in approvals] == [("Explore", "read_file")] * 2
         assert "no read_file tool" in main.call_history[0][1]["instructions"]
         messages, options = child.call_history[0]

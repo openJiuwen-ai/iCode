@@ -104,6 +104,7 @@ class SubAgentToolShell:
         event_bus: EventBus | None,
         operation: OperationLifetime | None = None,
         human_failure_decisions: bool = True,
+        delegated: bool = False,
         parent_validity: ExecutionValidity | None = None,
     ) -> None:
         self.origin = origin
@@ -115,9 +116,11 @@ class SubAgentToolShell:
         self._operation = operation
         # Without a card that can show a pause, nobody could answer it: a failure then ends the child.
         self._human_failure_decisions = human_failure_decisions
+        self.delegated = delegated
         self._validity_latch = ExecutionValidityLatch(parent_validity)
         self._status = SubAgentStatus.IDLE
         self._pending_decision: asyncio.Future[str] | None = None
+        self.pause_event_id = ""
         self._owner_close_cause: AbortCause | None = None
         self._cascade_requested = False
         self._cascade_published = False
@@ -204,6 +207,19 @@ class SubAgentToolShell:
     def drained(self) -> Awaitable[None]:
         return self._require_operation().drained
 
+    @property
+    def awaiting_decision(self) -> bool:
+        return self._pending_decision is not None and not self._pending_decision.done()
+
+    def request_stop(self, *, cascade: bool) -> bool:
+        # A terminal result can still be writing its audit record. Let it finish.
+        if self._status in (SubAgentStatus.COMPLETED, SubAgentStatus.ABORTED):
+            return False
+        if self._owner_close_cause is not None or self._require_operation().cleaning:
+            return False
+        self.request_close(AbortCause.CASCADE if cascade else AbortCause.USER_CANCEL)
+        return True
+
     def request_close(self, cause: AbortCause) -> None:
         operation = self._require_operation()
         self._owner_close_cause = cause
@@ -274,7 +290,7 @@ class SubAgentToolShell:
         self._cascade_published = True
         self._status = SubAgentStatus.CASCADE_ABORTED
         await self.policy.before_cascade_event()
-        if self._bus is not None:
+        if self._bus is not None and not self.delegated:
             await self._emitter.publish(
                 InvocationCascadeAborted(
                     origin=self.origin,
@@ -301,12 +317,15 @@ class SubAgentToolShell:
         try:
             self.policy.resolve_late_cascade(self._pending_decision)
             if self._bus is not None and not self._pending_decision.done():
-                await self._emitter.publish(self.policy.pause_event())
+                event = self.policy.pause_event()
+                self.pause_event_id = event.event_id
+                await self._emitter.publish(event)
             if self._is_invalidated() and not self._pending_decision.done():
                 raise asyncio.CancelledError
             return await self._pending_decision
         finally:
             self._pending_decision = None
+            self.pause_event_id = ""
 
     async def publish_resumed(self) -> None:
         """Announce a human Retry with this operation's captured origin."""
@@ -337,7 +356,7 @@ class SubAgentToolShell:
             raise asyncio.CancelledError
         self._status = SubAgentStatus.ABORTED
         result = await self.policy.abort_result(by_user=by_user)
-        if self._bus is not None:
+        if self._bus is not None and not self.delegated:
             await self._emitter.publish(
                 InvocationAborted(
                     origin=self.origin,

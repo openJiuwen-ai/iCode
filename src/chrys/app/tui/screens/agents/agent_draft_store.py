@@ -52,13 +52,13 @@ from chrys.app.tui.screens.agents.validation_messages import (
     DESCRIPTION_FIELD_LOWER,
     DISPLAY_NAME_FIELD_LOWER,
     DUPLICATE_SKILL_DIRECTORY,
-    DUPLICATE_SUB_AGENT_PROFILE_LOWER,
     DUPLICATE_SUB_AGENT_TOOL_LOWER,
     FIELD_POSITIVE_INTEGER,
     FIELD_REQUIRED,
     FIELDS_REQUIRED,
     GREATER_THAN_ZERO,
     INSTRUCTIONS_FIELD_LOWER,
+    INVALID_SUB_AGENT_ALIAS,
     LAST_WORDS_RANGE,
     MAX_CONCURRENCY_FIELD,
     MAX_TOTAL_CONCURRENCY_FIELD_LOWER,
@@ -86,7 +86,6 @@ from chrys.app.tui.screens.agents.validation_messages import (
     SERVER_ERROR,
     SKILL_DIRECTORY_CONTEXT,
     SUB_AGENT_CONTEXT,
-    TOOL_NAME_IDENTIFIER,
     ZERO_OR_GREATER,
     mcp_http_url_error_message,
 )
@@ -101,6 +100,8 @@ from chrys.service.mcp.validation import (
     validate_mcp_tool_loading_policy,
     validate_mcp_tool_name_prefix,
 )
+from chrys.service.profiles.agents.schema import valid_sub_agent_name
+from chrys.service.tools.names import reserved_delegation_names
 
 if TYPE_CHECKING:
     from chrys.service.profiles.agents.schema import AgentProfile
@@ -631,11 +632,10 @@ def validate_sub_agents_draft(
                 ),
             )
         )
-    seen_profiles: set[str] = set()
     seen_tool_names: set[str] = set()
     for index, ref in enumerate(profile.sub_agents.agents, start=1):
         display = render_message(SUB_AGENT_CONTEXT.bind(index=index))
-        if not ref.profile:
+        if not valid_sub_agent_name(ref.profile):
             errors.append(
                 _context_error(
                     render_message,
@@ -660,27 +660,18 @@ def validate_sub_agents_draft(
                     ),
                 )
             )
-        if ref.profile in seen_profiles:
-            errors.append(
-                _context_error(
-                    render_message,
-                    prefix,
-                    DUPLICATE_SUB_AGENT_PROFILE_LOWER.bind(name=DisplayBlock(ref.profile)),
-                )
-            )
-        seen_profiles.add(ref.profile)
-        if ref.tool_name and not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", ref.tool_name):
+        effective_name = ref.tool_name or ref.profile
+        if not valid_sub_agent_name(effective_name) or effective_name in reserved_delegation_names():
             errors.append(
                 _context_error(
                     render_message,
                     prefix,
                     CONTEXT_ERROR.bind(
                         context=DisplayBlock(display),
-                        message=DisplayBlock(render_message(TOOL_NAME_IDENTIFIER.bind())),
+                        message=DisplayBlock(render_message(INVALID_SUB_AGENT_ALIAS.bind())),
                     ),
                 )
             )
-        effective_name = ref.tool_name or ref.profile
         if effective_name in seen_tool_names:
             errors.append(
                 _context_error(

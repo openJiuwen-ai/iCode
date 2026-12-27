@@ -626,3 +626,28 @@ async def test_log_goes_on_with_the_line_and_character_the_move_split(tmp_path: 
     await log.close("[icode] process exited with code 0")
 
     assert _log(log.path) == "step 1\nstep 你 done\n[icode] process exited with code 0\n"
+
+
+async def test_scanned_stop_files_report_once_to_the_owning_shell(tasks: BackgroundTasks) -> None:
+    child = tasks.adopt(HeldProcess(), command="pytest", trigger="timeout", scope=_SUB_AGENT)
+    main = tasks.adopt(HeldProcess(), command="serve", trigger="timeout")
+    assert child is not None and main is not None
+    child.stop_path.touch()
+    main.stop_path.touch()
+    await tasks.stop_requested()
+    assert tasks.take_stop_notes(MAIN_SCOPE) == [main]
+    assert tasks.take_stop_notes(_SUB_AGENT) == [child]
+    assert tasks.take_stop_notes(_SUB_AGENT) == []
+
+
+async def test_child_reports_unconfirmed_stop_even_after_command_ended(tasks: BackgroundTasks, monkeypatch) -> None:
+    monkeypatch.setattr(registry_mod, "_TERM_GRACE", 0.01)
+    monkeypatch.setattr(registry_mod, "_KILL_GRACE", 0.01)
+    tasks.track_scope(_SUB_AGENT)
+    process = HeldProcess(ignores=(False, True))
+    process.alive = (12345,)
+    task = tasks.adopt(process, command="serve", trigger="timeout", scope=_SUB_AGENT)
+    assert task is not None
+    await tasks.stop(task, "agent")
+    assert task.ended.is_set()
+    assert not tasks.finish_scope(_SUB_AGENT, tasks.stop_scope(_SUB_AGENT))

@@ -80,7 +80,7 @@ async def sleep(
     Use this for a deliberate pause, or to wait for a background shell command
     to finish: the sleep returns early, with the end of the command's log, when
     one of your background commands ends. The main agent's sleep also returns
-    early when the user sends a new message.
+    early when the user sends a new message or a subagent report is ready.
     """
     duration = parse_sleep_seconds(seconds)
     if isinstance(duration, str):

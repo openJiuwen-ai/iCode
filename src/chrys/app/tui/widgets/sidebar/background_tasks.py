@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from textual.app import ComposeResult
     from textual.events import Click, Leave, MouseEvent, MouseMove
     from textual.timer import Timer
+    from textual.widget import Widget
 
     from chrys.app.tui.i18n import LocaleController
     from chrys.foundation.models.background_tasks import BackgroundTaskView
@@ -89,6 +90,19 @@ def task_duration(task: BackgroundTaskView, now: float) -> str:
 def one_line(text: str) -> str:
     """*text* on one line, safe to show."""
     return sanitize_legacy_scalar(" ".join(text.split()))
+
+
+def over_border_link(widget: Widget, event: MouseEvent, clear: str) -> bool:
+    """Hit test a right-aligned underline on the lower border of a sidebar list."""
+    if not clear or event.widget is not widget:
+        return False
+    width, height = widget.outer_size
+    # As Textual draws a right-aligned label: the text, cut to leave both corners, an edge
+    # cell beside each and a blank either side of it, ends one edge cell before the corner.
+    text = min(cell_len(clear), width - 6)
+    if text <= 0:
+        return False
+    return event.y == height - 1 and width - 4 - text <= event.x < width - 2
 
 
 class BackgroundTaskList(Vertical, can_focus=False):
@@ -276,15 +290,7 @@ class BackgroundTaskList(Vertical, can_focus=False):
     def _on_clear(self, event: MouseEvent) -> bool:
         """Whether *event* is on the Clear ended link at the right of the bottom border."""
         clear = self._labels[1] if self._labels is not None else ""
-        if not clear or event.widget is not self:
-            return False
-        width, height = self.outer_size
-        # As Textual draws a right-aligned label: the text, cut to leave both corners, an edge
-        # cell beside each and a blank either side of it, ends one edge cell before the corner.
-        text = min(cell_len(clear), width - 6)
-        if text <= 0:
-            return False
-        return event.y == height - 1 and width - 4 - text <= event.x < width - 2
+        return over_border_link(self, event, clear)
 
     def _point(self, *, on_clear: bool) -> None:
         pointer = "pointer" if on_clear else "default"

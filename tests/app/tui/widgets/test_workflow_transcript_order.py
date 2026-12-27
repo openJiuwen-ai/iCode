@@ -185,3 +185,75 @@ async def test_text_before_a_hosted_call_shows_before_its_card(
         if isinstance(operation, TranscriptToolStartOp)
         or (isinstance(operation, TranscriptAssistantOp) and not operation.final)
     ] == ["Drawing it.", "image", "Done"]
+
+
+async def test_node_delegation_renders_one_child_row_live_and_from_attempt_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import chrys.orchestration.sub_agents.tools as sub_agents
+    from chrys.app.tui.widgets.workflow.projector import WORKFLOW_EVENTS, WorkflowProjector
+    from chrys.foundation.events.workflow import WorkflowRunEvent
+    from chrys.service.llm.mock import MockResponse
+    from chrys.service.profiles.agents.schema import SubAgentRef, SubAgentsConfig
+    from tests.orchestration.workflows._hosting import sleep_for_child, start_child
+
+    project = make_workdir(tmp_path)
+    write_workflow(project, "review", source())
+    profile = make_profile()
+    profile.sub_agents = SubAgentsConfig(agents=[SubAgentRef(profile="Child")])
+    child = make_profile("Child")
+    child.description = "Review sources."
+    child.sub_agent_only = True
+    node = MockChatClient(
+        responses=[MockResponse(tool_calls=[start_child("Read")]), sleep_for_child(), MockResponse(text="Node done")]
+    )
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node], builtin_tools=True)
+
+    async def create_child(*_args, **_kwargs):
+        return MockChatClient(responses=[MockResponse(text="Audit text")])
+
+    monkeypatch.setattr(sub_agents, "create_client", create_child)
+    host = make_host(tmp_path, project=project, profiles=[profile, child])
+    projector = WorkflowProjector()
+
+    async def record(event: WorkflowRunEvent) -> None:
+        projector.record(event)
+
+    async def receive(event: InvocationEvent) -> None:
+        projector.record_invocation(event)
+
+    for event_type in WORKFLOW_EVENTS:
+        await host.event_bus.subscribe(event_type, record)
+    for event_type in INVOCATION_EVENTS:
+        await host.event_bus.subscribe(event_type, receive)
+    try:
+        await confirm(host, "review")
+        result, _ = await run(host, "review", input_text="Review")
+        directory = host.workflow_session_dir
+        assert directory is not None
+        assert result.outcome.value == "completed"
+        assert projector.current is not None
+        (journal,) = projector.current.journals.values()
+        archived = read_node_transcript(run_dir(directory, result.run_id), "node@iter#1", 1)
+        assert archived is not None
+    finally:
+        await host.shutdown()
+
+    for surface in (
+        AgentTranscriptSurface(journal, delegation_directory=directory),
+        AgentTranscriptSurface(
+            AgentTranscriptJournal(), persisted_replay=archived.replay, delegation_directory=directory
+        ),
+    ):
+        async with LocalizedWidgetApp(lambda surface=surface: surface).run_test() as pilot:
+            await wait_for(lambda surface=surface: len(surface.query(AgentMessage)) == 1, pilot=pilot)
+            assert [message._text for message in surface.query(UserMessage)] == ["Review"]
+            assert surface.query_one(AgentMessage).text == "Node done"
+            (delegation,) = [
+                row.delegation
+                for group in surface.query(ToolGroup)
+                for row in group._tool_records.values()
+                if row.delegation is not None
+            ]
+            assert delegation.status == "completed"
+            assert delegation.alias == "Child" and delegation.card_text == "Audit text"

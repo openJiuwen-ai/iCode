@@ -114,7 +114,13 @@ async def _frontend(engine: Any, **kwargs: Any) -> FakeConfirmationFrontend:
 
 def _explore_turn() -> dict[str, Any]:
     return {
-        "main": [MockResponse(tool_calls=[("Explore", "call-1", {"prompt": "look"})]), MockResponse(text="done")],
+        "main": [
+            MockResponse(
+                tool_calls=[("sub_agent", "call-1", {"action": "start", "profile": "Explore", "prompt": "look"})]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 1})]),
+            MockResponse(text="done"),
+        ],
         "child": [MockResponse(text="looked")],
     }
 
@@ -136,7 +142,7 @@ async def test_an_approved_ask_lets_the_main_agent_s_tool_run(tmp_path, monkeypa
     assert (request.subject, request.tool_name, request.arguments, request.reason) == (
         "tool",
         "Explore",
-        {"prompt": "look"},
+        {"action": "start", "profile": "Explore", "prompt": "look"},
         "delegating",
     )
     # The main agent's own calls name no invocation; a sub-agent's do.
@@ -169,7 +175,7 @@ async def test_a_declined_ask_stops_the_tool_and_tells_the_model_and_the_after_h
     after = json.loads(after_payload.read_text(encoding="utf-8"))["result"]
     assert (after["rejection_source"], after["hook_denied"], after["hook_confirmation"]) == ("hook", True, "declined")
     # The model got the refusal and answered the turn.
-    assert len(main.stream_flags) == 2
+    assert len(main.stream_flags) == 3
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
@@ -181,7 +187,13 @@ async def test_a_sub_agent_s_tool_asks_through_the_same_service(tmp_path, monkey
         agent_engine,
         monkeypatch,
         tmp_path,
-        main=[MockResponse(tool_calls=[("Explore", "call-1", {"prompt": "look"})]), MockResponse(text="done")],
+        main=[
+            MockResponse(
+                tool_calls=[("sub_agent", "call-1", {"action": "start", "profile": "Explore", "prompt": "look"})]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 1})]),
+            MockResponse(text="done"),
+        ],
         child=[MockResponse(tool_calls=[("read_file", "read-1", {"path": str(target)})]), MockResponse(text="read")],
     )
     frontend = await _frontend(engine, answer_inline="approved")
@@ -296,7 +308,7 @@ async def test_without_an_ask_tools_and_input_go_through_the_same_check(
     await await_run_task_chain(engine, turn_state=engine.turns.turn_state)
 
     assert len(child.stream_flags) == 1
-    assert len(main.stream_flags) == 2
+    assert len(main.stream_flags) == 3
     assert "Error:" not in str(events.tool_results("Explore")[0].result)
 
 
@@ -393,7 +405,13 @@ async def test_an_approval_edit_is_asked_about_again_through_the_production_chai
         agent_engine,
         monkeypatch,
         tmp_path,
-        main=[MockResponse(tool_calls=[("Explore", "call-1", {"prompt": "look"})]), MockResponse(text="done")],
+        main=[
+            MockResponse(
+                tool_calls=[("sub_agent", "call-1", {"action": "start", "profile": "Explore", "prompt": "look"})]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 1})]),
+            MockResponse(text="done"),
+        ],
         child=[MockResponse(tool_calls=[("read_file", "read-1", {"path": str(first)})]), MockResponse(text="read")],
     )
     frontend = await _frontend(engine, answer_inline="approved")
@@ -510,12 +528,20 @@ async def test_a_tool_question_left_waiting_is_withdrawn_once_when_its_turn_ends
     _write_hooks(
         _entry("guard", "before_tool_call", _result({"action": "ask", "reason": "delegating"}), tool_name="Explore")
     )
-    delegate = MockResponse(tool_calls=[("Explore", "call-1", {"prompt": "look"})])
+    delegate = MockResponse(
+        tool_calls=[("sub_agent", "call-1", {"action": "start", "profile": "Explore", "prompt": "look"})]
+    )
     engine, _main, child = await build_recipe_engine(
         agent_engine,
         monkeypatch,
         tmp_path,
-        main=[delegate, MockResponse(text="done"), delegate, MockResponse(text="unreached")],
+        main=[
+            delegate,
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 1})]),
+            MockResponse(text="done"),
+            delegate,
+            MockResponse(text="unreached"),
+        ],
         child=[MockResponse(text="looked"), MockResponse(text="unreached")],
     )
     # A first turn, answered, saves the session: a restore has something to load.

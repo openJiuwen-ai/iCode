@@ -256,13 +256,18 @@ class ToolsConfig:
 DEFAULT_SUB_AGENT_CONCURRENCY = 3
 
 
+def valid_sub_agent_name(value: object) -> bool:
+    """Keep the exact lookup key on a single line in the model's profile list."""
+    return isinstance(value, str) and bool(value) and value.strip() == value and len(value.splitlines()) == 1
+
+
 @dataclass
 class SubAgentRef:
     """Reference to another agent profile to be used as a sub-agent tool."""
 
     profile: str  # Profile name (must be registered in AgentProfileRegistry)
-    tool_name: str = ""  # Tool name exposed to the parent agent (defaults to profile name)
-    tool_description: str = ""  # Tool description (defaults to profile.description)
+    tool_name: str = ""  # Invocation alias for sub_agent (defaults to profile name)
+    tool_description: str = ""  # Profile hint (defaults to profile.description)
     max_concurrency: int = DEFAULT_SUB_AGENT_CONCURRENCY  # Max concurrent calls for THIS sub-agent
 
 

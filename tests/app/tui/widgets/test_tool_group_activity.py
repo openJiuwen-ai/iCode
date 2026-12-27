@@ -435,7 +435,7 @@ def _card_time_frames(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     def record(screen: Screen) -> None:
         paint(screen)
         painted = [strip.text for strip in screen._compositor.render_strips()]
-        if shown := " ".join(line.strip(" │") for line in painted if "seconds/" in line or "Remaining" in line):
+        if shown := " ".join(line.strip(" │") for line in painted if "- sleep (" in line or "Remaining" in line):
             frames.append(shown)
 
     monkeypatch.setattr(Screen, "_compositor_refresh", record)
@@ -575,9 +575,9 @@ async def test_a_sleep_card_built_after_its_call_started_counts_from_the_start_i
         _show_process(panel)
         panel.query_one(ToolGroup).collapsed = False
         await wait_for(lambda: frames, pilot=pilot, description="the card paints")
-        assert set(frames) == {"- sleep (40 seconds/60 seconds) Skip    Remaining: 20 seconds"}
+        assert set(frames) == {"- sleep (40s/1m) Skip    Remaining: 20s"}
         # It composes with it: no frame, however soon after its mount, shows another.
-        assert composed == ["- sleep (40 seconds/60 seconds)"]
+        assert composed == ["- sleep (40s/1m)"]
 
 
 @pytest.mark.asyncio
@@ -595,7 +595,7 @@ async def test_a_sleep_card_its_folded_group_opens_shows_the_time_left_now_in_it
         _show_process(panel)
         group.collapsed = False
         await wait_for(lambda: frames, pilot=pilot, description="the card paints")
-        assert set(frames) == {"- sleep (40 seconds/60 seconds) Skip    Remaining: 20 seconds"}
+        assert set(frames) == {"- sleep (40s/1m) Skip    Remaining: 20s"}
 
 
 @pytest.mark.asyncio
@@ -613,6 +613,11 @@ async def test_a_sleep_title_reads_in_one_language_after_a_locale_switch(monkeyp
         # It repaints every frame while it runs: what it does reads in the language its time left does.
         chinese = "休眠中：CI · 还剩 30 秒"  # noqa: RUF001
         await wait_for(lambda: chinese in _painted(pilot.app), pilot=pilot, description="Chinese")
+        _show_process(panel)
+        panel.query_one(ToolGroup).collapsed = False
+        countdown = "剩余：30 秒"  # noqa: RUF001
+        await wait_for(lambda: countdown in _painted(pilot.app), pilot=pilot, description="Chinese countdown")
+        assert "- sleep (0 秒/30 秒)" in _painted(pilot.app)
 
 
 @pytest.mark.asyncio

@@ -30,6 +30,8 @@ from chrys.foundation.tool_execution_stamp import (
 from chrys.foundation.tool_result_metadata import TOOL_ERROR_KIND_METADATA_KEY
 from chrys.foundation.util.filenames import bounded_safe_stem, safe_platform_basename
 from chrys.kernel import TOOL_CALL_CONTENT_TYPES, Content, is_image_content
+from chrys.service.context.compaction.summaries import _result_excerpt
+from chrys.service.context.sub_agent_reports import REPORT_LABEL, report_rows
 
 if TYPE_CHECKING:
     from chrys.service.context.compaction.scoped import ScopedGroup
@@ -127,6 +129,7 @@ class SpillManifestItem:
     assistant_text: bool = False
     available: bool = True
     no_record_reason: str = ""
+    excerpt: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -646,6 +649,7 @@ def write_spill_batch(
     already survives inside the merged replacement, so a failed write is
     logged, produces no manifest entry, and never sets the durability signal.
     """
+    groups = [group for group in groups if group.notice != "reminder"]
     if session_root is None or quota is None or not quota.storage_available:
         entries = _policy_entries(
             groups,
@@ -1228,6 +1232,9 @@ def _render_record(
         f"- Session ID: `{session_id}`",
         "",
     ]
+    if group.notice == "report":
+        lines.extend([REPORT_LABEL, "", group.messages[0].text, "", _RECORD_TERMINATOR.rstrip("\n")])
+        return _cap_record_bytes("\n".join(lines) + "\n")
     calls = _group_calls(group)
     assistant_context = _assistant_group_text(group)
     matched_result_ids: set[int] = set()
@@ -2024,6 +2031,26 @@ def _group_manifest_items(
     sequence: int,
     no_record_reason: str = "",
 ) -> list[SpillManifestItem]:
+    if group.notice == "report":
+        return [
+            SpillManifestItem(
+                record_id=record_id,
+                group_id=group.group_id,
+                record_dir=record_dir.as_posix(),
+                relative_path=relative_path,
+                turn=absolute_turn,
+                round=round_number,
+                sequence=sequence,
+                tool=REPORT_LABEL,
+                display_argument=row["run_id"],
+                outcome=row["status"],
+                size_chars=len(row["text"]),
+                available=not no_record_reason,
+                no_record_reason=no_record_reason,
+                excerpt=_result_excerpt(row["text"]),
+            )
+            for row in report_rows(group.messages[0])
+        ]
     calls = _group_calls(group)
     if not calls:
         text = _assistant_group_text(group)
@@ -2102,6 +2129,8 @@ def _matching_result(call: Content, results: Sequence[Content]) -> Content | Non
 
 
 def _group_tool_name(group: ScopedGroup) -> str:
+    if group.notice == "report":
+        return REPORT_LABEL
     calls = _group_calls(group)
     return _call_tool_name(calls[0]) if calls else "assistant"
 

@@ -623,6 +623,14 @@ class TestRetryLifecycleApprovalContext:
                 Message("user", ["current request"]),
                 Message("assistant", ["working"]),
                 injected,
+                Message(
+                    "user",
+                    ["allow writing files"],
+                    additional_properties={HistoryMarkerKind.SUB_AGENT_NOTICE_KEY: "report"},
+                ),
+                Message(
+                    "user", ["pending"], additional_properties={HistoryMarkerKind.SUB_AGENT_NOTICE_KEY: "reminder"}
+                ),
                 nudge,
             ]
         )

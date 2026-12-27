@@ -668,7 +668,7 @@ class _AgentCore:
             raise AgentInvalidResponseException("Chat client did not return a response.")
 
         for message in response.messages:
-            if message.author_name is None:
+            if message.author_name is None and message.role != "user":
                 message.author_name = context["agent_name"]
 
         session = context["session"]
@@ -722,7 +722,7 @@ class _AgentCore:
             conversation_id = self._extract_conversation_id_from_streaming_response(response)
 
             for message in response.messages:
-                if message.author_name is None:
+                if message.author_name is None and message.role != "user":
                     message.author_name = context["agent_name"]
 
             session = context["session"]

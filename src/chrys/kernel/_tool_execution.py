@@ -930,6 +930,10 @@ async def _invoke_function_call(
         return result
 
     args = dict(pipeline_args)
+    bound = tool.bind_call(args)
+    if bound is not tool:
+        tool = bound
+        _stamp_call_provenance(function_call, tool)
     try:
         pipeline_args_snapshot = deepcopy(args)
     except Exception:

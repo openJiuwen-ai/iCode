@@ -1552,3 +1552,16 @@ def test_artifact_descriptor_twins_stay_in_sync() -> None:
         {"id": "file_1", "name": "report.csv", "mime": "text/csv"},
         {"path": "https://files.test/plot.csv", "mime": "text/csv"},
     ]
+
+
+def test_subagent_report_separates_hosted_progress_from_final_text():
+    from chrys.foundation.models.history_markers import HistoryMarkerKind
+
+    progress = Message("assistant", [_search_call(), _search_result(), "progress"])
+    report = Message(
+        "user", ["internal report"], additional_properties={HistoryMarkerKind.SUB_AGENT_NOTICE_KEY: "report"}
+    )
+    plan = ResponsePresentationPlan.from_messages([progress, report, Message("assistant", ["answer"])])
+    assert plan.final_text == "answer"
+    assert plan.operations == ResponsePresentationPlan.from_messages([progress]).operations
+    assert ResponsePresentationPlan.from_messages([report]).final_text == ""

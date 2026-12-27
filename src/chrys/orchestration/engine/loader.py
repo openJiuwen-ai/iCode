@@ -755,9 +755,16 @@ class AgentLoader:
         old_model_base_url = self._current.manifest.runtime_details.model.base_url
         old_agent_profile_fingerprint = self._current.manifest.agent_profile_fingerprint
         old_model_profile_fingerprint = self._current.manifest.model_profile_fingerprint
-        old_service_session_id = (
-            self._current.loaded.bindings.backend.service_session_id if self._current.loaded is not None else ""
-        )
+        # Only the original executor can poll a pending response. Its old prefix
+        # predates the request, including any receipts or reports in that request.
+        previous_bindings = self._current.loaded.bindings if self._current.loaded is not None else None
+        old_service_session_id = previous_bindings.backend.service_session_id if previous_bindings is not None else ""
+        if (
+            previous_bindings is not None
+            and old_service_session_id
+            and previous_bindings.inputs.pending_continuation_token is not None
+        ):
+            old_service_session_id = ""
         old_service_session_model = (
             self._current.loaded.bindings.backend.service_session_model
             if self._current.loaded is not None and old_service_session_id

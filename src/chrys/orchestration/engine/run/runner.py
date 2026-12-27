@@ -14,7 +14,7 @@ from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.events.types import Error, InvocationAnswerWithdrawn, RollbackSnapshotsChanged, TurnStarted
 from chrys.foundation.models.approval_evidence import read_content_provenance, read_message_source
 from chrys.foundation.models.history_markers import HistoryMarkerKind
-from chrys.foundation.models.turns import current_turn_start, is_continuation_message
+from chrys.foundation.models.turns import current_turn_start, is_human_user_message
 from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.util.once_close import finish_close
@@ -825,17 +825,15 @@ class TurnRunner:
     def _current_turn_user_messages(self) -> list[str]:
         """Return user messages after the last turn marker.
 
-        Feeds the approval-judge context: synthetic ``continue`` nudges are
-        skipped — they are orchestration placeholders, not user input, and must
-        not be presented to the judge as such.  Injections and guidance
-        stay: they ARE user input.
+        The approval judge sees user input, including injections and retry
+        guidance. Internal nudges and delegation reports carry no authorization.
         """
         history_messages = self._history.messages
         start = current_turn_start(history_messages)
 
         messages: list[str] = []
         for message in history_messages[start:]:
-            if message.role == "user" and not is_continuation_message(message):
+            if is_human_user_message(message):
                 text = _user_request_text(message)
                 if text:
                     messages.append(text)
@@ -850,7 +848,7 @@ class TurnRunner:
         instead of a fabricated ``continue`` request.
         """
         for message in reversed(self._history.messages):
-            if message.role == "user" and not is_continuation_message(message):
+            if is_human_user_message(message):
                 text = _user_request_text(message)
                 if text:
                     return text

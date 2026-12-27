@@ -72,6 +72,7 @@ from chrys.orchestration.invoker.contracts import (
 from chrys.orchestration.invoker.kernel import KernelConversation
 from chrys.orchestration.invoker.origin import BoundEmitter
 from chrys.orchestration.invoker.resources import Conversation, PassResources
+from chrys.service.agent_middleware.events.hook_dispatch import get_call_id
 from chrys.service.agent_middleware.events.hosted_tools import FinalSegment, adapt_hosted_tool, hosted_replay_status
 from chrys.service.context.compaction.last_words import LastWordsGenerationError
 from chrys.service.session.sub_agent_logs import preview_text
@@ -88,6 +89,7 @@ if TYPE_CHECKING:
     from chrys.service.agent_middleware.control.ask_user import AskUserMiddleware
     from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
     from chrys.service.agent_middleware.control.sleep import SleepMiddleware
+    from chrys.service.agent_middleware.events.delegation import ChildResult
     from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEventMiddleware
     from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
     from chrys.service.session.sub_agent_logs import SubAgentLogStats, SubAgentSessionLogWriter
@@ -166,6 +168,7 @@ class KernelSubAgentPolicy:
         stream: bool = False,
         stream_attempt_timeout: float | None = None,
         shows_answer_text: bool = True,
+        child_result: ChildResult | None = None,
         approval_middleware: ApprovalMiddleware | None = None,
         ask_user_middleware: AskUserMiddleware | None = None,
         sleep_middleware: SleepMiddleware | None = None,
@@ -184,7 +187,7 @@ class KernelSubAgentPolicy:
         session_id = shell.origin.session_id or None
         self._invocation_id = invocation_id
         self.origin = shell.origin
-        self._emitter = BoundEmitter(event_bus, self.origin)
+        self._emitter = BoundEmitter(event_bus, self.origin, delegated=shell.delegated)
         self._tool_name = tool_name
         self._agent_name = agent_name
         self._agent = agent
@@ -221,6 +224,7 @@ class KernelSubAgentPolicy:
         )
         # Whether a frontend shows this child's answer text; text nobody sees never stops a retry.
         self._shows_answer_text = shows_answer_text
+        self._child_result = child_result
         self._approval_middleware = approval_middleware
         self._ask_user_middleware = ask_user_middleware
         self._sleep_middleware = sleep_middleware
@@ -259,6 +263,7 @@ class KernelSubAgentPolicy:
         self._active_run_input: list[Any] = self._seed_input()
         self._next_run_input: list[Any] = self._seed_input()
         self._pass_start_index = 0
+        self._pass_anchor_offset: int | None = None
         self._attempt_handle = AttemptTaskHandle()
         attempt_recipe = AttemptRecipe(
             stall_exhaustion=KeepAndRaise(),
@@ -318,7 +323,9 @@ class KernelSubAgentPolicy:
         )
 
     async def begin(self, request: RunRequest, resources: PassResources) -> None:
-        self._pass_start_index = len(self._history.messages())
+        self._pass_start_index, self._pass_anchor_offset = self._history.capture_pass_position(
+            activation_anchor_id=self._seed_item_id if self._shell.delegated else None
+        )
         # Rebind every pass-scoped middleware so Retry passes get a fresh validity
         # latch and commit-task group rather than reusing the first pass's binding.
         if self._approval_middleware is not None:
@@ -330,7 +337,9 @@ class KernelSubAgentPolicy:
         if self._hook_commit_middleware is not None:
             self._hook_commit_middleware.bind_validity(resources.execution_binding.validity)
         # Sub-agent views show each answer segment whole once it completes.
-        self._projector = ContentProjector(self._emitter, agent_name=self._agent_name, shows_whole_segments=True)
+        # Keep stream repair and metering, but publish only the reviewed child answer.
+        content_emitter = BoundEmitter(None, self.origin) if self._shell.delegated else self._emitter
+        self._projector = ContentProjector(content_emitter, agent_name=self._agent_name, shows_whole_segments=True)
         if self._tool_event_middleware is not None:
             self._tool_event_middleware.bind_text_segments(self._projector.end_segment)
         self._pass_status = "completed"
@@ -434,6 +443,10 @@ class KernelSubAgentPolicy:
                 format_exception_log_summary(e),
             )
 
+        if self._shell.delegated:
+            # Keep the classification and local hints. Raw provider text can echo the request.
+            self._last_error = "Subagent execution failed."
+
     @property
     def last_error(self) -> str:
         return self._last_error
@@ -511,11 +524,15 @@ class KernelSubAgentPolicy:
         scope: Literal["wire", "run"] = "run",
     ) -> None:
         self._retry_attempts_total += 1
+        if self._shell.delegated:
+            message = "Retrying subagent execution."
         if self._tool_event_middleware is not None and not self._has_live_continuation_token():
             await self._tool_event_middleware.reject_hosted_attempt(message)
         if self._bus is None:
             return
-        display_message, display_hint = display_fields(exc, retry_notice=True)
+        display_message, display_hint = (
+            (None, None) if self._shell.delegated else display_fields(exc, retry_notice=True)
+        )
         await self._emitter.publish(
             InvocationRetryAttempt(
                 origin=self.origin,
@@ -632,11 +649,26 @@ class KernelSubAgentPolicy:
             return False
         if not ended and not self._log_writer.active:
             return False
+        state = self._history.state()
+        if self._shell.delegated:
+            messages = self._history.activation_messages(
+                activation_anchor_id=self._seed_item_id, pass_start_index=self._pass_start_index
+            )
+            # Keep tool operations only. The terminal envelope carries the reviewed text once.
+            progress = []
+            for message in messages:
+                if isinstance(message, Message):
+                    tools = [
+                        c for c in message.contents if c.type == "function_call" or c.type in TOOL_RESULT_CONTENT_TYPES
+                    ]
+                    if tools:
+                        progress.append(Message(message.role, tools, message_id=message.message_id))
+            state = {"messages": progress}
         for _attempt in range(2):
             try:
                 if await self._log_writer.write(
                     status=status,
-                    state=self._history.state(),
+                    state=state,
                     result=result,
                     failure_reason=failure_reason,
                     ended=ended,
@@ -669,7 +701,13 @@ class KernelSubAgentPolicy:
     def _repair_paused_history(self) -> None:
         # Taken once: a pause and a later cancel both repair the same pass.
         partial_answer = self._projector.take_unlanded_answer() if self._projector is not None else ()
-        self._history.repair_after_failure(self._active_run_input, self._pass_start_index, partial_answer)
+        self._history.repair_after_failure(
+            self._active_run_input,
+            self._pass_start_index,
+            partial_answer,
+            activation_anchor_id=self._seed_item_id if self._shell.delegated else None,
+            pass_anchor_offset=self._pass_anchor_offset,
+        )
 
     def _seed_input(self) -> list[Any]:
         """Build the run input that starts (or restarts) the sub-agent from its prompt.
@@ -693,7 +731,7 @@ class KernelSubAgentPolicy:
         return self._shell.cascade_requested or not self._shell.validity.is_valid
 
     def _persist_path(self) -> Path | None:
-        if self._persist_dir is None:
+        if self._shell.delegated or self._persist_dir is None:
             return None
         return self._persist_dir / f"{self._invocation_id}.json"
 
@@ -805,24 +843,35 @@ class KernelSubAgentPolicy:
                     raise TypeError("A completed sub-agent pass must have an Ok or Failed outcome.")
                 response = cast(AgentResponse[Any], outcome.backend_payload)
             if response is not None:
-                self._shell.set_status(SubAgentStatus.COMPLETED)
                 segment = self._final_segment(response)
                 text = segment.result
-                if not text:
+                if self._child_result is not None and text.strip():
+                    text = await self._child_result.finish(
+                        self.origin, self._tool_name, text, self._trajectory_boundary_operation_id
+                    )
+                    self._check_cascade()
+                    segment = FinalSegment(text, self._child_result.card_text)
+                if not text.strip():
                     error_text = tool_error(
                         "sub_agent_empty_output",
                         f"sub-agent '{self._tool_name}' returned no output",
                         details={"tool_name": self._tool_name, "invocation_id": self._invocation_id},
                     )
+                    self._shell.set_status(
+                        SubAgentStatus.ABORTED if self._shell.delegated else SubAgentStatus.COMPLETED
+                    )
                     await self._write_log(
-                        status="completed",
+                        status="failed" if self._shell.delegated else "completed",
                         result=error_text,
                         failure_reason="empty_output",
                         ended=True,
                     )
                     return error_text
+                self._shell.set_status(SubAgentStatus.COMPLETED)
                 record_tool_success()
-                await self._write_log(status="completed", result=text, ended=True)
+                await self._write_log(
+                    status="completed", result=self._child_result.card_text if self._child_result else text, ended=True
+                )
                 self.final_segment = segment
                 return text
 
@@ -849,6 +898,7 @@ class KernelSubAgentPolicy:
             origin=self.origin,
             agent_name=self._agent_name,
             tool_name=self._tool_name,
+            parent_call_id=get_call_id(self._child_result.context) if self._child_result else "",
             reason=self._failure_reason.value if self._failure_reason else "",
             last_error=self._last_error,
             last_error_display=self._last_error_display,
@@ -868,7 +918,9 @@ class KernelSubAgentPolicy:
         pass
 
     def prepare_retry(self) -> tuple[str, ...]:
-        self._next_run_input, withdrawn = self._history.retry_input(self._seed_input)
+        self._next_run_input, withdrawn = self._history.retry_input(
+            self._seed_input, activation_anchor_id=self._seed_item_id if self._shell.delegated else None
+        )
         scope = self.backend.owner.extension_scope
         if withdrawn and scope is not None and scope.events is not None:
             scope.events.withdraw(withdrawn)
@@ -911,7 +963,7 @@ class KernelSubAgentPolicy:
         if self._tool_event_middleware is not None:
             await self._tool_event_middleware.reject_hosted_attempt("Sub-agent execution interrupted")
         self._repair_paused_history()
-        if self._shell.cascade_requested:
+        if self._shell.cascade_requested and not self._shell.delegated:
             await self._shell.publish_cascade_event()
         else:
             self._shell.set_status(SubAgentStatus.ABORTED)

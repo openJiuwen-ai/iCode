@@ -313,31 +313,19 @@ PROFILE_DOES_NOT_EXIST = msg(
     fallback="profile '{name}' does not exist.",
     multiline=True,
 )
-DUPLICATE_SUB_AGENT_PROFILE = msg(
-    "tui.agent_config.validation.duplicate_sub_agent_profile",
-    fallback="Duplicate sub-agent profile: '{name}'.",
-    multiline=True,
-)
-DUPLICATE_SUB_AGENT_PROFILE_LOWER = msg(
-    "tui.agent_config.validation.duplicate_sub_agent_profile_lower",
-    fallback="duplicate sub-agent profile: '{name}'.",
-    multiline=True,
-)
 DUPLICATE_SUB_AGENT_TOOL = msg(
     "tui.agent_config.validation.duplicate_sub_agent_tool",
-    fallback="Duplicate sub-agent tool name: '{name}'.",
+    fallback="Duplicate sub-agent alias: '{name}'.",
     multiline=True,
 )
 DUPLICATE_SUB_AGENT_TOOL_LOWER = msg(
     "tui.agent_config.validation.duplicate_sub_agent_tool_lower",
-    fallback="duplicate sub-agent tool name: '{name}'.",
+    fallback="duplicate sub-agent alias: '{name}'.",
     multiline=True,
 )
-TOOL_NAME_IDENTIFIER = msg(
-    "tui.agent_config.validation.tool_name_identifier",
-    fallback=(
-        "tool name must be a valid identifier (letters, digits, underscores, starting with a letter or underscore)."
-    ),
+INVALID_SUB_AGENT_ALIAS = msg(
+    "tui.agent_config.validation.invalid_sub_agent_alias",
+    fallback="Use an unreserved single-line alias without leading or trailing spaces.",
 )
 
 # Skills, memory, and compaction validation.

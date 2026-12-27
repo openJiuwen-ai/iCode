@@ -59,9 +59,18 @@ def _delegate(prompt: str) -> tuple[dict[str, Any], str]:
     call = {
         "id": "call_1",
         "type": "function",
-        "function": {"name": SUB_AGENT, "arguments": json.dumps({"prompt": prompt})},
+        "function": {
+            "name": "sub_agent",
+            "arguments": json.dumps({"action": "start", "profile": SUB_AGENT, "prompt": prompt}),
+        },
     }
-    return {"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls"
+    # Hold the parent request until the child reports, keeping the provider call order observable.
+    pause = {
+        "id": "call_2",
+        "type": "function",
+        "function": {"name": "sleep", "arguments": json.dumps({"seconds": 10})},
+    }
+    return {"role": "assistant", "content": None, "tool_calls": [call, pause]}, "tool_calls"
 
 
 class _StubProvider:

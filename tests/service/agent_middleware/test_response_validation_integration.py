@@ -41,8 +41,8 @@ from chrys.foundation.events.types import (
     InvocationPaused,
     InvocationRetryAttempt,
     InvocationRetryRequested,
+    InvocationSettled,
     InvocationStarted,
-    InvocationToolCallResult,
     ToolCompacted,
     UsageUpdate,
     UserMessage,
@@ -511,7 +511,7 @@ async def _make_sub_agent_ctx(
     bus = EventBus()
     for cls in (
         InvocationMessage,
-        InvocationToolCallResult,
+        InvocationSettled,
         InvocationStarted,
         InvocationPaused,
         InvocationRetryAttempt,
@@ -623,7 +623,10 @@ class TestSubAgentRejectedResponse:
         ctx = await _make_sub_agent_ctx(
             tmp_path,
             main_responses=[
-                MockResponse(tool_calls=[("Explore", "call_1", {"prompt": "explore"})]),
+                MockResponse(
+                    tool_calls=[("sub_agent", "call_1", {"action": "start", "profile": "Explore", "prompt": "explore"})]
+                ),
+                MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
                 MockResponse(text="parent final"),
             ],
             sub_responses=[
@@ -644,7 +647,7 @@ class TestSubAgentRejectedResponse:
             )
 
             [paused] = [e for e in ctx.events if isinstance(e, InvocationPaused)]
-            assert paused.last_error == "empty contents"
+            assert paused.last_error == "Subagent execution failed."
             assert ctx.sub_client.call_count == 2
             # The pause routes to the card the sub-agent's start opened.
             [started] = [
@@ -661,12 +664,9 @@ class TestSubAgentRejectedResponse:
             # The one automatic resend, announced on the child's card.
             [resend] = [e for e in ctx.events if isinstance(e, InvocationRetryAttempt)]
             assert resend.origin == started.origin
-            tool_results = [
-                e
-                for e in ctx.events
-                if isinstance(e, InvocationToolCallResult) and e.origin.kind == "turn" and e.tool_name == "Explore"
-            ]
-            assert tool_results and "sub-agent final summary" in tool_results[-1].result
+            (settled,) = [e for e in ctx.events if isinstance(e, InvocationSettled)]
+            assert settled.origin == started.origin
+            assert settled.card_text == "sub-agent final summary"
             assert extract_final_messages(ctx.events) == ["parent final"]
             assert ctx.engine.state is EngineState.IDLE
         finally:

@@ -18,7 +18,8 @@ from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.plugins import MANAGED_SHORTCUT_RETRY_PIN_KEY
 from chrys.foundation.models.turns import (
     UserMessageKind,
-    is_continuation_message,
+    is_human_user_message,
+    sub_agent_notice,
 )
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import ensure_analytics_item_id, read_analytics_item_id
@@ -131,6 +132,13 @@ class TurnResumePolicy:
         """Pre-assign the analytics item id the next opening user message takes."""
         self._opening_item_id = item_id
 
+    def _abandon_response(self) -> None:
+        """A replacement request needs the input previously owned by a pending poll."""
+        if self.pending_continuation_token is not None:
+            self.backend.service_session_id = ""
+        self.pending_continuation_token = None
+        self.backend.clear_response_continuation()
+
     def begin_invocation(self, *, typed_text: str | None = None) -> None:
         """Allocate the fresh operation's identity synchronously before preparation.
 
@@ -142,8 +150,7 @@ class TurnResumePolicy:
         self.origin = InvocationOrigin("turn", self._session_id or "", new_analytics_id(), None)
         self.outcome = None
         self.evidence = InvocationEvidence(self.origin.invocation_id)
-        self.pending_continuation_token = None
-        self.backend.clear_response_continuation()
+        self._abandon_response()
         self.input_properties = {HistoryMarkerKind.TYPED_TEXT_KEY: typed_text} if typed_text else None
 
     def _take_opening_item_id(self) -> str | None:
@@ -188,8 +195,7 @@ class TurnResumePolicy:
         The steered pass's response is given up, a background one included:
         the next pass creates a fresh one.
         """
-        self.pending_continuation_token = None
-        self.backend.clear_response_continuation()
+        self._abandon_response()
         self.input_properties = None
         return self.continuation_request([])
 
@@ -235,7 +241,9 @@ class TurnResumePolicy:
 
         history = SessionHistoryManager()
         history.bind(state)
-        if (withdrawn := history.remove_trailing_answer()) and withdraw is not None:
+        polling = note is None and self.pending_continuation_token is not None
+        withdrawn = history.remove_trailing_answer() if polling else history.prepare_local_resume()
+        if withdrawn and withdraw is not None:
             await withdraw(withdrawn)
 
         if note is not None:
@@ -247,8 +255,7 @@ class TurnResumePolicy:
             # create to reach the model — retrieving a pending background
             # response would silently ignore it. A note history has not
             # stored when the pass fails is kept by the runner.
-            self.pending_continuation_token = None
-            self.backend.clear_response_continuation()
+            self._abandon_response()
             self._take_opening_item_id()
             yield self.continuation_request([note])
             return
@@ -258,7 +265,7 @@ class TurnResumePolicy:
         user_idx = -1
         user_text = ""
         for i in range(len(messages) - 1, -1, -1):
-            if messages[i].role == "user" and not is_continuation_message(messages[i]):
+            if is_human_user_message(messages[i]):
                 user_idx = i
                 user_text = messages[i].text or ""
                 break
@@ -271,7 +278,10 @@ class TurnResumePolicy:
             return
 
         # Check for completed work (assistant/tool) after the user message
-        has_work_after = any(messages[j].role in ("assistant", "tool") for j in range(user_idx + 1, len(messages)))
+        has_work_after = any(
+            message.role in ("assistant", "tool") or sub_agent_notice(message) == "report"
+            for message in messages[user_idx + 1 :]
+        )
 
         if has_work_after or self.pending_continuation_token is not None:
             # Completed tool calls exist — or an announced background

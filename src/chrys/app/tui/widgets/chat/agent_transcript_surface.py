@@ -36,14 +36,22 @@ from chrys.app.tui.widgets.chat.scroll_controller import ManualScrollGcGuard
 from chrys.app.tui.widgets.chat.toc_model import TurnTocModel
 from chrys.app.tui.widgets.chat.tool_call import ToolGroup
 from chrys.foundation.errors.display import with_display_hint
-from chrys.foundation.events.types import InvocationContentDelta
+from chrys.foundation.events.types import InvocationContentDelta, InvocationSettled
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.patches.textual_precompose import precompose_tree
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from textual.layout import Layout
 
-    from chrys.foundation.events.types import CompactionSample, InvocationContentFinished
+    from chrys.foundation.events.types import (
+        CompactionSample,
+        InvocationContentFinished,
+        InvocationDelegationsDrained,
+        InvocationStarted,
+    )
+    from chrys.foundation.models.invocations import InvocationOrigin
     from chrys.service.session.sub_agent_transcript import PersistedSubAgentTranscript
 
 
@@ -138,6 +146,16 @@ class TranscriptToolResultOp:
 
 
 @dataclass(frozen=True, slots=True)
+class TranscriptDelegationOp:
+    """One existing tool row. A late settlement updates it even after node failure or cancellation."""
+
+    opening: InvocationStarted
+    settlement: InvocationSettled | None = None
+    drained: bool = False
+    unsent: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class TranscriptCompactionStartOp:
     """Start one nested context compaction."""
 
@@ -211,7 +229,8 @@ class TranscriptRetryOp:
 
 @dataclass(frozen=True, slots=True)
 class TranscriptNoticeOp:
-    message: str
+    message: MessageRef | str
+    segment_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +248,7 @@ type AgentTranscriptOp = (
     | TranscriptToolStatusOp
     | TranscriptToolProgressOp
     | TranscriptToolResultOp
+    | TranscriptDelegationOp
     | TranscriptCompactionStartOp
     | TranscriptCompactionFinishedOp
     | TranscriptInterruptedOp
@@ -292,6 +312,7 @@ class AgentTranscriptJournal:
     def __init__(self) -> None:
         self._operations: list[AgentTranscriptOp] = []
         self._progress_positions: dict[str, int] = {}
+        self._early_settlements: dict[tuple[InvocationOrigin, str], InvocationSettled] = {}
         self._compactions: dict[str, StreamTokens] = {}
         self._subscribers: WeakSet[AgentTranscriptSurface] = WeakSet()
         self._retention_released = False
@@ -316,6 +337,10 @@ class AgentTranscriptJournal:
             self._failed = False
         elif self._failed and not isinstance(operation, TranscriptInterruptedOp):
             return
+        if isinstance(operation, TranscriptDelegationOp):
+            opening = operation.opening
+            if settlement := self._early_settlements.pop((opening.origin, opening.parent_call_id), None):
+                operation = replace(operation, settlement=settlement)
         if isinstance(operation, TranscriptAnswerWithdrawnOp):
             # Retained no longer, so a view opened later never shows it; open views remove it.
             self._withdraw(frozenset(operation.segment_ids))
@@ -346,11 +371,45 @@ class AgentTranscriptJournal:
         for subscriber in tuple(self._subscribers):
             subscriber.enqueue(operation)
 
+    def reconcile_delegations(self, event: InvocationSettled | InvocationDelegationsDrained) -> None:
+        """Only revise bound receipts. Don't resume a sealed journal or append a tool to it."""
+        if self._retention_released:
+            return
+        if isinstance(event, InvocationSettled):
+            parent, settlements, unsent, drained = event.origin.parent, (event,), (), False
+        else:
+            parent, settlements, unsent, drained = event.origin, event.settlements, event.unsent_ids, True
+        by_call = {(item.origin, item.parent_call_id): item for item in settlements}
+        for index, entry in enumerate(self._operations):
+            if not isinstance(entry, TranscriptDelegationOp) or entry.drained:
+                continue
+            opening = entry.opening
+            if opening.origin.parent != parent:
+                continue
+            matched = by_call.pop((opening.origin, opening.parent_call_id), None)
+            settlement = entry.settlement or matched
+            if not drained and settlement is entry.settlement:
+                continue
+            updated = replace(
+                entry, settlement=settlement, drained=drained, unsent=opening.origin.invocation_id in unsent
+            )
+            self._operations[index] = updated
+            for subscriber in tuple(self._subscribers):
+                subscriber.enqueue(updated)
+        # A result hook can delay the receipt until after the child finishes.
+        if drained:
+            self._early_settlements.clear()
+        elif not self._failed and not self._interrupted:
+            self._early_settlements.update(by_call)
+
     def _withdraw(self, segment_ids: frozenset[str]) -> None:
         self._operations = [
             operation
             for operation in self._operations
-            if not (isinstance(operation, TranscriptAssistantOp) and operation.segment_id in segment_ids)
+            if not (
+                isinstance(operation, (TranscriptAssistantOp, TranscriptNoticeOp))
+                and operation.segment_id in segment_ids
+            )
         ]
         self._progress_positions = {
             operation.call_id: position
@@ -375,7 +434,7 @@ class AgentTranscriptJournal:
             for operation in operations:
                 subscriber.enqueue(operation)
 
-    def finalize_retention(self, *, durable_replay_available: bool) -> None:
+    def finalize_retention(self, *, durable_replay_available: bool, card_text: str = "") -> None:
         """Seal terminal history, releasing or bounding retained operations.
 
         Existing surfaces have already received each operation through their
@@ -383,12 +442,15 @@ class AgentTranscriptJournal:
         can use it and this duplicate is discarded. Otherwise a bounded
         semantic tail preserves useful details in non-persistent environments.
         """
-        self._retention_released = True
         self._compactions.clear()
         if durable_replay_available:
             self._operations.clear()
-        else:
+        elif not self._retention_released:
             self._operations = _compact_terminal_operations(self._operations)
+            if card_text:
+                # Share the card's approved answer after bounding the progress tail.
+                self.record(TranscriptAssistantOp(card_text, final=True, streamed=False))
+        self._retention_released = True
         self._progress_positions.clear()
 
     def subscribe(self, surface: AgentTranscriptSurface) -> tuple[AgentTranscriptOp, ...]:
@@ -555,11 +617,18 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
         persisted_replay_loader: Callable[[], Awaitable[PersistedSubAgentTranscript | None]] | None = None,
         persisted_replay: PersistedSubAgentTranscript | None = None,
         replay_tail: tuple[AgentTranscriptOp, ...] = (),
+        delegation_directory: Path | None = None,
+        expand_live_tools: bool = False,
         **kwargs: Any,
     ) -> None:
+        from functools import partial
+
+        from chrys.app.tui.widgets.chat.delegations import load_delegation
         from chrys.app.tui.widgets.chat.live_renderer import LiveTranscriptRenderer
+        from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
         from chrys.app.tui.widgets.chat.replay import HistoryReplayRenderer
         from chrys.app.tui.widgets.chat.tool_registry import ToolGroupRegistry
+        from chrys.service.session.sub_agent_transcript import load_persisted_sub_agent_transcript
 
         super().__init__(**kwargs)
         self._scroll_gc_guard = ManualScrollGcGuard(self)
@@ -575,11 +644,18 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
         self._pending: deque[AgentTranscriptOp] = deque()
         self._draining = False
         self._drain_scheduled = False
+
+        def configure_widget(widget: Widget) -> None:
+            if delegation_directory is not None and isinstance(widget, SubAgentToolCall):
+                widget.configure_transcript_loader(partial(load_persisted_sub_agent_transcript, delegation_directory))
+
         self._tools = ToolGroupRegistry(
             self,
             self,
             self,
             finalize_agent_message=self._settle_answer_before_tools,
+            expand_live_tools=expand_live_tools,
+            tool_widget_configurator=configure_widget,
         )
         localization = _TranscriptLocalization(self._render_message)
         self._live = LiveTranscriptRenderer(
@@ -599,6 +675,8 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
             TurnTocModel(),
             lambda _tool_name: "",
             default_profile=lambda: self._profile_name,
+            delegation_loader=partial(load_delegation, delegation_directory),
+            tool_widget_configurator=configure_widget,
             localization=localization,
         )
         # Subscribe before this widget is handed to Textual. The parent tool
@@ -811,6 +889,12 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
                 snapshot_metadata=dict(operation.snapshot_metadata),
                 provider_status=operation.provider_status,
             )
+        elif isinstance(operation, TranscriptDelegationOp):
+            if run := self._tools.start_delegation(operation.opening):
+                if operation.settlement is not None:
+                    self._tools.settle_delegation(operation.settlement)
+                if operation.drained:
+                    self._tools.drain_delegation(run, unsent=operation.unsent)
         elif isinstance(operation, TranscriptToolResultOp):
             await self._tools.add_tool_result(
                 operation.call_id,
@@ -856,6 +940,7 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
             await self._live.prepare_retry(stopped_at=operation.stopped_at)
             await self.remove_trailing_status()
         elif isinstance(operation, TranscriptAnswerWithdrawnOp):
+            await self._live.withdraw_reminders(operation.segment_ids)
             await remove_withdrawn_answer(self, operation.segment_ids)
         elif isinstance(operation, TranscriptRetryOp):
             message = self._render_message(operation.message)
@@ -874,7 +959,7 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
                 await self._live.prepare_retry()
                 await self._live.add_retry(message, operation.attempt, operation.max_attempts, operation.delay_seconds)
         elif isinstance(operation, TranscriptNoticeOp):
-            await self._live.add_system(operation.message)
+            await self._live.add_system(self._render_message(operation.message), key=operation.segment_id)
         elif isinstance(operation, TranscriptWarningOp):
             await self._live.add_system(self._render_message(operation.message), warning=True)
 

@@ -502,7 +502,8 @@ async def test_conversation_text_nudge_alone_does_not_satisfy_user_gate() -> Non
     """§2.4: a flagged nudge alone must not authorize a title side call."""
     nudge = Message("user", ["continue"])
     nudge.additional_properties[HistoryMarkerKind.CONTINUATION_KEY] = True
-    engine = _FakeEngine(messages=[nudge, Message("assistant", ["resumed the task"])])
+    report = Message("user", ["a finding"], additional_properties={HistoryMarkerKind.SUB_AGENT_NOTICE_KEY: "report"})
+    engine = _FakeEngine(messages=[nudge, report, Message("assistant", ["resumed the task"])])
 
     assert _conversation_text(engine) == ""
 

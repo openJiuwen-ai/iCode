@@ -34,6 +34,7 @@ from chrys.service.skills.loader import (
     parse_disable_model_invocation,
     validate_skill_metadata,
 )
+from chrys.service.tools.names import reserved_delegation_names
 
 SUPPORTED_HOST_FEATURES: Final[frozenset[str]] = frozenset(
     {
@@ -250,11 +251,11 @@ class PluginManifest:
             )
 
     def sub_agent_problem(self, ref: str) -> str | None:
-        """Check the constraints that apply only when exposing an agent as a tool."""
+        """Check constraints specific to using a component as a sub-agent."""
         if "." in ref:
-            return f"Cannot use {ref} as a sub-agent. Tool names cannot contain dots."
-        if ref == "agent/sleep":
-            return f"Cannot use {ref} as a sub-agent. Every agent already has the sleep tool."
+            return f"Cannot use {ref} as a sub-agent. Invocation aliases cannot contain dots."
+        if ref.removeprefix("agent/") in reserved_delegation_names():
+            return f"Cannot use {ref} as a sub-agent. The name is reserved by iCode."
         if self.bindings.get(ref, {}).get("sub_agents"):
             return f"Nested sub-agent dispatch via {ref} is not supported."
         return None

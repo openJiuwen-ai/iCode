@@ -17,22 +17,29 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from time import time
 from typing import TYPE_CHECKING, Any
 
 from textual.widget import Widget
 
+from chrys.app.tui.widgets.chat.delegations import Delegation
 from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotPayload
 from chrys.app.tui.widgets.chat.ports import ChatMountPort, StatusCleanupPort, TranscriptUiPort
 from chrys.app.tui.widgets.chat.renderers.ask_user import AskUserToolCall
 from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
 from chrys.app.tui.widgets.chat.tool_call import ToolGroup
+from chrys.foundation.events.types import InvocationStarted
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
 
     from chrys.app.tui.widgets import PromptDraft
     from chrys.app.tui.widgets.chat.process_controller import ProcessController
-    from chrys.foundation.events.types import CompactionSample
+    from chrys.foundation.events.types import (
+        CompactionSample,
+        InvocationDelegationsDrained,
+        InvocationSettled,
+    )
     from chrys.foundation.models.ask_user import AskUserQuestion
 
 
@@ -49,6 +56,7 @@ class ToolGroupRegistry:
         workspace_cwd: Callable[[], str] | None = None,
         process: ProcessController | None = None,
         mount_live_group: Callable[[ToolGroup], Awaitable[bool]] | None = None,
+        expand_live_tools: bool = False,
     ) -> None:
         self._mount = mount
         self._ui = ui
@@ -58,7 +66,9 @@ class ToolGroupRegistry:
         self._tool_widget_configurator = tool_widget_configurator
         self._process = process
         self._mount_live_group = mount_live_group
+        self._expand_live_tools = expand_live_tools
         self._current_tool_group: ToolGroup | None = None
+        self.delegations: dict[str, Delegation] = {}
         self._sub_agent_widgets: dict[str, SubAgentToolCall] = {}
         self._retired_sub_agent_widgets: dict[str, SubAgentToolCall] = {}
         self._sub_agent_owning_groups: dict[SubAgentToolCall, ToolGroup] = {}
@@ -136,6 +146,7 @@ class ToolGroupRegistry:
         """Clear live per-transcript routing state while preserving tool kinds."""
         self._group_generation += 1
         self._current_tool_group = None
+        self.delegations.clear()
         self._sub_agent_widgets.clear()
         self._retired_sub_agent_widgets.clear()
         self._sub_agent_owning_groups.clear()
@@ -295,7 +306,7 @@ class ToolGroupRegistry:
             group = ToolGroup(
                 tool_widget_configurator=self._tool_widget_configurator,
                 workspace_cwd=self._workspace_cwd,
-                collapsed=True,
+                collapsed=not self._expand_live_tools,
                 on_collapse_lock_changed=self._process.group_lock_changed if self._process is not None else None,
             )
             if mount_live is None:
@@ -334,6 +345,9 @@ class ToolGroupRegistry:
         canonical_status: str = "completed",
     ) -> None:
         """Update a live tool call as complete."""
+        if metadata and metadata.get("sub_agent_async") is True:
+            # This is a dispatch receipt, even if settlement overtook it.
+            return
         # The owning group wins: a call whose group closed (end_group) while a
         # newer group is already open must not send its result to the newer
         # group, where it would be silently dropped. The current group is only
@@ -458,6 +472,106 @@ class ToolGroupRegistry:
             return False
         group.unlock_collapse_for(call_id)
         return True
+
+    def remember_delegation(self, run: Delegation) -> None:
+        """Keep short IDs unambiguous without changing their routing keys."""
+        self.delegations[run.run_id] = run
+        matches = [other for key, other in self.delegations.items() if key[:6] == run.run_id[:6]]
+        if len(matches) > 1:
+            width = 7
+            while len({r.run_id[:width] for r in matches}) != len(matches):
+                width += 1
+            for other in matches:
+                other.short_id = other.run_id[:width]
+                self.update_delegation(other)
+
+    def start_delegation(self, event: InvocationStarted | InvocationSettled) -> Delegation | None:
+        """Link exclusively by the event call ID, including settlement delivered before start."""
+        run_id = event.origin.invocation_id
+        call_id = event.parent_call_id
+        if run := self.delegations.get(run_id):
+            return run if run.parent == event.origin.parent and run.parent_call_id == call_id else None
+        group = self._tool_groups_by_call_id.get(call_id)
+        widget = group.get_tool(call_id) if group is not None else None
+        if (
+            group is None
+            or not isinstance(widget, SubAgentToolCall)
+            or widget.delegation is not None
+            or widget.args.get("action") != "start"
+        ):
+            return None
+        prompt = widget.args.get("prompt", "")
+        follow_up_of = widget.args.get("run_id") or ""
+        if isinstance(event, InvocationStarted):
+            prompt = event.opening_prompt or prompt
+            follow_up_of = event.follow_up_of or follow_up_of
+        run = Delegation(
+            run_id,
+            event.tool_name,
+            prompt,
+            parent=event.origin.parent,
+            parent_call_id=call_id,
+            session_id=event.origin.session_id,
+            log_file=event.sub_agent_log_file,
+            follow_up_of=follow_up_of,
+        )
+        self.link_sub_agent_invocation(call_id, run_id, run.alias, run.log_file)
+        group.bind_delegation(run)
+        widget.bind_delegation(run)
+        self.remember_delegation(run)
+        return run
+
+    def update_delegation(self, run: Delegation) -> None:
+        widget = self._sub_agent_widgets.get(run.run_id) or self._retired_sub_agent_widgets.get(run.run_id)
+        if widget is not None and widget.delegation is run:
+            widget.refresh_delegation()
+            if run.active and (group := self._sub_agent_owning_group(widget)) is not None:
+                group.bind_delegation(run)
+
+    def settle_delegation(self, event: InvocationSettled) -> None:
+        run = self.start_delegation(event)
+        if run is None or not run.active:
+            return
+        run.card_text = event.card_text
+        run.duration_ms = event.duration_ms
+        run.cancel_source = event.cancel_source
+        run.log_file = event.sub_agent_log_file or run.log_file
+        self._finish_delegation(run, event.status, event.total_usage_tokens)
+
+    def _finish_delegation(self, run: Delegation, status: str, total_usage_tokens: int = 0) -> None:
+        run.status = status
+        run.ended = time()
+        run.pause_event_id = ""
+        run.awaiting_approval = False
+        widget = self._sub_agent_widgets.pop(run.run_id, None)
+        if widget is None:
+            return
+        self._retired_sub_agent_widgets[run.run_id] = widget
+        group = self._sub_agent_owning_groups.pop(widget, None)
+        if group is not None:
+            widget.set_final_usage(total_usage_tokens)
+            group.complete_tool(
+                run.parent_call_id,
+                run.card_text,
+                run.duration_ms,
+                canonical_status="interrupted" if status in {"cancelled", "unknown"} else status,
+            )
+
+    def drain_delegations(self, event: InvocationDelegationsDrained) -> None:
+        for settlement in event.settlements:
+            if settlement.origin.parent == event.origin:
+                self.settle_delegation(settlement)
+        for run in self.delegations.values():
+            if run.parent != event.origin:
+                continue
+            self.drain_delegation(run, unsent=run.run_id in event.unsent_ids)
+
+    def drain_delegation(self, run: Delegation, *, unsent: bool) -> None:
+        if run.active:
+            self._finish_delegation(run, "unknown")
+        if unsent:
+            run.report_unsent = True
+            self.update_delegation(run)
 
     def link_sub_agent_invocation(
         self,

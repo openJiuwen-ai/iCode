@@ -75,6 +75,7 @@ def assemble_agent_engine(
     surface: SessionSurface | None = None,
     record_hook_runs: bool = False,
     pause_failed_sub_agents: bool = True,
+    async_subagents: bool = True,
     auto_memory_host: bool = True,
 ) -> AgentEngine:
     """Build the owners and inject the engine's event-routing facade.
@@ -112,6 +113,7 @@ def assemble_agent_engine(
         approval_mode=initial_approval_mode or ApprovalMode(settings_handle.settings.default_approval_mode),
         surface=surface,
         pause_failed_sub_agents=pause_failed_sub_agents,
+        async_subagents=async_subagents,
     )
     current = CurrentAgent()
     on_successful_turn: Callable[[], None] = (

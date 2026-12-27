@@ -468,12 +468,14 @@ sub_agents:
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `max_total_concurrency` | 正整数 | `3` | 所有子智能体调用合计的最大并发数（小于等于 `0` 会导致调用失败）。 |
+| `max_total_concurrency` | 正整数 | `3` | 所有子智能体调用合计的最大并发数。 |
 | `agents` | 对象列表 | `[]` | 允许调用的子智能体列表。 |
-| `agents[].profile` | 字符串 | 必填 | 已加载的智能体 `name`（不可引用自身或重复引用；缺此字段的条目忽略）。 |
-| `agents[].tool_name` | 字符串 | 子智能体 `name` | 暴露给父智能体的工具名。显式填写须以字母或下划线开头，后接字母、数字或下划线；同一父智能体内不可重名。 |
+| `agents[].profile` | 字符串 | 必填 | 填写已加载智能体的 `name`。缺少 `profile` 会报配置错误。不可引用自身。多次引用同一配置时需使用不同别名。 |
+| `agents[].tool_name` | 字符串 | 子智能体 `name` | `sub_agent` 使用的调用别名。同一父智能体内唯一，单行，首尾无空白。 |
 | `agents[].tool_description` | 字符串 | 子智能体 `description` | 帮助父智能体判断何时调用。 |
-| `agents[].max_concurrency` | 正整数 | `3` | 此子智能体的最大并发数（小于等于 `0` 会导致调用失败）。 |
+| `agents[].max_concurrency` | 正整数 | `3` | 此子智能体的最大并发数。 |
+
+迁移时可保留已有的 `tool_name` 和 `tool_description`。支持 `docs-v2`、`code.review` 和 `代码检查` 等别名。若配置报错，按条目补齐 `profile`，将并发上限改为正整数，避开重复名、内建工具名、`web_search` 和 `web_fetch`。改名后同步更新自定义提示、钩子和审批规则。详见[子智能体工具名称](./tool-kinds-and-names.md#子智能体工具名称)。
 
 非 ACP 子智能体内部的工具调用沿用父智能体的 `approval` 配置，其自身的 `approval` 不生效。非 ACP 子智能体向父智能体返回最终回复（最终回复无文本时返回其全部输出文本）；ACP 子智能体的返回内容由 [`result_mode`](#acp) 决定。详见[配置智能体](../guides/configuration/agents.md#为智能体配置子智能体)。
 

@@ -854,7 +854,7 @@ class WorkflowAgentShell:
         # transcript and its recovery buffers before any cancellable setup:
         # even an attempt that fails before begin() writes a terminal archive.
         parts.backend.restart_history()
-        parts.history.recorder.reset()
+        parts.reset_attempt_history()
         self._active_run_input = []
         self._pass_start_index = 0
         scope = parts.backend.owner.extension_scope

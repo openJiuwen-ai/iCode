@@ -23,6 +23,7 @@ import asyncio
 import hashlib
 import inspect
 import logging
+from copy import copy
 from dataclasses import dataclass, field
 from difflib import get_close_matches
 from html import escape as xml_escape
@@ -471,6 +472,15 @@ class ChrysSkillsProvider(ContextProvider):
         self._loaded = True
         recorded = [] if self._warning_recorder is None else self._warning_recorder(staged)
         return [*staged.warnings, *recorded]
+
+    def for_invocation(self) -> ChrysSkillsProvider:
+        """Pin the current catalog and bind the three tool callbacks to the same snapshot."""
+        # A refresh replaces _skills. Share that list and its staged revisions across retries.
+        snapshot = copy(self)
+        snapshot._loaded = True
+        snapshot._disable_caching = False
+        snapshot._chrys_tools = snapshot._create_tools()
+        return snapshot
 
     def render_catalog_reminder(self) -> str:
         """Return the current runtime skill catalog for a system reminder."""

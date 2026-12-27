@@ -36,7 +36,9 @@ from chrys.service.plugins.runtime import (
     read_catalog,
     workflow_model_id,
 )
+from chrys.service.profiles.agents.loader import AgentProfileLoadError, validate_sub_agents
 from chrys.service.profiles.agents.loader import read_profile_dir as read_agent_profile_dir
+from chrys.service.profiles.agents.registration import registered_sub_agents, validate_sub_agent_aliases
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AgentProfile, BoundAgentProfile
 from chrys.service.profiles.diagnostics import (
@@ -322,8 +324,8 @@ def admit_manifest(
             model = None
         plugin_admission = None
         agents = models = None
-        if catalog and profile.acp is None:
-            try:
+        try:
+            if catalog and profile.acp is None:
                 _, plugin_admission, profile, agents, models = prepare_profiles(
                     cwd,
                     profile,
@@ -334,12 +336,18 @@ def admit_manifest(
                     agent_alias=alias,
                     node_model=model,
                 )
-            except (OSError, ValueError, PluginError) as exc:
-                raise AdmissionError(REJECT_MANIFEST_INVALID, f"Node {node_id!r}: {exc}", node_id=node_id) from exc
-            if model is not None:
-                model = models.get(model.id) or model
-        elif catalog and model is not None:
-            plugin_admission = catalog.admission(Selection("", (), (model.id,)))
+                if model is not None:
+                    model = models.get(model.id) or model
+            elif catalog and model is not None:
+                plugin_admission = catalog.admission(Selection("", (), (model.id,)))
+            elif profile.acp is None:
+                validate_sub_agents(profile.sub_agents)
+            if profile.acp is None and profile.sub_agents.agents:
+                # Reject static conflicts before earlier nodes can perform work.
+                # The node builder also checks the tools available at activation.
+                validate_sub_agent_aliases(registered_sub_agents(profile, agents or agent_registry))
+        except (OSError, ValueError, PluginError, AgentProfileLoadError) as exc:
+            raise AdmissionError(REJECT_MANIFEST_INVALID, f"Node {node_id!r}: {exc}", node_id=node_id) from exc
         if model is None:
             model = resolve_for_agent(models or model_registry, settings, profile)
             if not is_model_profile_selectable(model):
@@ -377,7 +385,7 @@ def admit_manifest(
                 for ref in profile.sub_agents.agents:
                     # A plugin child cannot be resolved through the public registry,
                     # even when the user also enabled it as a standalone agent.
-                    if isinstance(ref.profile, str) and ":agent/" in ref.profile.casefold():
+                    if ":agent/" in ref.profile.casefold():
                         raise AdmissionError(
                             REJECT_AGENT_PROFILE_MISSING,
                             f"Node {node_id!r} requires plugin sub-agent {ref.profile!r}, which requires a workflow directory.",

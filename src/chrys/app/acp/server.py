@@ -12,7 +12,7 @@ import logging
 import re
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from acp import PROTOCOL_VERSION, RequestError
 from acp import schema as acp_schema
+from acp.helpers import text_block, tool_content
 from acp.interfaces import Client
 
 from chrys import __version__
@@ -35,7 +36,11 @@ from chrys.app.acp.bridge import (
 from chrys.app.acp.content import AcpContentError, ContentBlock, convert_prompt_blocks
 from chrys.app.acp.errors import failure_fields, internal_error, invalid_params, turn_failed
 from chrys.app.acp.history import compressed_context_payload, replay_session_history, session_history_payload
-from chrys.app.acp.hook_confirmations import AcpSessionHookConfirmations
+from chrys.app.acp.hook_confirmations import (
+    AcpSessionHookConfirmations,
+    child_permission_identity,
+    settle_permission_card,
+)
 from chrys.app.acp.json_values import JsonValue, to_json_object
 from chrys.app.acp.session_manager import AcpSessionError, AcpSessionManager, ManagedSession, jsonable_dataclass
 from chrys.app.workspace_commands import (
@@ -78,11 +83,13 @@ from chrys.foundation.events.types import (
     InvocationCompactionStarted,
     InvocationContextPressure,
     InvocationContextUpdate,
+    InvocationDelegationsDrained,
     InvocationEvent,
     InvocationPaused,
     InvocationProgress,
     InvocationResumed,
     InvocationRetryAttempt,
+    InvocationSettled,
     InvocationStarted,
     InvocationToolCallResult,
     InvocationToolCallStart,
@@ -109,6 +116,7 @@ from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_input_response
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
+from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.session_host import Cancelled, EndTurn, Errored, Refused, TurnOutcome
 from chrys.service.mutations.projection import (
     MutationPathClassifier,
@@ -211,6 +219,7 @@ ACP_EXTENSION_NOTIFICATIONS: tuple[str, ...] = (
     "chrys/sub_agent_compaction_committed",
     "chrys/sub_agent_paused",
     "chrys/sub_agent_resumed",
+    "chrys/sub_agent_settled",
     "chrys/sub_agent_aborted",
     "chrys/sub_agent_cascade_aborted",
 )
@@ -884,6 +893,7 @@ class ChrysAcpServer:
         """
         bridge = AcpEventBridge()
         pending_approvals: dict[str, ApprovalRequest] = {}
+        waits: set[asyncio.Task[None]] = set()
         outcome: TurnOutcome | None = None
         usage_payload: dict[str, int] | None = None
         baseline_usage: dict[str, int] | None = None
@@ -919,7 +929,7 @@ class ChrysAcpServer:
                                     if not event.is_retry:
                                         # A new turn: a bare retry never drops an earlier turn's answer.
                                         session.answer_message_ids = {}
-                                await self._handle_event(session_id, event, bridge, pending_approvals)
+                                await self._handle_event(session_id, event, bridge, pending_approvals, waits)
                                 if isinstance(event, InvocationAnswerWithdrawn) and event.origin.kind == "turn":
                                     await self._retract_answer(session_id, session, bridge, turn_id, event.segment_ids)
                         except _CancelledBeforeTurn:
@@ -929,8 +939,14 @@ class ChrysAcpServer:
                             if isinstance(outcome, Refused):
                                 await self._show_refusal(session_id, outcome.error)
                         finally:
-                            if self._session_pending_approvals.get(session_id) is pending_approvals:
-                                self._session_pending_approvals.pop(session_id, None)
+                            try:
+                                if waits:
+                                    self._resolve_pending_cancels(self._pending_permission_cancels, session_id)
+                                    self._resolve_pending_cancels(self._pending_input_cancels, session_id)
+                                    await finish_close(asyncio.gather(*waits, return_exceptions=True))
+                            finally:
+                                if self._session_pending_approvals.get(session_id) is pending_approvals:
+                                    self._session_pending_approvals.pop(session_id, None)
                     finally:
                         if turn_id is not None:
                             # What a later bare retry may withdraw: the answer segments this turn sent.
@@ -1186,23 +1202,15 @@ class ChrysAcpServer:
             except Exception as exc:
                 raise _request_error(exc) from exc
             return _rollback_result_payload(result)
-        if method == "sub_agent/retry":
+        if method == "sub_agent/retry" or method == "sub_agent/abort":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             invocation_id = _string_param(params, "invocationId") or _string_param(params, "invocation_id")
             if not invocation_id:
                 raise invalid_params({"details": "invocationId is required."})
+            pause_id = _string_param(params, "pauseEventId") or _string_param(params, "pause_event_id")
+            act = self._manager.retry_sub_agent if method == "sub_agent/retry" else self._manager.abort_sub_agent
             try:
-                await self._manager.retry_sub_agent(session_id, invocation_id)
-            except Exception as exc:
-                raise _request_error(exc) from exc
-            return {}
-        if method == "sub_agent/abort":
-            session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
-            invocation_id = _string_param(params, "invocationId") or _string_param(params, "invocation_id")
-            if not invocation_id:
-                raise invalid_params({"details": "invocationId is required."})
-            try:
-                await self._manager.abort_sub_agent(session_id, invocation_id)
+                await act(session_id, invocation_id, pause_id)
             except Exception as exc:
                 raise _request_error(exc) from exc
             return {}
@@ -1393,13 +1401,14 @@ class ChrysAcpServer:
         event: Event,
         bridge: AcpEventBridge,
         pending_approvals: dict[str, ApprovalRequest],
+        waits: set[asyncio.Task[None]] | None = None,
     ) -> None:
         if isinstance(event, ApprovalRequest):
             if event.judging:
                 if (session_id, event.request_id) not in self._permission_cancel_tombstones:
                     pending_approvals[event.request_id] = event
             else:
-                await self._request_permission(session_id, event, bridge=bridge)
+                await _ask_during_turn(waits, self._request_permission(session_id, event, bridge=bridge))
             return
         if isinstance(event, SandboxAccessDenied):
             await self._client_or_error().ext_notification(
@@ -1427,16 +1436,23 @@ class ChrysAcpServer:
                     "requestId": event.request_id,
                     "approved": event.approved,
                     "reason": event.reason,
-                    **({"toolCallId": request.call_id or event.request_id} if request is not None else {}),
+                    **({"toolCallId": _permission_id(request)} if request is not None else {}),
+                    **(
+                        {"runId": request.origin.invocation_id}
+                        if request and request.origin and request.origin.kind == "sub_agent"
+                        else {}
+                    ),
                     **({"triggered": list(event.triggered)} if event.triggered else {}),
                     **({"failureReason": event.failure_reason} if event.failure_reason else {}),
                 },
             )
             if request is not None and not event.approved and cancel_key not in self._permission_cancel_tombstones:
-                await self._request_permission(session_id, request, reason=event.reason, bridge=bridge)
+                await _ask_during_turn(
+                    waits, self._request_permission(session_id, request, reason=event.reason, bridge=bridge)
+                )
             return
         if isinstance(event, QuestionToUser):
-            await self._request_input(session_id, event)
+            await _ask_during_turn(waits, self._request_input(session_id, event))
             return
         # The turn context is established before the notification announces it:
         # the notification is itself a labeled update in this session's stream,
@@ -1445,6 +1461,12 @@ class ChrysAcpServer:
             bridge.begin_turn(event.turn_id, event.turn_number)
         if await self._handle_turn_event(session_id, event, bridge):
             return
+        if not bridge.accepts(event):
+            return
+        if isinstance(event, InvocationDelegationsDrained):
+            for result in event.settlements:
+                if result.origin.parent == event.origin and bridge.accepts(result):
+                    await self._handle_chrys_extension_event(session_id, result)
         if await self._handle_chrys_extension_event(session_id, event):
             return
         for update in bridge.updates_for_event(event):
@@ -1793,6 +1815,33 @@ class ChrysAcpServer:
         # notification carries the rich nested detail, and returning False lets
         # AcpEventBridge also project standard `session/update` tool-call progress
         # onto the parent tool call — so standard-only clients aren't regressed.
+        if isinstance(event, InvocationSettled):
+            identity = {
+                "sessionId": event_session_id,
+                "agentName": event.agent_name,
+                "invocationId": event.origin.invocation_id,
+            }
+            await client.ext_notification(
+                "chrys/sub_agent_settled",
+                {
+                    **identity,
+                    "parentCallId": event.parent_call_id,
+                    "toolName": event.tool_name,
+                    "status": event.status,
+                    "cancelSource": event.cancel_source,
+                    "durationMs": event.duration_ms,
+                    "totalUsageTokens": event.total_usage_tokens,
+                },
+            )
+            if event.status != "completed":
+                if event.cancel_source == "parent":
+                    await client.ext_notification("chrys/sub_agent_cascade_aborted", identity)
+                else:
+                    await client.ext_notification(
+                        "chrys/sub_agent_aborted",
+                        {**identity, "lastError": event.card_text, **failure_fields(None, None, None)},
+                    )
+            return False
         if isinstance(event, InvocationStarted):
             await client.ext_notification(
                 "chrys/sub_agent_invocation_start",
@@ -1841,6 +1890,7 @@ class ChrysAcpServer:
                     "agentName": event.agent_name,
                     "invocationId": event.origin.invocation_id,
                     "toolCallCount": event.tool_call_count,
+                    **({"stopping": True} if event.stopping else {}),
                     "totalTokens": event.total_tokens,
                     "totalUsageTokens": event.total_usage_tokens,
                     "usageUnreportedAttempts": event.usage_unreported_attempts,
@@ -1914,6 +1964,7 @@ class ChrysAcpServer:
                     "reason": event.reason,
                     "lastError": event.last_error,
                     "retryAttempts": event.retry_attempts,
+                    **({"pauseEventId": event.event_id} if event.parent_call_id else {}),
                     **failure_fields(event.last_error_facts, event.last_error_display, event.last_error_hint),
                 },
             )
@@ -2345,7 +2396,8 @@ class ChrysAcpServer:
     ) -> None:
         client = self._client_or_error()
         remember: ReuseChoice = ""
-        event_bus = self._manager.get(session_id).host.event_bus
+        session = self._manager.get(session_id)
+        event_bus = session.host.event_bus
         if event.human_only and self._legacy_chrys_permission_client:
             await event_bus.publish(
                 ApprovalResponse(
@@ -2364,13 +2416,22 @@ class ChrysAcpServer:
             display_args = {**display_args, "grant_folder": folder}
         if event.file_referent is not None:
             display_args = {**display_args, "symlink_referent": event.file_referent}
+        confirmations = session.hook_confirmations
+        prefix, owner = child_permission_identity(event, confirmations.aliases if confirmations else None)
+        kind = acp_tool_kind(event.tool_kind, event.tool_name)
+        content = None
+        if owner and kind == "edit":
+            # Some clients show only the body for edit permissions, even with a title.
+            path = event.args.get("path")
+            target = f" {path}" if isinstance(path, str) else ""
+            content = [tool_content(text_block(f"{prefix}{event.tool_name}{target}"))]
         tool_call = acp_schema.ToolCallUpdate(
-            # Approval responses correlate by request_id; the permission card
-            # identifies the invocation call that owns its progress updates.
-            toolCallId=event.call_id or event.request_id,
-            title=tool_call_title(event.tool_name, event.tool_kind, event.args, intent_summary=event.intent_summary),
-            kind=acp_tool_kind(event.tool_kind, event.tool_name),
+            toolCallId=_permission_id(event),
+            title=prefix
+            + tool_call_title(event.tool_name, event.tool_kind, event.args, intent_summary=event.intent_summary),
+            kind=kind,
             status="pending",
+            content=content,
             rawInput=to_json_object(display_args),
             rawOutput=reason or None,
             field_meta=with_chrys_metadata(
@@ -2378,6 +2439,8 @@ class ChrysAcpServer:
                 {
                     "toolName": event.tool_name,
                     "toolKind": event.tool_kind or event.presentation_kind,
+                    **owner,
+                    **({"originalCallId": event.call_id} if owner and event.call_id else {}),
                     **({"approvalRequestId": event.request_id} if event.request_id else {}),
                     **({"humanOnly": True} if event.human_only else {}),
                 },
@@ -2495,6 +2558,7 @@ class ChrysAcpServer:
 
             if (
                 approved
+                and not owner
                 and bridge is not None
                 and (resume_update := bridge.resume_tool_call_update(event.call_id)) is not None
             ):
@@ -2547,16 +2611,22 @@ class ChrysAcpServer:
         finally:
             if self._pending_permission_cancels.get(cancel_key) is cancel_future:
                 self._pending_permission_cancels.pop(cancel_key, None)
-        await event_bus.publish(
-            ApprovalResponse(
-                request_id=event.request_id,
-                approved=approved,
-                outcome=outcome,
-                reason=reason_text,
-                session_id=event.session_id or session_id,
-                remember_choice=remember,
+        try:
+            await event_bus.publish(
+                ApprovalResponse(
+                    request_id=event.request_id,
+                    approved=approved,
+                    outcome=outcome,
+                    reason=reason_text,
+                    session_id=event.session_id or session_id,
+                    remember_choice=remember,
+                )
             )
-        )
+        finally:
+            if owner:
+                await settle_permission_card(
+                    client, session_id, tool_call.tool_call_id, "completed" if approved else "failed"
+                )
 
     def _client_or_error(self) -> Client:
         if self._client is None:
@@ -2731,6 +2801,23 @@ def _prompt_usage_payload(event: UsageUpdate) -> dict[str, int]:
     if event.total_session_cache_hit_tokens is not None:
         payload["cachedReadTokens"] = max(0, event.total_session_cache_hit_tokens)
     return payload
+
+
+async def _ask_during_turn(waits: set[asyncio.Task[None]] | None, request: Coroutine[Any, Any, None]) -> None:
+    """Register cancellation synchronously. Only waiting for the human leaves the serial stream."""
+    if waits is None:
+        await request
+        return
+    task = asyncio.create_task(request, eager_start=True)
+    waits.add(task)
+    task.add_done_callback(waits.discard)
+    task.add_done_callback(_observe_task_exception)
+
+
+def _permission_id(event: ApprovalRequest) -> str:
+    if event.origin and event.origin.kind == "sub_agent":
+        return f"subagent-permission-{event.request_id}"
+    return event.call_id or event.request_id
 
 
 def _observe_task_exception(task: asyncio.Task[Any]) -> None:

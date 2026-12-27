@@ -39,10 +39,20 @@ async def test_main_and_child_approval_edits_reach_their_own_cards(tmp_path, mon
         agent_engine,
         monkeypatch,
         tmp_path,
-        main=[MockResponse(tool_calls=[("Explore", "same-call", {"prompt": "old prompt"})]), MockResponse(text="done")],
+        main=[
+            MockResponse(
+                tool_calls=[
+                    ("sub_agent", "same-call", {"action": "start", "profile": "Explore", "prompt": "old prompt"})
+                ]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 1})]),
+            MockResponse(text="done"),
+        ],
         child=[MockResponse(tool_calls=[("read_file", "same-call", {"path": "old.txt"})]), MockResponse(text="read")],
     )
-    engine.current.loaded.bindings.approval._policy = ApprovalPolicy(ApprovalConfig(default="require"))
+    engine.current.loaded.bindings.approval._policy = ApprovalPolicy(
+        ApprovalConfig(default="require", overrides={"sleep": "skip"})
+    )
     events, cards = [], []
 
     class Panel:
@@ -60,7 +70,11 @@ async def test_main_and_child_approval_edits_reach_their_own_cards(tmp_path, mon
     )
 
     async def approve(event: ApprovalRequest):
-        args = {"prompt": "edited prompt"} if event.tool_name == "Explore" else {"path": str(target)}
+        args = (
+            {"action": "start", "profile": "Explore", "prompt": "edited prompt"}
+            if event.tool_name == "Explore"
+            else {"path": str(target)}
+        )
         await engine.event_bus.publish(ApprovalResponse(request_id=event.request_id, approved=True, modified_args=args))
 
     async def updated(event: InvocationToolCallArgsUpdated):
@@ -77,7 +91,7 @@ async def test_main_and_child_approval_edits_reach_their_own_cards(tmp_path, mon
         assert events[1].origin.parent == events[0].origin
         assert events[1].origin.invocation_id != events[0].origin.invocation_id
         assert cards == [
-            ("turn", events[0].call_id, {"prompt": "edited prompt"}),
+            ("turn", events[0].call_id, {"action": "start", "profile": "Explore", "prompt": "edited prompt"}),
             (
                 events[1].origin.invocation_id,
                 events[1].call_id,
@@ -91,7 +105,7 @@ async def test_main_and_child_approval_edits_reach_their_own_cards(tmp_path, mon
             for content in message.contents
             if content.type == "function_result"
         )
-        assert main.call_count == child.call_count == 2
+        assert main.call_count == 3 and child.call_count == 2
     finally:
         await engine.event_bus.unsubscribe(ApprovalRequest, approve)
         await engine.event_bus.unsubscribe(InvocationToolCallArgsUpdated, updated)
@@ -114,17 +128,25 @@ async def test_waiting_approval_keeps_captured_origin_after_unbind(
         agent_engine,
         monkeypatch,
         tmp_path,
-        main=[MockResponse(tool_calls=[("Explore", "same-call", {"prompt": "old"})]), MockResponse(text="done")],
+        main=[
+            MockResponse(
+                tool_calls=[("sub_agent", "same-call", {"action": "start", "profile": "Explore", "prompt": "old"})]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 1})]),
+            MockResponse(text="done"),
+        ],
         child=[MockResponse(tool_calls=[("read_file", "same-call", {"path": "old.txt"})]), MockResponse(text="read")],
     )
-    engine.current.loaded.bindings.approval._policy = ApprovalPolicy(ApprovalConfig(default="require"))
+    engine.current.loaded.bindings.approval._policy = ApprovalPolicy(
+        ApprovalConfig(default="require", overrides={"sleep": "skip"})
+    )
     entered, release = asyncio.Event(), asyncio.Event()
     captured = []
     events, cards, successor_events = [], [], []
     original_process = ApprovalMiddleware.process
 
     async def process(middleware, context, call_next):
-        if context.function.name == ("Explore" if kind == "turn" else "read_file"):
+        if context.function.name == ("sub_agent" if kind == "turn" else "read_file"):
             captured.append((middleware, middleware._publisher))
         return await original_process(middleware, context, call_next)
 
@@ -148,7 +170,11 @@ async def test_waiting_approval_keeps_captured_origin_after_unbind(
         if event.tool_name == ("Explore" if kind == "turn" else "read_file"):
             entered.set()
             await release.wait()
-        args = {"prompt": "edited prompt"} if event.tool_name == "Explore" else {"path": str(target)}
+        args = (
+            {"action": "start", "profile": "Explore", "prompt": "edited prompt"}
+            if event.tool_name == "Explore"
+            else {"path": str(target)}
+        )
         await engine.event_bus.publish(ApprovalResponse(request_id=event.request_id, approved=True, modified_args=args))
 
     async def updated(event):
@@ -184,7 +210,7 @@ async def test_waiting_approval_keeps_captured_origin_after_unbind(
         assert [card for card in cards if card[0] == key] == [(key, "same-call", owned[0].args)]
         assert not [card for card in cards if card[0] == "successor"]
         assert successor_events == []
-        assert main.call_count == child.call_count == 2
+        assert main.call_count == 3 and child.call_count == 2
     finally:
         release.set()
         await engine.event_bus.unsubscribe(ApprovalRequest, approve)

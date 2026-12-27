@@ -590,7 +590,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
         warn_threshold_pct: float = 0.50,
         automatic_compaction: bool = True,
-        sub_agent_names: list[str] | None = None,
+        sub_agent_names: list[str] | str | None = None,
         shell_tool_enabled: bool = False,
         workspace_section: bool = False,
         tool_names: list[str] | None = None,

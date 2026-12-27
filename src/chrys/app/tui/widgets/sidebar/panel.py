@@ -20,6 +20,7 @@ from chrys.app.tui.widgets.sidebar.context import ContextPanel, ContextUsageStat
 from chrys.app.tui.widgets.sidebar.debug import DebugPanel
 from chrys.app.tui.widgets.sidebar.diff_preview import DiffPreview, SidebarChatPanel
 from chrys.app.tui.widgets.sidebar.hooks import HookRunList
+from chrys.app.tui.widgets.sidebar.sub_agents import SubAgentList
 from chrys.app.tui.widgets.sidebar.tasks import TasksPanel, TodoListState
 from chrys.app.tui.widgets.sidebar.toc import ConversationToc
 from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
@@ -28,6 +29,7 @@ from chrys.foundation.i18n import MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 
 _SIDEBAR_CHAT = msg("tui.sidebar.tab.chat", fallback="Chat")
+_SIDEBAR_SUB_AGENTS = msg("tui.sidebar.tab.sub_agents", fallback="Subagents")
 _SIDEBAR_TASKS = msg("tui.sidebar.tab.tasks", fallback="Tasks")
 _SIDEBAR_HOOKS = msg("tui.sidebar.tab.hooks", fallback="Hooks")
 _SIDEBAR_CONTEXT = msg("tui.sidebar.tab.context", fallback="Context")
@@ -36,6 +38,7 @@ _SIDEBAR_BUDDY = msg("tui.sidebar.tab.buddy", fallback="Buddy")
 _SIDEBAR_TAB_LABELS: tuple[MessageDef, ...] = (
     workspace_labels.WORKSPACE,
     _SIDEBAR_CHAT,
+    _SIDEBAR_SUB_AGENTS,
     _SIDEBAR_TASKS,
     _SIDEBAR_CONTEXT,
     _SIDEBAR_HOOKS,
@@ -44,7 +47,7 @@ _SIDEBAR_TAB_LABELS: tuple[MessageDef, ...] = (
 )
 SIDEBAR_HOOKS_TAB = "tab-hooks"
 # Workflow runs build their own hook managers, which the run log does not record.
-_WORKFLOW_HIDDEN_TABS = ("tab-workspace", "tab-toc", "tab-tasks", SIDEBAR_HOOKS_TAB, "tab-context")
+_WORKFLOW_HIDDEN_TABS = ("tab-workspace", "tab-toc", "tab-sub-agents", "tab-tasks", SIDEBAR_HOOKS_TAB, "tab-context")
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -53,6 +56,7 @@ if TYPE_CHECKING:
     from textual.geometry import Size
 
     from chrys.app.tui.i18n import LocaleController
+    from chrys.app.tui.widgets.chat.delegations import Delegation
     from chrys.foundation.models.background_tasks import BackgroundTaskView
 
 
@@ -78,6 +82,7 @@ class SidebarPanel(Widget, can_focus=False):
     SidebarPanel.-shell-active DiffPreview > #diff-preview-box,
     SidebarPanel.-shell-active ConversationToc > #toc-box,
     SidebarPanel.-shell-active TasksPanel > #tasks-todos,
+    SidebarPanel.-shell-active SubAgentList,
     SidebarPanel.-shell-active BackgroundTaskList {
         border: round $tui-border-warning-darken-1 $inner-border-opacity;
     }
@@ -112,6 +117,8 @@ class SidebarPanel(Widget, can_focus=False):
                 yield WorkspacePanel(locale_controller=self._locale_controller)
             with TabPane(self._localized_content(_SIDEBAR_CHAT.bind()), id="tab-toc"):
                 yield SidebarChatPanel(locale_controller=self._locale_controller)
+            with TabPane(self._localized_content(_SIDEBAR_SUB_AGENTS.bind()), id="tab-sub-agents"):
+                yield SubAgentList(locale_controller=self._locale_controller)
             with TabPane(self._localized_content(_SIDEBAR_TASKS.bind()), id="tab-tasks"):
                 yield TasksPanel(locale_controller=self._locale_controller).data_bind(
                     todo_state=SidebarPanel.todo_state,
@@ -159,6 +166,7 @@ class SidebarPanel(Widget, can_focus=False):
             tab.label = self._localized_content(definition.bind())
         self.query_one(WorkspacePanel).refresh_localization()
         self.context_panel.refresh_localization()
+        self.query_one(SubAgentList).refresh_localization()
         self.tasks_panel.refresh_localization()
         self.hooks_panel.refresh_localization()
         self.toc_panel.refresh_localization()
@@ -230,6 +238,12 @@ class SidebarPanel(Widget, can_focus=False):
     @on(TabbedContent.TabActivated, pane="#tab-toc")
     def _chat_tab_activated(self) -> None:
         self.query_one(SidebarChatPanel).screen_resumed()
+
+    def set_sub_agents(self, runs: tuple[Delegation, ...]) -> None:
+        self.query_one(SubAgentList).set_runs(runs)
+
+    def reveal_sub_agent(self, run_id: str) -> None:
+        self.query_one(SubAgentList).reveal(run_id)
 
     def set_workflow_mode(self, workflow: bool) -> None:
         """Keep chat-only panels out of workflow navigation, retaining the chat selection."""

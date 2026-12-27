@@ -303,6 +303,10 @@ class _CallRecord:
     provider_call_id: str = ""
     provider_status: str = ""
 
+    def output_text(self) -> str:
+        text = _tool_content_text_from_bounded(self.content)
+        return text or (preview_text(self.raw_output) if self.raw_output is not None else "")
+
 
 def _explicit_hosted_extension(update: ToolCallStart | ToolCallProgress) -> dict[str, Any]:
     """Read hosted presentation metadata only when the remote explicitly sends it."""
@@ -350,6 +354,7 @@ class AcpUpdateTranslator:
         completed_before: int = 0,
         spend_before: int = 0,
         unreported_before: int = 0,
+        delegated: bool = False,
     ) -> None:
         self._bus = event_bus
         self._session_id = session_id
@@ -358,6 +363,8 @@ class AcpUpdateTranslator:
         self.invocation_id = invocation_id
         self.attempt = attempt
         self.result_mode = result_mode
+        self.delegated = delegated
+        self.progress_omitted = False
         self.calls: dict[str, _CallRecord] = {}
         self._current_call_ids: dict[str, str] = {}
         self._call_occurrences: dict[str, int] = {}
@@ -398,7 +405,10 @@ class AcpUpdateTranslator:
 
     async def on_update(self, seq: int, notification: SessionNotification) -> None:
         update = notification.update
-        self._append_audit(seq, update)
+        # Delegated answers are reviewed once, after the transport closes.
+        # Their chunks must neither leak nor evict the tool transcript.
+        if not self.delegated:
+            self._append_audit(seq, update)
         if isinstance(update, ToolCallStart | ToolCallProgress):
             # Only a ToolCallStart seals the open segment (§7.5): progress
             # merges tool state and must not split an assistant message that
@@ -406,10 +416,10 @@ class AcpUpdateTranslator:
             # otherwise return just the suffix.
             if isinstance(update, ToolCallStart):
                 await self._seal_segment()
-            await self._merge_tool(update)
+            await self._merge_tool(seq, update)
         elif isinstance(update, AgentMessageChunk):
             await self._consume_message(update)
-        elif isinstance(update, AgentThoughtChunk):
+        elif isinstance(update, AgentThoughtChunk) and not self.delegated:
             if isinstance(update.content, TextContentBlock) and update.content.text:
                 await self._content.publish_text("reasoning", update.content.text)
         elif isinstance(update, UsageUpdate):
@@ -473,9 +483,19 @@ class AcpUpdateTranslator:
     def _append_audit_item(self, item: dict[str, Any]) -> None:
         item["attempt"] = self.attempt
         size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":"), default=str).encode())
-        if size > _AUDIT_RING_BYTES:
-            item = {"attempt": self.attempt, "seq": item.get("seq"), "update": preview_text(item)}
-            size = len(json.dumps(item, ensure_ascii=False).encode())
+        if size + 2 > _AUDIT_RING_BYTES:
+            update = item["update"]
+            if self.delegated and update["sessionUpdate"] in {"tool_call", "tool_call_update"}:
+                update["rawInput"] = {"…": "[omitted]"}
+                update["rawOutput"] = "[omitted]"
+                size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode())
+                if size + 2 > _AUDIT_RING_BYTES:
+                    # Never reinterpret a stale start as an interrupted tool.
+                    self.progress_omitted = True
+                    return
+            else:
+                item = {"attempt": self.attempt, "seq": item.get("seq"), "update": preview_text(item)}
+                size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode())
         added = size + (1 if self._audit else 0)
         while self._audit and (len(self._audit) >= _AUDIT_RING_ITEMS or self._audit_bytes + added > _AUDIT_RING_BYTES):
             removed = self._audit.popleft()
@@ -505,7 +525,7 @@ class AcpUpdateTranslator:
         self._retained_bytes = retained_bytes
         self._retained_bytes_by_call[call_id] = call_bytes
 
-    async def _merge_tool(self, update: ToolCallStart | ToolCallProgress) -> None:
+    async def _merge_tool(self, seq: int, update: ToolCallStart | ToolCallProgress) -> None:
         content = getattr(update, "content", None)
         # Before anything changes: the record never shows a half-merged update
         # while an image compresses.
@@ -581,6 +601,23 @@ class AcpUpdateTranslator:
             [image.uri or "" for image in record.image_contents],
         )
 
+        if self.delegated and not record.terminal_published:
+            # Each entry stands alone if the beginning of the call rolls out
+            # of the audit ring. Keep only the output the live card shows.
+            self._append_audit_item(
+                {
+                    "seq": seq,
+                    "update": {
+                        "sessionUpdate": update.session_update,
+                        "toolCallId": record.local_call_id,
+                        "title": record.title,
+                        "kind": record.kind,
+                        "status": record.status,
+                        "rawInput": record.raw_input,
+                        "rawOutput": record.output_text(),
+                    },
+                }
+            )
         await self._publish_start(record)
         if record.status in {"completed", "failed"}:
             await self._publish_terminal(record)
@@ -659,9 +696,7 @@ class AcpUpdateTranslator:
                 metadata = {TOOL_INTERRUPTED_METADATA_KEY: True}
                 provider_status = "interrupted"
             else:
-                result = _tool_content_text_from_bounded(record.content)
-                if not result:
-                    result = preview_text(record.raw_output)
+                result = record.output_text()
                 failed = record.status == "failed"
                 metadata = {TOOL_FAILED_METADATA_KEY: True} if failed else {}
                 provider_status = record.provider_status
@@ -715,6 +750,8 @@ class AcpUpdateTranslator:
         if text:
             self._charge(text)
             self._open_segment += text
+            if self.delegated:
+                return
             segment_id = await self._content.publish_text("answer", text)
             if segment_id is not None and segment_id not in self._final_answer_segments:
                 self._final_answer_segments.append(segment_id)
@@ -1086,6 +1123,7 @@ class AcpPermissionBroker:
                     await self._bus.publish(
                         ApprovalRequest(
                             request_id=request_id,
+                            origin=binding.origin,
                             caller_name=self._caller_name,
                             tool_name=f"acp:{presentation_title}",
                             tool_kind="",
@@ -1159,6 +1197,7 @@ class AcpPermissionBroker:
                                 ),
                                 log_dir=None,
                                 on_verdict=record_verdict,
+                                origin=binding.origin,
                                 attempt=attempt,
                                 evidence=evidence,
                             ),
@@ -1241,7 +1280,7 @@ class AcpPermissionBroker:
             questions = validate_request_input_params(params)
         except ValueError as exc:
             raise RequestError.invalid_params({"method": method}) from exc
-        if not self._allow_user_interaction:
+        if (resolved.translator is not None and resolved.translator.delegated) or not self._allow_user_interaction:
             # The same cancellation reply serves aborted and expired requests.
             # Do not publish QuestionToUser: noninteractive owners have no
             # response channel to service it.

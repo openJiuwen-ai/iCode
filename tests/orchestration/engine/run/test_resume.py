@@ -597,3 +597,47 @@ class TestResumeMultipleNotes:
         # Both notes live in state.
         texts = [m.text for m in msgs if m.role == "user"]
         assert texts == ["original", "note one", "note two"]
+
+
+@pytest.mark.parametrize("mode", ["poll", "continue", "note"])
+async def test_resume_preserves_reports_but_only_polls_keep_live_reminders(mode):
+    from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY
+
+    def notice(kind):
+        return Message("user", [kind], additional_properties={HistoryMarkerKind.SUB_AGENT_NOTICE_KEY: kind})
+
+    def draft(text):
+        return Message("assistant", [Content.from_text(text, additional_properties={ANSWER_SEGMENT_KEY: text})])
+
+    user = Message("user", ["task"])
+    report = notice("report")
+    first = notice("reminder")
+    second = notice("reminder")
+    injected1 = Message("user", ["guide"], additional_properties={HistoryMarkerKind.INJECTED_KEY: True})
+    injected2 = Message("user", ["guide"], additional_properties={HistoryMarkerKind.INJECTED_KEY: True})
+    before = [user, report, first, injected1, draft("draft"), second, injected2]
+    executor = make_resume_harness([*before, draft("partial")])
+    if mode != "continue":
+        executor.inputs.pending_continuation_token = {"response_id": "pending"}
+        executor.backend.service_session_id = "prefix"
+    withdrawn = []
+
+    async def withdraw(segments):
+        withdrawn.extend(segments)
+
+    async with executor.inputs.retry_request("more" if mode == "note" else "", withdraw=withdraw) as request:
+        history = executor.backend.session.state["chrys_history"]["messages"]
+        if mode == "poll":
+            assert history == before and withdrawn == ["partial"]
+            assert executor.backend.service_session_id == "prefix"
+            assert not request.messages
+        elif mode == "note":
+            assert history == [user, report, injected1, injected2]
+            assert withdrawn == ["partial", "draft"]
+            assert [m.text for m in request.messages] == ["more"]
+            assert executor.inputs.pending_continuation_token is None
+            assert executor.backend.service_session_id == ""
+        else:
+            assert history == [user, report, injected1]
+            assert withdrawn == ["partial", "draft"]
+            assert [m.text for m in request.messages] == ["guide"]

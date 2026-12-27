@@ -30,6 +30,7 @@ from chrys.foundation.errors import ProviderResponseError
 from chrys.foundation.hosted_tools import HOSTED_WIRE_REPLAY_PROPERTY_KEYS
 from chrys.foundation.models.approval_evidence import read_content_provenance
 from chrys.foundation.models.history_markers import ANTHROPIC_THINKING_STRIPPED_KEY, HistoryMarkerKind
+from chrys.foundation.models.turns import sub_agent_notice
 from chrys.foundation.reasoning_origin import (
     REASONING_ORIGIN_KEY,
     TOOL_CALL_EXTRA_CONTENT_KEY,
@@ -969,11 +970,14 @@ def _serialize_message(message: Message, *, generated_text: list[str] | None = N
     # The model receives generated text after JSON decoding. Keep structural
     # overhead, but transport escaping is not part of the model's input.
     if generated_text is not None and message.role == "user":
+        # Count the report's own JSON escaping once, regardless of its
+        # untrusted evidence label.
+        is_report = sub_agent_notice(message) == "report"
         for content, serialized in zip(message.contents, serialized_contents, strict=True):
             if content.type != "text" or not content.text:
                 continue
             provenance = read_content_provenance(content.additional_properties)
-            if provenance is not None and provenance.source == "system_generated":
+            if is_report or (provenance is not None and provenance.source == "system_generated"):
                 generated_text.append(content.text)
                 serialized["text"] = ""
     payload = {

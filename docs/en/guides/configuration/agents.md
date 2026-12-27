@@ -105,15 +105,15 @@ Code Agent and Q&A Agent can serve as main agents; Explore, General, and [extern
 
 1. Select the agent on the left and open the **Sub-Agents** tab.
 2. Click **+ Add** and choose a sub-agent.
-3. Configure **Tool Name**, **Tool Description** (defaults to the sub-agent's own name and description if blank), and **Max Concurrency**.
+3. Configure **Invocation Alias**, **Profile Description** (defaults to the sub-agent's own name and description if blank), and **Max Concurrency**.
 4. Adjust **Max Total Concurrency** at the top if needed.
 5. Click **Save**.
 
-An agent cannot add itself or add the same sub-agent twice.
+Choose a profile other than the current agent. To use a profile more than once, give each entry a distinct invocation alias.
 
-During a task, the agent decides when to delegate based on each sub-agent's tool name and description; you can also invoke one explicitly, such as `Call <tool name> to complete <task>`.
+The agent uses aliases and descriptions to choose when to delegate. You can also ask it directly, for example `Have explore_agent check test coverage while you investigate the implementation`.
 
-A sub-agent returns its final reply to the calling agent (for external ACP agents, output depends on its [Result setting](../extensions/external-acp-agents.md#set-the-result-and-timeouts)). In the TUI, click **View details** on a sub-agent card to inspect its steps and tool calls. If a sub-agent fails in the TUI, the task pauses so you can choose **Retry** or **Abort** on the card; in `icode run` and workflows, the error is returned directly to the calling agent.
+Open **Subagents** in the sidebar or select the original chat card to inspect inputs, output and tool calls. Reminders in the chat show counts at the time they were sent. Check the sidebar for the current status. If a task pauses, you can retry or stop it while others continue. Non-interactive `icode run` reports failures directly to the parent. External ACP output depends on the [result setting](../extensions/external-acp-agents.md#set-the-result-and-timeouts).
 
 ## Switch the current agent
 

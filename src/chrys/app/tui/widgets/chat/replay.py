@@ -5,17 +5,19 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from chrys.app.tui.widgets.chat.context_fold import ContextFoldWidget
+from chrys.app.tui.widgets.chat.delegations import Delegation, delegation_reminder
 from chrys.app.tui.widgets.chat.messages import (
     INTERRUPTED_CONTINUE_ACTION_MESSAGE,
     INTERRUPTED_RETRY_ACTION_MESSAGE,
     AgentMessage,
     InterruptedMessage,
+    SystemMessage,
     ThinkingMessage,
     UserMessage,
     format_message_created_at,
@@ -40,7 +42,7 @@ from chrys.foundation.models.history_markers import (
     SUB_AGENT_STATE_DISCARDED_MESSAGE,
     HistoryMarkerKind,
 )
-from chrys.foundation.models.turns import opens_turn
+from chrys.foundation.models.turns import opens_turn, sub_agent_notice, sub_agent_reminder_id
 from chrys.foundation.text.images import is_image_media_type
 from chrys.foundation.tool_result_metadata import TOOL_INTERRUPTED_METADATA_KEY
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY, OPERATION_ID_KEY
@@ -69,6 +71,7 @@ from chrys.service.session.message_metadata import (
     persisted_tool_call_kind,
 )
 from chrys.service.session.replay_pairing import REPLAY_CALL_TYPES, index_replay_tools
+from chrys.service.session.sub_agent_transcript import report_statuses
 from chrys.service.state.folds import fold_summary
 from chrys.service.text_blocks import join_text_blocks, reconstruct_text_blocks, text_block_id
 
@@ -153,6 +156,13 @@ class ReplayUserMessage:
 
 
 @dataclass(frozen=True)
+class ReplayDelegationReminder:
+    running: int
+    paused: int
+    item_id: str
+
+
+@dataclass(frozen=True)
 class ReplayProfileSwitch:
     profile_name: str
 
@@ -205,6 +215,7 @@ class ReplaySuppressedStatus:
 ReplayEntry = (
     ReplayTurnMarker
     | ReplayUserMessage
+    | ReplayDelegationReminder
     | ReplayProfileSwitch
     | ReplayAgentMessage
     | ReplayStructuredCompletion
@@ -719,6 +730,17 @@ class HistoryReplayPlanner:
             marker = extra.get(HistoryMarkerKind.KEY)
             status_code = _recognized_status_code(extra)
 
+            if notice := sub_agent_notice(msg):
+                if notice == "reminder":
+                    entries.append(
+                        ReplayDelegationReminder(
+                            extra.get("sub_agent_running", 0),
+                            extra.get("sub_agent_paused", 0),
+                            extra.get(ANALYTICS_ITEM_ID_KEY, ""),
+                        )
+                    )
+                continue
+
             if marker == HistoryMarkerKind.TURN:
                 # A marker written before turns kept when their pass began times it from the opening message.
                 started_at = extra.get(TURN_STARTED_AT_KEY) or turn_opened_at
@@ -960,6 +982,8 @@ class HistoryReplayRenderer:
         toc: TurnTocModel,
         tool_kind_resolver: Callable[[str], str],
         *,
+        delegation_loader: Callable[[str, str, str], Awaitable[Delegation]] | None = None,
+        remember_delegation: Callable[[Delegation], None] | None = None,
         default_profile: Callable[[], str],
         localization: TranscriptLocalizationPort | None = None,
         tool_widget_configurator: Callable[[Widget], None] | None = None,
@@ -974,6 +998,9 @@ class HistoryReplayRenderer:
         self._toc = toc
         self._tool_kind_resolver = tool_kind_resolver
         self._default_profile = default_profile
+        self._delegation_loader = delegation_loader
+        self._remember_delegation = remember_delegation
+        self._reports: dict[tuple[str, str], str] = {}
         self._tool_widget_configurator = tool_widget_configurator
         self._show_reasoning = show_reasoning
         """Whether the transcript shows readable thinking; replayed, it starts folded."""
@@ -982,6 +1009,27 @@ class HistoryReplayRenderer:
         self._resolve_message = localization.render if localization is not None else format_message
         self._planner = HistoryReplayPlanner()
         self._rollback_targets = rollback_targets or set
+
+    async def _replay_delegation(self, metadata: dict[str, Any], args: dict[str, Any], call_id: str) -> Delegation:
+        alias = str(metadata.get("sub_agent_alias", ""))
+        run_id = str(metadata.get("sub_agent_invocation_id", ""))
+        status = self._reports.get((alias, run_id), "")
+        if self._delegation_loader is not None:
+            run = await self._delegation_loader(alias, run_id, status)
+        else:
+            run = Delegation(run_id, alias, "", status=status or "unknown")
+        run.parent_call_id = run.parent_call_id or call_id
+        run.prompt = run.prompt or str(metadata.get("sub_agent_approved_prompt") or args.get("prompt") or "")
+        run.follow_up_of = run.follow_up_of or str(args.get("run_id") or "")
+        if self._remember_delegation is not None:
+            self._remember_delegation(run)
+        return run
+
+    def _reminder_widget(self, entry: ReplayDelegationReminder) -> SystemMessage:
+        widget = SystemMessage(self._resolve_message(delegation_reminder(entry.running, entry.paused)))
+        if entry.item_id:
+            widget.id = sub_agent_reminder_id(entry.item_id)
+        return widget
 
     async def replay_history(
         self,
@@ -994,6 +1042,15 @@ class HistoryReplayRenderer:
         """Replay saved session messages into the chat transcript."""
         await self._ui.dismiss_welcome_for_content()
         self._ui.on_replay_started()
+        self._reports.clear()
+        for message in messages:
+            if sub_agent_notice(message) == "report":
+                self._reports.update(report_statuses(contents_text(_message_contents(message))))
+        for fold in folds or ():
+            if fold.block is not None:
+                for item in fold.block.messages:
+                    if sub_agent_notice(item) == "report":
+                        self._reports.update(report_statuses(item.text))
         show_reasoning = self._show_reasoning
         plan = self._planner.build_plan(messages, file_snapshots=file_snapshots, show_reasoning=show_reasoning)
         plan.apply_compatibility_annotations()
@@ -1063,6 +1120,10 @@ class HistoryReplayRenderer:
                         offers_discard=entry.action_label is INTERRUPTED_CONTINUE_ACTION_MESSAGE,
                     )
                 )
+                continue
+
+            if isinstance(entry, ReplayDelegationReminder):
+                widgets.append(self._reminder_widget(entry))
                 continue
 
             if isinstance(entry, ReplayUserMessage):
@@ -1203,6 +1264,10 @@ class HistoryReplayRenderer:
 
             if isinstance(entry, ReplayProfileSwitch):
                 replay_profile = entry.profile_name
+                continue
+
+            if isinstance(entry, ReplayDelegationReminder):
+                replay_widgets.append(self._reminder_widget(entry))
                 continue
 
             if isinstance(entry, ReplayUserMessage):
@@ -1420,11 +1485,23 @@ class HistoryReplayRenderer:
                     replay_image_contents = None
                 if not isinstance(replay_artifacts, list):
                     replay_artifacts = None
+                delegation = None
+                if replay_metadata and replay_metadata.get("sub_agent_async") is True:
+                    delegation = await self._replay_delegation(replay_metadata, tool_args or {}, unique_key)
+                    result = delegation.card_text
+                    name = delegation.alias
+                    tool_kind = "sub_agent"
+                    canonical_status = (
+                        "interrupted" if delegation.status in {"cancelled", "unknown"} else delegation.status
+                    )
+                    replay_duration_ms = delegation.duration_ms
+                    tool_args = {**(tool_args or {}), "prompt": delegation.prompt}
                 await group.add_collapsed_replay_tool(
                     unique_key,
                     name,
                     tool_kind,
                     args_str,
+                    delegation=delegation,
                     args=tool_args,
                     result=result,
                     file_snapshot=snapshot,

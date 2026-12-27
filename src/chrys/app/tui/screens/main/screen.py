@@ -106,6 +106,7 @@ from chrys.app.tui.util.placement import pin_fixed_placement
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
 from chrys.app.tui.util.workspace_order import WorkspaceOrder, read_workspace_order, refine_workspace_order
 from chrys.app.tui.widgets.btw import BtwFollowUpInput, BtwPage, BtwPanel, ChatColumn
+from chrys.app.tui.widgets.chat.delegations import Delegation, DelegationsChanged, SubAgentOpened, load_delegation
 from chrys.app.tui.widgets.chat.history_viewport import HistorySelectionRange
 from chrys.app.tui.widgets.chat.messages import (
     ConversationStatusAction,
@@ -118,7 +119,11 @@ from chrys.app.tui.widgets.chat.ports import TranscriptLocalizationPort
 from chrys.app.tui.widgets.chat.quote_popup import QUOTE_INPUT_UNAVAILABLE, QuoteSelectionPopup
 from chrys.app.tui.widgets.chat.renderers.ask_user import AskUserInlineSubmitted
 from chrys.app.tui.widgets.chat.renderers.sleep import SleepSkipClicked
-from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentAbortClicked, SubAgentRetryClicked
+from chrys.app.tui.widgets.chat.renderers.sub_agent import (
+    SubAgentAbortClicked,
+    SubAgentRetryClicked,
+    sub_agent_pause_reason,
+)
 from chrys.app.tui.widgets.chat.scroll_controller import scroll_gc_paused
 from chrys.app.tui.widgets.chat.selection_controller import ChatSelectionController, FallbackHistorySelection
 from chrys.app.tui.widgets.chat.session_json import SessionJsonPanel
@@ -167,6 +172,13 @@ from chrys.foundation.events.types import (
     ApprovalResponse,
     Error,
     ExecutionChanged,
+    InvocationDelegationsDrained,
+    InvocationEvent,
+    InvocationPaused,
+    InvocationProgress,
+    InvocationResumed,
+    InvocationSettled,
+    InvocationStarted,
     SessionTransitionResult,
 )
 from chrys.foundation.i18n import DisplaySequence, Localizer, MessageRef, msg
@@ -560,6 +572,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             services=self._services,
             view=self._view_adapter,
             callbacks=BackendEventCallbacks(
+                can_open_dialog=lambda: self.app.screen is self,
+                pending_changed=self._approval_pending_changed,
+                apply_delegation=self._apply_delegation,
+                has_paused_delegation=lambda: self.query_one(ChatPanel).has_paused_delegation,
                 accept_approval_update=self._accept_approval_update,
                 route_session_error=self._route_session_error,
                 reset_rollback_request=self._rollback_controller.reset_pending,
@@ -1508,6 +1524,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                     # New thinking and tool groups start folded; a click opens one.
                     thinking_expanded=_folded,
                     sub_agent_transcript_loader=self._load_sub_agent_transcript,
+                    delegation_loader=self._load_delegation,
                 ).data_bind(
                     agent_running=MainScreen.agent_running_state,
                     profile_name=MainScreen.chat_profile_name,
@@ -1565,6 +1582,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 yield SandboxIndicator()
             yield HookIndicator(locale_controller=self._locale_controller)
 
+    async def _load_delegation(self, alias: str, run_id: str, report_status: str) -> Delegation:
+        session_id = self.chat_session_id or ""
+        store = self._services.state_store
+        directory = store.session_dir(session_id) if store and session_id else None
+        return await load_delegation(directory, alias, run_id, report_status, session_id=session_id)
+
     async def _load_sub_agent_transcript(self, log_file: str) -> PersistedSubAgentTranscript | None:
         """Load a transcript relative to the currently displayed session."""
         session_id = self.chat_session_id
@@ -1587,6 +1610,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self.query_one(HookRunList).screen_resumed()
         self._workspace_page().screen_resumed()
         self._diff_preview.screen_resumed()
+        self.call_later(self._events.resume_dialogs)
         self.query_one(SuggestionList).resume_marquee()
         if self.theme_editor is not None:
             self.theme_editor.resume()
@@ -3730,6 +3754,110 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     # snake_case method name (``on_sub_agent_retry_clicked`` matches
     # ``SubAgentRetryClicked``). The screen then translates them into
     # bus events so the engine can route by ``invocation_id``.
+
+    def _approval_pending_changed(self) -> None:
+        self.post_message(DelegationsChanged())
+
+    def _apply_delegation(self, event: InvocationEvent) -> bool:
+        """Join exact child identities to their tool calls, even during parent teardown."""
+        origin = event.origin
+        if origin.session_id != self.chat_session_id:
+            return False
+        panel = self.query_one(ChatPanel)
+        if isinstance(event, InvocationStarted):
+            panel.start_delegation(event)
+        elif isinstance(event, InvocationSettled):
+            panel.settle_delegation(event)
+        elif isinstance(event, InvocationDelegationsDrained):
+            panel.drain_delegations(event)
+        else:
+            run = panel.delegations.get(origin.invocation_id)
+            if run is None and isinstance(event, (InvocationPaused, InvocationProgress)) and event.parent_call_id:
+                panel.start_delegation(
+                    InvocationStarted(
+                        origin=origin,
+                        parent_call_id=event.parent_call_id,
+                        agent_name=event.agent_name,
+                        tool_name=event.tool_name if isinstance(event, InvocationPaused) else event.agent_name,
+                        asynchronous=True,
+                    )
+                )
+                run = panel.delegations.get(origin.invocation_id)
+            if not run or run.parent != origin.parent:
+                return False
+            if not run.active or run.status == "stopping":
+                return True
+            if isinstance(event, InvocationPaused):
+                run.status, run.pause_event_id = "paused", event.event_id
+                run.pause_display = event.last_error_display or sub_agent_pause_reason(event.reason)
+                run.pause_hint = event.last_error_hint
+            elif isinstance(event, InvocationResumed):
+                run.status, run.pause_event_id = "running", ""
+            elif isinstance(event, InvocationProgress) and event.stopping:
+                run.status, run.pause_event_id = "stopping", ""
+            else:
+                return False
+            panel.update_delegation(run)
+        return True
+
+    def on_delegations_changed(self, event: DelegationsChanged) -> None:
+        from chrys.app.tui.screens.dialogs import SubAgentDetail
+
+        event.stop()
+        panel = self.query_one(ChatPanel)
+        runs = panel.delegations
+        pending = self._events.pending_origins()
+        waiting = {(origin.session_id, origin.invocation_id) for origin in pending if origin.kind == "sub_agent"}
+        for run in runs.values():
+            awaiting = run.active and (run.session_id, run.run_id) in waiting
+            if run.awaiting_approval != awaiting:
+                run.awaiting_approval = awaiting
+                panel.update_delegation(run)
+        self.query_one(SidebarPanel).set_sub_agents(tuple(runs.values()))
+        for overlay in self.app.screen_stack:
+            if isinstance(overlay, SubAgentDetail) and overlay.is_mounted and (run := runs.get(overlay.run_id)):
+                overlay.update_run(run)
+
+    def on_sub_agent_opened(self, event: SubAgentOpened) -> None:
+        event.stop()
+        self.open_delegation(event.run_id, from_sidebar=event.from_sidebar)
+
+    def open_delegation(self, run_id: str, *, from_approval: bool = False, from_sidebar: bool = False) -> None:
+        from chrys.app.tui.screens.dialogs import SubAgentDetail
+
+        run = self.query_one(ChatPanel).delegations.get(run_id)
+        if run is None or run.session_id != self.chat_session_id:
+            return
+
+        async def act(run_id: str, action: str, target_id: str) -> None:
+            if (
+                self.query_one(ChatPanel).delegations.get(run_id) is not run
+                or not run.active
+                or run.status == "stopping"
+                or run.session_id != self.chat_session_id
+            ):
+                return
+            if action == "skip_sleep":
+                await self._tool_actions.skip_sleep(target_id)
+                return
+            if target_id and target_id != run.pause_event_id:
+                return
+            send = (
+                self._tool_actions.request_sub_agent_retry
+                if action == "retry"
+                else self._tool_actions.request_sub_agent_abort
+            )
+            await send(run_id, session_id=run.session_id, pause_event_id=target_id)
+
+        detail = SubAgentDetail.from_run(
+            run, loader=self._load_sub_agent_transcript, from_approval=from_approval, on_action=act
+        )
+
+        def restore(_result: object) -> None:
+            if from_sidebar and self.chat_session_id == run.session_id:
+                self.query_one(SidebarPanel).reveal_sub_agent(run_id)
+
+        self.app.push_screen(detail, restore)
 
     async def on_sub_agent_retry_clicked(self, event: SubAgentRetryClicked) -> None:
         """Bubbled from :class:`SubAgentToolCall` Retry button."""

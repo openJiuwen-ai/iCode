@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.plugins import MANAGED_PLUGIN_BINDINGS_KEY, MANAGED_PLUGIN_HISTORY_KEY
-from chrys.foundation.models.turns import is_continuation_message
+from chrys.foundation.models.turns import is_human_user_message
 from chrys.foundation.util.lock import FileLock
 from chrys.foundation.util.session_ids import same_session_id
 from chrys.service.mutations.path_identity import ParentChain
@@ -352,7 +352,7 @@ def scan_turn_prompts(messages: Sequence[Message], out: dict[int, str], *, for_d
             continue
         if kind is not None:
             continue
-        if message.role == "user" and not is_continuation_message(message):
+        if is_human_user_message(message):
             if shortcut_pin_from_contents(message.contents, ap) is not None:
                 # The plain-text draft cannot carry the shortcut pin. Keep its turn
                 # occupied so a later prompt cannot take its place on rollback.

@@ -390,6 +390,7 @@ def test_every_declared_binding_id_has_matching_registered_provenance() -> None:
         "tui.binding.toggle_graph",
         "tui.binding.toggle_split_view",
         "tui.binding.toggle_view",
+        "tui.delegation.view",
         "tui.guides.cycle_language",
         "tui.workflow.binding.next_node",
         "tui.workflow.binding.previous_node",

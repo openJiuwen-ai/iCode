@@ -2361,6 +2361,12 @@ msgstr[0] "{path} 中有 {count} 条格式错误的审批记录未迁移。"
 msgid "startup.workdir_trust_conflict"
 msgstr "已关闭取值冲突的工作目录信任开关（{keys}）。"
 
+#. English: Retrying subagent execution.
+#. chrys-meta={"fingerprint":"0cb4ecb554ca7d9e92c241415a91d2273b81403dc487cdfd9f900f2eb14b2165","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/invoker/origin.py
+msgid "sub_agent.retrying"
+msgstr "正在重试子任务。"
+
 #. English: Continue
 #. chrys-meta={"fingerprint":"167e575361c5e16ba03f613cc29c5da6ba716b02f2d070a5e8a84325e46e1e26","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/chat/messages.py
@@ -3755,17 +3761,17 @@ msgstr "子智能体"
 msgid "tui.agent_config.subagents.title"
 msgstr "子智能体"
 
-#. English: Tool Description
-#. chrys-meta={"fingerprint":"8a0b0c5072fa5ab19b604e782774f11cfcc6b0aad3f119e9e5338f8b085d2ddf","multiline":false,"placeholders":[]}
+#. English: Profile Description
+#. chrys-meta={"fingerprint":"d365a637e5f68d409e7938df4bd8713d6406f0370ecceab6c110fbded1c4d018","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/subagents.py
 msgid "tui.agent_config.subagents.tool_description"
-msgstr "工具描述"
+msgstr "配置描述"
 
-#. English: Tool Name
-#. chrys-meta={"fingerprint":"de0ce868ae7154350c2d63f637054d8af2103527851dbebbcf02fa00c6dd1933","multiline":false,"placeholders":[]}
+#. English: Invocation Alias
+#. chrys-meta={"fingerprint":"9f759f6f6ab5ae1ae2f9817c63f907a4b56539f5c51abc9f1507ef66267d384a","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/agents/panels/subagents.py
 msgid "tui.agent_config.subagents.tool_name"
-msgstr "工具名称"
+msgstr "调用别名"
 
 #. English: ACP Settings
 #. chrys-meta={"fingerprint":"c81d21e9616cc4b4ab0da4608952e44b525c93e53e4d630f6524574fd075fcdb","multiline":false,"placeholders":[]}
@@ -4310,29 +4316,17 @@ msgstr "{label}第 {row} 行：键“{key}”重复。"
 msgid "tui.agent_config.validation.duplicate_skill_directory"
 msgstr "“{path}”与 Skill 目录 {other_index} 重复（{detail}）。"
 
-#. English: Duplicate sub-agent profile: '{name}'.
-#. chrys-meta={"fingerprint":"bed972d43638fefcd80cd75ad36e835221ee40e15168fa8d71f39f30e3510139","multiline":true,"placeholders":["name"]}
-#: src/chrys/app/tui/screens/agents/validation_messages.py
-msgid "tui.agent_config.validation.duplicate_sub_agent_profile"
-msgstr "子智能体配置文件重复：“{name}”。"
-
-#. English: duplicate sub-agent profile: '{name}'.
-#. chrys-meta={"fingerprint":"33277159570a8a2c022d76bafb23fd785a3c4d83d7f3183fdeae1c99d45646db","multiline":true,"placeholders":["name"]}
-#: src/chrys/app/tui/screens/agents/validation_messages.py
-msgid "tui.agent_config.validation.duplicate_sub_agent_profile_lower"
-msgstr "子智能体配置文件重复：“{name}”。"
-
-#. English: Duplicate sub-agent tool name: '{name}'.
-#. chrys-meta={"fingerprint":"86bb2deae389c68cb36dcbd71801a1a3a3b425e232212c932ed634de954a5f50","multiline":true,"placeholders":["name"]}
+#. English: Duplicate sub-agent alias: '{name}'.
+#. chrys-meta={"fingerprint":"796fc26e9d5f87b4c84f54cf022d90b59bf00ad26e0d4eedaac673958cbd411d","multiline":true,"placeholders":["name"]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.duplicate_sub_agent_tool"
-msgstr "子智能体工具名称重复：“{name}”。"
+msgstr "子智能体调用别名重复：“{name}”。"
 
-#. English: duplicate sub-agent tool name: '{name}'.
-#. chrys-meta={"fingerprint":"b997b74abf54ede060c51431081c38a8075118ece57be0f6ba08a905f3fb404d","multiline":true,"placeholders":["name"]}
+#. English: duplicate sub-agent alias: '{name}'.
+#. chrys-meta={"fingerprint":"a2f62056fcc921911fd32690b38f2d0724c226e065b0b9da753c9e54b382fea1","multiline":true,"placeholders":["name"]}
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.duplicate_sub_agent_tool_lower"
-msgstr "子智能体工具名称重复：“{name}”。"
+msgstr "子智能体调用别名重复：“{name}”。"
 
 #. English: description
 #. chrys-meta={"fingerprint":"308d6e849480140c3c363a9c3658c8a64a2b319d879a8658f736176e13468588","multiline":false,"placeholders":[]}
@@ -4460,6 +4454,13 @@ msgstr "请先修复验证错误，再切换智能体或应用结构性更改。
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.greater_than_zero"
 msgstr "大于零"
+
+#. English: Use an unreserved single-line alias without leading or trailing
+#. spaces.
+#. chrys-meta={"fingerprint":"f7d6516880010579e9eff8c7de783e00d7162528457fab7ad2d9915d2946e10e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/agents/validation_messages.py
+msgid "tui.agent_config.validation.invalid_sub_agent_alias"
+msgstr "调用别名应为单行，不能使用保留名，首尾不能包含空格。"
 
 #. English: name
 #. chrys-meta={"fingerprint":"3dcabe1e00d824c55292c5b7abe1e71f5dcb7950900af17a6a06d3c3cc893b75","multiline":false,"placeholders":[]}
@@ -4697,13 +4698,6 @@ msgstr "Skill 目录 {index}"
 #: src/chrys/app/tui/screens/agents/validation_messages.py
 msgid "tui.agent_config.validation.sub_agent_context"
 msgstr "子智能体 {index}"
-
-#. English: tool name must be a valid identifier (letters, digits, underscores,
-#. starting with a letter or underscore).
-#. chrys-meta={"fingerprint":"54e50eca317c1c007769bb021f195f694acd1e461c68cbc70d879ce075fd6d40","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/agents/validation_messages.py
-msgid "tui.agent_config.validation.tool_name_identifier"
-msgstr "工具名称必须是有效标识符（可包含字母、数字和下划线，并以字母或下划线开头）。"
 
 #. English: zero or greater
 #. chrys-meta={"fingerprint":"1cd86b343efd25b833730f747d10b0008cba2001869305dd1a9e7bea0e86b8d4","multiline":false,"placeholders":[]}
@@ -7351,6 +7345,94 @@ msgstr "你的消息已复制"
 #: src/chrys/app/tui/widgets/sidebar/debug.py
 msgid "tui.debug.copy.event_stream"
 msgstr "事件流已复制"
+
+#. English: Reminder sent · {count} subagent was running
+#. English-plural: Reminder sent · {count} subagents were running
+#. chrys-meta={"fingerprint":"31dc14b1ded60a9e576ef7fad30c6c221b988de25671e286330c4468b449dd76","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.active"
+msgid_plural "tui.delegation.active#plural"
+msgstr[0] "已发送提醒 · 当时有 {count} 个子任务在运行"
+
+#. English: Reminder sent · {running} running · {paused} paused
+#. chrys-meta={"fingerprint":"6ee4b149175ac1020c268ad262b6827fe52f93b47573efa0b647972538d11c45","multiline":false,"placeholders":["paused","running"]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.both"
+msgstr "已发送提醒 · 当时有 {running} 个子任务在运行，{paused} 个已暂停"
+
+#. English: Completed
+#. chrys-meta={"fingerprint":"4cf8b2184f98e7808d3755af198aacfcf7cac8b13ee3c48610687777f50bab2b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.completed"
+msgstr "已完成"
+
+#. English: Failed
+#. chrys-meta={"fingerprint":"13d2e4ee23334630408fe0ffecabfab3876a64d44dd00ffaefb56d8ca90b0da8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.failed"
+msgstr "失败"
+
+#. English: Interrupted
+#. chrys-meta={"fingerprint":"a36b77fe0cac89a83f2662942ca0ed1b884c22e9856969f805a67576f67b4238","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.interrupted"
+msgstr "已中断"
+
+#. English: Paused
+#. chrys-meta={"fingerprint":"6e1674756d601e063a27ba0a862b47f71ce8458dda1046da1ddd41bc83987d70","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.paused"
+msgstr "已暂停"
+
+#. English: Awaiting approval
+#. chrys-meta={"fingerprint":"af9273ae953908fbf2a2ae8a6041b2ada369f4412031eef10665bdcd16284cd4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.pending"
+msgstr "待审批"
+
+#. English: Running
+#. chrys-meta={"fingerprint":"61a2aeda80d59437168b4b7bc658041f325ac68b5be1b7051f26c611fddf50af","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.running"
+msgstr "运行中"
+
+#. English: Stopped
+#. chrys-meta={"fingerprint":"e95894b92173c39383daede814c37191bad27c3bccbfc042bfd7ca81e8027a7d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.stopped"
+msgstr "已停止"
+
+#. English: Stopping
+#. chrys-meta={"fingerprint":"38f06e5a0d85bb38bad41b0915a776d0851f35507ef429f29a3f906eb82b81ac","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.stopping"
+msgstr "正在停止"
+
+#. English: Status unavailable
+#. chrys-meta={"fingerprint":"7761cbae65f0baee0f0ce2369ad883871e92cfdb8aeccba2ba7ac6538f7c127a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.unknown"
+msgstr "状态未保留"
+
+#. English: {status} · Not included in reply
+#. chrys-meta={"fingerprint":"649263181bdcaab110e93c03a72249a87de33e5826324022e43a3a033259a82c","multiline":false,"placeholders":["status"]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.unsent"
+msgstr "{status} · 未纳入答复"
+
+#. English: View subagent
+#. chrys-meta={"fingerprint":"8b5f4cadb8449efcd60a1e901dad9bdc5be91b3117263a0db61082f2c1cf4c92","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.view"
+msgstr "查看子任务"
+
+#. English: Reminder sent · {count} subagent was paused
+#. English-plural: Reminder sent · {count} subagents were paused
+#. chrys-meta={"fingerprint":"97cd6b3b4919d52e4a818a50228975c9a802ed0f387f3d8187c199d493736dbb","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/delegations.py
+msgid "tui.delegation.waiting"
+msgid_plural "tui.delegation.waiting#plural"
+msgstr[0] "已发送提醒 · 当时有 {count} 个子任务暂停"
 
 #. English: Copied Mermaid source
 #. chrys-meta={"fingerprint":"5ec52123fe1aa53b9f6ada4bfc4329ae2ec9ded3e6426f9481dd688459a22c75","multiline":false,"placeholders":[]}
@@ -15210,6 +15292,60 @@ msgid "tui.sidebar.hooks.title_active"
 msgid_plural "tui.sidebar.hooks.title_active#plural"
 msgstr[0] "钩子（{count} 个进行中）"
 
+#. English: No subagent tasks
+#. chrys-meta={"fingerprint":"78315f7c182d4bbdc80091cf468d0e58dc8852d45282754d428fd6704fff7136","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.empty"
+msgstr "暂无子智能体任务"
+
+#. English: Hide ended
+#. chrys-meta={"fingerprint":"3412d3263dbc705178715caf6907cbbbe64f8eade7dd0bac7395d1daf341993f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.hide"
+msgstr "收起已结束"
+
+#. English: No active tasks
+#. chrys-meta={"fingerprint":"fa22bab5c5300624905b94e2bdb06bfbfb18d2eaabaa4a322b384ae2dab67a3a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.idle"
+msgstr "暂无活动任务"
+
+#. English: {count} paused
+#. English-plural: {count} paused
+#. chrys-meta={"fingerprint":"65eb150754e6ba9fb572547ea9d3cf3e7d515dc0c072d5c7c6ceb95048a2d2c9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.paused"
+msgid_plural "tui.sidebar.sub_agents.paused#plural"
+msgstr[0] "{count} 暂停"
+
+#. English: {count} running
+#. English-plural: {count} running
+#. chrys-meta={"fingerprint":"b5790ac72373b35a512b9f6d48723903b113d751549fbf0362ce9714faca02d8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.running"
+msgid_plural "tui.sidebar.sub_agents.running#plural"
+msgstr[0] "{count} 运行"
+
+#. English: Show ended
+#. chrys-meta={"fingerprint":"3f86251c0f1864b08d981e1b5af35610b1b39bbfc37f665775d47cf0dead0b5d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.show"
+msgstr "展开已结束"
+
+#. English: {count} stopping
+#. English-plural: {count} stopping
+#. chrys-meta={"fingerprint":"97623fffc9429c1b821b1feb1ec7f6faca5109f578f8cb4e2e02c47e54f9cf10","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.stopping"
+msgid_plural "tui.sidebar.sub_agents.stopping#plural"
+msgstr[0] "{count} 停止中"
+
+#. English: Subagents
+#. chrys-meta={"fingerprint":"94813a9522d736a42b9c6dcff6138bd2bc3932c2ca1c73e080e4c9c73466f191","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/sub_agents.py
+msgid "tui.sidebar.sub_agents.title"
+msgstr "子智能体"
+
 #. English: Buddy
 #. chrys-meta={"fingerprint":"b24977515f388242f6162756260851ee0929d9063bb635c662fc21f76399f966","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/sidebar/panel.py
@@ -15239,6 +15375,12 @@ msgstr "调试"
 #: src/chrys/app/tui/widgets/sidebar/panel.py
 msgid "tui.sidebar.tab.hooks"
 msgstr "钩子"
+
+#. English: Subagents
+#. chrys-meta={"fingerprint":"94813a9522d736a42b9c6dcff6138bd2bc3932c2ca1c73e080e4c9c73466f191","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/sidebar/panel.py
+msgid "tui.sidebar.tab.sub_agents"
+msgstr "子智能体"
 
 #. English: Tasks
 #. chrys-meta={"fingerprint":"cc8ff8e348305c333fe5b910bcf774101b1a3e7439d96b96462599d8a6e3e29a","multiline":false,"placeholders":[]}
@@ -15600,6 +15742,66 @@ msgstr "正在思考"
 msgid "tui.status.tool_calls"
 msgid_plural "tui.status.tool_calls#plural"
 msgstr[0] "{count} 次工具调用"
+
+#. English: Handle approval on the main screen
+#. chrys-meta={"fingerprint":"f656ac3dedd0947ffc1d4e8536cb36ec19648c0c3bc074aff06f1aacbe3f8cf4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.approve"
+msgstr "在主界面处理审批"
+
+#. English: Follow-up to
+#. chrys-meta={"fingerprint":"9694b6b3de1e7a7f97b018de8b7b5019c28f0776bd218d4b255ab5b1855ebc4a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.follow_up"
+msgstr "追问来源"
+
+#. English: Stopping this task keeps any changes already made.
+#. chrys-meta={"fingerprint":"303b5eba4d8793a1a2d328f7b76e64db726a79b33859b11bd49783862b3eef62","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.impact"
+msgstr "停止任务不会撤销已完成的改动。"
+
+#. English: Details unavailable
+#. chrys-meta={"fingerprint":"13809b41037ab484a1a9a14c44746bac50a727db03c9027ad5511a4cf4ae14b8","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.missing"
+msgstr "详情未保留"
+
+#. English: Retry
+#. chrys-meta={"fingerprint":"8d1f1fcb3503341e5c6f3f3a1b3299129d2fb1258f711734492a20316c6158af","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.retry"
+msgstr "重试"
+
+#. English: Close details to return to approval
+#. chrys-meta={"fingerprint":"6a65e5edc0c32c719559324c9fcc343dfd3714c3f466bdf647eab2109a971f5f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.return"
+msgstr "关闭详情返回审批"
+
+#. English: Run ID
+#. chrys-meta={"fingerprint":"553f393afb99fad10377680706ea59bee29a2ee990d361aa8830049d38712111","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.run_id"
+msgstr "运行 ID"
+
+#. English: Stop
+#. chrys-meta={"fingerprint":"2daa1a836bbe1f64cc789345cc84a4d878b90c6aae2d9e5cd4717190db2d28db","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.stop"
+msgstr "停止"
+
+#. English: Stop {alias} · {id}?
+#. chrys-meta={"fingerprint":"6deb6a0e92648ae86f03dbbeb80c84a5e1eb2a8700ce1a2d0ca0d3989f21f28a","multiline":false,"placeholders":["alias","id"]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.stop_task"
+msgstr "要停止 {alias} · {id} 吗？"
+
+#. English: Stop subagent?
+#. chrys-meta={"fingerprint":"af4ba772c63951724a29a4022e1aad58647ed75e64c2e654f54f1d17f8536491","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/dialogs/sub_agent_detail.py
+msgid "tui.sub_agent_detail.stop_title"
+msgstr "停止子任务？"
 
 #. English: Agents
 #. chrys-meta={"fingerprint":"a5bb9560e9ea162c7ee9c240168ee643410fbf17779975cc28a71308ea717fb7","multiline":false,"placeholders":[]}
@@ -17071,6 +17273,12 @@ msgstr "时长：{duration}"
 #: src/chrys/app/tui/widgets/chat/renderers/sub_agent.py
 msgid "tui.tool_card.sub_agent.errored_with_reason"
 msgstr "出错：{reason}"
+
+#. English: Resolve pause
+#. chrys-meta={"fingerprint":"23b82a1089ca3aaa6dfa9ea97b4af59093e052387bbbb32039cc4c551d72238a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/chat/renderers/sub_agent.py
+msgid "tui.tool_card.sub_agent.manage_pause"
+msgstr "处理暂停"
 
 #. English: Paused — awaiting user
 #. chrys-meta={"fingerprint":"ce5fc6a0f41b8ce2fbfca81224f23ffaa4917e678b8e927d866b0bc4b4e9668c","multiline":false,"placeholders":[]}
@@ -21299,6 +21507,15 @@ msgstr "工作区列表无法保存：{reason}"
 
 #~ msgid "tui.agent_config.validation.acp.no_custom_tools"
 #~ msgstr "ACP 配置文件不能配置自定义工具。"
+
+#~ msgid "tui.agent_config.validation.duplicate_sub_agent_profile"
+#~ msgstr "子智能体配置文件重复：“{name}”。"
+
+#~ msgid "tui.agent_config.validation.duplicate_sub_agent_profile_lower"
+#~ msgstr "子智能体配置文件重复：“{name}”。"
+
+#~ msgid "tui.agent_config.validation.tool_name_identifier"
+#~ msgstr "工具名称必须是有效标识符（可包含字母、数字和下划线，并以字母或下划线开头）。"
 
 #~ msgid "tui.app.open_visible_diagram"
 #~ msgstr "打开可见图表"

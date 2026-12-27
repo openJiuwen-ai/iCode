@@ -67,7 +67,7 @@ class _DropPlan:
     drop: tuple[ScopedGroup, ...]
     drop_tokens: int
     oversized: ScopedGroup | None
-    """The newest tool group, when it is dropped only for being larger than what may stay.
+    """The newest tool or report group, dropped for being larger than what may stay.
 
     Its manifest lines carry both ends of each result, so the newest work is
     not dropped without a trace in the request.
@@ -260,8 +260,7 @@ class CurrentTurnDropRound:
         """Split the turn's work into what this round drops and the recent tail that stays.
 
         The tail is whole groups, newest first, while they fit what may stay,
-        and starts at a tool group: assistant text ahead of the first kept
-        call belongs to the dropped work.  An overflow pass gives the tail up
+        and starts at a tool or report group. An overflow pass gives the tail up
         group by group, oldest first, until the pass's stop point is reached;
         every other pass gives it up the same way only while the request after
         the drop would otherwise exceed the window, so the work kept is work
@@ -278,12 +277,12 @@ class CurrentTurnDropRound:
             kept_from -= 1
             kept_tokens += sizes[kept_from]
 
-        def start_at_tool_group(index: int) -> int:
-            while index < len(groups) and groups[index].kind != "tool_call":
+        def start_of_work(index: int) -> int:
+            while index < len(groups) and not groups[index].starts_recent_work:
                 index += 1
             return index
 
-        kept_from = start_at_tool_group(kept_from)
+        kept_from = start_of_work(kept_from)
         # An overflow pass keeps nothing the pass's stop point does not allow.
         # Any other pass keeps its tail while the request that goes out still
         # fits the window, and gives it up group by group past it: the tail is
@@ -306,10 +305,10 @@ class CurrentTurnDropRound:
         while (
             kept_from < len(groups) and strategy._usage_pct(tokens_before + note_tokens - sum(sizes[:kept_from])) > gate
         ):
-            kept_from = start_at_tool_group(kept_from + 1)
+            kept_from = start_of_work(kept_from + 1)
         oversized: ScopedGroup | None = None
         if kept_from == len(groups):
-            newest = next((index for index in range(len(groups) - 1, -1, -1) if groups[index].kind == "tool_call"), -1)
+            newest = next((index for index in range(len(groups) - 1, -1, -1) if groups[index].starts_recent_work), -1)
             if newest >= 0 and sizes[newest] > keep_budget:
                 oversized = groups[newest]
         return _DropPlan(tuple(groups[:kept_from]), sum(sizes[:kept_from]), oversized)
@@ -352,25 +351,23 @@ class CurrentTurnDropRound:
                 span_end=current_turn[1],
                 degraded=resolved.degraded,
             )
-            turn_work = [group for group in timeline.groups if group.kind not in ("user", "system")]
+            turn_work = timeline.droppable_work()
             drop_plan = self._plan_drop(turn_work, tokens_before=p4_tokens_before)
             drop_groups = list(drop_plan.drop)
 
-            # Phase 4 only fires when there is at least one tool-call group
-            # to drop — otherwise there is nothing meaningful to summarise
-            # and dropping plain assistant text alone would lose content
-            # without replacing it — and when the drop is worth a round: one
+            # A tool exchange or answered notice can justify dropping its progress.
+            # Only start when the drop is worth a round: one
             # that frees less than a round has to would only spend a side
             # call and a breaker attempt on a prefix rewrite.  An overflow
             # pass takes what it can get: the provider refused the request,
             # and a little room may be all the resend needs.
-            has_tool_call = any(group.kind == "tool_call" for group in drop_groups)
+            has_work = any(group.kind == "tool_call" or group.notice for group in drop_groups)
             freed_pct = self._strategy._usage_pct(p4_tokens_before) - self._strategy._usage_pct(
                 p4_tokens_before - drop_plan.drop_tokens
             )
             worth_a_round = self._strategy._plan.spend_recent_tail or freed_pct >= _DROP_MIN_PROGRESS_PCT
 
-            if has_tool_call and worth_a_round:
+            if has_work and worth_a_round:
                 reminder_middleware = self._strategy._reminder_middleware
                 last_words_state = self._strategy._last_words_state
                 last_words_generator = self._strategy._last_words_generator
@@ -562,8 +559,8 @@ class CurrentTurnDropRound:
         excerpts = iter(group_result_texts(oversized)) if oversized is not None else iter(())
         entries: list[ManifestEntry] = []
         for item in spill_result.entries:
-            excerpt = ""
-            if oversized is not None and item.group_id == oversized.group_id and not item.assistant_text:
+            excerpt = item.excerpt
+            if oversized is not None and item.group_id == oversized.group_id and not excerpt:
                 excerpt = _result_excerpt(next(excerpts, ""))
             entries.append(cls._manifest_entry(item, excerpt=excerpt))
         return entries

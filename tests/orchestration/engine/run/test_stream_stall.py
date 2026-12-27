@@ -49,6 +49,7 @@ from chrys.foundation.events.types import (
     InvocationMessage,
     InvocationRetryAttempt,
 )
+from chrys.foundation.models.approval_evidence import RequestEvidenceSnapshot, ResponseContinuation
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.retry import HistorySnapshot, StreamStall, StreamStallExhausted
@@ -266,7 +267,7 @@ class TestStreamStallPerChunk:
         executor = _make_executor(
             agent=SimpleNamespace(client=SimpleNamespace(FORCES_STATELESS=True)),
             injection=SimpleNamespace(restore_for_retry=lambda: None),
-            session=SimpleNamespace(service_session_id="session-handle"),
+            session=AgentSession(service_session_id="session-handle"),
         )
         executor.trajectory_context = None
         run_kwargs = {
@@ -833,7 +834,7 @@ class TestStreamStallPerChunk:
         replayed: list[bool] = []
         executor = _make_executor(
             injection=SimpleNamespace(restore_for_retry=lambda: replayed.append(True)),
-            session=SimpleNamespace(service_session_id="session-handle"),
+            session=AgentSession(service_session_id="session-handle"),
         )
         executor.trajectory_context = None
         run_kwargs = {
@@ -868,7 +869,7 @@ class TestStreamStallPerChunk:
     def test_continuation_token_observer_survives_handle_stripping_restore(self):
         executor = _make_executor(
             injection=SimpleNamespace(restore_for_retry=lambda: None),
-            session=SimpleNamespace(service_session_id="session-handle"),
+            session=AgentSession(service_session_id="session-handle"),
         )
         executor.trajectory_context = None
         run_kwargs: dict[str, object] = {"options": {"store": True, "conversation_id": "handle"}}
@@ -930,23 +931,29 @@ class TestStreamStallPerChunk:
 
     def test_restore_skips_injection_replay_while_continuation_token_lives(self):
         replays: list[str] = []
+        session = AgentSession(service_session_id="session-handle")
+        token = {"response_id": "pending"}
+        session.set_response_continuation(ResponseContinuation(token, RequestEvidenceSnapshot("request", ())))
         executor = _make_executor(
             injection=SimpleNamespace(restore_for_retry=lambda: replays.append("replayed")),
-            session=AgentSession(service_session_id="session-handle"),
+            session=session,
         )
         executor.trajectory_context = None
-        run_kwargs: dict[str, object] = {"options": {"store": True, "continuation_token": {"response_id": "pending"}}}
+        run_kwargs: dict[str, object] = {"options": {"store": True, "continuation_token": token}}
 
         executor._attempts._restore_service_retry_inputs(run_kwargs)
         # The retry resumes the already-created background response: the
         # create that consumed the injections succeeded, so the consumed
         # transaction must survive for the terminal weave.
         assert replays == []
+        assert session.service_session_id == "session-handle"
         assert run_kwargs["options"]["continuation_token"] == {"response_id": "pending"}
 
         run_kwargs["options"].pop("continuation_token")
         executor._attempts._restore_service_retry_inputs(run_kwargs)
         assert replays == ["replayed"]
+        assert session.service_session_id is None
+        assert session.response_continuation is None
 
     @pytest.mark.asyncio
     async def test_long_stream_with_fast_chunks_does_not_stall(self, tmp_path, monkeypatch):

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from weakref import WeakValueDictionary
 
 from chrys.app.tui.util.context_pressure import context_pressure_message
 from chrys.app.tui.widgets.chat.agent_transcript_surface import (
@@ -21,6 +22,7 @@ from chrys.app.tui.widgets.chat.agent_transcript_surface import (
     TranscriptAssistantOp,
     TranscriptCompactionFinishedOp,
     TranscriptCompactionStartOp,
+    TranscriptDelegationOp,
     TranscriptErrorOp,
     TranscriptInterruptedOp,
     TranscriptNoticeOp,
@@ -34,15 +36,21 @@ from chrys.app.tui.widgets.chat.agent_transcript_surface import (
     TranscriptUserOp,
     TranscriptWarningOp,
 )
+from chrys.app.tui.widgets.chat.delegations import delegation_reminder
 from chrys.app.tui.widgets.workflow import text
 from chrys.foundation.events import types as events
 from chrys.foundation.events.workflow import WORKFLOW_RUN_EVENTS, WorkflowRunEvent
+from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.foundation.models.turns import sub_agent_reminder_id
 from chrys.foundation.tool_result_metadata import canonical_tool_result_status
 from chrys.service.workflows.transcript import NodeUsage
 
 WORKFLOW_EVENTS = (events.WorkflowRunAccepted, events.WorkflowRunRejected, *WORKFLOW_RUN_EVENTS)
 INVOCATION_EVENTS = (
     events.InvocationStarted,
+    events.InvocationSettled,
+    events.InvocationDelegationsDrained,
+    events.InvocationDelegationReminder,
     events.InvocationMessage,
     events.InvocationContentDelta,
     events.InvocationContentFinished,
@@ -96,6 +104,8 @@ class ObservedRun:
     iterations: dict[str, events.WorkflowLoopIteration] = field(default_factory=dict)
     journals: dict[tuple[str, int], AgentTranscriptJournal] = field(default_factory=dict)
     """One live transcript per agent invocation attempt: a retry resumes one or starts over, never mixes them."""
+    retired: WeakValueDictionary[tuple[str, int], AgentTranscriptJournal] = field(default_factory=WeakValueDictionary)
+    """Older attempts stay routable only while a view still owns their journal."""
     prompts: dict[str, str] = field(default_factory=dict)
     """Each invocation's opening prompt, which an attempt starting over shows again."""
     unseeded: set[tuple[str, int]] = field(default_factory=set)
@@ -210,16 +220,24 @@ class WorkflowProjector:
             run.revisions[event.node_id] = run.revisions.get(event.node_id, 0) + 1
 
     def record_invocation(self, event: events.InvocationEvent) -> None:
-        if event.origin.kind != "workflow_node":
+        owner = event.origin.parent if isinstance(event, events.InvocationSettled) else event.origin
+        if owner is None or owner.kind != "workflow_node" or owner.session_id != event.origin.session_id:
             return
-        invocation_id = event.origin.invocation_id
-        key = (invocation_id, event.origin.attempt)
+        invocation_id = owner.invocation_id
+        key = (invocation_id, owner.attempt)
         for run in (self.current, self.previous):
-            journal = run.journals.get(key) if run is not None else None
-            if run is not None and journal is not None:
+            if run is None or owner.session_id != (run.started.session_id or ""):
+                continue
+            journal = run.journals.get(key)
+            if isinstance(event, (events.InvocationSettled, events.InvocationDelegationsDrained)):
+                target = journal or run.retired.get(key)
+                if target is not None:
+                    target.reconcile_delegations(event)
+                    return
+                continue
+            if journal is not None:
                 if isinstance(event, events.InvocationCompactionProgress):
-                    if event.origin.session_id == (run.started.session_id or ""):
-                        journal.update_compaction(event.compaction_id, event.sample)
+                    journal.update_compaction(event.compaction_id, event.sample)
                     return
                 if isinstance(event, events.InvocationStarted) and event.opening_prompt:
                     run.prompts.setdefault(invocation_id, event.opening_prompt)
@@ -252,7 +270,7 @@ def _seed_attempt(run: ObservedRun, key: tuple[str, int], first: events.Invocati
         journal.record(TranscriptUserOp(prompt))
     # Earlier attempts display their archives, and their late facts are dropped with them.
     for number in earlier:
-        del run.journals[invocation_id, number]
+        run.retired[invocation_id, number] = run.journals.pop((invocation_id, number))
 
 
 def journal_operation(event: events.InvocationEvent, answers: AnswerSegments) -> AgentTranscriptOp | None:
@@ -288,7 +306,25 @@ def transcript_operation(event: events.InvocationEvent) -> AgentTranscriptOp | N
         return TranscriptToolProgressOp(
             event.call_id, event.lines, event.image_contents, event.snapshot_metadata, event.provider_status
         )
+    if isinstance(event, events.InvocationDelegationReminder):
+        return TranscriptNoticeOp(
+            delegation_reminder(event.running, event.paused), segment_id=sub_agent_reminder_id(event.item_id)
+        )
     if isinstance(event, events.InvocationToolCallResult):
+        if event.metadata.get("sub_agent_async") is True:
+            run_id = event.metadata.get("sub_agent_invocation_id")
+            if not isinstance(run_id, str) or not run_id:
+                return None
+            return TranscriptDelegationOp(
+                events.InvocationStarted(
+                    origin=InvocationOrigin("sub_agent", event.origin.session_id, run_id, event.origin),
+                    tool_name=event.metadata.get("sub_agent_alias", event.tool_name),
+                    parent_call_id=event.call_id,
+                    opening_prompt=event.metadata.get("sub_agent_approved_prompt", ""),
+                    sub_agent_log_file=event.metadata.get("sub_agent_log_file", ""),
+                    asynchronous=True,
+                )
+            )
         canonical_status = canonical_tool_result_status(event.provider_status, event.metadata)
         return TranscriptToolResultOp(
             event.call_id,

@@ -50,6 +50,8 @@ from tests.orchestration.workflows._hosting import (
     of_type,
     patch_runtime,
     run,
+    sleep_for_child,
+    start_child,
     write_workflow,
 )
 from tests.orchestration.workflows._loop_support import (
@@ -436,7 +438,8 @@ async def test_loop_cancel_cascades_to_inflight_subagent_and_closes_idle_and_act
     client_a = MockChatClient(responses=[MockResponse(text="A1")])
     client_b = MockChatClient(
         responses=[
-            MockResponse(tool_calls=[("Child", "sub-1", {"prompt": "work forever"})]),
+            MockResponse(tool_calls=[start_child("work forever", "sub-1")]),
+            sleep_for_child(),
             MockResponse(text="B-never"),
         ]
     )
@@ -462,7 +465,7 @@ async def test_loop_cancel_cascades_to_inflight_subagent_and_closes_idle_and_act
     client_b.aclose = _close_b  # type: ignore[method-assign]
     sub_client.aclose = _close_sub  # type: ignore[method-assign]
 
-    patch_runtime(monkeypatch, [MockChatClient(responses=[]), client_a, client_b])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), client_a, client_b], builtin_tools=True)
 
     async def _create_sub_client(*_args: Any, **_kwargs: Any) -> MockChatClient:
         return sub_client
@@ -859,10 +862,12 @@ async def test_loop_iter2_inflight_subagent_run_timeout_and_engine_shutdown_clos
     client_b = MockChatClient(
         responses=[
             # Iter 1 completes delegation normally.
-            MockResponse(tool_calls=[("Child", "sub-i1", {"prompt": "iter 1 work"})]),
+            MockResponse(tool_calls=[start_child("iter 1 work", "sub-i1")]),
+            sleep_for_child(),
             MockResponse(text="B1"),
             # Iter 2 delegates to blocking child.
-            MockResponse(tool_calls=[("Child", "sub-i2", {"prompt": "iter 2 hang"})]),
+            MockResponse(tool_calls=[start_child("iter 2 hang", "sub-i2")]),
+            sleep_for_child(),
             MockResponse(text="B2-never"),
         ]
     )
@@ -881,7 +886,7 @@ async def test_loop_iter2_inflight_subagent_run_timeout_and_engine_shutdown_clos
     _wrap_close(client_b, "b")
     _wrap_close(sub_client, "child")
 
-    patch_runtime(monkeypatch, [MockChatClient(responses=[]), client_a, client_b])
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), client_a, client_b], builtin_tools=True)
 
     async def _create_sub_client(*_args: Any, **_kwargs: Any) -> MockChatClient:
         return sub_client

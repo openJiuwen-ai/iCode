@@ -15,6 +15,7 @@ from pathlib import Path
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY, MANAGED_SHORTCUT_RETRY_PIN_KEY
+from chrys.foundation.models.turns import is_human_user_message
 from chrys.foundation.platform.files import secure_open_owner_verified_binary
 from chrys.foundation.trajectory.ids import is_valid_analytics_id
 from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY, read_analytics_item_id
@@ -376,10 +377,7 @@ def read_examples(
     texts = {
         item_id: _original_user_text(msg)
         for msg in messages
-        if accessor.role(msg) == "user"
-        and not accessor.has_marker(msg)
-        and not (msg.get("additional_properties") or {}).get(HistoryMarkerKind.CONTINUATION_KEY)
-        and (item_id := read_analytics_item_id(msg.get("additional_properties")))
+        if is_human_user_message(msg) and (item_id := read_analytics_item_id(msg.get("additional_properties")))
     }
     origins = user_message_origins(
         envelope["state"], texts, session_id=session, is_fork=bool(meta.get("parent_session_id"))
@@ -400,7 +398,7 @@ def read_examples(
         contents = accessor.contents(message)
         if accessor.role(message) == "user":
             props = message.get("additional_properties") or {}
-            if props.get(HistoryMarkerKind.CONTINUATION_KEY):
+            if not is_human_user_message(message):
                 continue
             text = _original_user_text(message)
             item_ref = read_analytics_item_id(props)

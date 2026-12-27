@@ -38,7 +38,11 @@ from chrys.foundation.models.turns import (
     UserMessageKind,
     current_turn_start,
     is_continuation_message,
+    is_human_user_message,
+    is_injected_message,
     opens_turn,
+    sub_agent_notice,
+    sub_agent_reminder_id,
     user_text_matches,
 )
 from chrys.foundation.platform.files import surrogate_safe_text
@@ -398,16 +402,15 @@ def stamp_history_item_ids(state: dict[str, Any]) -> None:
 class FreshTurnCleanup:
     """The history edits committed before admitting the next logical turn.
 
-    ``removed_item_ids`` are the ``_chrys_analytics_item_id``s of the user
-    messages the cleanup removed, in history order: the retired turn's opener
-    and notes, or only the unanswered notes of a turn that kept its work.
-    Frontends remove exactly those, never a count of them.
+    Frontends remove ``removed_item_ids`` in history order, including any
+    reminder rows. Extensions see only the inputs they received.
     """
 
     retired_previous_turn: bool = False
     removed_item_ids: tuple[str, ...] = ()
     retained_other_records: bool = False
     removed_notices: tuple[str, ...] = ()
+    removed_input_ids: tuple[str, ...] = ()
 
 
 def _trailing_marker_start(messages: Sequence[Message]) -> int:
@@ -421,14 +424,21 @@ def _trailing_marker_start(messages: Sequence[Message]) -> int:
     return end
 
 
-def _user_item_ids(messages: Sequence[Message]) -> tuple[str, ...]:
-    """The occurrence ids of the user messages in *messages*, in order."""
+def _removed_ids(messages: Sequence[Message]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Preserve legacy nudge keys for the frontend without withdrawing synthetic inputs."""
     item_ids: list[str] = []
+    input_ids: list[str] = []
     for message in messages:
         item_id = message.additional_properties.get(ANALYTICS_ITEM_ID_KEY)
-        if message.role == "user" and isinstance(item_id, str):
+        if message.role != "user" or not isinstance(item_id, str):
+            continue
+        if sub_agent_notice(message) == "reminder":
+            item_ids.append(sub_agent_reminder_id(item_id))
+        else:
             item_ids.append(item_id)
-    return tuple(item_ids)
+            if is_human_user_message(message):
+                input_ids.append(item_id)
+    return tuple(item_ids), tuple(input_ids)
 
 
 def _find_user_input(
@@ -606,15 +616,15 @@ class SessionHistoryManager:
         if len(tail) == len(retained) and not hooks.pending:
             return FreshTurnCleanup()
 
-        removed = _user_item_ids(tail)
+        removed, inputs = _removed_ids(tail)
         extension_state.prepare_history_edit(
-            state, hooks=hooks, tail_start=start, retained=retained, removed_inputs=removed
+            state, hooks=hooks, tail_start=start, retained=retained, removed_inputs=inputs
         )
         hooks.apply()
         messages[start:] = retained
         if turns and not keep_turn_markers:
             state["turn_counter"] = max(0, state.get("turn_counter", 0) - len(turns))
-        return FreshTurnCleanup(removed_item_ids=removed, removed_notices=hooks.removed)
+        return FreshTurnCleanup(removed_item_ids=removed, removed_notices=hooks.removed, removed_input_ids=inputs)
 
     def remove_trailing_markers(self) -> None:
         """Remove interrupted/error/awaiting markers and turn markers from end of history.
@@ -732,7 +742,7 @@ class SessionHistoryManager:
         start = current_turn_start(messages[:end])
         region = messages[start:end]
         has_work = any(
-            message.role != "user"
+            (message.role != "user" or sub_agent_notice(message) == "report")
             and any(
                 content.type not in {"text_reasoning", "usage"}
                 and (content.type != "text" or bool((content.text or "").strip()))
@@ -751,7 +761,7 @@ class SessionHistoryManager:
         tail = end
         while tail > start:
             message = messages[tail - 1]
-            if message.role == "user" and not opens_turn(message):
+            if message.role == "user" and not opens_turn(message) and sub_agent_notice(message) != "report":
                 tail -= 1
                 end = tail
             elif message.role == "assistant" and all(
@@ -859,6 +869,24 @@ class SessionHistoryManager:
             if id(message) in held or (item_id is not None and item_id in held_ids):
                 continue
             messages.append(message)
+
+    def prepare_local_resume(self) -> tuple[str, ...]:
+        """Retire stale activity reminders and their progress answers, keeping user guidance in order."""
+        messages = self.messages
+        guidance: list[Message] = []
+        withdrawn: list[str] = []
+        while messages:
+            withdrawn.extend(self.remove_trailing_answer())
+            if messages and is_injected_message(messages[-1]):
+                guidance.append(messages.pop())
+                continue
+            if not messages or sub_agent_notice(messages[-1]) != "reminder":
+                break
+            reminder = messages.pop()
+            if item_id := read_analytics_item_id(reminder.additional_properties):
+                withdrawn.append(sub_agent_reminder_id(item_id))
+        messages.extend(reversed(guidance))
+        return tuple(dict.fromkeys(withdrawn))
 
     def remove_trailing_answer(self) -> tuple[str, ...]:
         """Drop the answer a failed or interrupted pass left at the end of history; name its segments.
@@ -978,19 +1006,11 @@ class SessionHistoryManager:
         messages.append(msg)
 
     def tag_last_user_message(self, key: str, value: Any) -> None:
-        """Set an ``additional_properties`` key on the last user message.
-
-        Deliberately the LITERAL last user message, whatever its kind
-        (§2.3): with mid-turn injections that is the last injection — the
-        message actually on the wire.  Flagged legacy ``continue`` nudges
-        are the one exception: the provider filters them off the wire and
-        replay hides them before reading metadata, so a tag written there
-        would vanish from every consumer.
-        """
+        """Tag the latest user prompt or injection, skipping internal notifications."""
         if self._state is None:
             return
         for m in reversed(self._state.get("messages", [])):
-            if m.role == "user" and not is_continuation_message(m):
+            if is_human_user_message(m):
                 m.additional_properties[key] = value
                 return
 
@@ -1041,12 +1061,7 @@ class SessionHistoryManager:
             msg = messages[i]
             if msg.role in ("assistant", "tool"):
                 seen_work = True
-            elif (
-                msg.role == "user"
-                and seen_work
-                and (msg.text or "").strip() == "continue"
-                and not msg.additional_properties.get(HistoryMarkerKind.INJECTED_KEY)
-            ):
+            elif opens_turn(msg) and seen_work and (msg.text or "").strip() == "continue":
                 messages.pop(i)
                 return
 
@@ -1854,23 +1869,7 @@ class SessionHistoryManager:
         messages = state.get("messages")
         if not isinstance(messages, list):
             return
-        current_region = messages[current_turn_start(messages) :]
-        persisted_by_id = {
-            consumption_id: message
-            for message in current_region
-            if isinstance(
-                consumption_id := message.additional_properties.get(HistoryMarkerKind.INJECTION_ID_KEY),
-                str,
-            )
-        }
-        missing: list[ConsumedInjection] = []
-        for injection in injections:
-            existing = persisted_by_id.get(injection.consumption_id) if injection.consumption_id is not None else None
-            if existing is None:
-                missing.append(injection)
-            else:
-                _stamp_consumption(existing, injection)
-        _insert_consumed_injection_messages(messages, missing)
+        merge_consumed_injections(messages, injections, stamp_existing=True)
 
     def replay_consumed_injections(self, injections: list[ConsumedInjection]) -> None:
         """Re-insert consumed injections missing from history (crash-recovery).
@@ -1926,6 +1925,31 @@ class SessionHistoryManager:
                 _stamp_consumption(existing, injection)
             # A legacy text match can prevent duplication but cannot prove identity.
         _insert_consumed_injection_messages(messages, missing)
+
+
+def merge_consumed_injections(
+    messages: list[Message], injections: list[ConsumedInjection], *, stamp_existing: bool = False
+) -> None:
+    """Restore missing wire inputs at their anchors. Read-only snapshots leave shared messages untouched."""
+    if not injections:
+        return
+    current_region = messages[current_turn_start(messages) :]
+    persisted_by_id = {
+        consumption_id: message
+        for message in current_region
+        if isinstance(
+            consumption_id := message.additional_properties.get(HistoryMarkerKind.INJECTION_ID_KEY),
+            str,
+        )
+    }
+    missing: list[ConsumedInjection] = []
+    for injection in injections:
+        existing = persisted_by_id.get(injection.consumption_id) if injection.consumption_id is not None else None
+        if existing is None:
+            missing.append(injection)
+        elif stamp_existing:
+            _stamp_consumption(existing, injection)
+    _insert_consumed_injection_messages(messages, missing)
 
 
 def _stamp_consumption(message: Message, injection: ConsumedInjection) -> None:

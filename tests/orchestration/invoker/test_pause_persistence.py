@@ -53,6 +53,7 @@ async def test_pause_publication_already_has_pending_and_audit(
         engine, bus = ctx.engine, ctx.bus
     else:
         engine, bus, _, _ = await _start_acp_engine(
+            asynchronous=False,
             tmp_path=tmp_path,
             monkeypatch=monkeypatch,
             agent_engine=agent_engine,
@@ -110,6 +111,7 @@ async def test_session_new_permission_and_update_survive_in_owned_pause_audit(
 ) -> None:
     trace = tmp_path / "opening.json"
     engine, bus, _, captured = await _start_acp_engine(
+        asynchronous=False,
         tmp_path=tmp_path,
         monkeypatch=monkeypatch,
         agent_engine=agent_engine,

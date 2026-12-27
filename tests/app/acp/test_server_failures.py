@@ -157,7 +157,7 @@ async def acp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
                 AgentProfile(
                     name=name,
                     instructions="Reply briefly.",
-                    tools=ToolsConfig(builtins=[]),
+                    tools=ToolsConfig(builtins=["sleep"] if delegates and name == _AGENT else []),
                     skills=SkillsConfig(auto_load_user_agents_skills=False, auto_load_cwd_agents_skills=False),
                     approval=ApprovalConfig(default="auto"),
                     compaction=CompactionConfig(enabled=False),
@@ -368,16 +368,23 @@ class _Delegating:
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
-        if _HELPER in {tool["function"]["name"] for tool in body.get("tools") or []}:
+        if "sub_agent" in {tool["function"]["name"] for tool in body.get("tools") or []}:
             self.parent.append(body)
-            if any(message.get("role") == "tool" for message in body["messages"]):
+            if any(
+                "Subagent reports." in str(message.get("content"))
+                for message in body["messages"]
+                if message["role"] == "user"
+            ):
                 return _streamed({"role": "assistant", "content": "Done."}, "stop")
-            arguments = json.dumps({"prompt": _HELPER_TASK})
+            waiting = any(message.get("role") == "tool" for message in body["messages"])
+            arguments = json.dumps(
+                {"seconds": 30} if waiting else {"action": "start", "profile": _HELPER, "prompt": _HELPER_TASK}
+            )
             call = {
                 "index": 0,
-                "id": "call_1",
+                "id": f"call_{len(self.parent)}",
                 "type": "function",
-                "function": {"name": _HELPER, "arguments": arguments},
+                "function": {"name": "sleep" if waiting else "sub_agent", "arguments": arguments},
             }
             return _streamed({"role": "assistant", "content": None, "tool_calls": [call]}, "tool_calls")
         if any(
@@ -413,24 +420,33 @@ async def test_a_failed_sub_agent_pauses_only_for_a_client_that_declares_it_answ
         # Paused, it waits for the client's answer: the turn is still running.
         assert not turn.done()
         (paused,) = server.notifications("chrys/sub_agent_paused")
-        assert (paused["kind"], paused["statusCode"]) == ("quota_exhausted", 402)
+        assert paused["pauseEventId"]
+        assert "Insufficient Balance" not in str(paused)
         await server.server.ext_method(
-            "sub_agent/abort", {"sessionId": session_id, "invocationId": paused["invocationId"]}
+            "sub_agent/abort",
+            {"sessionId": session_id, "invocationId": paused["invocationId"], "pauseEventId": paused["pauseEventId"]},
         )
     response = await asyncio.wait_for(turn, ENGINE_TURN_TIMEOUT)
 
     assert response.stop_reason == "end_turn"
     assert len(server.notifications("chrys/sub_agent_paused")) == int(declares)
-    aborted = server.notifications("chrys/sub_agent_aborted")
-    assert [(event["kind"], event["retryable"], event["statusCode"]) for event in aborted] == [
-        ("quota_exhausted", False, 402)
-    ]
-    # Not retried: a spent balance fails again, and this host allows no transient retries.
+    (settled,) = server.notifications("chrys/sub_agent_settled")
+    assert settled["status"] == ("cancelled" if declares else "failed")
+    (aborted,) = server.notifications("chrys/sub_agent_aborted")
+    assert aborted["invocationId"] == settled["invocationId"]
+    assert aborted["kind"] is aborted["statusCode"] is None
     assert len(provider.helper) == 1
-    # The parent model was told: its second request carries the sub-agent's error as the tool result.
-    _, answering = provider.parent
-    (result,) = [message for message in answering["messages"] if message.get("role") == "tool"]
-    assert "Insufficient Balance" in str(result["content"])
+    # The parent sees one admission receipt, then a separate trusted report.
+    messages = provider.parent[-1]["messages"]
+    receipt = next(message for message in messages if message["role"] == "tool")
+    assert settled["invocationId"] in receipt["content"]
+    assert any(
+        "Subagent reports." in str(m["content"]) and settled["invocationId"] in str(m["content"])
+        for m in messages
+        if m["role"] == "user"
+    )
+    assert "Insufficient Balance" not in str(server.client.updates)
+    assert "Insufficient Balance" not in str(server.client.ext_notifications)
 
 
 @pytest.mark.parametrize("method", ["chrys/session_runtime", "mcp/list", "skills/list"])

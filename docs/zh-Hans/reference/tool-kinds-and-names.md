@@ -20,7 +20,7 @@ iCode 用工具类别（`tool_kind`）按用途或来源对工具分组，用工
 | `sleep` | 否，每个智能体自带 | 等待 | `sleep` |
 | `doc_converter` | 是 | 转换 PDF 和 Office 文档 | `convert_document` |
 | `todo` | 是 | 维护待办事项 | `todo_write` |
-| `sub_agent` | 否 | 调用子智能体 | 由智能体配置决定 |
+| `sub_agent` | 否 | 调用子智能体 | `sub_agent` |
 | `mcp` | 否 | MCP 服务器工具和按需加载控制工具 | 由 MCP 服务器及其配置决定 |
 | `extension.<扩展 ID>` | 否，通过 `extensions` 启用 | [Python 扩展](../guides/extensions/python-extensions.md)中的工具 | 由扩展决定 |
 | `skill` | 否 | 加载 Skill、读取资源和运行脚本 | `load_skill`、`read_skill_resource`、`run_skill_script` |
@@ -40,9 +40,15 @@ iCode 用工具类别（`tool_kind`）按用途或来源对工具分组，用工
 
 ## 子智能体工具名称
 
-`sub_agent` 类别中，每个工具对应一个可调用的子智能体。工具名称由智能体配置中的 [`sub_agents.agents[].tool_name`](./agent-profile.md#sub_agents) 指定；省略时默认使用子智能体的配置名称。
+启用子智能体后，聊天和工作流节点都使用同一个 `sub_agent` 工具。原配置的 [`tool_name`](./agent-profile.md#sub_agents) 现在是 `profile` 参数的调用别名，留空时使用配置名。系统提醒列出可用别名、用途和并发限制。若自定义提示中写了 `explore_agent(prompt="检查测试")`，改成 `sub_agent(action="start", profile="explore_agent", prompt="检查测试")`。旧会话的同步调用仍可回放。
 
-显式设置的 `tool_name` 须以字母或下划线开头，后接字母、数字或下划线；省略时直接使用配置名称（可含连字符或以数字开头）。同一父智能体内的工具名称不能重复。
+`start` 立即返回 `run_id`。父智能体可继续工作，也可以在下一批调用 `sleep`。子任务结束会唤醒 `sleep` 并主动汇报，无需轮询。父模型尝试结束时若还有活动任务，系统会提醒它继续处理。父任务中断时会清理所属子任务。CLI 的进度写入 stderr，stdout 和工作流节点输出只保留正式答案。
+
+首次委派与追问均按别名执行审批和钩子。建议用 `sub_agent.<完整别名>` 配置审批，例如别名 `code.review` 对应 `sub_agent.code.review`。结果钩子审查一次子答复，获准内容才会发送给父模型并写入审计记录。普通提问由父智能体发起，子任务仍可请求工具审批。
+
+调用 `sub_agent(action="list")` 可找回 ID，查看运行中、已暂停和仍可追问的任务。暂停的子任务仍占用名额，父智能体可继续工作。总并发上限和各配置的并发上限都须为正整数。超限时直接拒绝，不排队。
+
+外部 ACP 子任务只执行一次。内建子任务的报告中有 `can_follow_up=true` 时，再次调用 `start`，将 `profile` 换成 `run_id` 并传入新任务。受理后旧 ID 失效，新 ID 沿用子对话历史。会话最多保留 `max_total_concurrency` 个空闲实例，超出时先淘汰最早完成的实例。调用 `sub_agent(action="cancel", run_id=...)` 可停止本次运行。清理结束后返回 ID，实际结果由报告送达，已做的修改会保留。
 
 ## 扩展中的工具名称
 

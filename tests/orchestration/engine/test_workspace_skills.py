@@ -154,7 +154,12 @@ async def test_kernel_child_loads_workspace_skills_from_parent_runtime(agent_eng
     monkeypatch.setattr(children, "create_client", create_autospec(children.create_client, return_value=child))
     client = MockChatClient(
         [
-            MockResponse(tool_calls=[("Worker", "delegate", {"prompt": "Use related-skill"})]),
+            MockResponse(
+                tool_calls=[
+                    ("sub_agent", "delegate", {"action": "start", "profile": "Worker", "prompt": "Use related-skill"})
+                ]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
             MockResponse(text="parent done"),
         ]
     )

@@ -357,7 +357,14 @@ async def test_a_refusal_whose_text_streamed_is_the_answer() -> None:
     response, _ = await respond(script.reply(), stream=True)
 
     assert response.text == _SHOWN_REFUSAL
+    assert response._chrys_refused
     assert response.finish_reason is None
+
+
+async def test_blocking_refusal_retains_its_protocol_marker() -> None:
+    response, _ = await respond(blocking(refusal_item("msg_1", _SHOWN_REFUSAL)), stream=False)
+    assert response.text == _SHOWN_REFUSAL
+    assert response._chrys_refused
 
 
 async def test_a_cut_off_stream_keeps_its_token_and_the_next_attempt_resumes_it() -> None:

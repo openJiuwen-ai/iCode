@@ -119,6 +119,47 @@ def test_a_node_level_model_overrides_the_profile_binding() -> None:
     assert admitted.binding("review").model.id == "fast-model"
 
 
+@pytest.mark.parametrize("with_directory", [False, True])
+def test_invalid_child_reference_is_a_node_configuration_error(tmp_path: Path, with_directory: bool) -> None:
+    agents, models, settings = _registries()
+    reviewer = agents.get("Reviewer")
+    assert reviewer is not None
+    invalid: Any = 1
+    reviewer.sub_agents.agents.append(SubAgentRef(profile=invalid))
+    with pytest.raises(AdmissionError, match=r"sub_agents\.agents\[0\]\.profile") as caught:
+        admit_manifest(
+            _manifest(),
+            agent_registry=agents,
+            model_registry=models,
+            settings=settings,
+            cwd=str(tmp_path) if with_directory else "",
+        )
+    assert caught.value.code == REJECT_MANIFEST_INVALID
+    assert caught.value.node_id == "review"
+
+
+@pytest.mark.parametrize("with_directory", [False, True])
+@pytest.mark.parametrize("alias", ["read_file", "Helper"])
+def test_admission_rejects_reserved_and_duplicate_child_aliases_before_running_nodes(
+    tmp_path: Path, with_directory: bool, alias: str
+) -> None:
+    agents, models, settings = _registries()
+    agents.register(AgentProfile(name="Helper", sub_agent_only=True))
+    reviewer = agents.get("Reviewer")
+    assert reviewer is not None
+    reviewer.sub_agents.agents = [SubAgentRef("Helper"), SubAgentRef("Helper", tool_name=alias)]
+    with pytest.raises(AdmissionError, match=alias) as caught:
+        admit_manifest(
+            _manifest(),
+            agent_registry=agents,
+            model_registry=models,
+            settings=settings,
+            cwd=str(tmp_path) if with_directory else "",
+        )
+    assert caught.value.code == REJECT_MANIFEST_INVALID
+    assert caught.value.node_id == "review"
+
+
 @pytest.mark.parametrize("source", ["default", "agent", "node", "child", "missing-child"])
 def test_plugin_model_is_rejected_without_a_workflow_directory(source: str) -> None:
     from chrys.service.profiles.models.schema import BoundModelProfile

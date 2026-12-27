@@ -26,6 +26,7 @@ from chrys.app.tui.screens.dialogs.approval.review_reason import review_reason
 from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.source_text import mark_hidden_format
 from chrys.app.tui.widgets import Checkbox, ChrysLoadingIndicator, EnhancedTextArea, StableAutoHeightScroll
+from chrys.app.tui.widgets.chat.delegations import VIEW_SUB_AGENT_BINDING
 from chrys.app.tui.widgets.text_area import NEWLINE_SHORTCUT_KEYS
 from chrys.app.tui.widgets.value_box import VALUE_DISPLAY_MAX_CHARS, ValueText, shown_line, value_box
 from chrys.foundation.i18n import MessageDef, msg
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from textual.app import ComposeResult
 
     from chrys.app.tui.screens.dialogs.approval.body import ApprovalBody
+    from chrys.app.tui.widgets.chat.delegations import SubAgentLink
     from chrys.service.approval.judge import JudgeVerdict
 
 # Keys shown as the detail line (extracted from args, not repeated in the body).
@@ -250,6 +252,7 @@ class ApprovalDialog(
         Binding("escape", "noop", show=False, priority=True),
         Binding("left", "switch_focus", show=False),
         Binding("right", "switch_focus", show=False),
+        VIEW_SUB_AGENT_BINDING,
         Binding("y,Y", "approve", show=False),
         Binding("n,N", "decline", show=False),
         *INSERT_CLIPBOARD_BINDINGS,
@@ -269,6 +272,7 @@ class ApprovalDialog(
         reuse_offer: ApprovalReuseOffer | None = None,
         verdict: JudgeVerdict | None = None,
     ) -> None:
+        self.sub_agent_link: SubAgentLink | None = None
         self._ready_callbacks: list[Callable[[], None]] = []
         if reuse_offer and reuse_offer.kind in _SANDBOX_OFFERS and not reuse_offer.targets:
             reuse_offer = None
@@ -308,12 +312,18 @@ class ApprovalDialog(
         if verdict is not None:
             self.receive_verdict(verdict)
 
+    def action_view_sub_agent(self) -> None:
+        if self.sub_agent_link is not None:
+            self.sub_agent_link.activate()
+
     def compose(self) -> ComposeResult:
         localizer = widget_localizer(self)
         with VerticalGroup(id="approval-container") as container:
             container.set_class(self._approval_body is not None, "-with-preview")
             container.border_title = Text(render_str(localizer, _APPROVAL_REQUIRED.bind()))
-            if self._caller_name:
+            if self.sub_agent_link is not None:
+                container.border_subtitle = self.sub_agent_link.subtitle(self._caller_name)
+            elif self._caller_name:
                 container.border_subtitle = Text(self._caller_name)
             # Scrollable body — grows to fill, scrolls when tall.
             with StableAutoHeightScroll(id="approval-inner", can_focus=False):

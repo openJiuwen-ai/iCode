@@ -40,7 +40,7 @@ class _Executor:
         self.was_interrupted = True
         self.last_error = "interrupted"
         self.partial_answer = ()
-        self.pending_continuation_token = None
+        self.pending_continuation_token: str | None = None
         self.service_session_id = "service-session"
         self.session = AgentSession()
         self.history_state = self.session.state.setdefault("chrys_history", {})
@@ -232,7 +232,7 @@ async def test_only_retained_partial_answer_keeps_its_context(steer: bool, answe
     if steer:
         install_loaded_agent(host, loop_recorder=SimpleNamespace(committed_count=0, reset=lambda: None))
         host._history.restore_unsent_input = lambda inputs: None
-        host._history.remove_trailing_answer = lambda: ()
+        host._history.prepare_local_resume = lambda: ()
         host._fsm.is_awaiting_sub_agents = lambda: False
 
         async def withdraw(_ids):
@@ -285,9 +285,12 @@ def test_checkpoint_withdrawal_preserves_the_pending_background_poll() -> None:
 
 
 @pytest.mark.asyncio
-async def test_failed_run_metadata_before_trim_and_injection_drain_before_transition() -> None:
+@pytest.mark.parametrize("polling", [True, False])
+async def test_failed_run_metadata_before_trim_and_injection_drain_before_transition(polling: bool) -> None:
     order: list[str] = []
     host = _Host(order)
+    if polling:
+        host.current.loaded.bindings.inputs.pending_continuation_token = "pending"
     reminder = host.current.loaded.reminder_middleware
     from chrys.service.agent_middleware.system_reminder import ServiceCatalogs
 
@@ -327,8 +330,8 @@ async def test_failed_run_metadata_before_trim_and_injection_drain_before_transi
     assert order.index("drain_pending") < order.index("transition:RUN_INTERRUPTED")
     assert host._turn_state.lease.injection_admission_open is False
     assert host._turn_state.paused_sub_agents == set()
-    assert host.current.loaded.bindings.backend.service_session_id == ""
-    assert reminder.catalog_checkpoint("service-session") is None
+    assert host.current.loaded.bindings.backend.service_session_id == ("service-session" if polling else "")
+    assert (reminder.catalog_checkpoint("service-session") is not None) is polling
     assert host.saved is True
     assert host._turn_state.lease.was_run_task_finally_saved(owned_task) is True
     assert outcome.failed is True

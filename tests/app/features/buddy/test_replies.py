@@ -395,6 +395,14 @@ async def test_the_model_is_told_who_the_buddy_is_and_what_was_said_lately(
         # Every turn opens with a marker, which is bookkeeping and not something anybody said.
         history.append(Message("user", ["turn"], additional_properties={HistoryMarkerKind.KEY: "turn"}))
         history.append(Message("user", [f"question {index}"]))
+        for notice in ("report", "reminder"):
+            history.append(
+                Message(
+                    "user",
+                    ["private notification"],
+                    additional_properties={HistoryMarkerKind.SUB_AGENT_NOTICE_KEY: notice},
+                )
+            )
     history.append(Message("assistant", ["the last answer"]))
     _engine(monkeypatch, _Engine(tmp_path, profile=default_profile(), history=history))
     buddy = a_buddy()
@@ -405,6 +413,7 @@ async def test_the_model_is_told_who_the_buddy_is_and_what_was_said_lately(
     assert (system.role, user.role) == ("system", "user")
     assert all(part in system.text for part in (buddy.name, buddy.species.value, format_message(buddy.persona)))
     assert "User: question 7" in user.text
+    assert "private notification" not in user.text
     assert "question 6" not in user.text
     assert "turn" not in user.text
     assert "Assistant: the last answer" in user.text

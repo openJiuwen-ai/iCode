@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Protocol
 from chrys.foundation.events.types import Error, UserRetry, Warning
 from chrys.foundation.i18n import msg
 from chrys.foundation.models.history_markers import HistoryMarkerKind
-from chrys.foundation.models.turns import current_turn_start, is_continuation_message
+from chrys.foundation.models.turns import current_turn_start, is_human_user_message
 from chrys.orchestration.engine.execution import (
     BARE_RETRY,
     CurrentRunInjectionWindow,
@@ -638,9 +638,7 @@ class RetryCoordinator:
             logical_end -= 1
         logical_messages = messages[:logical_end]
         start = current_turn_start(logical_messages)
-        return any(
-            message.role == "user" and not is_continuation_message(message) for message in logical_messages[start:]
-        )
+        return any(is_human_user_message(message) for message in logical_messages[start:])
 
     def can_retry(self) -> bool:
         """Return whether the current state may start an immediate retry.

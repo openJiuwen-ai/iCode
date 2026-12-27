@@ -686,7 +686,8 @@ class AttemptRunner:
                 # terminal commit would destroy the held replay.
                 self._retry_participant.restore_for_retry()
             self._session.clear_response_continuation()
-        self._session.service_session_id = None
+        if self._session.response_continuation is None:
+            self._session.service_session_id = None
         raw_client_kwargs = run_kwargs.get("client_kwargs")
         client_kwargs = raw_client_kwargs if is_string_keyed_dict(raw_client_kwargs) else {}
         try:

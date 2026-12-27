@@ -89,6 +89,7 @@ from chrys.kernel import (
 )
 from chrys.kernel.context_delivery import ContextReplay
 from chrys.service.agent_middleware.system_reminder import escape_system_reminder_tags
+from chrys.service.context.sub_agent_reports import REPORT_LABEL, report_rows
 from chrys.service.llm.one_shot import get_final_response
 from chrys.service.llm.reasoning_display import readable_reasoning
 from chrys.service.profiles.agents.schema import DEFAULT_LAST_WORDS_MAX_OUTPUT_TOKENS
@@ -2160,6 +2161,7 @@ class LastWordsGenerator:
 class _TimelineItem:
     text: str
     tool_calls: int = 0
+    report: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2287,7 +2289,7 @@ def _timeline_opener(scoped_groups: list[ScopedGroup], *, degraded_opener: bool)
     if degraded_opener:
         return DEGRADED_SCOPED_PREAMBLE
     for group in scoped_groups:
-        if group.kind != "user":
+        if group.kind != "user" or group.notice:
             continue
         for message in group.messages:
             text = _user_authored_text(message)
@@ -2306,6 +2308,11 @@ def _format_dropped(
     items: list[_TimelineItem] = []
     opener_seen = False
     for group in scoped_groups:
+        if group.notice:
+            for row in report_rows(group.messages[0]):
+                body = _truncate_head(row["text"], _FALLBACK_FOLLOWUP_MAX)
+                items.append(_TimelineItem(f"- {REPORT_LABEL} {row['run_id']} {row['status']}: {body}", report=True))
+            continue
         if group.kind == "user":
             for message in group.messages:
                 if not opener_seen:
@@ -2431,7 +2438,16 @@ def _bound_timeline(items: list[_TimelineItem], *, max_chars: int, newest_few: b
         marker = f"… {omitted_calls} earlier calls omitted — indexed in the dropped-record manifest\n{marker}"
     if len(marker) >= ceiling:
         return marker[:ceiling]
-    return marker + rendered[-(ceiling - len(marker)) :]
+    # A tail cut through a report would keep its evidence but discard the source and run ID.
+    tail = rendered[-(ceiling - len(marker)) :]
+    room = len(tail)
+    for item in reversed(retained):
+        if room <= len(item.text):
+            if item.report and room > 0:
+                tail = _truncate_head(item.text, room) + tail[room:]
+            break
+        room -= len(item.text) + 1
+    return marker + tail
 
 
 def _truncate_head(text: str, limit: int) -> str:

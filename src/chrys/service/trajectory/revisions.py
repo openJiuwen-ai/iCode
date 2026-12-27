@@ -22,6 +22,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from chrys.foundation.models.approval_evidence import read_message_source
+from chrys.foundation.models.turns import is_human_user_message
 from chrys.foundation.trajectory.context import TrajectoryContext
 from chrys.foundation.trajectory.envelope import MeasurementSource, measurement
 from chrys.foundation.trajectory.event_types import EventType
@@ -64,7 +65,9 @@ def _current_user_message(messages: Sequence[Message]) -> Message | None:
     for message in reversed(messages):
         if read_message_source(message.additional_properties) == "extension_context":
             continue
-        if message.role == "user" and not any(content.type == "function_result" for content in message.contents):
+        if is_human_user_message(message) and not any(
+            content.type == "function_result" for content in message.contents
+        ):
             return message
     return None
 

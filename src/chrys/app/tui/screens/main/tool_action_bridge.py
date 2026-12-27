@@ -29,14 +29,22 @@ class ToolActionBridge:
         self._publisher = publisher
         self._debug = debug
 
-    async def request_sub_agent_retry(self, invocation_id: str) -> None:
+    async def request_sub_agent_retry(
+        self, invocation_id: str, *, session_id: str = "", pause_event_id: str = ""
+    ) -> None:
         """Publish a sub-agent retry request."""
-        await self._publisher.publish(InvocationRetryRequested(invocation_id=invocation_id))
+        await self._publisher.publish(
+            InvocationRetryRequested(invocation_id=invocation_id, session_id=session_id, pause_event_id=pause_event_id)
+        )
         self._log(f"InvocationRetryRequested inv={invocation_id}")
 
-    async def request_sub_agent_abort(self, invocation_id: str) -> None:
+    async def request_sub_agent_abort(
+        self, invocation_id: str, *, session_id: str = "", pause_event_id: str = ""
+    ) -> None:
         """Publish a sub-agent abort request."""
-        await self._publisher.publish(InvocationAbortRequested(invocation_id=invocation_id))
+        await self._publisher.publish(
+            InvocationAbortRequested(invocation_id=invocation_id, session_id=session_id, pause_event_id=pause_event_id)
+        )
         self._log(f"InvocationAbortRequested inv={invocation_id}")
 
     async def skip_sleep(self, call_id: str) -> None:

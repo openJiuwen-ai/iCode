@@ -74,6 +74,7 @@ from chrys.orchestration.invoker.runtime import (
     create_validation,
 )
 from chrys.orchestration.skill_warnings import publish_skill_warnings
+from chrys.orchestration.sub_agents.catalog import delegation_tip
 from chrys.orchestration.sub_agents.registration import (
     acp_sub_agent_depth,
     sub_agent_registration_state,
@@ -92,6 +93,8 @@ from chrys.service.context.compaction.spill import COMPACTIONS_DIR_NAME
 from chrys.service.context.memory_loader import MemoryContent, load_memory_content, memory_truncated_warning
 from chrys.service.llm.clients import create_client, effective_model_base_url
 from chrys.service.llm.route_sessions import derive_llm_route_session_id
+from chrys.service.profiles.agents.loader import validate_sub_agents
+from chrys.service.profiles.agents.registration import validate_sub_agent_aliases
 from chrys.service.profiles.agents.schema import BoundAgentProfile
 from chrys.service.profiles.models.options import (
     effective_chat_options,
@@ -293,6 +296,7 @@ async def build_agent(
     shows_answer_text: bool = True,
     sub_agent_shows_answer_text: bool = True,
     pause_failed_sub_agents: bool = True,
+    async_subagents: bool = True,
     include_managed_skills: bool = False,
     auto_memory_host: bool = True,
     auto_memory_read_only: bool = False,
@@ -426,6 +430,7 @@ async def build_agent(
         )
         memory_text = memory_content.text
         acp_depth = acp_sub_agent_depth()
+        validate_sub_agents(profile.sub_agents)
         effective_sub_agents: list[dict[str, Any]] = []
         for ref in profile.sub_agents.agents:
             resolved = agent_registry.get(ref.profile) if agent_registry is not None else None
@@ -586,6 +591,7 @@ async def build_agent(
         # stays live until construction atomically installs this result.
         sub_agent_tools: SubAgentTools | None = None
         sub_agent_tool_names: list[str] = []
+        sub_agent_tip: str | list[str] | None = None
         from chrys.service.skills.adapter import create_skills_provider
 
         if profile.sub_agents.agents and agent_registry:
@@ -630,6 +636,7 @@ async def build_agent(
                 # shows no card to pause on, so a failed child ends with its error.
                 human_failure_decisions=allow_user_interaction and pause_failed_sub_agents,
                 shows_answer_text=sub_agent_shows_answer_text,
+                asynchronous=async_subagents,
             )
             prepared.own(sub_agent_tools.cleanup)
             sub_agent_entries: list[tuple[SubAgentRef, AgentProfile]] = []
@@ -693,6 +700,9 @@ async def build_agent(
                     continue
                 sub_agent_entries.append((ref, sub_profile))
 
+            if async_subagents:
+                validate_sub_agent_aliases(sub_agent_entries, reserved_names_for_mcp(tools, web_tools))
+
             async def _sub_agent_registered(ref: SubAgentRef) -> None:
                 nonlocal resolved_count
                 resolved_count += 1
@@ -720,7 +730,14 @@ async def build_agent(
             )
             sub_agent_tool_instances = sub_agent_tools.get_tools()
             sub_agent_tool_names = [tool.name for tool in sub_agent_tool_instances]
-            tools.extend(sub_agent_tool_instances)
+            if async_subagents and sub_agent_tool_instances:
+                sub_agent_tip = delegation_tip(
+                    sub_agent_entries, sub_agent_tool_names, profile.sub_agents.max_total_concurrency
+                )
+                tools.append(sub_agent_tools.async_tool())
+            else:
+                sub_agent_tip = sub_agent_tool_names
+                tools.extend(sub_agent_tool_instances)
 
         # Build MCP tools; the new Prepared owns this acquisition.
         mcp_adapter: MCPAdapter | None = None
@@ -737,7 +754,7 @@ async def build_agent(
                 stdio_cwd=runtime.cwd,
                 workspace_roots=tuple(workspace_roots),
                 session_dir=effective_session_dir,
-                reserved_tool_names=reserved_names_for_mcp(tools, web_tools),
+                reserved_tool_names=reserved_names_for_mcp(tools, web_tools) | set(sub_agent_tool_names),
             )
             prepared.own(mcp_adapter.disconnect_all)
             enabled_mcp = [config for config in profile.tools.mcp if config.enabled]
@@ -788,11 +805,13 @@ async def build_agent(
             tool_build,
             profile.extensions,
             managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
-            taken=taken_names_for_extensions(tools, web_tools, mcp_adapter),
+            taken=taken_names_for_extensions(tools, web_tools, mcp_adapter) | set(sub_agent_tool_names),
         )
         for warning in extensions.warnings:
             await bus.publish(warning)
         tools.extend(extensions.tools)
+        if async_subagents and sub_agent_tool_names and sum(t.name == "sub_agent" for t in tools) != 1:
+            raise ValueError("The name sub_agent is already taken.")
 
         # Build skills provider (if configured)
         await _progress(AGENT_LOAD_PHASE_SKILLS, "Loading skills", status=AGENT_LOAD_STATUS_RUNNING)
@@ -856,6 +875,7 @@ async def build_agent(
             memory_text=memory_text,
             effective_sub_agents=effective_sub_agents,
             allow_user_interaction=allow_user_interaction,
+            async_subagents=async_subagents and bool(sub_agent_tool_names),
             auto_memory=auto_memory.fingerprint,
         )
         context_tool_names = ctx.context_mgmt_provider.tool_names if ctx.context_mgmt_provider is not None else []
@@ -909,7 +929,7 @@ async def build_agent(
             max_context_tokens=active_profile.max_context_tokens,
             warn_threshold_pct=settings.warn_threshold_pct,
             automatic_compaction=profile.compaction.enabled,
-            sub_agent_names=[t.name for t in sub_agent_tools.get_tools()] if sub_agent_tools else None,
+            sub_agent_names=sub_agent_tip,
             shell_tool_enabled=KIND_SHELL in tool_kinds.values(),
             workspace_section=True,
             tool_names=[*tool_names, *context_tool_names, *skill_tool_names],
@@ -1055,7 +1075,10 @@ async def build_agent(
 
             reminder_middleware.sources.skills.on_delivery = _mark_managed_catalog
 
-        approval_policy = ApprovalPolicy(profile.approval, tools=tools)
+        approval_tools = tools
+        if async_subagents and sub_agent_tools is not None:
+            approval_tools = [t for t in tools if t.name != "sub_agent"] + sub_agent_tools.get_tools()
+        approval_policy = ApprovalPolicy(profile.approval, tools=approval_tools)
 
         approval_middleware = await create_approval(
             conversation,

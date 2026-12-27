@@ -53,7 +53,7 @@ description: 评审代码变更，查找影响用户的行为变化。
 
 每个组件的 `settings` 和 `inputs` 包含绑定中引用的键。`binding_refs` 列出绑定引用的包内组件和资源。Agent 可用 `requires` 将可选绑定指定为必需依赖。暂不支持未绑定的独立依赖。
 
-默认安装会跳过不支持的组件并说明原因。工作流依赖的 Agent 或模型不受支持时，该工作流也会被跳过。本包或跨包的子 Agent 如果 ID 含点号、与内置工具 `sleep` 重名，或自身还要调用子 Agent，iCode 会跳过依赖它的父 Agent，保留其他独立组件。没有选中任何可用组件时，iCode 只登记插件。如果组件默认关闭，可在安装时加 `--select skill/review`，或在安装后执行 `icode plugin enable acme/review-text --scope workdir --select skill/review`。多选时重复传参，只要有一项不可用，整次操作就会取消。`--inactive` 与 `--select` 互斥。更新和回滚只保留原来选中且仍可用的组件。
+默认安装会跳过不支持的组件并说明原因。工作流依赖的 Agent 或模型不受支持时，该工作流也会被跳过。本包或跨包的子 Agent 如果 ID 含点号、使用 `sleep` 或 `sub_agent` 等保留名，或自身还要调用子 Agent，iCode 会跳过依赖它的父 Agent，保留其他独立组件。没有选中任何可用组件时，iCode 只登记插件。如果组件默认关闭，可在安装时加 `--select skill/review`，或在安装后执行 `icode plugin enable acme/review-text --scope workdir --select skill/review`。多选时重复传参，只要有一项不可用，整次操作就会取消。`--inactive` 与 `--select` 互斥。更新和回滚只保留原来选中且仍可用的组件。
 
 ### 纯文本组件
 
@@ -139,7 +139,7 @@ icode run --agent acme/review-kit:agent/reviewer "Review the current changes"
 - 更新或回滚移除了已挂载的组件时，预览会列出失效挂载。对应的消费者将被阻塞，即使之后恢复同名组件也不会自动启用。用 `configure --detach ID` 撤挂，或在组件恢复后重新挂载。
 - 用 `configure --bind-input 'token={"env":"MY_GIT_TOKEN"}'` 更换引用。`--unset-input token` 恢复继承，`--clear-input token` 屏蔽继承值和默认值。更改或清空全局输入后，在预览列出的受影响目录中用 `enable` 重新确认授权。若缺少必需输入，先在该目录运行 `disable`，用 `configure --bind-input` 补齐引用，再运行 `enable`。不要把密钥写入设置、参数或包内文件。
 - stdio 服务的 `command` 绑定 `interpreter` 输入，参数可引用 `path` 输入，`cwd`、`read_paths` 和 `write_paths` 绑定 `kind: dir` 的目录输入。未绑定的可选路径会从参数列表中省略，其余参数保持原顺序。可选的 `cwd` 未绑定时使用默认工作目录。工作目录层允许相对主目录的路径，全局层需使用绝对路径。用 `env` 注入凭据。
-- Agent 可声明 `sub_agents: [{ref: agent/helper}]` 和 `model: {ref: model/review}`。子 Agent 的本地 ID 会用作工具名，不能含点号或使用保留名 `sleep`，可用 `agent/code-review` 或 `agent/code_review`。远程模型需要显式 HTTPS 地址（本机回环地址允许 HTTP），并在模型组件上绑定 `api_key: {input: token}`。不同服务请分别声明密钥。要复用本机模型，声明 `type: host_ref, kind: model` 的输入，绑定到 `model_refs` 中的对象，Agent 用 `model: {input: review_model}` 引用。单独启用的模型可用 `--model acme/review-kit:model/review` 选择。
+- Agent 可声明 `sub_agents: [{ref: agent/helper}]` 和 `model: {ref: model/review}`。子 Agent 的本地 ID 会用作 `sub_agent` 的调用别名，不能含点号或使用 `sleep`、`sub_agent`、`read_file` 等保留名，可用 `agent/code-review` 或 `agent/code_review`。远程模型需要显式 HTTPS 地址（本机回环地址允许 HTTP），并在模型组件上绑定 `api_key: {input: token}`。不同服务请分别声明密钥。要复用本机模型，声明 `type: host_ref, kind: model` 的输入，绑定到 `model_refs` 中的对象，Agent 用 `model: {input: review_model}` 引用。单独启用的模型可用 `--model acme/review-kit:model/review` 选择。
 - 在工作目录运行 `icode agent list` 和 `icode model list`，查看当前目录已启用的公开插件 Agent 和模型。两条命令都支持 `--json`。Agent 列表用 `plugin` 标记插件来源，用 `private` 标记私有模型绑定。私有依赖不会单独列出。
 - 在 TUI 中用 `$` 选择受管模型只影响当前会话。`/btw`、`recall_context`、上下文压缩兜底调用和审批裁判为该模型创建客户端时，iCode 会重新核验会话绑定。如需单独指定插件模型担任审批裁判，请先单独启用该模型，再将 `model.role.approval_judge` 设为它的 ID 或限定名称。默认模型缺失时，重新加载不会自动选用插件模型。如果插件改变了当前的提交 Hook，请先重载再使用 `/btw`。排队中的追问也会在执行前检查 Hook。
 - 模型限定名称必须唯一指向已启用的插件模型。若有同名配置，请使用带来源后缀的完整插件模型 ID。

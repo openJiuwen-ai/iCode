@@ -177,6 +177,10 @@ async def review_tool_result(
 
     # Review can redact error details. Preserve the failure, but stamp only
     # the error kind that survives review.
+    if metadata.get("sub_agent_async"):
+        # The receipt is already committed. Its child owns the one review of the actual answer.
+        write_execution_stamp(context.metadata, context.arguments, outcome="ok", error_kind=None)
+        return ReviewedToolResult(call.result_text, call.result_text, [], metadata)
     structured_failed = tool_result_metadata_failure_state(metadata) is True
     card_text, model_text, _ = await fire_after_tool_hooks(
         call=call,

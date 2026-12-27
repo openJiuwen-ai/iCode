@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from unittest.mock import create_autospec
 
 import pytest
 from textual.widgets import Button
@@ -49,7 +50,9 @@ from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.kernel import AgentResponse, AgentSession, ChatResponse, ChatResponseUpdate, Content
 from chrys.orchestration.engine.run.bindings import TurnBindings
 from chrys.orchestration.invoker.content_projection import ContentProjector
+from chrys.orchestration.invoker.kernel import KernelConversation
 from chrys.orchestration.invoker.origin import BoundEmitter
+from chrys.service.agent_middleware import InterruptMiddleware
 from tests.app.tui.screens.test_prompt_shortcut_send import running_session, send_plain, turn_finished
 from tests.app.tui.widgets.chat.test_live_process_row import _painted, _read, _settled
 from tests.app.tui.widgets.chat.test_stopped_turn_folding import _hold_replay_before_prompt
@@ -243,6 +246,8 @@ async def test_a_late_context_fold_keeps_only_the_last_streamed_segment_as_the_f
         )
         bindings = object.__new__(TurnBindings)
         bindings._bound_emitter = emitter
+        bindings._interrupt = InterruptMiddleware()
+        bindings.backend = create_autospec(KernelConversation, instance=True, active_abort_cause=None)
         bindings._session = AgentSession(session_id=_ORIGIN.session_id)
         bindings._session_id = _ORIGIN.session_id
         await bindings._publish_response_text(AgentResponse(messages=response.messages))

@@ -118,7 +118,13 @@ async def test_a_main_tool_hook_is_reported_before_its_tool_card_exists(
         agent_engine,
         monkeypatch,
         tmp_path,
-        main=[MockResponse(tool_calls=[("Explore", "call-1", {"prompt": "look"})]), MockResponse(text="done")],
+        main=[
+            MockResponse(
+                tool_calls=[("sub_agent", "call-1", {"action": "start", "profile": "Explore", "prompt": "look"})]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
+            MockResponse(text="done"),
+        ],
         child=[MockResponse(text="looked")],
     )
     recorder = _Recorder()
@@ -169,7 +175,13 @@ async def test_a_sub_agents_hooks_reach_the_snapshot_and_its_failures_tell_nothi
         agent_engine,
         monkeypatch,
         tmp_path,
-        main=[MockResponse(tool_calls=[("Explore", "call-1", {"prompt": "look"})]), MockResponse(text="done")],
+        main=[
+            MockResponse(
+                tool_calls=[("sub_agent", "call-1", {"action": "start", "profile": "Explore", "prompt": "look"})]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
+            MockResponse(text="done"),
+        ],
         child=[
             MockResponse(
                 tool_calls=[
@@ -405,7 +417,15 @@ async def test_a_sub_agents_real_pre_compact_hook_reaches_the_snapshot(
         agent_engine,
         monkeypatch,
         tmp_path,
-        main=[MockResponse(tool_calls=[("Explore", "call-1", {"prompt": "read big.txt"})]), MockResponse(text="done")],
+        main=[
+            MockResponse(
+                tool_calls=[
+                    ("sub_agent", "call-1", {"action": "start", "profile": "Explore", "prompt": "read big.txt"})
+                ]
+            ),
+            MockResponse(tool_calls=[("sleep", "wait", {"seconds": 2})]),
+            MockResponse(text="done"),
+        ],
         child=[
             MockResponse(tool_calls=[("read_file", "read-1", {"path": str(big)})]),
             MockResponse(text=note),

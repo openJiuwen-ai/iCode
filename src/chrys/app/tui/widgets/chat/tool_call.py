@@ -330,8 +330,16 @@ class _ToolRecord:
     activity_order: int = 0
     nested_activities: dict[str, _NestedToolActivity] = field(default_factory=dict)
     nested_latest_activity: _ToolActivity | None = None
+    delegation: Delegation | None = None
     started_at: float = field(default_factory=time.monotonic)
     """When the call started, by ``time.monotonic()``: a running sleep counts down from it."""
+
+
+def _chat_tool_kind(name: str, kind: str, args: dict[str, Any] | None) -> str:
+    """Only start is a delegation. Count and render list/cancel as ordinary calls."""
+    if name == "sub_agent" and kind in {"", KIND_SUB_AGENT} and args and "action" in args:
+        return KIND_SUB_AGENT if args["action"] == "start" else ""
+    return kind
 
 
 def _activity_arg(args: dict[str, Any] | None, key: str, *, path: bool = False) -> str:
@@ -496,10 +504,13 @@ def _record_outcome(record: _ToolRecord) -> ToolOutcome:
 class _SubAgentActivity:
     agent: str
     detail: _ToolActivity
+    running: bool = True
 
 
 def _record_activity(record: _ToolRecord) -> _ToolActivity | _SubAgentActivity:
     """Return the most specific current activity for a top-level record."""
+    if (run := record.delegation) is not None and run.state != "running":
+        return _SubAgentActivity(f"{sanitize_legacy_scalar(run.alias)} · {run.short_id}", run.label, running=False)
     if record.tool_kind == KIND_SUB_AGENT and record.nested_latest_activity is not None:
         agent = (
             _activity_arg(record.args, "agent_name")
@@ -513,6 +524,8 @@ def _record_activity(record: _ToolRecord) -> _ToolActivity | _SubAgentActivity:
 def _activity_text(activity: _ToolActivity | _SubAgentActivity, localizer: Localizer) -> str:
     if isinstance(activity, _SubAgentActivity):
         detail = activity.detail if isinstance(activity.detail, str) else render_str(localizer, activity.detail)
+        if not activity.running:
+            return f"{activity.agent} · {detail}"
         activity = _TOOL_ACTIVITY_AGENT_DETAIL.bind(agent=activity.agent, activity=detail)
     return activity if isinstance(activity, str) else render_str(localizer, activity)
 
@@ -567,6 +580,7 @@ if TYPE_CHECKING:
     from textual.geometry import Offset
     from textual.visual import VisualType
 
+    from chrys.app.tui.widgets.chat.delegations import Delegation
     from chrys.app.tui.widgets.chat.tool_renderers import _ToolRendererFactory
 
     _ToolCopyExcludedBase = Widget
@@ -1107,6 +1121,16 @@ class ToolCardHeader(Static):
     def copy_action_visible(self) -> bool:
         """Whether the terminal copy affordance is currently shown."""
         return self._action_mode == "full"
+
+    def show_view_only(self, label: MessageRef) -> None:
+        """Keep an in-progress action in place when a child pauses or resumes."""
+        if self._action_mode == "view_only" and self._view_only_message == label:
+            return
+        self._action_mode = "view_only"
+        self._view_only_message = label
+        self._resolve_action_labels()
+        self.clear_cached_dimensions()
+        refresh_static_geometry(self)
 
     def show_actions(self) -> None:
         """Reveal the view/copy affordances after a terminal tool state."""
@@ -1931,6 +1955,7 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
                 canonical_status = previous.canonical_status
         if started_at is None:
             started_at = time.monotonic()
+        tool_kind = _chat_tool_kind(tool_name, tool_kind, args)
         record_factory = partial(replace, previous) if previous is not None else _ToolRecord
         self._tool_records[call_id] = record_factory(
             call_id=call_id,
@@ -2020,8 +2045,10 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         provider_call_id: str = "",
         canonical_status: str = "completed",
         lazy: bool = False,
+        delegation: Delegation | None = None,
     ) -> None:
         """Add a completed replay tool without constructing its renderer widget."""
+        tool_kind = _chat_tool_kind(tool_name, tool_kind, args)
         async with self._content_structure_lock:
             render_status = (
                 "error"
@@ -2034,12 +2061,13 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
                 tool_kind=tool_kind,
                 args_summary=args_summary,
                 args=args,
-                status=render_status,
+                status=("complete" if delegation.status == "completed" else "error") if delegation else render_status,
                 result=result,
                 duration_ms=duration_ms,
                 duration_known=duration_known or duration_ms != 0,
                 timestamp=timestamp,
                 replay_timing=True,
+                delegation=delegation,
                 file_snapshot=file_snapshot,
                 approval=approval,
                 metadata=_compact_tool_metadata(metadata),
@@ -2138,6 +2166,13 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         record.activity_order = self._next_activity_order()
         self._update_title()
 
+    def bind_delegation(self, run: Delegation) -> None:
+        """Keep an admitted child running independently of the dispatch receipt."""
+        record = self._tool_records.get(run.parent_call_id)
+        if record is not None:
+            record.delegation = run
+            self._update_title()
+
     def update_sub_agent_display_name(self, parent_call_id: str, agent_name: str) -> None:
         """Apply the runtime display name without replacing the tool arguments."""
         if not agent_name:
@@ -2197,6 +2232,8 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
                     record.tool_name,
                 )
             )
+            if record.delegation is not None:
+                record.status = "complete" if record.delegation.status == "completed" else "error"
             record.result = result
             record.duration_ms = duration_ms
             record.duration_known = True
@@ -2219,7 +2256,7 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
                 tc.artifacts = list(artifacts or [])
                 tc.metadata = dict(metadata or {})
             renderer = _completion_renderer(tc)
-            if canonical_status == "interrupted":
+            if canonical_status == "interrupted" and not (record and record.delegation):
                 renderer.set_error(result or "interrupted")
             else:
                 renderer.set_complete(
@@ -2271,11 +2308,12 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         """
         for call_id, tc in self._tools.items():
             renderer = _completion_renderer(tc)
-            if renderer.status == "running":
+            record = self._tool_records.get(call_id)
+            if renderer.status == "running" and not (record and record.delegation):
                 renderer.set_error("cancelled")
                 self._mark_record_error(call_id, "cancelled", stopped_at)
         for call_id, record in self._tool_records.items():
-            if record.status == "running":
+            if record.status == "running" and record.delegation is None:
                 self._mark_record_error(call_id, "cancelled", stopped_at)
         was_locked = self.collapse_locked
         self._collapse_lock_call_ids.clear()
@@ -2327,7 +2365,15 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         running = [
             record for record in self._tool_records.values() if record is not None and record.status == "running"
         ]
-        return max(running, key=lambda candidate: candidate.activity_order) if running else None
+        if not running:
+            return None
+        return max(
+            running,
+            key=lambda candidate: (
+                candidate.delegation is not None and candidate.delegation.state in {"paused", "pending"},
+                candidate.activity_order,
+            ),
+        )
 
     @property
     def live_status_animates(self) -> bool:
@@ -2379,7 +2425,8 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         record = self._latest_running()
         if record is not None:
             title = _activity_text(_record_activity(record), localizer)
-            self._retained_activity_text = title
+            # A child can finish long before the parent's next message closes this group.
+            self._retained_activity_text = "" if record.delegation is not None else title
             return FoldRow(title)
         if not self._activity_header_finalized and self._retained_activity_text:
             return FoldRow(self._retained_activity_text)
@@ -2675,6 +2722,11 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
             card = create_tool_widget(
                 record.call_id, record.tool_name, record.tool_kind, record.args_summary, args=record.args
             )
+        if record.delegation is not None:
+            from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
+
+            if isinstance(card, SubAgentToolCall):
+                card.bind_delegation(record.delegation)
         self._configure_tool_widget(card)
         self._restore_start(record, card)
         return card

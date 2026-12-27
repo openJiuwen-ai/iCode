@@ -131,6 +131,7 @@ class _FreshTurnCleanup:
     retired_previous_turn: bool
     retired_turn: TurnRecord | None
     removed_item_ids: tuple[str, ...]
+    removed_input_ids: tuple[str, ...]
     removed_notices: tuple[str, ...]
 
 
@@ -1247,6 +1248,7 @@ class TurnCoordinator:
                 retired_previous_turn=result.retired_previous_turn,
                 retired_turn=retired,
                 removed_item_ids=result.removed_item_ids,
+                removed_input_ids=result.removed_input_ids,
                 removed_notices=result.removed_notices,
             )
 
@@ -1260,13 +1262,13 @@ class TurnCoordinator:
                 # Restore may have seen a replacement or withdrawal on the
                 # unanswered input we just retired. Only surviving records count.
                 loaded.reminder_middleware.note_archived_memory(self._history.state)
-            if loaded is not None and (cleanup.removed_item_ids or cleanup.removed_notices):
+            if loaded is not None and (cleanup.removed_input_ids or cleanup.removed_notices):
                 scope = loaded.conversation.extension_scope
                 if scope is not None:
                     with trajectory_scope(self._trajectory_recorder.context()):
                         await scope.withdraw(
                             loaded.bindings.inputs.origin,
-                            inputs=cleanup.removed_item_ids,
+                            inputs=cleanup.removed_input_ids,
                             notices=cleanup.removed_notices,
                         )
             # Snapshot capture reads disk, so commit the cleaned boundary first.

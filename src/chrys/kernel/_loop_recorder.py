@@ -22,6 +22,7 @@ from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.models.turns import sub_agent_notice
 from chrys.foundation.recovery import RecoveryPersistOutcome
 from chrys.foundation.tool_invocation_order import read_tool_invocation_order
 from chrys.foundation.tool_result_metadata import (
@@ -163,6 +164,7 @@ class LoopRecorderSnapshot:
     captured: tuple[Message, ...] | None
     service_loop_messages: tuple[Message, ...]
     last_checkpoint_key: tuple[int, str] | None
+    initial: tuple[Message, ...] = ()
 
 
 class LoopRecorder:
@@ -206,6 +208,7 @@ class LoopRecorder:
         self._on_pre_wire_barrier = on_pre_wire_barrier
         self._message_hasher: Callable[[Message], str] = message_hasher if message_hasher is not None else repr
         self._initial_count: int | None = None
+        self._initial: tuple[Message, ...] = ()
         self._wire_call_started: bool = False
         self._captured: list[Message] | None = None
         self._service_loop_messages: list[Message] = []
@@ -221,6 +224,7 @@ class LoopRecorder:
     def reset(self) -> None:
         """Clear captured state for a new run."""
         self._initial_count = None
+        self._initial = ()
         self._wire_call_started = False
         self._captured = None
         self._service_loop_messages = []
@@ -236,6 +240,7 @@ class LoopRecorder:
         """Capture recorder state for an outer provider retry."""
         return LoopRecorderSnapshot(
             initial_count=self._initial_count,
+            initial=self._initial,
             captured=None if self._captured is None else tuple(self._captured),
             service_loop_messages=tuple(self._service_loop_messages),
             last_checkpoint_key=self._last_checkpoint_key,
@@ -244,6 +249,7 @@ class LoopRecorder:
     def restore(self, snapshot: LoopRecorderSnapshot) -> None:
         """Restore capture state while preserving every answered journal slot."""
         self._initial_count = snapshot.initial_count
+        self._initial = snapshot.initial
         self._captured = None if snapshot.captured is None else list(snapshot.captured)
         self._service_loop_messages = list(snapshot.service_loop_messages)
         self._last_checkpoint_key = snapshot.last_checkpoint_key
@@ -382,18 +388,23 @@ class LoopRecorder:
                 prefix = [msg for msg in loop if not any(id(c) in pending_owned for c in msg.contents)]
                 loop = [*prefix, *landed]
             landed = []
+        if any(sub_agent_notice(m) for m in self._service_loop_messages):
+            # An explicit loop transcript already includes all request deltas.
+            return self._dedupe_projected_messages([*self._initial, *loop, *landed])
         if self._capture_service_loop_messages and loop and captured:
             loop_content_ids = {id(content) for msg in loop for content in msg.contents}
             if any(id(content) in loop_content_ids for msg in captured for content in msg.contents):
-                return [*loop, *captured, *landed]
+                # A store=True delta may contain only a tool result, with no turn opener.
+                return self._dedupe_projected_messages([*self._initial, *loop, *captured, *landed])
         return [*captured, *loop, *landed]
 
-    async def record_pre_call(self, messages: list[Message]) -> None:
+    async def record_pre_call(self, messages: list[Message], *, transcript: list[Message] | None = None) -> None:
         """Snapshot the prepped message list before a wire call."""
         self._wire_call_started = True
         self._landed_response = None
         if self._initial_count is None:
             self._initial_count = len(messages)
+            self._initial = tuple(messages)
         prev_len = len(self._captured) if self._captured else 0
         # Copy to avoid aliasing mutations of the loop's growing list.
         self._captured = list(messages)
@@ -403,7 +414,9 @@ class LoopRecorder:
         # the service id. The mode is configured by chrys from the model
         # profile/options; ``ChatResponse.conversation_id`` alone is provider
         # metadata and is not a reliable discriminator.
-        if self._capture_service_loop_messages and self._service_loop_messages:
+        if transcript is not None:
+            self._service_loop_messages = list(transcript)
+        elif self._capture_service_loop_messages and self._service_loop_messages:
             for msg in messages:
                 if not _contains_identity(self._service_loop_messages, msg) and msg.role in ("assistant", "tool"):
                     self._service_loop_messages.append(msg)

@@ -1917,3 +1917,23 @@ async def test_retry_limit_protects_current_failures_and_bounds_old_ones(session
     assert counts == {session_learning._fingerprint(row, profile): 2 for row in rows}
     await session_learning.learn_examples([replace(new, query="fresh")], store, profile, "both", checkpoint=path)
     assert len(session_learning._read_progress(path)[1]) == 2
+
+
+def test_sub_agent_evidence_cannot_revoke_or_separate_an_approval_from_a_real_correction(session, tmp_path):
+    from chrys.kernel.delegation import _notice
+
+    _, folder, history, _ = session
+    correction = "Ask me before editing docs/guide.md."
+    history.messages.extend(
+        [
+            Message("user", ["update the guide"]),
+            _call(tmp_path, "docs/guide.md", "edit", "baseline_approved"),
+            _notice("report", correction),
+            _notice("reminder", "work in progress"),
+        ]
+    )
+    _save(folder, history)
+    assert [e.kind for e in read_examples(folder)] == ["baseline"]
+    history.messages.append(Message("user", [correction]))
+    _save(folder, history)
+    assert [e.kind for e in read_examples(folder)] == ["baseline", "negative"]

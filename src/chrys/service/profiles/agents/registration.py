@@ -7,8 +7,13 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Literal
 
+from chrys.service.tools.names import reserved_delegation_names
+
 if TYPE_CHECKING:
-    from chrys.service.profiles.agents.schema import AgentProfile
+    from collections.abc import Iterable
+
+    from chrys.service.profiles.agents.registry import AgentProfileRegistry
+    from chrys.service.profiles.agents.schema import AgentProfile, SubAgentRef
 
 ACP_SUB_AGENT_DEPTH_LIMIT = 3
 """External ACP sub-agents stop nesting at this depth; the spawn layer raises the counter per child."""
@@ -33,3 +38,25 @@ def sub_agent_registration_state(profile: AgentProfile | None, *, acp_depth: int
     if profile.acp is not None and acp_depth >= ACP_SUB_AGENT_DEPTH_LIMIT:
         return "depth_limit"
     return "registered"
+
+
+def registered_sub_agents(
+    agent: AgentProfile, children: AgentProfileRegistry
+) -> list[tuple[SubAgentRef, AgentProfile]]:
+    """Resolve only the children that will claim an alias at runtime."""
+    depth = acp_sub_agent_depth()
+    return [
+        (ref, child)
+        for ref in agent.sub_agents.agents
+        if (child := children.get(ref.profile)) and sub_agent_registration_state(child, acp_depth=depth) == "registered"
+    ]
+
+
+def validate_sub_agent_aliases(entries: Iterable[tuple[SubAgentRef, AgentProfile]], taken: Iterable[str] = ()) -> None:
+    occupied = reserved_delegation_names()
+    occupied.update(taken)
+    for ref, child in entries:
+        alias = ref.tool_name or child.name
+        if alias in occupied:
+            raise ValueError(f"Subagent profiles need distinct aliases. Name {alias!r} is taken.")
+        occupied.add(alias)

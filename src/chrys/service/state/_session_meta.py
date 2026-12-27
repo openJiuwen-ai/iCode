@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.session_surface import SessionSurface, parse_session_surface
-from chrys.foundation.models.turns import completed_turn_count, is_continuation_message
+from chrys.foundation.models.turns import completed_turn_count, is_human_user_message
 from chrys.foundation.util.time import parse_created_at
 from chrys.kernel import Message
 from chrys.service.context.providers.history import CompressedBlock
@@ -123,16 +123,14 @@ def copy_session_meta(meta: SessionMeta) -> SessionMeta:
 def _is_visible_message(m: Message) -> bool:
     """Return True for user messages and non-marker assistant messages with text.
 
-    Synthetic ``continue`` nudges do not count: a crash-leftover nudge is a
-    orchestration placeholder, not user content, and must not inflate
-    ``meta.message_count`` (or, through it, ``updated_at`` preservation and
-    the buddy total).
+    Synthetic nudges and delegation notices must not inflate
+    ``meta.message_count``, which also drives ``updated_at`` and the buddy total.
     """
     chrys_kind = m.additional_properties.get(HistoryMarkerKind.KEY)
     if chrys_kind in HistoryMarkerKind.SESSION_COUNT_EXCLUDED:
         return False
     if m.role == "user":
-        return not is_continuation_message(m)
+        return is_human_user_message(m)
     if m.role == "assistant":
         return any(c.type == "text" and (c.text or "").strip() for c in m.contents)
     return False
@@ -235,7 +233,7 @@ def _extract_title(messages: list[Message]) -> str:
     "continue".
     """
     for m in messages:
-        if m.role != "user" or is_continuation_message(m):
+        if not is_human_user_message(m):
             continue
         for c in m.contents:
             if c.type == "text":
@@ -346,12 +344,7 @@ class SessionMetaMixin:
         collapse — the message-level windows only ever read a block's
         first/last ``edge`` chars, which block-level capping preserves.
         """
-        if message.get("role") != "user":
-            return None
-        props = message.get("additional_properties")
-        if isinstance(props, dict) and (
-            props.get(HistoryMarkerKind.KEY) or props.get(HistoryMarkerKind.CONTINUATION_KEY)
-        ):
+        if not is_human_user_message(message):
             return None
         contents = message.get("contents")
         if not isinstance(contents, list):

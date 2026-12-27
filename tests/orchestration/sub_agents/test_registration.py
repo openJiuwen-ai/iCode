@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import pytest
 
+from chrys.orchestration.sub_agents.catalog import delegation_tip, profile_description
 from chrys.orchestration.sub_agents.registration import (
     ACP_SUB_AGENT_DEPTH_LIMIT,
     acp_sub_agent_depth,
     sub_agent_registration_state,
     sub_agent_skip_reason,
 )
-from chrys.service.profiles.agents.schema import AcpAgentConfig, AgentProfile
+from chrys.service.profiles.agents.schema import AcpAgentConfig, AgentProfile, SubAgentRef
 
 
 def _acp_profile(command: str) -> AgentProfile:
@@ -60,3 +61,18 @@ def test_the_acp_depth_comes_from_the_spawn_environment(
         monkeypatch.setenv("CHRYS_ACP_SUBAGENT_DEPTH", raw)
 
     assert acp_sub_agent_depth() == depth
+
+
+def test_delegation_tip_uses_registered_profile_descriptions_in_order() -> None:
+    entries = [
+        (SubAgentRef(profile="External", tool_name="remote"), _acp_profile("agent")),
+        (
+            SubAgentRef(profile="Explore", tool_name="scan", tool_description=" Read \n  sources "),
+            AgentProfile(name="Explore", description="fallback"),
+        ),
+        (SubAgentRef(profile="Check", tool_description="  "), AgentProfile(name="Check", description="Verify files")),
+    ]
+    descriptions = [profile_description(ref, child) for ref, child in entries]
+    assert descriptions == ["Delegate task to External", "Read sources", "Verify files"]
+    lines = delegation_tip(entries, ["remote", "scan", "Check"], 3).splitlines()
+    assert [line.split(": ", 1)[1] for line in lines[1:]] == descriptions

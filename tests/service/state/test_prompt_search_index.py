@@ -337,3 +337,25 @@ async def test_list_sessions_user_prompt_search_text_id_reuse_keeps_both_prompts
     assert "heisenbugs" in text
     assert "ringbuffers" in text
     assert "turn 2" not in text
+
+
+async def test_sub_agent_notices_never_count_or_fill_the_prompt_index(tmp_path: Path) -> None:
+    from chrys.kernel.delegation import _notice
+
+    store = JsonFileStateStore(tmp_path)
+    await store.save_session(
+        "messages",
+        {
+            "messages": [
+                _notice("report", "private details" * 900),
+                Message("user", ["same prompt"]),
+                _notice("reminder", "same prompt"),
+                Message("assistant", ["answer"]),
+            ],
+            "compressed_msgs": [],
+        },
+    )
+    (meta,) = await store.list_sessions()
+    assert meta.message_count == 2
+    assert meta.title == "same prompt"
+    assert meta.user_prompt_search_text == "same prompt"

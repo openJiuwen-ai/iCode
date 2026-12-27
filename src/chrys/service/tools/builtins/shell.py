@@ -1071,10 +1071,10 @@ class ShellTools:
             return await self._run(command, reason, cwd, timeout, budget, workdir)
         # A stop file may come from another tool: stop its task before a new
         # command can reach for the same port or files.
-        stopped = await tasks.stop_requested()
+        await tasks.stop_requested()
         result = await self._run(command, reason, cwd, timeout, budget, workdir)
-        stopped += [task for task in await tasks.stop_requested() if task not in stopped]
-        return _with_stop_notes(result, stopped)
+        await tasks.stop_requested()
+        return _with_stop_notes(result, tasks.take_stop_notes(current_scope.get()))
 
     async def _run(self, command: str, reason: str, cwd: str, timeout: int, budget: int, workdir: str | None) -> str:
         if isolated_shell_call.get() is not None and not self.uses_host_shell:

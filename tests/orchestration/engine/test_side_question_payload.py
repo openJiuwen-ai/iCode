@@ -371,6 +371,40 @@ def test_snapshot_anchor_skips_hidden_messages_and_messages_without_ids(marker: 
     assert conversation_snapshot_with_anchor(messages[1:]) == ("[user]\nLegacy without an ID", None)
 
 
+@pytest.mark.parametrize("already_present", [False, True])
+async def test_live_side_question_keeps_consumed_input_before_delegation_progress(
+    agent_engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, already_present: bool
+) -> None:
+    from chrys.kernel.delegation import _notice
+    from chrys.service.agent_middleware.injection import ConsumedInjection, InjectionAnchor
+
+    engine = await start_workspace_engine(agent_engine, monkeypatch, tmp_path, store=JsonFileStateStore(tmp_path))
+    loaded = engine.current.require_loaded()
+    monkeypatch.setattr(type(loaded.bindings.backend), "active_handle", PropertyMock(return_value=object()))
+    recorder = loaded.loop_recorder
+    await recorder.record_pre_call([Message("user", ["task"])])
+    receipt = Message("tool", [Content.from_function_result(call_id="c1", result="accepted")])
+    guidance = ConsumedInjection("only tests", InjectionAnchor.from_message(receipt), consumption_id="inj")
+    loaded.consumed_injections.append(guidance)
+    transcript = [receipt]
+    if already_present:
+        transcript.append(
+            Message("user", ["only tests"], additional_properties={HistoryMarkerKind.INJECTION_ID_KEY: "inj"})
+        )
+    transcript.extend([Message("assistant", ["progress"]), _notice("report", "finding")])
+    await recorder.record_pre_call(transcript, transcript=transcript)
+    before = recorder.snapshot()
+    snapshot = engine._side_questions._capture_context(loaded).context
+    assert snapshot.count("only tests") == 1
+    assert (
+        snapshot.index("accepted")
+        < snapshot.index("only tests")
+        < snapshot.index("progress")
+        < snapshot.index("finding")
+    )
+    assert recorder.snapshot() == before and loaded.consumed_injections == [guidance]
+
+
 async def test_snapshot_anchor_keeps_tool_result_id_for_parallel_and_incremental_recorders() -> None:
     call_a = Content.from_function_call(call_id="c1", name="first_tool", arguments="{}")
     call_b = Content.from_function_call(call_id="c2", name="second_tool", arguments="{}")
@@ -403,8 +437,9 @@ async def test_snapshot_anchor_keeps_tool_result_id_for_parallel_and_incremental
     await service_recorder.record_pre_call([carrier])
     live = service_recorder.live_messages()
     service_snapshot, service_anchor = conversation_snapshot_with_anchor(live)
-    assert service_snapshot.index("[Tool call: first_tool({})]") < service_snapshot.index(
-        "[Tool result: first_tool]\ndone"
+    assert (
+        service_snapshot
+        == "[user]\nCurrent\n\n[assistant]\n[Tool call: first_tool({})]\n\n[tool]\n[Tool result: first_tool]\ndone"
     )
     assert service_anchor == "c" * 32
 

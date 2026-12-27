@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.dialogs.man_page import ManPageDialog as ManPageDialog
     from chrys.app.tui.screens.dialogs.session_in_use import SessionInUseDialog as SessionInUseDialog
     from chrys.app.tui.screens.dialogs.session_title import SessionTitleDialog as SessionTitleDialog
+    from chrys.app.tui.screens.dialogs.sub_agent_detail import SubAgentDetail as SubAgentDetail
     from chrys.app.tui.screens.dialogs.vision_unsupported import VisionUnsupportedDialog as VisionUnsupportedDialog
 
 _EXPORTS = {
@@ -41,6 +42,7 @@ _EXPORTS = {
     "ManPageDialog": "man_page",
     "SessionInUseDialog": "session_in_use",
     "SessionTitleDialog": "session_title",
+    "SubAgentDetail": "sub_agent_detail",
     "VisionUnsupportedDialog": "vision_unsupported",
 }
 

@@ -26,6 +26,7 @@ from chrys.foundation.hosted_tools import (
 )
 from chrys.foundation.io.result_content import extract_result_images, extract_result_text
 from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY, HistoryMarkerKind
+from chrys.foundation.models.turns import sub_agent_notice
 from chrys.foundation.tool_result_metadata import (
     TOOL_ERROR_CODE_METADATA_KEY,
     TOOL_ERROR_MESSAGE_METADATA_KEY,
@@ -814,7 +815,7 @@ class ResponsePresentationPlan:
             for content in message.contents
         )
         if not has_hosted:
-            contents = messages[-1].contents if messages else ()
+            contents = messages[-1].contents if messages and not sub_agent_notice(messages[-1]) else ()
             final_text = "".join(content.text or "" for content in contents if content.type == "text")
             return cls([], final_text, answer_segment_id=last_answer_segment_id(contents))
 
@@ -828,6 +829,11 @@ class ResponsePresentationPlan:
         next_occurrence = 0
 
         for message_index, message in enumerate(messages):
+            if sub_agent_notice(message):
+                pending_text.clear()
+                successful_structured_occurrences.clear()
+                trailing_text_final = True
+                continue
             for content_index, content in enumerate(message.contents):
                 coordinate = (message_index, content_index)
                 order = (message_index, content_index, 0)

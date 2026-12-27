@@ -23,6 +23,7 @@ from chrys.extensions import (
 from chrys.foundation.hosted_tools import normalize_hosted_tool_status
 from chrys.foundation.models.history_markers import ANSWER_SEGMENT_KEY, HistoryMarkerKind
 from chrys.foundation.models.invocations import current_invocation_origin
+from chrys.foundation.models.turns import is_human_user_message
 from chrys.foundation.tool_execution_stamp import encode_json_like
 from chrys.foundation.tool_result_metadata import (
     TOOL_INTERRUPTED_METADATA_KEY,
@@ -384,7 +385,7 @@ class ExtensionEvents:
             retained = [m for m in history if read_analytics_item_id(m.additional_properties) in pending]
             messages = [*retained, *messages]
         for position, message in enumerate(messages):
-            if message.role != "user":
+            if not is_human_user_message(message):
                 continue
             props = message.additional_properties
             typed = props.get(HistoryMarkerKind.TYPED_TEXT_KEY)

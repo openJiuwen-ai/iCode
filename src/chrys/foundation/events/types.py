@@ -559,8 +559,8 @@ class UnansweredInputDropped(Event):
     The previous turn failed or was stopped. One that kept no work is retired
     whole (``retired_previous_turn``): nothing answered its opener or notes.
     One that kept its work stays; only the notes it never answered go.
-    ``removed_item_ids`` are the ``_chrys_analytics_item_id``s of the user
-    messages history removed, in order. A frontend removes
+    ``removed_item_ids`` are the user item IDs and ``subagent-{item_id}``
+    reminder keys history removed, in order. A frontend removes
     the messages it shows under those ids (a hidden legacy nudge matches
     none). ``retired_turn_id`` names the retired turn when the registry held
     it; the next turn reuses its number under a new id.
@@ -627,6 +627,40 @@ class InvocationStarted(InvocationEvent):
     parent_call_id: str = ""
     sub_agent_log_file: str = ""
     opening_prompt: str = ""
+    asynchronous: bool = False
+    follow_up_of: str = ""
+
+
+@dataclass
+class InvocationSettled(InvocationEvent):
+    """Terminal child result, separate from its parent's admission receipt."""
+
+    parent_call_id: str = ""
+    tool_name: str = ""
+    agent_name: str = ""
+    status: Literal["completed", "failed", "cancelled"] = "failed"
+    cancel_source: Literal["", "user", "model", "parent"] = ""
+    card_text: str = ""
+    duration_ms: int = 0
+    total_usage_tokens: int = 0
+    sub_agent_log_file: str = ""
+
+
+@dataclass
+class InvocationDelegationsDrained(InvocationEvent):
+    """Parent pass finished draining its children, including any unreported results."""
+
+    settlements: tuple[InvocationSettled, ...] = ()
+    unsent_ids: tuple[str, ...] = ()
+
+
+@dataclass
+class InvocationDelegationReminder(InvocationEvent):
+    """A candidate answer was followed by a reminder about live work."""
+
+    running: int = 0
+    paused: int = 0
+    item_id: str = ""
 
 
 @dataclass
@@ -817,6 +851,8 @@ class InvocationProgress(InvocationEvent):
 
     usage_unreported_attempts: int = 0
     """ACP attempts whose terminal response did not report spend."""
+    stopping: bool = False
+    parent_call_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -947,6 +983,7 @@ class InvocationPaused(InvocationEvent):
     retry_attempts: int = 0
     diagnostic_path: str | None = None
     """UI-only diagnostic file path; never interpolate into model-visible errors."""
+    parent_call_id: str = ""
 
 
 @dataclass
@@ -954,6 +991,7 @@ class InvocationRetryRequested(Event):
     """User clicked Retry on a paused sub-agent card (frontend → backend)."""
 
     invocation_id: str = ""
+    pause_event_id: str = ""
 
 
 @dataclass
@@ -966,6 +1004,7 @@ class InvocationAbortRequested(Event):
     """
 
     invocation_id: str = ""
+    pause_event_id: str = ""
 
 
 @dataclass
@@ -1050,6 +1089,7 @@ class ApprovalRequest(Event):
 
     file_referent: str | None = None
     """Resolved target read through a file symlink during an external write."""
+    origin: InvocationOrigin | None = None
 
 
 @dataclass(kw_only=True)
@@ -1083,6 +1123,7 @@ class ApprovalReviewed(Event):
     reason: str = ""
     triggered: tuple[str, ...] = ()
     failure_reason: str | None = None
+    origin: InvocationOrigin | None = None
 
 
 @dataclass

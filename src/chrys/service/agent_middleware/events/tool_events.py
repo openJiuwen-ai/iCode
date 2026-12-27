@@ -40,6 +40,7 @@ from chrys.service.agent_middleware._metadata_keys import (
     _SHELL_CAPTURE_KEY,
     _SHORT_ID_LEN,
 )
+from chrys.service.agent_middleware.events.delegation import DelegationTool, ResultReview
 from chrys.service.agent_middleware.events.hook_dispatch import (
     AfterToolCall,
     apply_before_tool_hooks,
@@ -285,6 +286,11 @@ class ToolEventMiddleware(FunctionMiddleware):
         set_call_id(context, call_id)
 
         tool_kind = get_tool_kind(context.function) or ""
+        if isinstance(context.function, DelegationTool):
+            context.function.review = ResultReview(
+                self._hook_manager, self._extension_hooks, self._session_id, self._profile_name, self._workspace_cwd
+            )
+            tool_name = context.function.alias
         blocked = await apply_before_tool_hooks(
             manager=self._hook_manager,
             context=context,
@@ -341,7 +347,7 @@ class ToolEventMiddleware(FunctionMiddleware):
         """Core tool-call processing: mutation tracking, execution, event publishing."""
         tool_kind = get_tool_kind(context.function) or ""
         is_shell = tool_kind == KIND_SHELL
-        is_sub_agent = tool_kind == KIND_SUB_AGENT
+        is_sub_agent = tool_kind == KIND_SUB_AGENT and not isinstance(context.function, DelegationTool)
         modified_args = (
             context.metadata.get(_APPROVAL_MODIFIED_ARGS_KEY) if isinstance(context.metadata, dict) else None
         )

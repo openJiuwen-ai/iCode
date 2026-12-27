@@ -359,6 +359,10 @@ class OperationLifetime:
 
         self._close_task = asyncio.create_task(converge())
 
+    @property
+    def cleaning(self) -> bool:
+        return self._cleaning
+
     def begin_cleanup(self) -> None:
         self._cleaning = True
 

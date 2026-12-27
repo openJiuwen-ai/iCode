@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from acp import schema as acp_schema
@@ -15,6 +16,7 @@ from acp.helpers import (
     update_tool_call,
 )
 
+from chrys.app.acp.errors import english_hint
 from chrys.app.acp.json_values import to_json_object
 from chrys.foundation.events.types import (
     Event,
@@ -25,11 +27,13 @@ from chrys.foundation.events.types import (
     InvocationCompactionStarted,
     InvocationContentDelta,
     InvocationContentFinished,
+    InvocationDelegationsDrained,
     InvocationEvent,
     InvocationPaused,
     InvocationProgress,
     InvocationResumed,
     InvocationRetryAttempt,
+    InvocationSettled,
     InvocationStarted,
     InvocationSteered,
     InvocationToolCallArgsUpdated,
@@ -61,6 +65,7 @@ from .tool_status import tool_result_failed
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from chrys.foundation.models.invocations import InvocationOrigin
     from chrys.foundation.models.todos import TodoItem
 
 logger = logging.getLogger(__name__)
@@ -224,10 +229,60 @@ def session_title_info_update(event: SessionTitleUpdated) -> acp_schema.SessionI
     )
 
 
+@dataclass(slots=True)
+class _DelegationCard:
+    parent: InvocationOrigin | None
+    call_id: str
+    alias: str
+    stopping: bool = False
+    ended: bool = False
+    unsent: bool = False
+
+
+def delegation_terminal_update(
+    call_id: str,
+    run_id: str,
+    alias: str,
+    status: str,
+    card_text: str,
+    cancel_source: str,
+    *,
+    unsent: bool = False,
+    blocks: Sequence[Any] = (),
+) -> acp_schema.ToolCallProgress:
+    """Use the same approved answer and terminal status for live and replayed cards."""
+    label = status
+    if status == "cancelled":
+        label = "interrupted" if cancel_source == "parent" else "stopped"
+    elif status == "unknown":
+        label = "status unavailable"
+    title = f"Sub-agent {alias} · {label}" + (" · not included in reply" if unsent else "")
+    text = card_text or ("Status unavailable." if status == "unknown" else "Details unavailable.")
+    update = update_tool_call(
+        call_id,
+        title=title,
+        status="completed" if status == "completed" else "failed",
+        raw_output=text,
+        content=[_text_tool_content(text), *blocks],
+    )
+    update.field_meta = with_chrys_metadata(
+        None,
+        {
+            "runId": run_id,
+            "status": status,
+            "profile": alias,
+            **({"cancelSource": cancel_source} if cancel_source else {}),
+            **({"reportUnsent": True} if unsent else {}),
+        },
+    )
+    return update
+
+
 class AcpEventBridge:
     """Stateful projection from Chrys events into ACP updates."""
 
     def __init__(self) -> None:
+        self._delegations: dict[str, _DelegationCard] = {}
         self._sub_agent_parents: dict[str, str] = {}
         self._tool_kinds_by_call_id: dict[str, str] = {}
         # The main turn's tool calls not ended yet: a steer cancels them with
@@ -287,8 +342,70 @@ class AcpEventBridge:
             meta["turnNumber"] = self._turn_number
         return meta
 
+    def accepts(self, event: Event) -> bool:
+        """Apply the same routing and finality rules to standard updates and Chrys notifications."""
+        if not isinstance(event, InvocationEvent) or event.origin.kind != "sub_agent":
+            return True
+        card = self._delegations.get(event.origin.invocation_id)
+        if card is None:
+            return True
+        if card.ended or card.parent != event.origin.parent:
+            return False
+        if isinstance(event, (InvocationAborted, InvocationCascadeAborted)):
+            return False  # Only settlement closes a live async card.
+        if (
+            isinstance(event, (InvocationStarted, InvocationProgress, InvocationPaused, InvocationSettled))
+            and event.parent_call_id
+            and event.parent_call_id != card.call_id
+        ):
+            return False
+        return not card.stopping or isinstance(event, InvocationSettled)
+
+    def _end_delegation(
+        self, run_id: str, card: _DelegationCard, result: InvocationSettled | None
+    ) -> acp_schema.ToolCallProgress:
+        card.ended = True
+        update = delegation_terminal_update(
+            card.call_id,
+            run_id,
+            card.alias,
+            result.status if result else "unknown",
+            result.card_text if result else "",
+            result.cancel_source if result else "",
+            blocks=self._sub_agent_blocks_for_invocation(run_id),
+        )
+        self._sub_agent_parents.pop(run_id, None)
+        self._sub_agent_hosted_blocks.pop(run_id, None)
+        self._open_tool_calls.pop(card.call_id, None)
+        self._tool_kinds_by_call_id.pop(card.call_id, None)
+        return update
+
+    def _drain_delegations(self, event: InvocationDelegationsDrained) -> list[SessionUpdate]:
+        updates: list[SessionUpdate] = []
+        for result in event.settlements:
+            if result.origin.parent == event.origin and self.accepts(result):
+                updates.extend(self._sub_agent_updates(result))
+        for run_id, card in self._delegations.items():
+            if card.parent != event.origin:
+                continue
+            if not card.ended:
+                updates.append(self._end_delegation(run_id, card, None))
+            if run_id in event.unsent_ids and not card.unsent:
+                # Sparse patch: the final content and status already reached the client.
+                card.unsent = True
+                updates.append(
+                    acp_schema.ToolCallProgress(
+                        sessionUpdate="tool_call_update",
+                        toolCallId=card.call_id,
+                        field_meta=with_chrys_metadata(None, {"runId": run_id, "reportUnsent": True}),
+                    )
+                )
+        return updates
+
     def updates_for_event(self, event: Event) -> list[SessionUpdate]:
         """Return ACP updates for one Chrys event."""
+        if not self.accepts(event):
+            return []
         updates = self._project_event(event)
         turn_meta = self._turn_meta()
         if turn_meta:
@@ -356,6 +473,8 @@ class AcpEventBridge:
                 return []
             if event.origin.kind == "sub_agent":
                 return self._sub_agent_updates(event)
+        if isinstance(event, InvocationDelegationsDrained):
+            return self._drain_delegations(event)
         if isinstance(event, InvocationContentDelta):
             if not event.text:
                 return []
@@ -476,6 +595,8 @@ class AcpEventBridge:
                 )
             ]
         if isinstance(event, InvocationToolCallResult):
+            if event.metadata.get("sub_agent_async") is True:
+                return []  # Admission is not the parent card's terminal result, even if it arrives late.
             self._hosted_progress_images.pop(event.call_id, None)
             self._open_tool_calls.pop(event.call_id, None)
             tool_kind = self._tool_kinds_by_call_id.pop(event.call_id, "") if event.call_id else ""
@@ -548,7 +669,26 @@ class AcpEventBridge:
             return [plan_update_for_todos(event.items)]
         return []
 
-    def _sub_agent_updates(self, event: Event) -> list[SessionUpdate]:
+    def _sub_agent_updates(self, event: InvocationEvent) -> list[SessionUpdate]:
+        run_id = event.origin.invocation_id
+        if (isinstance(event, InvocationStarted) and event.asynchronous) or (
+            isinstance(event, (InvocationProgress, InvocationPaused, InvocationSettled)) and event.parent_call_id
+        ):
+            alias = event.agent_name if isinstance(event, InvocationProgress) else event.tool_name or event.agent_name
+            card = self._delegations.setdefault(
+                run_id, _DelegationCard(event.origin.parent, event.parent_call_id, alias)
+            )
+            self._sub_agent_parents[run_id] = card.call_id
+            # Delegations have their own terminal event. A steer must not also bulk-close them.
+            self._open_tool_calls.pop(card.call_id, None)
+            if isinstance(event, InvocationSettled):
+                card.alias = alias or card.alias
+                return [self._end_delegation(run_id, card, event)]
+            if isinstance(event, InvocationProgress) and event.stopping:
+                card.stopping = True
+                return self._sub_agent_note(run_id, f"Sub-agent {card.alias} stopping.")
+            if isinstance(event, InvocationStarted):
+                return self._sub_agent_note(run_id, f"Sub-agent {event.agent_name} started.")
         if isinstance(event, InvocationStarted):
             self._sub_agent_parents[event.origin.invocation_id] = event.parent_call_id
             return [
@@ -645,10 +785,14 @@ class AcpEventBridge:
             # notification instead.
             return []
         if isinstance(event, InvocationPaused):
-            return self._sub_agent_note(
-                event.origin.invocation_id,
-                f"Sub-agent {event.agent_name} paused: {event.last_error or event.reason}",
-            )
+            reason = event.last_error or event.reason
+            if event.parent_call_id:
+                reason = english_hint(event.last_error_display, event.last_error_hint) or {
+                    "stream_stall": "Stream stalled.",
+                    "last_words": "Compaction failed.",
+                    "acp_transport": "External ACP transport interrupted.",
+                }.get(event.reason, "Subagent execution failed.")
+            return self._sub_agent_note(run_id, f"Sub-agent {event.agent_name} paused: {reason}")
         if isinstance(event, InvocationResumed):
             return self._sub_agent_note(event.origin.invocation_id, f"Sub-agent {event.agent_name} resumed.")
         if isinstance(event, InvocationAborted):
@@ -685,14 +829,15 @@ class AcpEventBridge:
         # the accumulated hosted blocks must ride along or this note wipes
         # them.  Scope strictly to this invocation: parent call_ids are
         # per-run counters and can collide across concurrent sub-agents.
-        return [
-            update_tool_call(
-                parent_call_id,
-                status=status,
-                raw_output=text,
-                content=[_text_tool_content(text), *self._sub_agent_blocks_for_invocation(invocation_id)],
-            )
-        ]
+        update = update_tool_call(
+            parent_call_id,
+            status=status,
+            raw_output=text,
+            content=[_text_tool_content(text), *self._sub_agent_blocks_for_invocation(invocation_id)],
+        )
+        if card := self._delegations.get(invocation_id):
+            update.field_meta = with_chrys_metadata(None, {"runId": invocation_id, "profile": card.alias})
+        return [update]
 
     def _sub_agent_blocks_for_invocation(self, invocation_id: str) -> list[Any]:
         blocks: list[Any] = []

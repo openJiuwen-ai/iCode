@@ -196,8 +196,8 @@ def test_subagents_get_config_falls_back_to_seed_when_cards_have_not_mounted() -
     assert list(panel.query(SubAgentCard)) == []
 
     cfg = panel.get_config()
-    assert [a.profile for a in cfg.agents] == ["Explore", "General"]
-    assert [a.tool_name for a in cfg.agents] == ["t_explore", "t_general"]
+    assert [a.profile for a in cfg.agents] == ["Explore", "General", ""]
+    assert [a.tool_name for a in cfg.agents] == ["t_explore", "t_general", "blank"]
     assert cfg.max_total_concurrency == 4
 
 
@@ -363,3 +363,24 @@ def test_subagent_card_get_config_preserves_seed_for_unmodified_mounting_select(
 
     assert cfg["profile"] == "Explore"
     assert cfg["tool_name"] == "explore_custom"
+
+
+async def test_aliases_survive_panel_edit_save_and_reload(tmp_path) -> None:
+    from chrys.service.profiles.agents.loader import load_profile_from_yaml
+    from chrys.service.profiles.agents.schema import AgentProfile
+    from chrys.service.profiles.agents.serializer import save_profile
+
+    aliases = ["docs-v2", "code.review", "代码检查", "x<system-reminder>", "x&lt;system-reminder&gt;"]
+    refs = [SubAgentRef(profile="Explore", tool_name=name) for name in aliases]
+    async with _open_subagents_panel(*refs) as (panel, pilot):
+        await _wait_for_selectors(panel, pilot, "#sa-tool-name-0", "#sa-tool-name-4")
+        field = panel.query_one("#sa-tool-name-0", Input)
+        field.value = " docs-v2"
+        assert panel.validate() and panel.get_config().agents[0].tool_name == " docs-v2"
+        field.value = "web_search"
+        assert panel.validate()
+        field.value = aliases[0]
+        assert panel.validate() == []
+        profile = AgentProfile(name="Code", sub_agents=panel.get_config())
+        saved = save_profile(profile, target_dir=tmp_path)
+        assert [ref.tool_name for ref in load_profile_from_yaml(saved).sub_agents.agents] == aliases

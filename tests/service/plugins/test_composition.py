@@ -318,7 +318,7 @@ def test_plan_output_must_stay_outside_imported_packages(tmp_path: Path) -> None
             write_plan_file(directory, preview, tmp_path / "common" / "plan.json")
 
 
-@pytest.mark.parametrize("case", ["feature", "nested", "agent/child.v2", "agent/sleep"])
+@pytest.mark.parametrize("case", ["feature", "nested", "agent/child.v2", "agent/sleep", "agent/web_search"])
 def test_unsupported_import_skips_only_the_dependent_root(tmp_path: Path, case: str) -> None:
     from chrys.service.plugins.errors import UnsupportedFeatureError
 

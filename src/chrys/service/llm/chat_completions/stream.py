@@ -203,6 +203,7 @@ class StreamState:
             if any(content.type == "usage" for content in update.contents):
                 self._raise_failure()
             return []
+        update._chrys_refused = self._refused
         return [update] if calls is None else [calls, update]
 
     def failure(self) -> ProviderResponseError | None:

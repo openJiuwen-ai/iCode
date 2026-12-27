@@ -162,7 +162,7 @@ async def test_loop_activation_checkpoint_cleanup_is_idempotent_and_reopens_afte
             Any,
             SimpleNamespace(
                 backend=_FakeBackend(),
-                history=SimpleNamespace(recorder=SimpleNamespace(reset=lambda: events.append("recorder_reset"))),
+                reset_attempt_history=lambda: events.append("history_reset"),
                 reminder=SimpleNamespace(
                     sources=SimpleNamespace(context_warning=_FakeWarning()),
                     clear_service_catalogs=lambda: events.append("clear_catalogs"),
@@ -210,7 +210,7 @@ async def test_loop_activation_checkpoint_cleanup_is_idempotent_and_reopens_afte
     assert events == [
         "end_turn",
         "restore:True",
-        "recorder_reset",
+        "history_reset",
         "warn:True",
         "clear_catalogs",
         "ext_rollback:seed-3",
@@ -1002,7 +1002,7 @@ async def test_loop_activation_checkpoint_drain_rollback_waits_for_extension_rol
                 owner=SimpleNamespace(extension_scope=_SlowExtensionScope()),
                 restore=lambda *_a, **_kw: None,
             ),
-            history=SimpleNamespace(recorder=SimpleNamespace(reset=lambda: None)),
+            reset_attempt_history=lambda: None,
             reminder=SimpleNamespace(
                 sources=SimpleNamespace(context_warning=SimpleNamespace(restore_armed=lambda _a: None)),
                 clear_service_catalogs=lambda: None,
@@ -1443,7 +1443,7 @@ async def test_cancel_during_spill_rollback_still_delivers_extension_invalidatio
                 owner=SimpleNamespace(extension_scope=_TrackedExtensionScope()),
                 restore=lambda *_a, **_kw: None,
             ),
-            history=SimpleNamespace(recorder=SimpleNamespace(reset=lambda: None)),
+            reset_attempt_history=lambda: None,
             reminder=SimpleNamespace(
                 sources=SimpleNamespace(context_warning=SimpleNamespace(restore_armed=lambda _a: None)),
                 clear_service_catalogs=lambda: None,
@@ -1533,7 +1533,7 @@ async def test_drain_rollback_waits_for_extension_rollback_without_raising_spill
                 owner=SimpleNamespace(extension_scope=_SlowExtensionScope()),
                 restore=lambda *_a, **_kw: None,
             ),
-            history=SimpleNamespace(recorder=SimpleNamespace(reset=lambda: None)),
+            reset_attempt_history=lambda: None,
             reminder=SimpleNamespace(
                 sources=SimpleNamespace(context_warning=SimpleNamespace(restore_armed=lambda _a: None)),
                 clear_service_catalogs=lambda: None,

@@ -48,7 +48,9 @@ from chrys.foundation.models.approval_evidence import (
     ResponseContinuation,
     ServicePrefixState,
 )
+from chrys.foundation.models.turns import is_human_user_message, turn_slices
 from chrys.foundation.retry import StreamStall
+from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.tool_invocation_order import TOOL_INVOCATION_ORDER_KEY
 from chrys.foundation.trajectory.context import (
     TRAJECTORY_CONTEXT_KWARG,
@@ -91,6 +93,8 @@ from ._types import (
 from .client import (
     EXHAUSTION_TAIL_KWARG,
     PreparedRequestObserver,
+    _context_window,
+    _estimate_fixed_request_overhead_tokens,
     _wire_message_view,
     apply_conversation_model,
     clear_conversation_handles,
@@ -98,9 +102,10 @@ from .client import (
     snapshot_request_fields,
     start_with_wire_progress,
 )
-from .compaction import ContextOverflowSink
+from .compaction import CompactionAdmissionState, ContextOverflowSink, estimate_message_tokens, included_messages
 from .context_delivery import ATTEMPT_KEY, ContextPrefix, EncodedContext
 from .context_plan import Projection
+from .delegation import DelegationObserver, Delegations, current_delegations
 from .evidence import (
     FallbackIdMap,
     project_pending_response_prefixes,
@@ -119,6 +124,7 @@ from .tools import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterable, Awaitable, Callable
+    from types import TracebackType
 
     from chrys.foundation.trajectory.envelope import EventDraft
 
@@ -1184,6 +1190,8 @@ class _WireCaller:
         self._compaction_strategy = compaction_strategy
         self._tokenizer = tokenizer
         self._policy = policy
+        self.transcript: list[Message] | None = None
+        self.pending_reminder: tuple[DelegationObserver, Message] | None = None
         self._recorder = recorder
         self._injection_probe = injection_probe
         self._continuation_token_observer = continuation_token_observer
@@ -1201,6 +1209,49 @@ class _WireCaller:
         self._attempt_snapshot: RequestEvidenceSnapshot | None = None
         self._active_continuation_snapshot: RequestEvidenceSnapshot | None = None
         self._last_landed_snapshot: RequestEvidenceSnapshot | None = None
+        self.tail_fallback_text: str | None = None
+
+    def notice_budget(self, messages: Sequence[Message]) -> int | None:
+        """Reserve the non-droppable input before new injections and dynamic context arrive."""
+        strategy = self._compaction_strategy or getattr(self._inner, "compaction_strategy", None)
+        if not isinstance(strategy, CompactionAdmissionState):
+            return None
+        tokenizer = self._tokenizer or getattr(self._inner, "tokenizer", None) or MixedLanguageTokenizer()
+        overhead = _estimate_fixed_request_overhead_tokens(self._options, self._client_kwargs, tokenizer)
+        visible = included_messages(messages)
+        turns = turn_slices(visible)
+        start = turns[-1][0] if turns else 0
+        protected = sum(
+            estimate_message_tokens(message, tokenizer)
+            for i, message in enumerate(visible)
+            if message.role == "system" or (i >= start and is_human_user_message(message))
+        )
+        return _context_window(
+            strategy,
+            max(overhead, strategy.system_overhead_tokens),
+            self._options,
+            self._client_kwargs,
+            getattr(self._inner, "MIN_OUTPUT_CAP_TOKENS", 1),
+            included_tokens=protected,
+        ).update_limit
+
+    def resume_continuation(self) -> None:
+        """Recover the creation request and its limits before a new loop polls it."""
+        token = self._options.get("continuation_token")
+        if token is None or self._session is None:
+            return
+        continuation = self._session.response_continuation
+        if (
+            continuation is None
+            or continuation.token != token
+            or continuation.scope_fingerprint != self._session.scope_fingerprint
+        ):
+            if self._continuation_token_observer is None:
+                # A direct client may poll its own token without a host-managed snapshot.
+                return
+            raise ValueError("The pending response continuation is no longer valid for this session.")
+        self._active_continuation_snapshot = continuation.request_snapshot
+        self.tail_fallback_text = continuation.tail_fallback_text
 
     @property
     def last_landed_snapshot(self) -> RequestEvidenceSnapshot | None:
@@ -1212,15 +1263,6 @@ class _WireCaller:
         return (
             ExchangeOutcome.INTERRUPTED if policy is not None and policy.is_interrupted() else ExchangeOutcome.CANCELLED
         )
-
-    def _resolve_poll_snapshot(self, token: Any) -> RequestEvidenceSnapshot | None:
-        if self._active_continuation_snapshot is not None:
-            return self._active_continuation_snapshot
-        if self._session is not None:
-            cont = self._session.response_continuation
-            if cont is not None and cont.token == token:
-                return cont.request_snapshot
-        return None
 
     def _current_call_snapshot(self, *, was_poll: bool) -> RequestEvidenceSnapshot:
         if was_poll:
@@ -1250,6 +1292,7 @@ class _WireCaller:
                         token=token,
                         request_snapshot=snapshot,
                         scope_fingerprint=self._session.scope_fingerprint,
+                        tail_fallback_text=self.tail_fallback_text,
                     )
                 )
         elif token is None and self._session is not None:
@@ -1274,10 +1317,21 @@ class _WireCaller:
         exhaustion_tail: bool,
         service_prefix_override: ServicePrefixState | None = None,
     ) -> Any:
+        # Check every request, including a poll that just woke from its delay.
+        self.check_interrupted()
         # The recorder keeps the loop's canonical objects (its identity
         # dedup depends on re-recorded history being the SAME objects).
         if self._recorder is not None:
-            await self._recorder.record_pre_call(prepped)
+            if self.transcript is None:
+                await self._recorder.record_pre_call(prepped)
+            else:
+                await self._recorder.record_pre_call(prepped, transcript=self.transcript)
+        # A subscriber may stop the turn. Record the whole batch before exposing
+        # its reminder, and never publish it a second time on a wire retry.
+        if self.pending_reminder is not None:
+            observer, reminder = self.pending_reminder
+            self.pending_reminder = None
+            await observer.reminder(reminder)
         # EVERY outgoing message is a per-call view — caller history
         # included — so a client mutating a received message in place can
         # corrupt neither the loop's transcript nor the caller's
@@ -1298,8 +1352,6 @@ class _WireCaller:
         if poll_token is not None:
             # Poll requests send no new user input and never overwrite the
             # creation snapshot held for the pending background response.
-            if self._active_continuation_snapshot is None:
-                self._active_continuation_snapshot = self._resolve_poll_snapshot(poll_token)
             if self._session is not None and self._session.context_delivery is not None:
                 snapshot = self._active_continuation_snapshot
                 self._session.context_delivery.resume_poll(self._session, snapshot.request_id if snapshot else None)
@@ -1403,13 +1455,13 @@ class _WireCaller:
             raise asyncio.CancelledError
         await self._trajectory.retry_started(retry_mode=retry_mode)
 
-    async def _pause_between_continuation_polls(self) -> None:
-        # Task cancellation is the interrupt channel for both service and
-        # local runs; the policy flag check covers soft interrupts that
-        # only set state.
-        policy = self._policy
-        if policy is not None and policy.is_interrupted():
+    def check_interrupted(self) -> None:
+        """A soft interrupt can set the flag before task cancellation arrives."""
+        if self._policy is not None and self._policy.is_interrupted():
             raise asyncio.CancelledError
+
+    async def _pause_between_continuation_polls(self) -> None:
+        self.check_interrupted()
         if CONTINUATION_POLL_INTERVAL_SECONDS > 0:
             await asyncio.sleep(CONTINUATION_POLL_INTERVAL_SECONDS)
 
@@ -1487,8 +1539,6 @@ class _WireCaller:
         retry_attempt = 0
         while True:
             policy = self._policy
-            if policy is not None and policy.is_interrupted():
-                raise asyncio.CancelledError
             try:
                 while True:
                     was_poll = self._options.get("continuation_token") is not None
@@ -1584,8 +1634,6 @@ class _WireCaller:
             delivered_text = False
             while True:
                 policy = self._policy
-                if policy is not None and policy.is_interrupted():
-                    raise asyncio.CancelledError
                 inner_stream = None
                 try:
                     while True:
@@ -1851,6 +1899,8 @@ class _LoopRun:
         self._wire_request_observer = _wire_request_observer(self._echo_registry, request_message_observer)
         self._prepped_messages: list[Message] = []
         self._fcc_messages: list[Message] = []
+        self._delegations = Delegations()
+        self._continue_for_delegations = False
         self._next_tool_ordinal = 0
         self._errors_in_a_row = 0
         self._total_function_calls = 0
@@ -1874,6 +1924,10 @@ class _LoopRun:
     # -- steps both drivers share ------------------------------------------
 
     def _start(self) -> None:
+        self._wire.resume_continuation()
+        if self._wire.tail_fallback_text is not None:
+            # Both drivers already route zero ordinary iterations through their tool-free tail.
+            self._max_iterations = 0
         for message in self._messages:
             for content in message.contents:
                 self._echo_registry.register(content)
@@ -1971,18 +2025,30 @@ class _LoopRun:
             original += (fallback,)
         return _ExhaustionTail(calls, fallback, original if stripped else ())
 
-    async def _response_ready(self, response: ChatResponse, *, tail: _ExhaustionTail | None = None) -> list[Content]:
+    async def _response_ready(
+        self, response: ChatResponse, *, tail: _ExhaustionTail | None = None, budget_left: bool = False
+    ) -> list[Content]:
         """Commit an accepted reply before any cancellable trajectory or presentation work."""
         calls = tail.calls if tail else _prepare_function_calls(response)
         # Callers can supply results without local dispatch. Commit their pairing
         # identities with the reply, before trajectory writes can be cancelled.
         projection = self._record_response_state(response, () if tail else calls)
         executable = calls if tail is None and self._options.get("tools") else []
+        choice = self._options.get("tool_choice")
+        self._continue_for_delegations = bool(
+            tail is None
+            and not calls
+            and self._options.get("tools")
+            and (choice.get("mode") if isinstance(choice, dict) else choice) != "none"
+            and not response._chrys_refused
+            and response.finish_reason in (None, "stop")
+            and self._delegations.should_continue(budget_left=budget_left)
+        )
         interrupted = True
         try:
             await self._trajectory.cycle_finished(response, calls)
             if self._response_ready_observer is not None:
-                await self._response_ready_observer(response, not executable)
+                await self._response_ready_observer(response, not executable and not self._continue_for_delegations)
             interrupted = False
         finally:
             # Trajectory and presentation remain cancellable. A stop in either
@@ -2000,6 +2066,10 @@ class _LoopRun:
                     )
             finally:
                 await self._publish_context(projection)
+        if self._continue_for_delegations:
+            self._fcc_messages.extend(response.messages)
+            self._queue_batch(response, has_results=False)
+            self._reset_required_tool_choice()
         return executable
 
     async def _run_tool_batch(
@@ -2031,7 +2101,7 @@ class _LoopRun:
         approval_evidence_by_call = {
             id(fc): (batch_snapshot, pending_prefixes.get(id(fc), empty_prefix)) for fc in function_calls
         }
-        with self._trajectory.exchange_scope():
+        with self._trajectory.exchange_scope(), current_delegations.set(self._delegations):
             results, should_terminate, had_errors = await _execute_function_calls(
                 function_calls=function_calls,
                 result_commits=result_commits,
@@ -2060,6 +2130,8 @@ class _LoopRun:
             recorder=self._recorder,
         )
         self._total_function_calls += sum(1 for r in results if r.type == "function_result")
+        if should_terminate:
+            await self._delegations.close(abort=True)
         return results, should_terminate, action
 
     def _tool_limit_fallback_text(self, action: str) -> str | None:
@@ -2090,18 +2162,38 @@ class _LoopRun:
         ):
             self._options["tool_choice"] = None
 
-    def _queue_batch(self, response: ChatResponse) -> None:
+    def _queue_batch(self, response: ChatResponse, *, has_results: bool = True) -> None:
         if response.conversation_id is not None or response._chrys_tool_continuation_id is not None:
             # After a poll with storage off, later tool batches are local
             # even though we still send the original stored prefix.
             self._wire.local_after = response._chrys_tool_continuation_id
-            # Conversation APIs already hold the function-call message;
-            # send only the new result message.
+            # The service already holds the assistant reply. Only tool
+            # batches have an additional, local result to send.
             self._prepped_messages.clear()
-            if response.messages:
+            if has_results and response.messages:
                 self._prepped_messages.append(response.messages[-1])
         else:
             self._prepped_messages.extend(response.messages)
+
+    def _next_input(self, *, tail: bool = False) -> list[Message]:
+        """Append notices once per logical request. Polls and retries reuse its input."""
+        remind = self._continue_for_delegations and not tail
+        if self._options.get("continuation_token") is None and self._delegations.should_continue(budget_left=remind):
+            # Do not consume reports if the wire will stop before recording this request.
+            self._wire.check_interrupted()
+            notices = self._delegations.notices(
+                remind=remind,
+                ceiling=self._tool_result_ceiling_tokens,
+                window_budget=self._wire.notice_budget(
+                    self._messages if self._service_side else self._prepped_messages
+                ),
+            )
+            self._prepped_messages.extend(notices)
+            self._fcc_messages.extend(notices)
+            self._wire.transcript = self._fcc_messages
+            if remind and self._delegations.active and self._delegations.observer is not None:
+                self._wire.pending_reminder = self._delegations.observer, notices[-1]
+        return self._prepped_messages
 
     def _log_iterations_exhausted(self, response: ChatResponse | None) -> None:
         if response is not None:
@@ -2112,24 +2204,36 @@ class _LoopRun:
 
     # -- blocking driver ----------------------------------------------------
 
-    async def run_blocking(self) -> ChatResponse:
-        interrupted = False
+    async def __aenter__(self) -> None:
+        # This scope must not be a second async generator. At loop shutdown
+        # Python closes abandoned generators concurrently, in arbitrary order.
+        self._start()
+
+    async def __aexit__(
+        self, _kind: type[BaseException] | None, error: BaseException | None, _traceback: TracebackType | None
+    ) -> None:
+        """Both drivers own children through the last pull and trajectory settlement."""
         try:
-            return await self._blocking_iterations()
-        except asyncio.CancelledError:
-            # Nothing below may wait on the writer once the consumer
-            # is gone: the settlement queues its lines instead.
-            interrupted = True
-            self._trajectory.abort(self._wire.cancel_outcome())
-            raise
-        except Exception:
-            self._trajectory.abort(ExchangeOutcome.ERROR)
+            await self._delegations.close(abort=error is not None)
+        except BaseException as closing:
+            error = closing
             raise
         finally:
-            await self._trajectory.settle_undispatched_tool_operations(queued=interrupted)
+            if isinstance(error, asyncio.CancelledError):
+                self._trajectory.abort(self._wire.cancel_outcome())
+            elif isinstance(error, GeneratorExit):
+                self._trajectory.abort(ExchangeOutcome.ABANDONED)
+            elif error is not None:
+                self._trajectory.abort(ExchangeOutcome.ERROR)
+            await self._trajectory.settle_undispatched_tool_operations(
+                queued=isinstance(error, (asyncio.CancelledError, GeneratorExit))
+            )
+
+    async def run_blocking(self) -> ChatResponse:
+        async with self:
+            return await self._blocking_iterations()
 
     async def _blocking_iterations(self) -> ChatResponse:
-        self._start()
         response: ChatResponse | None = None
         tail_cycle_index = self._max_iterations
         fallback_text = _MAX_ITERATIONS_FALLBACK_TEXT
@@ -2137,7 +2241,7 @@ class _LoopRun:
         for cycle_index in range(self._max_iterations):
             await self._trajectory.cycle_started(cycle_index, tools_offered=bool(self._options.get("tools")))
             response = await self._wire.blocking_response(
-                self._prepped_messages,
+                self._next_input(),
                 request_message_observer=self._wire_request_observer,
             )
             self._land(response)
@@ -2146,7 +2250,9 @@ class _LoopRun:
             self._aggregated_usage = add_usage_details(self._aggregated_usage, response.usage_details)
             self._queue_consumed_injections(response, consumed_injection_messages)
 
-            function_calls = await self._response_ready(response)
+            function_calls = await self._response_ready(response, budget_left=cycle_index + 1 < self._max_iterations)
+            if self._continue_for_delegations:
+                continue
             if not function_calls:
                 _prepend_fcc_messages(response, self._fcc_messages)
                 response.usage_details = self._aggregated_usage
@@ -2154,10 +2260,10 @@ class _LoopRun:
 
             _results, should_terminate, action = await self._run_tool_batch(response, function_calls)
             if should_terminate:
-                # Middleware termination: return the current response
-                # (tool results already appended) without an fcc
-                # prepend. Streaming termination instead returns the
-                # accumulated transcript because earlier updates were delivered.
+                # Keep the legacy short return unless prior notices require
+                # the complete transcript, including this terminating batch.
+                if self._wire.transcript is not None:
+                    response.messages = list(self._fcc_messages)
                 if self._service_side:
                     # No further request ever posts this batch's
                     # results, so the service transcript behind the
@@ -2181,15 +2287,16 @@ class _LoopRun:
         # tool_choice="none" so the model produces plain text instead of
         # orphaned function calls.
         self._options["tool_choice"] = "none"
+        self._wire.tail_fallback_text = self._wire.tail_fallback_text or fallback_text
         await self._trajectory.cycle_started(tail_cycle_index, tools_offered=bool(self._options.get("tools")))
         # A tail that shows nothing gets the fallback text below, so validation lets it through.
         response = await self._wire.blocking_response(
-            self._prepped_messages,
+            self._next_input(tail=True),
             request_message_observer=self._wire_request_observer,
             exhaustion_tail=True,
         )
         self._land(response)
-        tail = self._prepare_tail(response, fallback_text)
+        tail = self._prepare_tail(response, self._wire.tail_fallback_text)
         self._take_consumed_injections()
         response.latest_usage_details = response.usage_details
         self._aggregated_usage = add_usage_details(self._aggregated_usage, response.usage_details)
@@ -2218,9 +2325,7 @@ class _LoopRun:
         # iterating, so the inner body would see it only at garbage collection.
         # For the same reason the logical call it is reading is closed apart,
         # by ``close_abandoned_read``.
-        interrupted = False
-        try:
-            self._start()
+        async with self:
             response: ChatResponse | None = None
             tail_cycle_index = self._max_iterations
             fallback_text = _MAX_ITERATIONS_FALLBACK_TEXT
@@ -2243,7 +2348,7 @@ class _LoopRun:
                     echo_registry=self._echo_registry,
                 )
                 logical_stream = self._wire.streaming_response(
-                    self._prepped_messages,
+                    self._next_input(),
                     stream_update_filter=echo_filter,
                     request_message_observer=self._wire_request_observer,
                 )
@@ -2263,7 +2368,11 @@ class _LoopRun:
                 self._queue_consumed_injections(response, consumed_injection_messages)
 
                 # Continue only for unresolved local function calls.
-                function_calls = await self._response_ready(response)
+                function_calls = await self._response_ready(
+                    response, budget_left=cycle_index + 1 < self._max_iterations
+                )
+                if self._continue_for_delegations:
+                    continue
                 if not function_calls:
                     self._final_messages = [*self._fcc_messages, *response.messages]
                     return
@@ -2306,9 +2415,6 @@ class _LoopRun:
                     # This batch (calls + results) was already folded into
                     # _fcc_messages by _handle_function_call_results, so the
                     # assembly is the accumulated transcript with no tail.
-                    # Deliberate asymmetry with the non-streaming termination
-                    # return (only the terminating response, no prepend):
-                    # each path keeps its existing transcript shape.
                     self._final_messages = list(self._fcc_messages)
                     return
                 self._queue_batch(response)
@@ -2321,6 +2427,7 @@ class _LoopRun:
 
             # Loop exhausted or a tool limit hit: final non-tool streaming turn.
             self._options["tool_choice"] = "none"
+            self._wire.tail_fallback_text = self._wire.tail_fallback_text or fallback_text
             if self._service_side and self._session is not None:
                 # The tail request consumes the mirrored handle: the moment it
                 # lands, the service transcript behind that handle holds this
@@ -2339,7 +2446,7 @@ class _LoopRun:
             )
             await self._trajectory.cycle_started(tail_cycle_index, tools_offered=bool(self._options.get("tools")))
             final_logical_stream = self._wire.streaming_response(
-                self._prepped_messages,
+                self._next_input(tail=True),
                 stream_update_filter=echo_filter,
                 request_message_observer=self._wire_request_observer,
                 exhaustion_tail=True,
@@ -2373,7 +2480,7 @@ class _LoopRun:
             _remove_echo_emptied_message_shells(final_response)
             self._land(final_response)
             _record_stream_fragment_identities(final_logical_stream, self._echo_registry)
-            tail = self._prepare_tail(final_response, fallback_text)
+            tail = self._prepare_tail(final_response, self._wire.tail_fallback_text)
             terminal: ChatResponseUpdate | None = None
             if tail.fallback is not None:
                 # Streamed consumers saw no visible content either (the yield
@@ -2405,21 +2512,6 @@ class _LoopRun:
             finally:
                 await self._response_ready(final_response, tail=tail)
             self._final_messages = [*self._fcc_messages, *final_response.messages]
-        except asyncio.CancelledError:
-            # Nothing below may wait on the writer once the consumer is
-            # gone: the settlement queues its lines instead.
-            interrupted = True
-            self._trajectory.abort(self._wire.cancel_outcome())
-            raise
-        except GeneratorExit:
-            interrupted = True
-            self._trajectory.abort(ExchangeOutcome.ABANDONED)
-            raise
-        except Exception:
-            self._trajectory.abort(ExchangeOutcome.ERROR)
-            raise
-        finally:
-            await self._trajectory.settle_undispatched_tool_operations(queued=interrupted)
 
     async def close_abandoned_read(self) -> None:
         """Cleanup hook of the run's stream: close the logical call it was reading.

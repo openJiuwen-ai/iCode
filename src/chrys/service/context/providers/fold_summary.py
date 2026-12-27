@@ -25,11 +25,12 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind, read_last_words_record
-from chrys.foundation.models.turns import is_continuation_message
+from chrys.foundation.models.turns import is_human_user_message, sub_agent_notice
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE, TOOL_CALL_KIND_METADATA_KEY
 from chrys.kernel import GROUP_ANNOTATION_KEY, SUMMARY_OF_GROUP_IDS_KEY, TOOL_CALL_CONTENT_TYPES
 from chrys.kernel.exchanges import LiveAccessor, iter_exchanges
 from chrys.service.agent_middleware.system_reminder import escape_system_reminder_tags
+from chrys.service.context.sub_agent_reports import REPORT_LABEL, report_rows
 from chrys.service.context.tool_content import tool_call_name
 
 if TYPE_CHECKING:
@@ -76,7 +77,9 @@ def build_fold_summary(fold_range: list[Message], *, turn_chars: int = _TURN_CHA
 def first_user_text(messages: list[Message], limit: int) -> str:
     """The first real user message of *messages* on one line, at most *limit* characters."""
     for message in messages:
-        if _is_real_user(message) and (text := " ".join(escape_system_reminder_tags(message.text or "").split())):
+        if is_human_user_message(message) and (
+            text := " ".join(escape_system_reminder_tags(message.text or "").split())
+        ):
             return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
     return ""
 
@@ -96,11 +99,6 @@ def _is_marker(message: Message) -> bool:
     return HistoryMarkerKind.KEY in message.additional_properties
 
 
-def _is_real_user(message: Message) -> bool:
-    """A message the user wrote: injections count, the synthetic ``continue`` nudge does not."""
-    return message.role == "user" and not _is_marker(message) and not is_continuation_message(message)
-
-
 def _is_tool_summary(message: Message) -> bool:
     """Whether *message* is the summary compaction left in place of tool calls and their results."""
     annotation = message.additional_properties.get(GROUP_ANNOTATION_KEY)
@@ -116,7 +114,11 @@ def _final_answer(turn: list[Message]) -> str:
     ]
     tool_work.extend(index for index, message in enumerate(turn) if _is_tool_summary(message))
     last_tool_work = max(tool_work, default=-1)
-    last_user = max((index for index, message in enumerate(turn) if _is_real_user(message)), default=-1)
+    # A candidate preceding a subagent notice was progress. Only an answer after it is final.
+    last_user = max(
+        (index for index, message in enumerate(turn) if is_human_user_message(message) or sub_agent_notice(message)),
+        default=-1,
+    )
     start = max(last_tool_work, last_user) + 1
     parts: list[str] = []
     if last_tool_work > last_user and turn[last_tool_work].role == "assistant":
@@ -228,13 +230,35 @@ def _tools_line(tools: Counter[str], limit: int) -> str:
     return _clip(_TOOLS_LABEL + ", ".join(f"{name} x{count}" for name, count in sorted(tools.items())), limit)
 
 
+def _reports_line(turn: list[Message], limit: int) -> str:
+    reports = [row for message in turn for row in report_rows(message)]
+    if not reports:
+        return ""
+    # Keep the newest run IDs usable even when their combined labels exceed the budget.
+    refs = [f"{row['run_id']} {row['status']}" for row in reports]
+    line = f"{REPORT_LABEL} {', '.join(refs)}"
+    if len(line) > limit:
+        kept = ""
+        omitted = len(refs)
+        for ref in reversed(refs):
+            candidate = f"{ref}, {kept}" if kept else ref
+            if len(f"{REPORT_LABEL} (+{omitted - 1} more) {candidate}") > limit:
+                break
+            kept = candidate
+            omitted -= 1
+        return f"{REPORT_LABEL} (+{omitted} more) {kept}".rstrip()
+    body = " ".join(" ".join(row["text"].split()) for row in reports)
+    return _clip(f"{line}: {escape_system_reminder_tags(body)}", limit) if len(line) + 2 < limit else line
+
+
 def _summarise_turn(turn: list[Message], turn_chars: int) -> str:
     """One turn's block within *turn_chars*; room is given by worth, lines are written in reading order."""
     # The file and tool lines are short and say what no excerpt can: they are
     # sized first, and the two long parts share what is left.
     files_line = _files_line(_changed_files(turn), max(60, turn_chars // 4))
     tools_line = _tools_line(_tool_counts(turn), max(40, turn_chars // 8))
-    room = turn_chars - sum(len(line) + 1 for line in (files_line, tools_line) if line)
+    evidence = _reports_line(turn, turn_chars // 4)
+    room = turn_chars - sum(len(line) + 1 for line in (files_line, tools_line, evidence) if line)
 
     answer = _final_answer(turn)
     note = _progress_note(turn)
@@ -246,7 +270,7 @@ def _summarise_turn(turn: list[Message], turn_chars: int) -> str:
     user_texts = [
         text
         for message in turn
-        if _is_real_user(message) and (text := escape_system_reminder_tags(message.text or "").strip())
+        if is_human_user_message(message) and (text := escape_system_reminder_tags(message.text or "").strip())
     ]
     answer_want = len(answer_label) + min(len(answer), _ANSWER_CHARS_MAX) + 1 if answer else 0
     user_want = sum(len(_USER_LABEL) + min(len(text), _USER_CHARS_MAX) + 1 for text in user_texts)
@@ -275,4 +299,4 @@ def _summarise_turn(turn: list[Message], turn_chars: int) -> str:
     if note and room > len(_NOTE_LABEL) + _EXCERPT_CHARS_MIN:
         note_line = _NOTE_LABEL + _clip(note, room - len(_NOTE_LABEL) - 1)
 
-    return "\n".join(line for line in (*user_lines, answer_line, files_line, tools_line, note_line) if line)
+    return "\n".join(line for line in (*user_lines, evidence, answer_line, files_line, tools_line, note_line) if line)
