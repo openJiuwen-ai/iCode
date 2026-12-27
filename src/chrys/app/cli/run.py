@@ -252,11 +252,16 @@ def _resolve_prompt(args: argparse.Namespace) -> str:
 
 async def run_command(args: argparse.Namespace, holder: PreparedRuntimeHolder) -> int:
     """Execute parsed ``chrys run`` args."""
-    if args.workspace is not None:
-        selected, snapshot, cwd = open_launch_workspace(args.workspace)
-    else:
-        selected = snapshot = None
-        cwd = _apply_cwd(args.cwd)
+    try:
+        if args.workspace is not None:
+            selected, snapshot, cwd = open_launch_workspace(args.workspace)
+        else:
+            selected = snapshot = None
+            cwd = _apply_cwd(args.cwd)
+    except TimeoutError as exc:
+        # A filesystem timeout while entering the workdir predates the agent run.
+        headless.write_error(headless.exception_message(exc), as_json=args.json)
+        return 1
     prompt = _resolve_prompt(args)
     session_id = args.session or ""
     # An explicit workspace supplies the settings root.

@@ -60,7 +60,7 @@ async def test_session_json_render_line_after_remove_returns_blank() -> None:
 async def test_session_json_loads_and_rehighlights_with_user_theme_colors(tmp_path: Path, secondary: str) -> None:
     (tmp_path / "custom.yaml").write_text(f'primary: "#875FAF"\nsecondary: "{secondary}"\n', encoding="utf-8")
     session_file = tmp_path / "session.json"
-    session_file.write_text('{"sample": "readable JSON"}', encoding="utf-8")
+    session_file.write_text('{"meta":{"session_id":"sample"},"state":{"sample":"readable JSON"}}', encoding="utf-8")
     themes, warnings = load_user_themes(tmp_path)
     assert warnings == []
     app = SessionJsonPanelApp()
@@ -93,9 +93,9 @@ async def test_checkpoint_version_matches_file_opened_after_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "session.json"
-    path.write_text('{"sample": "old"}', encoding="utf-8")
+    path.write_text('{"meta":{"session_id":"sample"},"state":{"sample":"old"}}', encoding="utf-8")
     replacement = tmp_path / "new.json"
-    replacement.write_bytes('{"sample": "新"}\r\n'.encode())
+    replacement.write_bytes('{"meta":{"session_id":"sample"},"state":{"sample":"新"}}\r\n'.encode())
     first_read = True
     original_open = Path.open
 
@@ -121,7 +121,7 @@ async def test_checkpoint_version_matches_file_opened_after_replacement(
 
         # Replacing a file can preserve both size and modification time.
         stamp = path.stat().st_mtime_ns
-        replacement.write_bytes('{"sample": "中"}\r\n'.encode())
+        replacement.write_bytes('{"meta":{"session_id":"sample"},"state":{"sample":"中"}}\r\n'.encode())
         os.utime(replacement, ns=(stamp, stamp))
         replacement.replace(path)
         panel.load_session("sample")
@@ -231,6 +231,65 @@ async def test_preview_rejects_foreign_checkpoint_owners(tmp_path: Path, state, 
         panel.load_session(directory.name if short_id else session_id)
         await pilot.app.workers.wait_for_complete()
         assert panel._status == "No session file found."
+        assert not panel.session_path and not panel._formatted_json
+
+
+@pytest.mark.parametrize("meta", [{"title": "missing"}, {"session_id": None}, {"session_id": 123}, {"session_id": ""}])
+async def test_primary_preview_requires_an_owner(tmp_path: Path, meta: dict[str, object]) -> None:
+    directory = tmp_path / "12345678abcd"
+    directory.mkdir()
+    path = directory / "session.json"
+    path.write_text(json.dumps({"meta": meta, "state": {"title": "private"}}), encoding="utf-8")
+    async with SessionJsonPanelApp().run_test() as pilot:
+        panel = pilot.app.query_one(SessionJsonPanel)
+        panel.display = True
+        panel._session_dir_for = lambda _session_id: directory
+        panel.load_session("12345678-abcd-4111-8222-123456789abc")
+        await pilot.app.workers.wait_for_complete()
+        assert panel._status == "No session file found."
+        assert not panel.session_path and not panel._formatted_json
+
+
+async def test_primary_preview_allows_damaged_state_for_the_matching_owner(tmp_path: Path) -> None:
+    session_id = "12345678-abcd-4111-8222-123456789abc"
+    directory = tmp_path / "12345678abcd"
+    directory.mkdir()
+    path = directory / "session.json"
+    data = {"meta": {"session_id": session_id.replace("-", "")}, "state": None}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    async with SessionJsonPanelApp().run_test() as pilot:
+        panel = pilot.app.query_one(SessionJsonPanel)
+        panel.display = True
+        panel._session_dir_for = lambda _session_id: directory
+        panel.load_session(session_id)
+        await pilot.app.workers.wait_for_complete()
+        assert panel.session_path == str(path)
+        assert json.loads(panel._formatted_json) == data
+
+
+@pytest.mark.parametrize("error", [PermissionError, OSError])
+async def test_primary_stat_error_never_opens_a_legacy_checkpoint(tmp_path: Path, error: type[OSError]) -> None:
+    from tests.service.state._store_helpers import write_legacy_envelope
+
+    session_id = "12345678-abcd-4111-8222-123456789abc"
+    directory = tmp_path / "12345678abcd"
+    primary = write_legacy_envelope(directory / "session.json", session_id, title="current")
+    write_legacy_envelope(directory.with_suffix(".json"), session_id, title="stale")
+    original_stat = os.stat
+
+    def stat(path, *, dir_fd=None, follow_symlinks=True):
+        if path == primary:
+            raise error("Cannot inspect primary")
+        return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    async with SessionJsonPanelApp().run_test() as pilot:
+        panel = pilot.app.query_one(SessionJsonPanel)
+        panel.display = True
+        panel._session_dir_for = lambda _session_id: directory
+        with patch.object(os, "stat", stat):
+            panel.load_session(session_id)
+        await pilot.app.workers.wait_for_complete()
+        assert panel._status == "Error reading session file: Cannot inspect primary"
         assert not panel.session_path and not panel._formatted_json
 
 

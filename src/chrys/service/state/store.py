@@ -656,11 +656,14 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         short_id = _session_short_id(session_id)
         if session_dir is None:
             session_dir = resolve_sessions_dir(create=False) / short_id
-        primary = session_dir / SESSION_FILE_NAME
-        if primary.exists():
-            return primary
-        flat = session_dir.parent / f"{short_id}.json"
-        return flat if flat.exists() else None
+        # Path.exists() hides I/O errors and could expose a stale legacy file.
+        for path in (session_dir / SESSION_FILE_NAME, session_dir.parent / f"{short_id}.json"):
+            try:
+                path.stat()
+            except FileNotFoundError:
+                continue
+            return path
+        return None
 
     @classmethod
     def read_checkpoint_for_display(cls, path: Path, session_id: str, *, max_bytes: int) -> tuple[FileSignature, Any]:
@@ -682,7 +685,7 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         flat = path.name == f"{_session_short_id(session_id)}.json"
         candidate = {"meta": data.get("meta")} if not flat and isinstance(data, dict) else data
         identity = cls._checkpoint_session_id(validated_checkpoint(candidate))
-        if (identity is None and flat) or (identity is not None and not same_session_id(identity, session_id)):
+        if not same_session_id(identity, session_id):
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
         return signature, data
 
