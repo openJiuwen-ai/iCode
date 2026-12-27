@@ -312,7 +312,10 @@ async def _remote_session(client: _FakeClient, home: Path, workspace: Path):
         },
         transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
     ) as (agent, _):
-        hello = await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        hello = await agent.initialize(
+            protocol_version=PROTOCOL_VERSION,
+            client_capabilities=schema.ClientCapabilities(field_meta={"chrys": {"modeResult": True}}),
+        )
         yield agent, hello
 
 
@@ -540,7 +543,9 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(tmp_path: Path, mo
                 result = await sdk.set_mode(mode)
                 assert result.default_write is None
                 assert result.mode == local.approval_mode.value == mode
-                await agent.set_session_mode(mode_id=mode, session_id=sid)
+                remote = await extensions.set_mode(mode)
+                assert remote is not None
+                assert remote == replace(result, session_id=sid)
                 assert settings_snapshot() == initial
 
             await switch("manual")

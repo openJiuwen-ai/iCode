@@ -410,6 +410,7 @@ class ChrysAcpServer:
         self._pending_permission_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_tasks: dict[tuple[str, str], asyncio.Task[acp_schema.RequestPermissionResponse]] = {}
         self._session_pending_approvals: dict[str, dict[str, ApprovalRequest]] = {}
+        self._mode_result = False
         self._legacy_chrys_permission_client = False
         self._input_cancel_tombstones: set[tuple[str, str]] = set()
         self._permission_cancel_tombstones: set[tuple[str, str]] = set()
@@ -445,6 +446,7 @@ class ChrysAcpServer:
         """Return Chrys ACP capabilities."""
         _ = kwargs
         chrys_meta = (client_capabilities.field_meta or {}).get("chrys") if client_capabilities is not None else None
+        self._mode_result = isinstance(chrys_meta, dict) and chrys_meta.get("modeResult") is True
         self._legacy_chrys_permission_client = (
             client_info is not None
             and client_info.name == "chrys"
@@ -482,6 +484,7 @@ class ChrysAcpServer:
                     None,
                     {
                         "apiVersion": ACP_EXTENSION_API_VERSION,
+                        **({"modeResult": True} if self._mode_result else {}),
                         "methods": list(ACP_EXTENSION_METHODS),
                         "notifications": list(ACP_EXTENSION_NOTIFICATIONS),
                         # File-access sandbox of this server process; refusals reach
@@ -1093,10 +1096,23 @@ class ChrysAcpServer:
         if mode_id not in ApprovalMode:
             raise invalid_params({"details": "mode_id must be manual, auto, or bypass."})
         try:
-            await self._manager.set_approval_mode(session_id, mode_id)
+            receipt = await self._manager.set_approval_mode(session_id, mode_id)
         except Exception as exc:
             raise _request_error(exc) from exc
-        return acp_schema.SetSessionModeResponse()
+        if not self._mode_result:
+            return acp_schema.SetSessionModeResponse()
+        return acp_schema.SetSessionModeResponse(
+            field_meta=with_chrys_metadata(
+                None,
+                {
+                    "modeResult": {
+                        "mode": receipt.mode,
+                        "revision": receipt.revision,
+                        "warningCodes": list(receipt.warning_codes),
+                    }
+                },
+            )
+        )
 
     async def set_session_model(
         self, model_id: str, session_id: str, **kwargs: Any

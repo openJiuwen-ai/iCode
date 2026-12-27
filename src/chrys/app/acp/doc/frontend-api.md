@@ -216,7 +216,12 @@ Approval mode uses ACP's native session-mode mechanism, not an extension:
 - `session/new` / `session/load` advertise `modes` (`SessionModeState`):
   available `manual` / `auto` / `bypass` + the current mode.
 - `set_session_mode(mode_id, session_id)` switches it.
-- A successful `session/set_mode` has an empty result. On a healthy connection
+- By default a successful `session/set_mode` has an empty result. If the client declares
+  `clientCapabilities._meta.chrys.modeResult: true` and the server echoes the flag in
+  `agentCapabilities._meta.chrys`, the response carries `_meta.chrys.modeResult`
+  with `mode`, `revision` and `warningCodes` for that request. Compare revisions only
+  within a live session. A missing receipt is an acknowledgement only. Do not retry
+  the write to recover metadata. On a healthy connection
   it emits one standard `current_mode_update` (`session/update`) per call, including
   repeated selections and changes during a turn. Use the response to settle
   the request. Notifications refresh the view and have no request ID.

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from chrys.sdk import RollbackPreview, WorkflowSummary
+from chrys.sdk import ApprovalModeResult, RollbackPreview, WorkflowSummary
 from chrys.service.workflows.discovery import SkippedSource
 
 if TYPE_CHECKING:
@@ -26,7 +26,9 @@ class SessionExtensions:
         capabilities = hello.agent_capabilities
         metadata = capabilities.field_meta if capabilities else None
         api = (metadata or {}).get("chrys")
-        methods = api.get("methods") if isinstance(api, dict) and api.get("apiVersion") == 2 else None
+        supported = api if isinstance(api, dict) and api.get("apiVersion") == 2 else {}
+        self.mode_result = supported.get("modeResult") is True
+        methods = supported.get("methods")
         self.methods = frozenset(m for m in methods if isinstance(m, str)) if isinstance(methods, list) else frozenset()
 
     @property
@@ -37,6 +39,23 @@ class SessionExtensions:
         if method not in self.methods or (method in (_PREVIEW, _COMMIT) and not self.can_rollback):
             raise NotImplementedError(f"The peer does not support {method}.")
         return await self._agent.ext_method(method, {"sessionId": self._session_id, **params})
+
+    async def set_mode(self, mode: str, *, save_default: bool = False) -> ApprovalModeResult | None:
+        """Legacy peers acknowledge the switch without an authoritative receipt."""
+        if save_default:
+            raise PermissionError("This binding can only change the session approval mode.")
+        response = await self._agent.set_session_mode(mode_id=mode, session_id=self._session_id)
+        if not self.mode_result or response is None:
+            return None
+        result = (response.field_meta or {}).get("chrys", {}).get("modeResult")
+        if result is None:
+            return None
+        return ApprovalModeResult(
+            mode=result["mode"],
+            session_id=self._session_id,
+            revision=result["revision"],
+            warning_codes=tuple(result["warningCodes"]),
+        )
 
     async def retry(self, text: str | None = None) -> dict[str, Any]:
         return await self._call("session/retry", **({"text": text} if text is not None else {}))
