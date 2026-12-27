@@ -12,7 +12,7 @@ import logging
 import re
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
@@ -117,8 +117,7 @@ from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_i
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
 from chrys.foundation.util.once_close import finish_close
-from chrys.orchestration.session_host import Cancelled, EndTurn, Errored, Refused, TurnOutcome
-from chrys.sdk import ApprovalMode
+from chrys.sdk import ApprovalMode, Cancelled, EndTurn, Errored, Refused, RetryUnavailable, TurnObserver, TurnOutcome
 from chrys.service.mutations.projection import (
     MutationPathClassifier,
     ProjectedEndpoints,
@@ -730,7 +729,7 @@ class ChrysAcpServer:
             if command is not None:
                 return await self._run_workspace_command(session_id, command)
 
-        async def start(session: ManagedSession) -> AsyncIterator[Event]:
+        async def start(session: ManagedSession, observe: TurnObserver) -> TurnOutcome:
             cancels = session.cancels_requested
             convert = functools.partial(
                 convert_prompt_blocks,
@@ -752,8 +751,7 @@ class ChrysAcpServer:
                 # the turn without awaiting first, so a later cancel reaches it.
                 raise _CancelledBeforeTurn
             message = replace(converted.message, client_message_id=user_message_id)
-            async for event in session.host.iter_turn_events(message):
-                yield event
+            return await session.host.turns.prompt(message, on_event=observe)
 
         turn = await self._run_turn(session_id, start)
         if isinstance(turn.outcome, EndTurn):
@@ -877,10 +875,8 @@ class ChrysAcpServer:
         if session.turns_reserved:
             raise invalid_params({"details": f"Session {session_id} is running a turn; cancel it before retrying."})
 
-        def start(session: ManagedSession) -> AsyncIterator[Event]:
-            if not session.host.engine.can_retry:
-                raise invalid_params({"details": f"Session {session_id} has no turn that can be retried."})
-            return session.host.iter_retry_events(text)
+        def start(session: ManagedSession, observe: TurnObserver) -> Awaitable[TurnOutcome]:
+            return session.host.turns.retry(text, on_event=observe)
 
         turn = await self._run_turn(session_id, start)
         if turn.outcome is None:
@@ -912,7 +908,7 @@ class ChrysAcpServer:
     async def _run_turn(
         self,
         session_id: str,
-        start: Callable[[ManagedSession], AsyncIterator[Event]],
+        start: Callable[[ManagedSession, TurnObserver], Awaitable[TurnOutcome]],
     ) -> _TurnExecution:
         """Execute one turn for *session_id* and report what it produced.
 
@@ -921,7 +917,7 @@ class ChrysAcpServer:
         turn it starts — a fresh prompt today, a retry — shares them. Nothing
         about the request's shape reaches the engine: *start* is called under
         the lock, once the session is known to still be the active one, and it
-        returns the stream of events the turn produces.
+        returns the operation that delivers updates and settles this request.
 
         The reservation comes first and is never waited for: a caller that
         finds a turn in flight fails the request instead of queueing behind it.
@@ -938,6 +934,18 @@ class ChrysAcpServer:
         execution_started = False
         turn_id: str | None = None
         turn_number: int | None = None
+
+        async def observe(event: Event) -> None:
+            nonlocal turn_id, turn_number
+            if isinstance(event, TurnStarted) and turn_id is None:
+                turn_id, turn_number = event.turn_id, event.turn_number
+                if not event.is_retry:
+                    # A new turn: a bare retry never drops an earlier turn's answer.
+                    session.answer_message_ids = {}
+            await self._handle_event(session_id, event, bridge, pending_approvals, waits)
+            if isinstance(event, InvocationAnswerWithdrawn) and event.origin.kind == "turn":
+                await self._retract_answer(session_id, session, bridge, turn_id, event.segment_ids)
+
         try:
             session = self._manager.get(session_id)
             if not session.reserve_turn():
@@ -953,27 +961,19 @@ class ChrysAcpServer:
                         # Cumulative usage before the turn: the response reports the
                         # turn's own spend, and only this snapshot says where it began.
                         baseline_usage = self._cumulative_usage(session_id)
-                        events = start(session)
-                        # Only after *start* returned: a retry it refuses runs nothing,
-                        # and its error must not report a spend. A prompt checks its
-                        # content and session once its stream is iterated, so an error
-                        # from those checks comes later, with nothing spent.
+                        operation = start(session, observe)
                         execution_started = True
                         self._session_pending_approvals[session_id] = pending_approvals
                         try:
-                            async for event in events:
-                                if isinstance(event, TurnStarted) and turn_id is None:
-                                    turn_id, turn_number = event.turn_id, event.turn_number
-                                    if not event.is_retry:
-                                        # A new turn: a bare retry never drops an earlier turn's answer.
-                                        session.answer_message_ids = {}
-                                await self._handle_event(session_id, event, bridge, pending_approvals, waits)
-                                if isinstance(event, InvocationAnswerWithdrawn) and event.origin.kind == "turn":
-                                    await self._retract_answer(session_id, session, bridge, turn_id, event.segment_ids)
+                            outcome = await operation
+                        except RetryUnavailable as exc:
+                            execution_started = False
+                            raise invalid_params(
+                                {"details": f"Session {session_id} has no turn that can be retried."}
+                            ) from exc
                         except _CancelledBeforeTurn:
                             outcome = Cancelled(reason="Cancelled before the turn started.")
                         else:
-                            outcome = session.host.last_turn_outcome
                             if isinstance(outcome, Refused):
                                 await self._show_refusal(session_id, outcome.error)
                         finally:

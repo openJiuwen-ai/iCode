@@ -252,7 +252,9 @@ def _module_name(path: Path) -> str:
 def scan_wait_nodes() -> list[WaitNode]:
     """Return every await plus direct primitives and their transitive wrappers."""
     scans: list[_ModuleScan] = []
-    for path in sorted(candidate for root in _SCAN_ROOTS for candidate in root.rglob("*.py")):
+    sources = [candidate for root in _SCAN_ROOTS for candidate in root.rglob("*.py")]
+    sources.append(SRC_ROOT / "chrys" / "sdk.py")
+    for path in sorted(sources):
         scan = _ModuleScan(module=_module_name(path))
         scan.visit(ast.parse(path.read_text(encoding="utf-8"), filename=path.as_posix()))
         scans.append(scan)

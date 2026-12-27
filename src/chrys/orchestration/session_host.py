@@ -8,10 +8,9 @@ import asyncio
 import contextlib
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal
 
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings
@@ -69,7 +68,6 @@ from chrys.foundation.events.types import (
     UnansweredInputDropped,
     UsageUpdate,
     UserInjectResult,
-    UserInterrupt,
     UserMessage,
     UserRetry,
     Warning,
@@ -100,6 +98,12 @@ from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
 from chrys.orchestration.workflows.catalog import WorkflowCatalog
 from chrys.orchestration.workflows.preview import PreparedWorkflow
 from chrys.orchestration.workflows.runner import WorkflowRunResult
+from chrys.sdk import Cancelled as Cancelled
+from chrys.sdk import EndTurn as EndTurn
+from chrys.sdk import Errored as Errored
+from chrys.sdk import Refused as Refused
+from chrys.sdk import SessionTurns, TurnInputs
+from chrys.sdk import TurnOutcome as TurnOutcome
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.profiles.agents.loader import read_profile_dir
 from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_selector
@@ -142,6 +146,10 @@ _HEADLESS_INTERACTION_REQUIRED = msg(
     fallback="Agent requested user input in headless mode: {detail}",
     multiline=True,
 )
+
+# Bound pending references per turn. The stream is drained independently so
+# even a burst emitted synchronously during admission can apply backpressure.
+_TURN_EVENT_CAPACITY = 64
 
 _HEADLESS_RUN_EVENT_TYPES = (
     AgentLoadFailed,
@@ -280,44 +288,6 @@ class HeadlessRunError(RuntimeError):
         super().__init__(event.message or event.code or "Headless agent run failed")
 
 
-@dataclass(frozen=True)
-class EndTurn:
-    """A turn completed normally."""
-
-    kind: Literal["end_turn"] = "end_turn"
-    final_text: str = ""
-
-
-@dataclass(frozen=True)
-class Cancelled:
-    """A turn was cancelled by the caller."""
-
-    kind: Literal["cancelled"] = "cancelled"
-    reason: str = ""
-
-
-@dataclass(frozen=True)
-class Errored:
-    """A turn ended with an engine error."""
-
-    kind: Literal["error"] = "error"
-    error: Error = field(default_factory=Error)
-
-
-@dataclass(frozen=True)
-class Refused:
-    """A gate refused the user input that would have started or resumed the turn; nothing ran.
-
-    The input's own refusal, not an engine failure: the session goes on as before.
-    """
-
-    kind: Literal["refused"] = "refused"
-    error: Error = field(default_factory=Error)
-
-
-TurnOutcome = EndTurn | Cancelled | Errored | Refused
-
-
 class WorkflowRunRejectedError(RuntimeError):
     """The engine refused the workflow run request; ``event`` carries the reason code."""
 
@@ -391,9 +361,9 @@ class ChrysSessionHost:
     """Owns one event bus, one engine, and one session for non-TUI callers.
 
     ``start()`` is an explicit, idempotent lifecycle boundary.  Callers that
-    need startup/restore events should use ``iter_run_events()``, which
-    auto-starts before publishing the user turn.  ``run_until_final()`` is only
-    a convenience wrapper over that streaming primitive.
+    need startup events can pass an observer to ``turns.prompt()`` before
+    starting. The legacy iterators and ``run_until_final()`` consume the
+    same stream as the SDK.
 
     Callers pass a validated absolute ``cwd`` or omit it.
     """
@@ -443,6 +413,7 @@ class ChrysSessionHost:
         self._allow_user_interaction = allow_user_interaction
         self._started = False
         self._run_lock = asyncio.Lock()
+        self._inputs = TurnInputs(self._bus)
         self._cancel_requested = False
         self._last_turn_outcome: TurnOutcome | None = None
         self._engine = assemble_agent_engine(
@@ -463,6 +434,11 @@ class ChrysSessionHost:
             async_subagents=async_subagents,
             auto_memory_host=auto_memory_host,
         )
+
+    @property
+    def turns(self) -> SessionTurns:
+        """Bind SDK operations without making the host retain its own bound methods."""
+        return SessionTurns(self._turn_events, self.cancel_current_turn, lambda: self._engine.can_retry)
 
     @property
     def event_bus(self) -> EventBus:
@@ -642,172 +618,105 @@ class ChrysSessionHost:
         self._workspace_snapshot = None
         self._started = True
 
-    async def iter_run_events(self, message: str | UserMessage) -> AsyncIterator[Event]:
-        """Run one user turn and yield backend events until the engine run finishes."""
-        async for event in self._iter_turn_events(message, raise_for_outcome=True):
-            yield event
+    def iter_run_events(self, message: str | UserMessage) -> AsyncIterator[Event]:
+        """Compatibility iterator that raises for unsuccessful outcomes."""
+        return self._legacy_events(message, raise_for_outcome=True)
 
-    async def iter_turn_events(self, message: str | UserMessage) -> AsyncIterator[Event]:
-        """Run one user turn and yield events, recording a structured terminal outcome."""
-        async for event in self._iter_turn_events(message, raise_for_outcome=False):
-            yield event
+    def iter_turn_events(self, message: str | UserMessage) -> AsyncIterator[Event]:
+        return self._legacy_events(message)
 
-    async def iter_retry_events(self, text: str | None = None) -> AsyncIterator[Event]:
-        """Retry the pending turn and yield events, recording a structured terminal outcome.
+    def iter_retry_events(self, text: str | None = None) -> AsyncIterator[Event]:
+        return self._legacy_events(UserRetry(text=text or ""))
 
-        *text* is optional guidance for the retry, not a new prompt: it is
-        persisted inside the turn being retried. A retry is admitted only when
-        the engine is willing (:attr:`AgentEngine.can_retry`); otherwise this
-        runs nothing and resolves every caller the same way a turn that
-        produced no answer does.
-        """
-        async for event in self._iter_run_events(
-            UserRetry(text=text or "", session_id=self.session_id), raise_for_outcome=False
-        ):
-            yield event
-
-    async def _iter_turn_events(self, message: str | UserMessage, *, raise_for_outcome: bool) -> AsyncIterator[Event]:
-        async for event in self._iter_run_events(
-            self._coerce_user_message(message), raise_for_outcome=raise_for_outcome
-        ):
-            yield event
-
-    async def _iter_run_events(
-        self, event: UserMessage | UserRetry, *, raise_for_outcome: bool
-    ) -> AsyncIterator[Event]:
-        if self._run_lock.locked():
-            error_message = "Concurrent turns are not supported for a ChrysSessionHost."
-            raise RuntimeError(error_message)
-        async with self._run_lock:
-            self._last_turn_outcome = None
-            self._cancel_requested = False
-            async for event_out in self._iter_run_events_locked(event, raise_for_outcome=raise_for_outcome):
-                yield event_out
+    async def _legacy_events(
+        self, command: str | UserMessage | UserRetry, *, raise_for_outcome: bool = False
+    ) -> AsyncGenerator[Event]:
+        if isinstance(command, str):
+            command = UserMessage(text=command)
+        async with aclosing(self._turn_events(command)) as events:
+            async for item in events:
+                if isinstance(item, Event):
+                    yield item
+                elif raise_for_outcome:
+                    self._final_text(item)
 
     async def cancel_current_turn(self) -> None:
-        """Request cancellation for the active turn, if any."""
+        """Interrupt the active turn without waiting for the admission lock."""
         self._cancel_requested = True
-        await self._bus.publish(UserInterrupt(session_id=self.session_id))
+        await self._inputs.cancel(self.session_id)
 
-    async def _iter_run_events_locked(
-        self,
-        turn_event: UserMessage | UserRetry,
-        *,
-        raise_for_outcome: bool,
-    ) -> AsyncIterator[Event]:
-        """Run one user turn while the host run lock is held.
+    async def _turn_events(self, command: UserMessage | UserRetry) -> AsyncGenerator[Event | TurnOutcome]:
+        if self._run_lock.locked():
+            raise RuntimeError("Concurrent turns are not supported for a ChrysSessionHost.")
+        async with (
+            self._run_lock,
+            self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY) as stream,
+        ):
+            self._last_turn_outcome = None
+            self._cancel_requested = False
+            admitted = False
 
-        *turn_event* is the one event this turn publishes to start it: a user
-        message for a fresh turn, a retry for a turn being resumed.
-        """
-        final: InvocationMessage | None = None
-        error: Error | None = None
-        question: QuestionToUser | None = None
-        next_event_task: asyncio.Task[Event] | None = None
-        start_task: asyncio.Task[None] | None = None
-        run_task: asyncio.Task[None] | None = None
-
-        def _record_event(event: Event) -> None:
-            nonlocal final, error, question
-            # Only the terminal state is kept: a caller that wants the turn's
-            # events reads them from this iterator as they stream.
-            if isinstance(event, InvocationMessage) and event.origin.kind == "turn" and event.is_final:
-                final = event
-            elif isinstance(event, Error) and event.refused_input != "injection":
-                # A refused injection refuses only that message: the turn it was sent into goes on,
-                # and its own outcome (a real error included) stays what the turn makes it.
-                error = event
-            elif isinstance(event, QuestionToUser):
-                question = event
-
-        async with self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES) as stream:
-            ask_user_interrupted = False
-
-            async def _publish_turn_event() -> None:
-                nonlocal run_task
-                await self._bus.publish(turn_event)
-                run_task = asyncio.create_task(self._engine.wait_for_run_task())
-
-            async def _event_task_ready_after_checkpoint() -> bool:
-                if next_event_task is not None and next_event_task.done():
-                    return True
-                # EventBus.publish queues stream events synchronously; this checkpoint lets those tasks win first.
-                # Revisit if the bus later grows asynchronous fan-out.
-                await asyncio.sleep(0)
-                return next_event_task is not None and next_event_task.done()
-
-            next_event_task = asyncio.create_task(stream.__anext__())
-            if self._started:
-                await _publish_turn_event()
-            else:
-                start_task = asyncio.create_task(self.start())
-
-            try:
-                while True:
-                    wait_tasks: set[asyncio.Task[object]] = {next_event_task}
-                    if start_task is not None:
-                        wait_tasks.add(start_task)
-                    if run_task is not None:
-                        wait_tasks.add(run_task)
-                    done, _pending = await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
-
-                    if next_event_task in done:
-                        event = next_event_task.result()
-                        next_event_task = asyncio.create_task(stream.__anext__())
-                        if not self._event_belongs_to_session(event, self.session_id, self._restore_session_id):
-                            continue
-                        if not allows_headless_event(event):
-                            continue
-                        _record_event(event)
-                        yield event
-                        if (
-                            isinstance(event, QuestionToUser)
-                            and not self._allow_user_interaction
-                            and not ask_user_interrupted
-                        ):
-                            ask_user_interrupted = True
-                            await self._bus.publish(UserInterrupt(session_id=self.session_id))
-                        continue
-
-                    if start_task is not None and start_task in done:
-                        if await _event_task_ready_after_checkpoint():
-                            continue
-                        await start_task
-                        start_task = None
-                        await _publish_turn_event()
-                        continue
-
-                    if run_task is not None and run_task in done:
-                        if await _event_task_ready_after_checkpoint():
-                            continue
-                        await run_task
-                        outcome = self._resolve_run_outcome(final=final, error=error, question=question)
-                        self._last_turn_outcome = outcome
-                        if raise_for_outcome:
-                            self._raise_for_run_outcome(outcome)
+            async def produce() -> None:
+                nonlocal admitted
+                try:
+                    if not self._started:
+                        await self.start()
+                    if self._cancel_requested:
                         return
+                    admitted = True
+                    request = (
+                        self._coerce_user_message(command)
+                        if isinstance(command, UserMessage)
+                        else replace(command, session_id=self.session_id)
+                    )
+                    await self._inputs.submit(request)
+                    await self._engine.wait_for_run_task()
+                finally:
+                    stream.finish()
+
+            # Keep draining during startup, admission and the final session save.
+            producer = asyncio.create_task(produce())
+            final: InvocationMessage | None = None
+            error: Error | None = None
+            question: QuestionToUser | None = None
+            interrupt: asyncio.Task[None] | None = None
+            try:
+                async for event in stream:
+                    if not self._event_belongs_to_session(event, self.session_id, self._restore_session_id):
+                        continue
+                    if not allows_headless_event(event):
+                        continue
+                    if isinstance(event, InvocationMessage) and event.origin.kind == "turn" and event.is_final:
+                        final = event
+                    elif isinstance(event, Error) and event.refused_input != "injection":
+                        error = event
+                    elif isinstance(event, QuestionToUser) and question is None:
+                        question = event
+                        if not self._allow_user_interaction:
+                            # The interrupt can itself emit events on this stream.
+                            interrupt = asyncio.create_task(self._inputs.cancel(self.session_id))
+                    yield event
+                await producer
             finally:
-                if start_task is not None:
-                    if start_task.done():
-                        self._observe_task_exception(start_task)
-                    else:
-                        start_task.cancel()
+                stream.finish()
+                if interrupt is not None:
+                    await interrupt
+                if not producer.done():
+                    if not admitted:
+                        producer.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
-                            await start_task
-                if run_task is not None:
-                    if run_task.done():
-                        self._observe_task_exception(run_task)
+                            await producer
                     else:
                         try:
-                            self._cancel_requested = True
-                            await self._bus.publish(UserInterrupt(session_id=self.session_id))
-                            await asyncio.shield(run_task)
+                            await self.cancel_current_turn()
+                            await asyncio.shield(producer)
                         finally:
-                            self._observe_or_defer_task_exception(run_task)
-                if next_event_task is not None and not next_event_task.done():
-                    next_event_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await next_event_task
+                            self._observe_or_defer_task_exception(producer)
+                else:
+                    self._observe_task_exception(producer)
+            outcome = self._resolve_run_outcome(final=final, error=error, question=question)
+            self._last_turn_outcome = outcome
+            yield outcome
 
     async def run_until_final(
         self,
@@ -826,18 +735,17 @@ class ChrysSessionHost:
 
         async def _run() -> HeadlessRunResult:
             events: list[Event] = []
-            final: InvocationMessage | None = None
-            async for event in self.iter_run_events(message):
+
+            async def observe(event: Event) -> None:
                 if on_event is not None:
                     on_event(event)
                 if keep_events:
                     events.append(event)
-                if isinstance(event, InvocationMessage) and event.origin.kind == "turn" and event.is_final:
-                    final = event
-            if final is None:
-                error_message = "Agent run ended without a final response."
-                raise RuntimeError(error_message)
-            return HeadlessRunResult(text=final.text, session_id=self.session_id or "", events=events)
+
+            outcome = await self.turns.prompt(
+                message, on_event=observe if on_event is not None or keep_events else None
+            )
+            return HeadlessRunResult(text=self._final_text(outcome), session_id=self.session_id or "", events=events)
 
         if timeout is None:
             return await _run()
@@ -1151,12 +1059,13 @@ class ChrysSessionHost:
             return
         task.add_done_callback(cls._observe_task_exception)
 
-    def _raise_for_run_outcome(self, outcome: TurnOutcome) -> None:
+    def _final_text(self, outcome: TurnOutcome) -> str:
         if isinstance(outcome, Errored | Refused):
             raise HeadlessRunError(outcome.error)
         if isinstance(outcome, Cancelled):
             error_message = outcome.reason or "Agent run was cancelled."
             raise RuntimeError(error_message)
+        return outcome.final_text
 
     def _resolve_run_outcome(
         self,

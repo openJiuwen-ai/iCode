@@ -249,14 +249,23 @@ def test_first_party_imports_follow_layer_dag() -> None:
     assert violations == []
 
 
-def test_app_uses_sdk_for_approval_mode_commands() -> None:
+def test_app_uses_sdk_for_approval_and_turn_commands() -> None:
     """Keep protocol and UI adapters out of the engine command path."""
+    inputs = {"UserInterrupt", "UserInjectSteer", "UserInjectCancel"}
     for path in sorted((SRC / "app").rglob("*.py")):
         for node in ast.walk(_parse(path)):
             if isinstance(node, ast.ImportFrom):
                 assert all(alias.name != "SetApprovalMode" for alias in node.names), path
             if isinstance(node, ast.Attribute):
-                assert node.attr != "SetApprovalMode", path
+                assert node.attr not in {
+                    "SetApprovalMode",
+                    "last_turn_outcome",
+                    "iter_turn_events",
+                    "iter_retry_events",
+                }, path
+            if isinstance(node, ast.Call):
+                # The terminal status indicator observes interrupts and never sends one.
+                assert getattr(node.func, "attr", getattr(node.func, "id", None)) not in inputs, path
 
 
 def test_relative_cross_tier_imports_are_checked() -> None:

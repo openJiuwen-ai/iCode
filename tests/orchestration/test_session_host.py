@@ -1184,3 +1184,75 @@ async def test_session_host_retries_the_failed_turn_with_the_note_in_history(
     ]
     assert [text.splitlines()[0] for text in user_texts] == ["do it", "also check env vars"]
     assert [record.turn_id for record in transcript.turns] == [opening.turn_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_kind", ["cancel", "observer_error", "complete"])
+async def test_sdk_owns_one_result_and_drains_or_interrupts_a_backlogged_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exit_kind: str
+) -> None:
+    from chrys.foundation.events.types import UserInterrupt, Warning
+    from chrys.sdk import EndTurn, RetryUnavailable
+
+    client = MockChatClient(responses=[MockResponse(text="done"), MockResponse(text="again")])
+    _patch_runtime(monkeypatch, [client], [])
+    settings, models = _make_settings_and_models()
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    produced, received, interrupted = [], [], []
+
+    async def burst(_: UserMessage) -> None:
+        for index in range(256):
+            await host.event_bus.publish(Warning(session_id=host.session_id, message=str(index), code="probe"))
+            produced.append(index)
+
+    async def interrupt(event: UserInterrupt) -> None:
+        interrupted.append(event.session_id)
+
+    async def observe(event: Event) -> None:
+        if isinstance(event, Warning) and event.code == "probe":
+            received.append(int(event.message))
+            entered.set()
+            await release.wait()
+            if exit_kind == "observer_error":
+                raise LookupError("consumer left")
+
+    try:
+        await host.start()
+        with pytest.raises(RetryUnavailable):
+            await host.turns.retry()
+        await host.event_bus.subscribe(UserMessage, burst)
+        await host.event_bus.subscribe(UserInterrupt, interrupt)
+        task = asyncio.create_task(host.turns.prompt("first", on_event=observe))
+        try:
+            await entered.wait()
+            assert 0 < len(produced) < 256
+            with pytest.raises(RuntimeError, match="Concurrent turns"):
+                await host.turns.prompt("overlap")
+            if exit_kind == "cancel":
+                task.cancel()
+            release.set()
+            if exit_kind == "complete":
+                assert await task == EndTurn(final_text="done")
+                assert received == produced == list(range(256))
+                assert not interrupted
+            else:
+                with pytest.raises(asyncio.CancelledError if exit_kind == "cancel" else LookupError):
+                    await task
+                assert interrupted == [host.session_id]
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        await host.event_bus.unsubscribe(UserMessage, burst)
+        assert not host.event_bus._streams
+        assert not host.engine.is_running
+        assert isinstance(await host.turns.prompt("next"), EndTurn)
+    finally:
+        await host.shutdown()

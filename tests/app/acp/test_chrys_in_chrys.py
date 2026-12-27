@@ -40,13 +40,12 @@ from chrys.foundation.events.types import (
     InvocationToolCallStart,
     QuestionToUser,
     TurnStarted,
-    UserInterrupt,
     UserMessage,
-    UserRetry,
 )
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.orchestration.engine.engine import AgentEngine
-from chrys.sdk import ApprovalModes
+from chrys.orchestration.session_host import ChrysSessionHost
+from chrys.sdk import ApprovalModes, Cancelled, EndTurn
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import (
@@ -66,7 +65,6 @@ from tests.app.acp._server_fakes import _FakeClient
 from tests.support import workspace_engine
 from tests.support.platform_fakes import platform_with_config_dir
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, wait_for, with_wait_deadline
-from tests.support.workspace_engine import workspace_case as workspace_case
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -296,9 +294,7 @@ def _write_nested_profiles(config_dir: Path, *, base_url: str) -> None:
 
 @pytest.mark.asyncio
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_approval_modes_match_local_sdk_over_real_stdio(
-    tmp_path: Path, workspace_case, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_approval_modes_match_local_sdk_over_real_stdio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise the same choices while idle, waiting for permission and retrying."""
     home, workspace = tmp_path / "child", tmp_path / "workspace"
     workspace.mkdir()
@@ -309,15 +305,27 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(
         approval=ApprovalConfig(default="require", user_can_override=False),
     )
     monkeypatch.setattr(workspace_engine, "PROFILE", profile)
-    local = await workspace_case(
-        workspace,
+    loaded, profiles, models = workspace_engine.mock_workspace_runtime(
+        monkeypatch,
         client=MockChatClient(
             responses=[
                 MockResponse(tool_calls=[("write_file", "first", {"path": str(local_path), "content": "test"})]),
-                MockResponse(text="done"),
+                MockResponse(text="Nested Chrys session"),
             ]
         ),
     )
+    host = ChrysSessionHost(
+        profile_name=profile.name,
+        cwd=str(workspace),
+        loaded_settings=loaded,
+        agent_registry=profiles,
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "local-sessions"),
+        allow_user_interaction=True,
+        approval_mode=None,
+    )
+    await host.start()
+    local = host.engine
     sdk = ApprovalModes(local.event_bus, session_id=local.session_id)
     generation = local.build_generation
     initial_default = local.settings.default_approval_mode
@@ -392,23 +400,23 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(
             # A pending decision belongs to its request even after switching to bypass.
             async with asyncio.TaskGroup() as tasks:
                 prompt = tasks.create_task(agent.prompt(prompt=[text_block("hello")], session_id=sid))
-                await local.event_bus.publish(UserMessage(text="hello"), raise_handler_errors=True)
+                local_prompt = tasks.create_task(host.turns.prompt("hello"))
                 await local_asked.wait()
                 await remote_asked.wait()
                 for mode in ("manual", "bypass", "bypass"):
                     await switch(mode)
                 assert not prompt.done() and local.is_turn_active
                 model.release = release_retry
-                await local.event_bus.publish(UserInterrupt(), raise_handler_errors=True)
+                await host.turns.cancel()
                 await agent.cancel(session_id=sid)
-                await local.wait_for_run_task()
             cancelled.set()
+            assert isinstance(local_prompt.result(), Cancelled)
             assert prompt.result().stop_reason == "cancelled" and local.can_retry
 
             # Hold the retry open while two sessions share the same settings file.
             async with asyncio.TaskGroup() as tasks:
                 retry = tasks.create_task(agent.ext_method("session/retry", {"sessionId": sid}))
-                tasks.create_task(local.event_bus.publish(UserRetry(), raise_handler_errors=True))
+                local_result = tasks.create_task(host.turns.retry())
                 await local_retry.wait()
                 await model.waiting.wait()
                 try:
@@ -417,7 +425,16 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(
                     await switch("auto")
                 finally:
                     release_retry.set()
-            await local.wait_for_run_task()
+            assert local_result.result() == EndTurn(final_text="Nested Chrys session")
+            assert (
+                "".join(
+                    item.update.content.text
+                    for item in client.updates
+                    if item.session_id == sid and item.update.session_update == "agent_message_chunk"
+                )
+                == local_result.result().final_text
+            )
+            assert len(model.main_requests) == 2
             assert retry.result()["stopReason"] == "end_turn"
             restored = await agent.load_session(session_id=sid, cwd=str(workspace))
             assert restored.modes.current_mode_id == local.approval_mode.value == "auto"
@@ -447,6 +464,7 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(
         cancelled.set()
         release_retry.set()
         await model.close()
+        await host.shutdown()
 
 
 @pytest.mark.integration

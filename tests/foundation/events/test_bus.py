@@ -160,13 +160,8 @@ async def test_handler_cancellation_isolation_is_opt_in() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_queue_is_unbounded_and_lossless() -> None:
-    """A slow stream consumer retains every event in order — never drops.
-
-    Dropping here would silently truncate streamed LLM output on the
-    headless/ACP path, so the queue is unbounded by design: a lagging consumer
-    accumulates events rather than losing them, and ``publish`` never aborts.
-    """
+async def test_default_stream_queue_is_unbounded_and_lossless() -> None:
+    """Legacy streams used by inline publishers still drain without blocking."""
     bus = EventBus()
 
     async with bus.stream(UserMessage) as stream:
@@ -200,3 +195,21 @@ async def test_stream_backlog_emits_one_shot_high_water_warning(
         collected = [(await asyncio.wait_for(stream.__anext__(), timeout=1.0)).text for _ in range(10)]
 
     assert collected == [f"m{i}" for i in range(10)]
+
+
+@pytest.mark.asyncio
+async def test_bounded_reader_drains_in_order_and_detach_wakes_a_blocked_publisher() -> None:
+    bus = EventBus()
+    async with bus.stream(UserMessage, capacity=1) as stream:
+        first, second = UserMessage(text="one"), UserMessage(text="two")
+        await bus.publish(first)
+        blocked = asyncio.create_task(bus.publish(second), eager_start=True)
+        assert not blocked.done()
+        assert await anext(stream) is first
+        await blocked
+        assert await anext(stream) is second
+        await bus.publish(first)
+        blocked = asyncio.create_task(bus.publish(second), eager_start=True)
+        assert not blocked.done()
+    await blocked
+    assert not bus._streams

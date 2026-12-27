@@ -54,10 +54,14 @@
   "modules": {
     "chrys.foundation.events.bus": {
       "EventBus.publish": [
-        ["awaitable", "await handler(event)", "unresolved"]
+        ["awaitable", "await handler(event)", "unresolved"],
+        ["awaitable", "await stream._deliver(event)", "unresolved"]
       ],
       "_EventStream.__anext__": [
         ["queue", "await self._queue.get()", "unresolved"]
+      ],
+      "_EventStream._deliver": [
+        ["queue", "await self._queue.put(event)", "unresolved"]
       ]
     },
     "chrys.foundation.models.execution_validity": {
@@ -2885,51 +2889,33 @@
       ]
     },
     "chrys.orchestration.session_host": {
-      "ChrysSessionHost._iter_run_events": [
-        ["sync_primitive", "async with self._run_lock", "unresolved"],
-        ["wrapper", "async for event_out in self._iter_run_events_locked(event, raise_for_outcome=raise_for_outcome)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._iter_run_events_locked"]
-      ],
-      "ChrysSessionHost._iter_run_events_locked": [
-        ["async_context", "async with self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES)", "unresolved"],
-        ["awaitable", "await _publish_turn_event()", "unresolved"],
-        ["multi_wait", "await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)", "unresolved"],
-        ["awaitable", "await self._bus.publish(UserInterrupt(session_id=self.session_id))", "unresolved"],
-        ["awaitable", "await _event_task_ready_after_checkpoint()", "unresolved"],
-        ["future", "await start_task", "unresolved"],
-        ["awaitable", "await _publish_turn_event()", "unresolved"],
-        ["awaitable", "await _event_task_ready_after_checkpoint()", "unresolved"],
-        ["future", "await run_task", "unresolved"],
-        ["future", "await start_task", "unresolved"],
-        ["awaitable", "await self._bus.publish(UserInterrupt(session_id=self.session_id))", "unresolved"],
-        ["shield", "await asyncio.shield(run_task)", "unresolved"],
-        ["future", "await next_event_task", "unresolved"]
-      ],
-      "ChrysSessionHost._iter_run_events_locked._event_task_ready_after_checkpoint": [
-        ["sleep", "await asyncio.sleep(0)", "event-loop-yield"]
-      ],
-      "ChrysSessionHost._iter_run_events_locked._publish_turn_event": [
-        ["awaitable", "await self._bus.publish(turn_event)", "unresolved"]
-      ],
-      "ChrysSessionHost._iter_turn_events": [
-        ["wrapper", "async for event in self._iter_run_events(self._coerce_user_message(message), raise_for_outcome=raise_for_outcome)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._iter_run_events"]
+      "ChrysSessionHost._legacy_events": [
+        ["async_context", "async with aclosing(self._turn_events(command))", "unresolved"],
+        ["async_iteration", "async for item in events", "unresolved"]
       ],
       "ChrysSessionHost._resolve_restore_session_id": [
         ["awaitable", "await self._state_store.resolve_startup_session(raw)", "unresolved"]
       ],
+      "ChrysSessionHost._turn_events": [
+        ["sync_primitive", "async with self._run_lock", "unresolved"],
+        ["async_context", "async with self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY)", "unresolved"],
+        ["async_iteration", "async for event in stream", "unresolved"],
+        ["awaitable", "await producer", "unresolved"],
+        ["awaitable", "await interrupt", "unresolved"],
+        ["awaitable", "await producer", "unresolved"],
+        ["wrapper", "await self.cancel_current_turn()", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.cancel_current_turn"],
+        ["shield", "await asyncio.shield(producer)", "unresolved"]
+      ],
+      "ChrysSessionHost._turn_events.produce": [
+        ["wrapper", "await self.start()", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.start"],
+        ["awaitable", "await self._inputs.submit(request)", "unresolved"],
+        ["awaitable", "await self._engine.wait_for_run_task()", "unresolved"]
+      ],
       "ChrysSessionHost.cancel_current_turn": [
-        ["awaitable", "await self._bus.publish(UserInterrupt(session_id=self.session_id))", "unresolved"]
+        ["awaitable", "await self._inputs.cancel(self.session_id)", "unresolved"]
       ],
       "ChrysSessionHost.cancel_workflow": [
         ["awaitable", "await self._bus.publish(WorkflowCancelRequest(run_id=run_id, session_id=self.workflow_session_id or None))", "unresolved"]
-      ],
-      "ChrysSessionHost.iter_retry_events": [
-        ["wrapper", "async for event in self._iter_run_events(UserRetry(text=text or '', session_id=self.session_id), raise_for_outcome=False)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._iter_run_events"]
-      ],
-      "ChrysSessionHost.iter_run_events": [
-        ["wrapper", "async for event in self._iter_turn_events(message, raise_for_outcome=True)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._iter_turn_events"]
-      ],
-      "ChrysSessionHost.iter_turn_events": [
-        ["wrapper", "async for event in self._iter_turn_events(message, raise_for_outcome=False)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._iter_turn_events"]
       ],
       "ChrysSessionHost.iter_workflow_events": [
         ["sync_primitive", "async with self._run_lock", "unresolved"],
@@ -2963,7 +2949,7 @@
         ["timeout", "await asyncio.wait_for(_run(), timeout=timeout)", "unresolved"]
       ],
       "ChrysSessionHost.run_until_final._run": [
-        ["wrapper", "async for event in self.iter_run_events(message)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.iter_run_events"]
+        ["awaitable", "await self.turns.prompt(message, on_event=observe if on_event is not None or keep_events else None)", "unresolved"]
       ],
       "ChrysSessionHost.run_workflow_until_final": [
         ["wrapper", "async for event in self.iter_workflow_events(target, input_text=input_text, timeout=timeout)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.iter_workflow_events"]
@@ -4184,6 +4170,37 @@
       "WorkflowWorkerClient.wait_projected": [
         ["async_context", "async with self._projection", "unresolved"],
         ["awaitable", "await self._projection.wait_for(lambda: self._lost is not None or self._projected.get(key, 0) >= ordinal)", "unresolved"]
+      ]
+    },
+    "chrys.sdk": {
+      "ApprovalModes.set_mode": [
+        ["awaitable", "await self._bus.publish(command, raise_handler_errors=True, isolate_handler_cancellation=True)", "unresolved"]
+      ],
+      "SessionTurns._execute": [
+        ["async_context", "async with aclosing(self._run(command))", "unresolved"],
+        ["async_iteration", "async for item in events", "unresolved"],
+        ["awaitable", "await observe(item)", "unresolved"]
+      ],
+      "SessionTurns.cancel": [
+        ["awaitable", "await self._cancel()", "unresolved"]
+      ],
+      "SessionTurns.prompt": [
+        ["wrapper", "await self._execute(UserMessage(text=message) if isinstance(message, str) else message, on_event)", "unresolved", "chrys.sdk.SessionTurns._execute"]
+      ],
+      "SessionTurns.retry": [
+        ["wrapper", "await self._execute(UserRetry(text=text or ''), on_event)", "unresolved", "chrys.sdk.SessionTurns._execute"]
+      ],
+      "TurnInputs.cancel": [
+        ["awaitable", "await self._bus.publish(UserInterrupt(session_id=session_id))", "unresolved"]
+      ],
+      "TurnInputs.steer": [
+        ["awaitable", "await self._bus.publish(action)", "unresolved"]
+      ],
+      "TurnInputs.submit": [
+        ["awaitable", "await self._bus.publish(command)", "unresolved"]
+      ],
+      "TurnInputs.withdraw": [
+        ["awaitable", "await self._bus.publish(UserInjectCancel(injection_id=injection_id))", "unresolved"]
       ]
     },
     "chrys.service.acp_client._transport": {

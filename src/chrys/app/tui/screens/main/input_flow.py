@@ -39,20 +39,17 @@ from chrys.foundation.events.types import (
     SessionOnlySwitch,
     TurnStarted,
     UnansweredInputDropped,
-    UserInjectCancel,
-    UserInjectSteer,
-    UserInterrupt,
     UserMessage,
     UserRetry,
 )
 from chrys.foundation.i18n import msg
 from chrys.foundation.text.slash import parse_slash_draft
+from chrys.sdk import TurnInputs
 from chrys.service.prompt_shortcuts.shell import shell_commands
 
 if TYPE_CHECKING:
     from chrys.app.tui.screens.main.prompt_card import PendingSwitch
     from chrys.app.tui.screens.main.state import DeferredTurnEvent
-    from chrys.foundation.events.bus import EventBus
 
 _RUNNING_COMMANDS = msg(
     "tui.input.running_commands",
@@ -121,8 +118,8 @@ class InputFlowController:
         self._commands_status = False
 
     @property
-    def _bus(self) -> EventBus:
-        return self._services.bus
+    def _inputs(self) -> TurnInputs:
+        return self._services.turn_inputs
 
     def submit_user_text(self, text: str, draft: ChatDraft | None = None) -> None:
         """Submit normal user text as a new turn or mid-run injection; *draft* is the composer's whole draft."""
@@ -167,7 +164,7 @@ class InputFlowController:
             return self.cancel_pending_injection()
         if not submit.withdrawn:
             submit.withdrawn = True
-            self._start_worker(partial(self._bus.publish, UserInjectCancel(injection_id=submit.message_id)))
+            self._start_worker(partial(self._inputs.withdraw, submit.message_id))
         return True
 
     def _claim_submit(self, text: str, *, kind: SubmitKind, draft: ChatDraft | None = None) -> bool:
@@ -213,11 +210,11 @@ class InputFlowController:
     async def _publish_submit(self, event: UserMessage | UserRetry | SessionOnlySwitch) -> bool:
         """Publish the submit in flight; return whether the backend refused it.
 
-        ``EventBus.publish`` awaits its handlers in order, so a refusal reaches
+        Input submission awaits the backend in order, so a refusal reaches
         the frontend on this task before the publish returns.
         """
         self._state.submit.publish_from_current_task()
-        await self._bus.publish(event)
+        await self._inputs.submit(event)
         return self._state.submit.blocked
 
     async def send_user_message(self, text: str, draft: ChatDraft | None = None) -> None:
@@ -338,7 +335,7 @@ class InputFlowController:
 
         rendered = False
         try:
-            # EventBus.publish is sequential; the backend fills prepared_contents
+            # Admission is sequential and the backend fills prepared_contents
             # before returning so this previews exactly what the model receives.
             await self._view.render_user_message(
                 shown or text, created_at=event.timestamp, contents=event.prepared_contents
@@ -440,12 +437,12 @@ class InputFlowController:
         pending = self._state.pending_injection
         if not pending.matches(injection_id):
             return
-        event = UserInjectSteer(injection_id=injection_id)
+        accepted = False
         try:
-            await self._bus.publish(event)
-            self._debug("UserInjectSteer", f"{injection_id} accepted={event.accepted}")
+            accepted = await self._inputs.steer(injection_id)
+            self._debug("UserInjectSteer", f"{injection_id} accepted={accepted}")
         finally:
-            if not event.accepted and pending.matches(injection_id):
+            if not accepted and pending.matches(injection_id):
                 pending.phase = "queued"
                 self._view.set_injection_steering(False)
 
@@ -471,7 +468,7 @@ class InputFlowController:
 
     async def _publish_inject_cancel(self, injection_id: str) -> None:
         """Publish the backend cancel for a withdrawn injection."""
-        await self._bus.publish(UserInjectCancel(injection_id=injection_id))
+        await self._inputs.withdraw(injection_id)
         self._debug("UserInjectCancel", injection_id)
 
     async def flush_deferred_agent_messages(self) -> None:
@@ -502,7 +499,7 @@ class InputFlowController:
         def owns_run() -> bool:
             return run.generation == generation and self.place() == place and not run.final_reply_received
 
-        await self._bus.publish(UserInterrupt())
+        await self._inputs.cancel()
         if not owns_run():
             return
         terminal_request = GcAbsorbRequested(GcAbsorbReason.TURN_TERMINAL, terminal_boundary=True)

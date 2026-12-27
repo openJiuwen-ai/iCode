@@ -202,6 +202,23 @@ class _FakeHost:
     async def cancel_current_turn(self) -> None:
         return
 
+    @property
+    def turns(self):
+        from chrys.foundation.events.types import UserRetry
+        from chrys.sdk import SessionTurns
+
+        async def run(command):
+            stream = (
+                self.iter_retry_events(command.text or None)
+                if isinstance(command, UserRetry)
+                else self.iter_turn_events(command)
+            )
+            async for event in stream:
+                yield event
+            yield self.last_turn_outcome
+
+        return SessionTurns(run, self.cancel_current_turn, lambda: self.engine.can_retry)
+
     async def iter_turn_events(self, _message: Any):
         # A real engine can keep streaming sibling events while the user decides,
         # but a live request still keeps the engine's turn open.

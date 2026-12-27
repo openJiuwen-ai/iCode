@@ -1,20 +1,49 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""In-process iCode approval controls. A binding belongs to one running host."""
+"""Session-scoped iCode controls. Bind once per running host."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Awaitable, Callable
+from contextlib import aclosing
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Literal
 
-from chrys.foundation.events.types import ApprovalDefaultWrite, ApprovalModeResult, SetApprovalMode
+from chrys.foundation.events.types import (
+    ApprovalDefaultWrite,
+    ApprovalModeResult,
+    Error,
+    Event,
+    SessionOnlySwitch,
+    SetApprovalMode,
+    UserInjectCancel,
+    UserInjectSteer,
+    UserInterrupt,
+    UserMessage,
+    UserRetry,
+)
 from chrys.service.approval.policy import ApprovalMode
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncGenerator
 
     from chrys.foundation.events.bus import EventBus
 
-__all__ = ["ApprovalDefaultWrite", "ApprovalMode", "ApprovalModeResult", "ApprovalModes"]
+__all__ = [
+    "ApprovalDefaultWrite",
+    "ApprovalMode",
+    "ApprovalModeResult",
+    "ApprovalModes",
+    "Cancelled",
+    "EndTurn",
+    "Errored",
+    "Refused",
+    "RetryUnavailable",
+    "SessionTurns",
+    "TurnInputs",
+    "TurnObserver",
+    "TurnOutcome",
+]
 
 
 class ApprovalModes:
@@ -55,3 +84,106 @@ class ApprovalModes:
         if command.result is None:
             raise RuntimeError("Approval mode change did not reach an active session.")
         return command.result
+
+
+@dataclass(frozen=True)
+class EndTurn:
+    """A turn completed normally."""
+
+    kind: Literal["end_turn"] = "end_turn"
+    final_text: str = ""
+
+
+@dataclass(frozen=True)
+class Cancelled:
+    """A turn was cancelled by the caller."""
+
+    kind: Literal["cancelled"] = "cancelled"
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class Errored:
+    """A turn ended with an engine error."""
+
+    kind: Literal["error"] = "error"
+    error: Error = field(default_factory=Error)
+
+
+@dataclass(frozen=True)
+class Refused:
+    """A gate refused the user input that would have started or resumed the turn; nothing ran.
+
+    The input's own refusal, not an engine failure: the session goes on as before.
+    """
+
+    kind: Literal["refused"] = "refused"
+    error: Error = field(default_factory=Error)
+
+
+TurnOutcome = EndTurn | Cancelled | Errored | Refused
+
+
+type TurnObserver = Callable[[Event], Awaitable[None]]
+
+
+class TurnInputs:
+    """Ordered admission for interactive clients. Acknowledgements precede rendering."""
+
+    def __init__(self, bus: EventBus) -> None:
+        self._bus = bus
+
+    async def submit(self, command: UserMessage | UserRetry | SessionOnlySwitch) -> None:
+        """The engine fills the receipt in place, including prepared images and retry acceptance."""
+        await self._bus.publish(command)
+
+    async def cancel(self, session_id: str | None = None) -> None:
+        await self._bus.publish(UserInterrupt(session_id=session_id))
+
+    async def withdraw(self, injection_id: str) -> None:
+        await self._bus.publish(UserInjectCancel(injection_id=injection_id))
+
+    async def steer(self, injection_id: str) -> bool:
+        action = UserInjectSteer(injection_id=injection_id)
+        await self._bus.publish(action)
+        return action.accepted
+
+
+class RetryUnavailable(RuntimeError):
+    """The session has no failed or interrupted turn to resume."""
+
+
+class SessionTurns:
+    """A single session's prompt, retry and cancellation, independent of the transport."""
+
+    def __init__(
+        self,
+        run: Callable[[UserMessage | UserRetry], AsyncGenerator[Event | TurnOutcome]],
+        cancel: Callable[[], Awaitable[None]],
+        can_retry: Callable[[], bool],
+    ) -> None:
+        self._run = run
+        self._cancel = cancel
+        self._can_retry = can_retry
+
+    async def prompt(self, message: str | UserMessage, *, on_event: TurnObserver | None = None) -> TurnOutcome:
+        return await self._execute(UserMessage(text=message) if isinstance(message, str) else message, on_event)
+
+    async def retry(self, text: str | None = None, *, on_event: TurnObserver | None = None) -> TurnOutcome:
+        if not self._can_retry():
+            raise RetryUnavailable("No turn is available for retry.")
+        return await self._execute(UserRetry(text=text or ""), on_event)
+
+    async def cancel(self) -> None:
+        await self._cancel()
+
+    async def _execute(self, command: UserMessage | UserRetry, observe: TurnObserver | None) -> TurnOutcome:
+        # Close in the caller's task even if its observer fails mid-turn. Otherwise
+        # async-generator finalization can release admission after the next prompt.
+        async with aclosing(self._run(command)) as events:
+            async for item in events:
+                if not isinstance(item, Event):
+                    return item
+                if observe is not None:
+                    await observe(item)
+        raise RuntimeError("Session ended without a turn outcome.")

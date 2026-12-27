@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.foundation.config.settings import DEFAULT_WORKSPACE_MRU_MAX_ENTRIES
@@ -22,6 +23,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.platform import safe_getcwd
+from chrys.sdk import TurnInputs
 from chrys.service.approval.policy import ApprovalMode
 
 logger = logging.getLogger(__name__)
@@ -77,6 +79,10 @@ class MainScreenServices:
     apply_saved_model_on_restore: bool = True
     engine_provider: Callable[[], AgentEngine] | None = None
     workspace_mru_max_entries: int = DEFAULT_WORKSPACE_MRU_MAX_ENTRIES
+
+    @cached_property
+    def turn_inputs(self) -> TurnInputs:
+        return TurnInputs(self.bus)
 
     @property
     def workspaces(self) -> WorkspaceRegistry:
