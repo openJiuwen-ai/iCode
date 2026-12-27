@@ -10,7 +10,7 @@ import re
 import unicodedata
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -516,13 +516,14 @@ class AgentProfileRegistry:
         from chrys.service.profiles.agents.serializer import profile_directory_lock
 
         with profile_directory_lock(self.directory):
-            view = self.reload_base()
-            # Startup's best-effort load can mask a failed scan as an empty
-            # directory. Keep the running registry intact on failure instead.
-            view._load_user_files(self.directory, previous=self)
-            selected = view.main_after_edit(preferred)
-            self.install_reload(view)
-            return selected
+            self.reload_user_profiles_locked()
+            return self.main_after_edit(preferred)
+
+    def reload_user_profiles_locked(self) -> None:
+        """Replace the live registry only after a checked scan. The caller holds the directory lock."""
+        view = self.reload_base()
+        view._load_user_files(self.directory, previous=self)
+        self.install_reload(view)
 
     def load_user_profiles(self, directory: Path | None = None) -> int:
         """Load user-defined agent profiles from a directory.
@@ -562,34 +563,38 @@ class AgentProfileRegistry:
         self.source_fingerprints[previous.name] = fingerprints.get(previous.name)
         return True
 
-    def check_retained_references(self, previous: dict[str, AgentProfile], invalid: Iterable[Path]) -> None:
-        """A partial read may preserve known bindings, but must not create a new one from mixed versions."""
-        retained = {self.sources[path]: path for path in invalid if path in self.sources}
-        if not retained:
+    def check_partial_reload(self, previous: dict[str, AgentProfile], invalid: Collection[Path]) -> None:
+        """A binding touching an unreadable file must be provable from the last working registry."""
+        failed = {_canonical_caseless(self.sources.get(path, path.stem)): path for path in invalid}
+        if not failed:
             return
+        # A readable user definition wins over an invalid second source.
+        readable = {name for path, name in self.sources.items() if path not in invalid}
 
-        def identity(profile: AgentProfile | None) -> str | int | None:
-            # Only the very same retained object can vouch for a legacy profile without an ID.
-            return (profile.id or id(profile)) if profile else None
+        def failure(name: str) -> Path | None:
+            return None if name in readable else failed.get(_canonical_caseless(name))
 
-        ids = Counter(profile.id for profile in self._profiles.values() if profile.id)
-        for parent in self._profiles.values():
-            refs = [ref for ref in parent.sub_agents.agents if parent.name in retained or ref.profile in retained]
-            if not refs:
-                continue
-            old = previous.get(parent.name)
-            known = set()
-            if old is not None and identity(old) == identity(parent):
-                known = {
-                    (ref.profile, ref.tool_name, identity(previous.get(ref.profile))) for ref in old.sub_agents.agents
-                }
-            for ref in refs:
-                child = self.get(ref.profile)
-                # A retained file may still claim an ID that moved to a readable file.
-                ambiguous = child is not None and ref.profile in retained and ids[child.id] > 1
-                if ambiguous or (ref.profile, ref.tool_name, identity(child)) not in known:
-                    path = retained.get(parent.name) or retained[ref.profile]
-                    raise ConfigError(_UNVERIFIED_CHILD.bind(parent=parent.name, path=DisplayPath(path)))
+        def bindings(profiles: dict[str, AgentProfile]):
+            counts = Counter(p.id for p in profiles.values() if p.id and not is_managed_agent_name(p.name))
+            for parent in profiles.values():
+                if is_managed_agent_name(parent.name):
+                    continue
+                for ref in parent.sub_agents.agents:
+                    child = profiles.get(ref.profile)
+                    # Duplicate IDs cannot prove a binding. An absent target can stay absent.
+                    if counts[parent.id] > 1 or (child and counts[child.id] > 1):
+                        yield parent.name, ref.profile, None
+                        continue
+                    # An ID-less profile is comparable only if the exact object was retained.
+                    parent_id = parent.id or id(parent)
+                    child_id = (child.id or id(child)) if child else None
+                    yield parent.name, ref.profile, (parent_id, ref.profile, ref.tool_name or ref.profile, child_id)
+
+        known = {binding for _, _, binding in bindings(previous) if binding is not None}
+        for parent, child, binding in bindings(self._profiles | self.managed):
+            path = failure(parent) or failure(child)
+            if path is not None and binding not in known:
+                raise ConfigError(_UNVERIFIED_CHILD.bind(parent=parent, path=DisplayPath(path)))
 
     def _load_user_files(self, target: Path, *, previous: AgentProfileRegistry | None = None) -> int:
         from chrys.service.profiles.agents.serializer import profile_directory_lock
@@ -667,7 +672,7 @@ class AgentProfileRegistry:
                 if name is not None:
                     self.retain_invalid(path, previous.get(name), previous.source_fingerprints)
             if scan.invalid:
-                self.check_retained_references(previous._profiles | previous.managed, scan.invalid)
+                self.check_partial_reload(previous._profiles | previous.managed, scan.invalid)
         return registered
 
     def canonicalize_profile_files(
@@ -1063,7 +1068,7 @@ class AgentProfileRegistry:
 
         self.load_builtins()
         profiles = ProfileReload(self, None)
-        profiles.scan(generate_agent_ids=False)
+        profiles.scan(read_only=True)
         # The scan reads the real user directory even though the base view has no
         # explicit one; keeping it lets a later miss name the file that failed to parse.
         if profiles.agents is not None:

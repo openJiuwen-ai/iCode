@@ -361,6 +361,47 @@ async def test_set_workspace_surfaces_rebuild_failure(tmp_path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_reload_settings_keeps_the_shared_registry_until_a_renamed_child_is_readable(tmp_path) -> None:
+    from chrys.service.profiles.agents.schema import AgentProfile, SubAgentRef, SubAgentsConfig
+    from chrys.service.profiles.agents.serializer import save_profile
+
+    manager = _manager(str(tmp_path), _StaticListStore([]))
+    registry = manager._agent_registry
+    directory = registry.directory
+
+    def write_parent(target: str) -> None:
+        agents = SubAgentsConfig(agents=[SubAgentRef(profile=target, tool_name="delegate")])
+        save_profile(AgentProfile(name="Alpha", id="c0ffee000001", sub_agents=agents), target_dir=directory)
+
+    write_parent("Child")
+    path = save_profile(AgentProfile(name="Child", id="c0ffee000002"), target_dir=directory)
+    registry.load_user_profiles(directory)
+    before = registry.snapshot()
+    bus = EventBus()
+    manager._sessions["s1"] = ManagedSession(
+        session_id="s1", cwd=str(tmp_path), profile_name="Alpha", host=_InjectHost(bus, is_turn_active=True)
+    )
+    builds = []
+
+    async def capture(_event: SettingsReload) -> None:
+        builds.append(registry.get("Alpha").sub_agents.agents[0].profile)
+        await bus.publish(SettingsReloaded(session_id="s1"))
+
+    await bus.subscribe(SettingsReload, capture)
+    path.unlink()
+    write_parent("Helper")
+    (directory / "Helper.yaml").write_text("name: [", encoding="utf-8")
+    with pytest.raises(AcpSessionError, match=r"Helper\.yaml"):
+        await manager.reload_settings("s1")
+    assert registry.snapshot() == before and not builds
+
+    save_profile(AgentProfile(name="Helper", id="c0ffee000002"), target_dir=directory)
+    await manager.reload_settings("s1")
+    assert builds == ["Helper"]
+    assert registry.get("Child") is None and registry.get("Helper").id == "c0ffee000002"
+
+
+@pytest.mark.asyncio
 async def test_reload_settings_surfaces_rebuild_failure(tmp_path) -> None:
     manager = _manager(str(tmp_path), _StaticListStore([]))
     bus = EventBus()

@@ -48,7 +48,7 @@ from chrys.app.workspace_commands import (
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.context import EvalContext
-from chrys.foundation.config.errors import ConfigValueError
+from chrys.foundation.config.errors import ConfigError, ConfigValueError
 from chrys.foundation.config.process_settings import reattribute_command_line, route_restart_settings
 from chrys.foundation.config.runtime_pointer import (
     MODEL_POINTER_ENV,
@@ -118,8 +118,8 @@ from chrys.service.profiles.agents.loader import load_profile_from_yaml as load_
 from chrys.service.profiles.agents.loader import read_profile_dir as read_agent_profile_dir
 from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_selector
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
+from chrys.service.profiles.agents.serializer import async_profile_directory_lock, profile_directory_lock
 from chrys.service.profiles.agents.serializer import delete_profile as delete_agent_profile
-from chrys.service.profiles.agents.serializer import profile_directory_lock
 from chrys.service.profiles.agents.serializer import profile_to_dict as agent_profile_to_dict
 from chrys.service.profiles.agents.serializer import stored_profile_name as stored_agent_profile_name
 from chrys.service.profiles.diagnostics import (
@@ -1756,9 +1756,12 @@ class AcpSessionManager:
     async def _reload_settings_locked(
         self, session: ManagedSession, *, warnings: list[Warning] | None, follow_process_model: bool
     ) -> SettingsReloaded:
-        # These versions must stay stable while a full reload on this session runs.
-        self._agent_registry.load_all()
-        self._model_registry.load_all()
+        try:
+            async with async_profile_directory_lock(self._agent_registry.directory):
+                self._agent_registry.reload_user_profiles_locked()
+        except (ConfigError, OSError) as exc:
+            raise AcpSessionError(str(exc)) from exc
+        self._model_registry.load_all(self._model_registry.user_directory)
         return await self._await_runtime_mutation_locked(
             session,
             SettingsReload(follow_process_model=follow_process_model),

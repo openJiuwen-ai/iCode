@@ -78,7 +78,7 @@ class ProfileReload:
         ):
             raise ConfigError(_STALE.bind())
 
-    def scan(self, *, generate_agent_ids: bool = True) -> None:
+    def scan(self, *, read_only: bool = False) -> None:
         kept: list[str] = []
         skipped: list[str] = []
         if self.models is not None:
@@ -109,7 +109,7 @@ class ProfileReload:
             )
             for path, agent in scan.loaded:
                 # Read-only scans can recover a built-in ID but cannot persist a new custom one.
-                needs_id = not agent.id and (generate_agent_ids or agent.name in BUILTIN_PROFILE_NAMES)
+                needs_id = not agent.id and (not read_only or agent.name in BUILTIN_PROFILE_NAMES)
                 if needs_id:
                     agent.id = legacy_profile_id(agent.name)
                 refs = agent.sub_agents.agents
@@ -125,7 +125,9 @@ class ProfileReload:
                     kept.append(location)
                 else:
                     skipped.append(location)
-            self.agents.check_retained_references(self._old_definitions[0], scan.invalid)
+            # A first read-only discovery has no installed files to preserve.
+            if not read_only or self._old_agents:
+                self.agents.check_partial_reload(self._old_definitions[0], scan.invalid)
             # Preserve the input paths: normalization may rename these files before
             # the launch agent is resolved. An absent tracked source cannot match by name.
             self._source_successors = {
