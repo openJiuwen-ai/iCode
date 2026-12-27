@@ -107,6 +107,10 @@ _ROLLBACK_CONVERSATION_ADVANCED = msg(
     "rollback.conversation_advanced",
     fallback="Discard cancelled because the conversation advanced from turn {expected_turn} to turn {current_turn}.",
 )
+_ROLLBACK_PREVIEW_CHANGED = msg(
+    "rollback.preview_changed",
+    fallback="The discard preview is no longer valid. Reopen the picker and review the files before confirming.",
+)
 _ROLLBACK_RUNTIME_CHANGED = msg(
     "rollback.runtime_changed",
     fallback="Discard cancelled because the workspace or runtime changed after the picker was loaded.",
@@ -697,8 +701,8 @@ class RollbackController:
             transition_complete(
                 Warning(
                     code="rollback_preview_changed",
-                    message="The rollback preview or selection is invalid. Preview again before confirming.",
-                    display_message=_ROLLBACK_RUNTIME_CHANGED.bind(),
+                    message=_ROLLBACK_PREVIEW_CHANGED.fallback,
+                    display_message=_ROLLBACK_PREVIEW_CHANGED.bind(),
                     session_id=sid,
                 )
             )

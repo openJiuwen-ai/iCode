@@ -1213,6 +1213,13 @@ msgstr ""
 msgid "rollback.no_session"
 msgstr ""
 
+#. English: The discard preview is no longer valid. Reopen the picker and
+#. review the files before confirming.
+#. chrys-meta={"fingerprint":"bf4f9f76dc0a82f6f3806625286b8ad1675fc2755859d76730359894b6ec857d","multiline":false,"placeholders":[]}
+#: src/chrys/orchestration/engine/rollback.py
+msgid "rollback.preview_changed"
+msgstr ""
+
 #. English: Cannot discard turns in state {state}.
 #. chrys-meta={"fingerprint":"45e8218f08af8fe546cf61d242de941019f2d42d7d6f04cd8d02a4b0a36c2348","multiline":false,"placeholders":["state"]}
 #: src/chrys/orchestration/engine/rollback.py

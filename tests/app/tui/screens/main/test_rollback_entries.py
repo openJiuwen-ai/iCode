@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from textual.app import App, ComposeResult
-from textual.widgets import Select, TextArea
+from textual.widgets import Button, Select, TextArea
 
 from chrys.app.tui.screens.diff.rollback_modal import RollbackModal
 from chrys.app.tui.screens.main.engine_read_model import RollbackReadState
@@ -26,11 +26,15 @@ from chrys.foundation.i18n.formatting import format_message
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
+from tests.support.rollback_spec import ask
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.waiting import wait_for
+from tests.support.workspace_engine import workspace_case as workspace_case
 
 
 class _EntryEngine:
+    session_id = "session-1"
+    session_generation = 1
     mutation_coordinator = None
     current_turn_number = 3
     conversation_revision = 7
@@ -137,8 +141,8 @@ def _controller(
         workspace_cwd=lambda: engine.workspace_primary_cwd,
         is_agent_busy=busy,
         is_agent_running=running,
-        current_session_id=lambda: "session-1",
-        session_generation=lambda: 1,
+        current_session_id=lambda: engine.session_id,
+        session_generation=lambda: engine.session_generation,
         turn_lifecycle_task=task,
         profile_name=lambda: "Code",
         reset_welcome_workspace_marker=lambda _cwd: None,
@@ -643,3 +647,48 @@ async def test_pruned_picker_omits_session_start_and_preselects_latest_retained_
         assert all("Session start" not in label.plain for label, _value in options)
         assert modal.query_one("#rollback-turn-select", Select).value == (6 if initial is None else initial)
         await pilot.press("escape")
+
+
+@pytest.mark.parametrize("external_edit", [False, True])
+async def test_picker_confirmation_goes_back_to_the_projecting_engine(workspace_case, tmp_path, external_edit):
+    from tests.app.tui.screens.test_rollback_modal import _ModalHostApp, _wait_for_content_ready
+
+    class View(_EntryView):
+        def restore_input_text(self, text):
+            self.draft = text
+            return
+
+        def focus_input(self, *, cursor_at_end):
+            pass
+
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "first")
+    await ask(engine, "second")
+    target = tmp_path / "record.txt"
+    tracker = engine.mutation_tracker
+    tracker.start_turn(2)
+    target.write_bytes(b"before")
+    edit = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    target.write_bytes(b"after")
+    tracker.record_after(edit)
+    view = View()
+    controller = _controller(engine, view, engine.event_bus)
+    controller.show_rollback("")
+    initial, load, dismiss = view.pickers[0]
+    modal = RollbackModal(None, [], str(tmp_path), load_state=load, initial_selection=initial)
+    host = _ModalHostApp(modal)
+    async with host.run_test() as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        if external_edit:
+            target.write_bytes(b"other")
+        modal.query_one("#btn-rollback", Button).press()
+        await wait_for(lambda: isinstance(host.dismiss_result, tuple), pilot=pilot, description="confirmed preview")
+    assert host.dismiss_result[:3] == (1, True, [str(target)])
+    dismiss(host.dismiss_result)
+    await view.progress[0]()
+    assert engine.current_turn_number == (2 if external_edit else 1)
+    assert target.read_bytes() == (b"other" if external_edit else b"before")
+    if external_edit:
+        assert "Reopen the picker" in view.notices[-1]
+    else:
+        assert view.draft == "second"
