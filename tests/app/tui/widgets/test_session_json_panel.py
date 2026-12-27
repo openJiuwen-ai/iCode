@@ -128,6 +128,13 @@ async def test_checkpoint_version_matches_file_opened_after_replacement(
         await pilot.app.workers.wait_for_complete()
         assert "中" in panel._formatted_json
 
+        # The resolved candidate can vanish before the cache checks its signature.
+        path.unlink()
+        panel.load_session("sample")
+        await pilot.app.workers.wait_for_complete()
+        assert panel._status == "No session file found."
+        assert not panel.session_path and not panel._formatted_json
+
 
 @pytest.mark.parametrize("grow_during_read", [False, True])
 async def test_checkpoint_refuses_oversized_file_before_decoding(

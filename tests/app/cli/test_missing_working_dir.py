@@ -136,15 +136,20 @@ def test_launch_cwd_message_when_getcwd_raises(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.parametrize("command", ["run", "acp"])
-def test_cwd_preserves_permission_error(
-    command: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("error", [PermissionError, NotADirectoryError])
+def test_cwd_reports_resolution_error(
+    command: str,
+    error: type[OSError],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     target = tmp_path / "denied"
     original = Path.resolve
 
     def denied(path: Path, strict: bool = False) -> Path:
         if path == target and strict:
-            raise PermissionError("Cannot inspect workdir")
+            raise error("Cannot inspect workdir")
         return original(path, strict=strict)
 
     monkeypatch.setattr(Path, "resolve", denied)
@@ -156,7 +161,10 @@ def test_cwd_preserves_permission_error(
     assert rc == 1
     result = capsys.readouterr()
     assert result.out == ""
-    assert result.err == "Error: Cannot inspect workdir\n"
+    if error is NotADirectoryError:
+        assert result.err == f"Error: Working directory is not a directory: {target}\n"
+    else:
+        assert result.err == "Error: Cannot inspect workdir\n"
 
 
 def test_cwd_resolves_directory_links_without_changing_acp_process_cwd(

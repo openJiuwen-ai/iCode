@@ -69,6 +69,8 @@ def resolve_workdir(cwd: str) -> str:
         mode = resolved.stat().st_mode
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"Working directory does not exist: {cwd}") from exc
+    except NotADirectoryError as exc:
+        raise NotADirectoryError(f"Working directory is not a directory: {cwd}") from exc
     if not stat.S_ISDIR(mode):
         raise NotADirectoryError(f"Working directory is not a directory: {resolved}")
     return os.fspath(resolved)
