@@ -420,7 +420,7 @@ async def test_service_session_continuation_follows_the_effective_scope(
         else:
             reopened = await start()
             await reopened.event_bus.publish(SessionRestore(session_id=sid), raise_handler_errors=True)
-        await reopened.event_bus.publish(SetApprovalMode(mode="bypass", persist=False), raise_handler_errors=True)
+        await reopened.event_bus.publish(SetApprovalMode(mode="bypass"), raise_handler_errors=True)
         await ask(reopened, "list the working directories" if in_workspace else "continue")
 
         messages, options = client.call_history[1]

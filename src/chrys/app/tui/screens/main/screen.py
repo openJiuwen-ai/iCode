@@ -43,6 +43,7 @@ from chrys.app.tui.screens.main.action_availability import check_main_action
 from chrys.app.tui.screens.main.btw import BTW_BUSY, BtwController
 from chrys.app.tui.screens.main.commands import INVALID_COMMAND_TITLE_REF, SlashCommandActions
 from chrys.app.tui.screens.main.config_actions import (
+    APPROVAL_SAVE_FAILED,
     RuntimeConfigCallbacks,
     RuntimeConfigController,
 )
@@ -188,7 +189,7 @@ from chrys.foundation.platform import get_platform, safe_getcwd
 from chrys.foundation.text.draft_references import iter_reference_labels
 from chrys.foundation.text.slash import parse_slash_draft
 from chrys.foundation.util.abandonable import run_abandonable
-from chrys.service.approval.policy import ApprovalMode
+from chrys.sdk import ApprovalDefaultWrite, ApprovalMode, ApprovalModes
 from chrys.service.profiles.models.resolver import model_for_agent
 from chrys.service.profiles.models.schema import UNCONFIGURED_MODEL_ID, is_model_profile_selectable
 from chrys.service.session.sub_agent_transcript import load_persisted_sub_agent_transcript
@@ -493,6 +494,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             services=self._services,
             view=self._view_adapter,
             callbacks=RuntimeConfigCallbacks(
+                approvals=ApprovalModes(event_bus, reserve_write=self._save_approval_default),
                 start_worker=self._start_worker,
                 set_profile_display=self._set_profile_display,
                 update_subtitle=self._update_subtitle,
@@ -611,8 +613,6 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 refresh_trajectory_verify_commands=self._refresh_trajectory_verify_commands,
                 refresh_workspace=self._refresh_session_workspace,
                 settings_reloaded=self._on_settings_reloaded_for_panel,
-                approval_default_saved=self._on_approval_default_saved,
-                save_approval_default=self._save_approval_default,
                 follow_manual_reload=self._follow_manual_reload,
             ),
             runtime_info=self._runtime_info,
@@ -852,13 +852,19 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._editor_mode = EditorMode.parse(app.settings_handle.settings.editor_keymap)
         self._suggestions.refresh_prompt_shortcuts()
 
-    async def _save_approval_default(self, mode: str) -> None:
-        await self._settings_persistence().persist_immediately({"approval.default_mode": mode})
+    async def _save_approval_default(self, mode: str) -> ApprovalDefaultWrite:
+        handle = cast("ChrysApp", self.app).settings_handle
 
-    def _on_approval_default_saved(self, mode: str) -> None:
-        coordinator = self._existing_settings_coordinator()
-        if coordinator is not None:
-            coordinator.note_external_write("approval.default_mode", mode)
+        def receipt(saved: bool) -> ApprovalDefaultWrite:
+            if not saved:
+                self._report_settings_save_failure(APPROVAL_SAVE_FAILED.bind())
+            return ApprovalDefaultWrite(
+                saved=saved,
+                effective_mode=handle.settings.default_approval_mode,
+                from_env=handle.approval_default_from_env,
+            )
+
+        return await self._settings_persistence().persist_immediately({"approval.default_mode": mode}, receipt)
 
     def _on_settings_reloaded_for_panel(self) -> None:
         coordinator = self._existing_settings_coordinator()
@@ -3205,9 +3211,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             # The editor owns the theme on screen and the file it is editing.
             self._warn_slash_command(_THEME_EDITOR_RELOAD_BUSY.bind(), title=SETTINGS_TITLE.bind())
             return
-        engine = self._services.engine_provider
-        # SessionReady has not populated the chat ID after a failed first build.
-        session_id = self.chat_session_id or (engine().session_id if engine is not None else None)
+        session_id = self._current_chat_session_id()
         self._start_worker(partial(self._reload_settings_from_disk, session_id, self._services.session_generation()))
 
     async def _reload_settings_from_disk(self, session_id: str | None, generation: int) -> None:
@@ -4187,9 +4191,14 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._workflow.show_error(str(exc))
         return True
 
+    def _current_chat_session_id(self) -> str | None:
+        # SessionReady has not populated the chat ID after a failed first build.
+        engine = self._services.engine_provider
+        return self.chat_session_id or (engine().session_id if engine is not None else None)
+
     def _accept_approval_update(self, event: ApprovalModeUpdated) -> bool:
         """The engine's launch policy is authoritative in both app modes."""
-        return event.session_id is None or event.session_id == self.chat_session_id
+        return event.session_id is None or event.session_id == self._current_chat_session_id()
 
     def _route_session_error(self, event: Error) -> bool:
         if not event.session_id or event.session_id != self._workflow.session_id:

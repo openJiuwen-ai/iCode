@@ -511,6 +511,8 @@ _message_ids: set[str | tuple[str, str]] = {
     "tui.config.agent.no_main_profiles",
     "tui.config.agent.switch_busy",
     "tui.config.agent.switched",
+    "tui.config.approval.env",
+    "tui.config.approval.save_failed",
     "tui.config.approval.unknown_mode",
     "tui.config.model.loading",
     "tui.config.model.switch_busy",

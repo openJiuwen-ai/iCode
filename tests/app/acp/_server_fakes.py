@@ -17,6 +17,7 @@ from chrys.app.acp.session_manager import AcpSessionError, ManagedSession
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     AgentRuntimeDetails,
+    ApprovalModeResult,
     ApprovalModeUpdated,
     ApprovalRequest,
     ApprovalResponse,
@@ -412,9 +413,11 @@ class _FakeManager:
         self.sub_agent_aborts.append((session_id, invocation_id))
         self.sub_agent_pause_ids.append(pause_event_id)
 
-    async def set_approval_mode(self, session_id: str, mode: str) -> ApprovalModeUpdated:
+    async def set_approval_mode(self, session_id: str, mode: str) -> ApprovalModeResult:
         self.approval_modes.append((session_id, mode))
-        return ApprovalModeUpdated(mode=mode)
+        update = ApprovalModeUpdated(mode=mode, session_id=session_id)
+        await self.get(session_id).host.event_bus.publish(update)
+        return ApprovalModeResult(mode=mode, session_id=session_id)
 
     async def switch_agent(self, session_id: str, profile_name: str) -> ProfileSwitched:
         self.agent_switches.append((session_id, profile_name))

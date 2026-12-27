@@ -646,12 +646,11 @@ class LoopNodeSession:
     def last_turn_usage(self) -> Mapping[str, Any]:
         return self._last_turn_usage
 
-    def set_approval_mode(self, mode: ApprovalMode) -> None:
+    def set_approval_mode(self, mode: ApprovalMode) -> Path | None:
         """Apply a live approval-mode change whether this loop node is running or idle between iterations."""
         if self._parts is not None:
-            self._parts.approval.set_approval_mode(mode)
-            if self._parts.sub_agent_tools is not None:
-                self._parts.sub_agent_tools.set_approval_mode(mode)
+            return self._parts.set_approval_mode(mode)
+        return None
 
     def record_turn_completed(self, *, activation_id: str, usage: Mapping[str, Any]) -> None:
         """Advance multi-turn accounting and mark the turn boundary once an iteration settles."""

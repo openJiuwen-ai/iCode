@@ -869,7 +869,7 @@ async def test_failed_membership_does_not_prevent_workspace_folder_file_rollback
         session_id = engine.session_id
         assert engine.session.session_workspace == live_workspace
         assert registry.snapshot().workspace_id_for_session(session_id) is None
-        await engine.event_bus.publish(SetApprovalMode(mode="bypass", persist=False), raise_handler_errors=True)
+        await engine.event_bus.publish(SetApprovalMode(mode="bypass"), raise_handler_errors=True)
         await ask(engine, "Change the note in the other project folder.")
         assert target.read_bytes() == b"Changed.\n"
         await ask(engine, "Keep the change for now.")

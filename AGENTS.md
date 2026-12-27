@@ -62,8 +62,8 @@ Pin third-party code to immutable ids so every bump is a reviewed diff; never lo
 
 ## Layering DAG (`tests/architecture/test_layering.py`)
 ```
-app → {orchestration, service, kernel, foundation}
-orchestration → {service, kernel, foundation}
+app → {sdk, orchestration, service, kernel, foundation}
+sdk, orchestration → {service, kernel, foundation}
 service → {kernel, foundation}      # includes the src/chrys/workflows.py facade
 kernel → {foundation}               # kernel→kernel imports are relative (from .x)
 foundation → {}
@@ -75,6 +75,7 @@ foundation → {}
 - foundation/: config, events, models, i18n, trajectory, platform, patches.
 - kernel/: flat; its `_*.py` modules are private outside `kernel/` (import through `chrys.kernel`).
 - service/: llm, profiles, tools, mcp, skills, hooks, approval, session, state, workspaces, context, mutations, agent_middleware, acp_client, workflows.
+- sdk.py: local approval-mode API. The engine settles each command directly; mode notifications only update views.
 - orchestration/: startup, engine, invoker, sub_agents, session_host, workflows.
 - app/: cli, tui, acp, features.
 

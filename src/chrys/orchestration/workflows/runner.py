@@ -110,6 +110,8 @@ from chrys.service.workflows.store import (
 from chrys.service.workflows.values import ValueShapeError, source_to_wire, value_to_wire
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from chrys.service.approval.policy import ApprovalMode
 
 logger = logging.getLogger(__name__)
@@ -968,13 +970,17 @@ class WorkflowRunner:
             self._invocations[ref.activation_id] = invocation_id
         return invocation_id
 
-    def set_approval_mode(self, mode: ApprovalMode) -> None:
+    def set_approval_mode(self, mode: ApprovalMode) -> Path | None:
         """Update live agent shells and persistent loop sessions; later openings read the launch policy."""
-        for shell in list(self._shells.values()):
-            shell.set_approval_mode(mode)
-        for loop in list(self._loops.values()):
-            for loop_session in list(loop.sessions.values()):
-                loop_session.set_approval_mode(mode)
+        path = None
+        for shell in self._shells.values():
+            # Loop shells borrow the runtime owned by their persistent session below.
+            if shell.loop_session is None:
+                path = shell.set_approval_mode(mode) or path
+        for loop in self._loops.values():
+            for loop_session in loop.sessions.values():
+                path = loop_session.set_approval_mode(mode) or path
+        return path
 
     def _loop_state(self, loop_activation_id: str) -> _LoopState:
         state = self._loops.get(loop_activation_id)

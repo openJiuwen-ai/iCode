@@ -9,7 +9,7 @@ import copy
 import dataclasses
 import functools
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,7 +25,8 @@ from chrys.foundation.config.warnings import settings_warning_events
 from chrys.foundation.errors import clean_error_message
 from chrys.foundation.events.types import (
     AgentProfileSwitch,
-    ApprovalModeUpdated,
+    ApprovalDefaultWrite,
+    ApprovalModeResult,
     Error,
     ModelProfileSwitched,
     ProfileSwitched,
@@ -213,8 +214,6 @@ _CONTROLS_SETTINGS_RESTART_REQUIRED = msg(
     fallback="Restart to apply these settings: {keys}.",
 )
 
-PersistApprovalModeFn = Callable[[str], Exception | None]
-
 
 def _denial_allows_already_satisfied_success(denied: RebuildPermitDenied) -> bool:
     """Return whether a denial can be converted to an already-satisfied success."""
@@ -228,6 +227,22 @@ def _workspace_primary_matches(workspace: Workspace | None, primary_cwd: str) ->
     if workspace.primary_cwd == primary_cwd:
         return True
     return workspace.primary_cwd == Workspace.from_cwd(primary_cwd).primary_cwd
+
+
+async def _save_approval_default(
+    writer: Callable[[str], Awaitable[ApprovalDefaultWrite]], mode: str
+) -> ApprovalDefaultWrite:
+    try:
+        return await writer(mode)
+    except asyncio.CancelledError:
+        # A cancelled writer receipt does not cancel the already applied command.
+        owner = asyncio.current_task()
+        if owner is not None and owner.cancelling():
+            raise
+        logger.warning("Approval default write was cancelled")
+    except Exception:
+        logger.exception("Failed to save approval default")
+    return ApprovalDefaultWrite(saved=False)
 
 
 class RuntimeControls:
@@ -299,40 +314,26 @@ class RuntimeControls:
             runtime_details=copy.deepcopy(self._current.manifest.runtime_details),
         )
 
-    async def on_set_approval_mode(
-        self,
-        event: SetApprovalMode,
-        *,
-        persist_approval_mode_fn: PersistApprovalModeFn,
-    ) -> None:
-        """Update the active approval mode on the running middleware."""
+    async def on_set_approval_mode(self, event: SetApprovalMode) -> None:
+        """Apply once and reserve any default write before yielding to observers."""
         try:
             mode = ApprovalMode(event.mode)
         except ValueError:
             logger.warning("Unknown approval mode: %r", event.mode)
             return
-        self._session.approval_mode = mode
-        prejudge_path = None
-        if self._current.loaded is not None:
-            prejudge_path = self._current.loaded.set_approval_mode(mode)
-        self._workflows.set_approval_mode(mode)
-        updated = ApprovalModeUpdated(mode=mode.value, session_id=self._session.session_id)
-        if event.persist == "frontend":
-            updated.save_in_frontend = True
-        elif event.persist:
+        previous = self._session.approval_mode
+        try:
+            prejudge_path = self._apply_approval_mode(mode)
+        except Exception:
             try:
-                self._settings_handle.persist_approval_default(mode.value, persist=persist_approval_mode_fn)
-            except (OSError, ValueError) as exc:
-                await self._bus.publish(
-                    Warning(
-                        code="approval_default_save_failed",
-                        message=str(exc),
-                        display_message=exc.display if isinstance(exc, ConfigError) else None,
-                        session_id=self._session.session_id,
-                    )
-                )
-            else:
-                updated.saved_as_default = True
+                self._apply_approval_mode(previous)
+            except Exception as exc:
+                self._session.mark_closing()
+                raise RuntimeError("Approval state could not be restored. Restart the session.") from exc
+            raise
+
+        self._session.approval_revision += 1
+        updated = self._session.approval_update()
         if prejudge_path is not None:
             display = _PREJUDGE_UNAVAILABLE.bind(path=DisplayPath(str(prejudge_path)))
             prejudge_warning = Warning(
@@ -342,8 +343,37 @@ class RuntimeControls:
                 session_id=self._session.session_id,
             )
             updated.prejudge_warning = prejudge_warning
-            await self._bus.publish(prejudge_warning)
-        await self._bus.publish(updated)
+        reserve, event.reserve_write = event.reserve_write, None
+        # Reserve in command order, before a listener can issue another command.
+        write = (
+            asyncio.create_task(_save_approval_default(reserve, mode.value), eager_start=True)
+            if reserve is not None
+            else None
+        )
+        try:
+            await self._bus.publish(updated)
+            if updated.prejudge_warning is not None:
+                await self._bus.publish(updated.prejudge_warning)
+        finally:
+            default = await finish_close(write) if write is not None else None
+        warnings = [updated.prejudge_warning.code] if updated.prejudge_warning is not None else []
+        if default is not None and not default.saved:
+            warnings.append("approval_default_save_failed")
+        event.result = ApprovalModeResult(
+            mode=mode.value,
+            session_id=updated.session_id,
+            revision=updated.revision,
+            default_write=default,
+            warning_codes=tuple(warnings),
+        )
+
+    def _apply_approval_mode(self, mode: ApprovalMode) -> Path | None:
+        """Change all live targets without yielding to another command."""
+        loaded = self._current.loaded
+        path = loaded.set_approval_mode(mode) if loaded is not None else None
+        workflow_path = self._workflows.set_approval_mode(mode)
+        self._session.approval_mode = mode
+        return path or workflow_path
 
     async def on_profile_switch(self, event: AgentProfileSwitch) -> None:
         """Handle agent profile switch — preserves conversation history."""

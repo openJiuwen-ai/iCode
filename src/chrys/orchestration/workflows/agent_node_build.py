@@ -226,6 +226,13 @@ class KernelNodeParts:
     hook_commit: HookCommitMiddleware | None = None
     spill_record_dir: Path | None = None
 
+    def set_approval_mode(self, mode: ApprovalMode) -> Path | None:
+        """Update this node and its children, preserving a policy load warning."""
+        path = self.approval.set_approval_mode(mode)
+        if self.sub_agent_tools is not None:
+            self.sub_agent_tools.set_approval_mode(mode)
+        return path
+
     def reset_attempt_history(self) -> None:
         """The node can reuse its tools after rollback, but not the discarded child sessions."""
         self.history.recorder.reset()

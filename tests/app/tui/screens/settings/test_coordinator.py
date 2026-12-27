@@ -325,14 +325,15 @@ async def test_restart_keys_are_pending_only_while_they_differ_from_the_process_
     assert h.coordinator.projected_value(_RESTART_KEY) is True
 
 
-async def test_external_writes_project_like_our_own_and_live_keys_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_default_writes_are_projected_and_live_keys_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
     h = _Harness(monkeypatch)
 
-    h.coordinator.note_external_write("approval.default_mode", "auto")
-    h.coordinator.note_external_write(_LIVE_KEY, "chrys-legacy")
+    h.handle.note_approval_default_written("auto")
+    h.coordinator.on_written(_written(**{"approval.default_mode": "auto"}))
+    h.coordinator.on_written(_written(**{_LIVE_KEY: "chrys-legacy"}))
 
     assert h.coordinator.projected_value("approval.default_mode") == "auto"
-    assert h.coordinator._desired == {"approval.default_mode": "auto"}
+    assert h.coordinator._desired == {}  # the shared handle already matches the write
     assert h.dialog.reprojections == 2
 
 

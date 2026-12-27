@@ -8,6 +8,7 @@ import asyncio
 
 import pytest
 
+from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionError, ManagedSession
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings
@@ -15,6 +16,7 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentProfileSwitch,
+    ApprovalModeResult,
     ApprovalModeUpdated,
     Error,
     ModelProfileSwitched,
@@ -31,7 +33,9 @@ from chrys.foundation.events.types import (
     Warning,
     WorkspaceChange,
 )
+from chrys.sdk import ApprovalModes
 from chrys.service.profiles.models.schema import ModelProfile
+from tests.app.acp._server_fakes import _FakeClient
 from tests.app.acp._session_manager_fakes import (
     _CloseHost,
     _InjectHost,
@@ -39,6 +43,7 @@ from tests.app.acp._session_manager_fakes import (
     _StaticListStore,
 )
 from tests.support.async_tasks import wait_for_completion
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 
 @pytest.mark.asyncio
@@ -271,6 +276,7 @@ async def test_set_approval_mode_publishes_session_scoped_event(tmp_path) -> Non
     async def _echo(event: SetApprovalMode) -> None:
         seen.append(event)
         await bus.publish(ApprovalModeUpdated(mode=event.mode, session_id="s1"))
+        event.result = ApprovalModeResult(mode=event.mode, session_id="s1")
 
     await bus.subscribe(SetApprovalMode, _echo)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
@@ -285,8 +291,47 @@ async def test_set_approval_mode_publishes_session_scoped_event(tmp_path) -> Non
     assert result.mode == "auto"
     assert len(seen) == 1
     assert seen[0].mode == "auto"
-    assert seen[0].persist is False
+    assert seen[0].reserve_write is None
     assert seen[0].session_id == "s1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_immediately", [True, False])
+async def test_close_interrupts_mode_delivery_to_a_stalled_client(tmp_path, close_immediately: bool) -> None:
+    modes: list[str] = []
+    started = asyncio.Event()
+    blocked = asyncio.Event()
+
+    class Client(_FakeClient):
+        async def session_update(self, **kwargs):
+            modes.append(kwargs["update"].current_mode_id)
+            started.set()
+            if not close_immediately and len(modes) == 1:
+                await blocked.wait()
+
+    manager = _manager(str(tmp_path), _StaticListStore([]))
+    host = _CloseHost()
+    host.event_bus = EventBus()
+    session = ManagedSession(session_id="s1", cwd=str(tmp_path), profile_name="Code", host=host)
+    manager._sessions["s1"] = session
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(Client())
+    await server._watch_approval_mode(session)
+
+    async def apply(event: SetApprovalMode) -> None:
+        await host.event_bus.publish(ApprovalModeUpdated(mode=event.mode, session_id="s1"))
+        event.result = ApprovalModeResult(mode=event.mode, session_id="s1")
+
+    await host.event_bus.subscribe(SetApprovalMode, apply)
+    async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks:
+        tasks.create_task(server.set_session_mode("auto", "s1"))
+        if not close_immediately:
+            await started.wait()
+            assert session.mutation_lock.locked()
+            await ApprovalModes(host.event_bus, session_id="s1").set_mode("bypass")
+        tasks.create_task(server.close_session("s1"))
+    assert modes == (["auto"] if close_immediately else ["auto", "bypass"])
+    assert host.shutdown_called
 
 
 @pytest.mark.asyncio
@@ -298,7 +343,7 @@ async def test_concurrent_approval_mode_updates_resolve_independently(tmp_path) 
     async def _echo(event: SetApprovalMode) -> None:
         await asyncio.sleep(0)
         seen.append(event.mode)
-        await bus.publish(ApprovalModeUpdated(mode=event.mode, session_id="s1"))
+        event.result = ApprovalModeResult(mode=event.mode, session_id="s1")
 
     await bus.subscribe(SetApprovalMode, _echo)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]

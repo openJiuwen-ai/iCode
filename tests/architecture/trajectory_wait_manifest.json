@@ -788,7 +788,7 @@
         ["awaitable", "await self._controls.on_session_only_switch(event)", "unresolved"]
       ],
       "AgentEngine._on_set_approval_mode": [
-        ["awaitable", "await self._controls.on_set_approval_mode(event, persist_approval_mode_fn=persist_approval_mode)", "unresolved"]
+        ["awaitable", "await self._controls.on_set_approval_mode(event)", "unresolved"]
       ],
       "AgentEngine._on_set_model_profile": [
         ["awaitable", "await self._controls.on_set_model_profile(event)", "unresolved"]
@@ -1000,7 +1000,7 @@
         ["wrapper", "await record_workspace_use(store.workspace_registry if store is not None else None, self._session.workspace)", "unresolved", "chrys.orchestration.engine.workspaces.record_workspace_use"],
         ["awaitable", "await self._bus.publish(AgentLoadFinished(operation=operation, agent_profile=profile.name, display_name=profile.display_name or profile.name, session_id=self._session.session_id))", "unresolved"],
         ["awaitable", "await self._bus.publish(SessionReady(workspace=self._session.session_workspace, agent_profile=profile.name, display_name=profile.display_name, model_profile_id=self._current.manifest.active_profile.id if self._current.manifest.active_profile else '', max_context_tokens=self._current.manifest.active_profile.max_context_tokens if self._current.manifest.active_profile else 0, session_id=self._session.session_id, tool_names=list(self._current.manifest.tool_names), tool_kinds=dict(self._current.manifest.tool_kinds), skill_names=list(self._current.manifest.skill_names), sub_agent_tool_names=sub_agent_tool_names, memory_files=list(self._current.manifest.memory_files), runtime_details=copy.deepcopy(self._current.manifest.runtime_details), primary_cwd=self._workspace_cwd(), working_dirs=[directory.path for directory in session_workdirs(self._session.workspace)]))", "unresolved"],
-        ["awaitable", "await self._bus.publish(ApprovalModeUpdated(mode=self._session.approval_mode.value, session_id=self._session.session_id))", "unresolved"],
+        ["awaitable", "await self._bus.publish(self._session.approval_update())", "unresolved"],
         ["awaitable", "await self._session.hook_manager.fire(HookEvent.SESSION_START, {'session_id': self._session.session_id, 'profile': profile.name, 'cwd': self._workspace_cwd()}, scope='session')", "unresolved"]
       ],
       "AgentLoader.load": [
@@ -2261,9 +2261,9 @@
         ["wrapper", "await self._publish_model_switched_snapshot(model.id, token.session_id)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._publish_model_switched_snapshot"]
       ],
       "RuntimeControls.on_set_approval_mode": [
-        ["awaitable", "await self._bus.publish(Warning(code='approval_default_save_failed', message=str(exc), display_message=exc.display if isinstance(exc, ConfigError) else None, session_id=self._session.session_id))", "unresolved"],
-        ["awaitable", "await self._bus.publish(prejudge_warning)", "unresolved"],
-        ["awaitable", "await self._bus.publish(updated)", "unresolved"]
+        ["awaitable", "await self._bus.publish(updated)", "unresolved"],
+        ["awaitable", "await self._bus.publish(updated.prejudge_warning)", "unresolved"],
+        ["wrapper", "await finish_close(write)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "RuntimeControls.on_set_model_profile": [
         ["awaitable", "await self._bus.publish(Error(code='runtime_mutation_not_ready', message='No active agent \u2014 cannot switch model', display_message=_CONTROLS_MODEL_SWITCH_NOT_READY.bind(), session_id=self._session.session_id))", "unresolved"],
@@ -2292,6 +2292,9 @@
       "RuntimeControls.on_workspace_change": [
         ["wrapper", "await self._change_unspecified_workspace(event)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._change_unspecified_workspace"],
         ["wrapper", "await self._change_workspace(event)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._change_workspace"]
+      ],
+      "_save_approval_default": [
+        ["awaitable", "await writer(mode)", "unresolved"]
       ]
     },
     "chrys.orchestration.engine.state.lifecycle_permits": {

@@ -111,6 +111,8 @@ from chrys.service.workflows.scheduler import ErrorClass, FailureReport
 from chrys.service.workflows.store import WorkflowStorageFailed
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from chrys.foundation.models.invocations import ContentStatus
     from chrys.kernel import ChatResponse, Content
     from chrys.orchestration.workflows.agent_archive import AgentNodeArchive
@@ -568,12 +570,11 @@ class WorkflowAgentShell:
             return False
         return task is self._run_task or task.get_context().get(_PASS_SHELL) is self
 
-    def set_approval_mode(self, mode: ApprovalMode) -> None:
+    def set_approval_mode(self, mode: ApprovalMode) -> Path | None:
         """Apply the engine's launch policy to the live pass's subsequent tool calls, sub-agents included."""
         if isinstance(self._parts, KernelNodeParts):
-            self._parts.approval.set_approval_mode(mode)
-            if self._parts.sub_agent_tools is not None:
-                self._parts.sub_agent_tools.set_approval_mode(mode)
+            return self._parts.set_approval_mode(mode)
+        return None
 
     def _latch(self, cause: AbortCause) -> None:
         if self._abort_cause is None or self._abort_cause not in _TERMINAL_CAUSES:

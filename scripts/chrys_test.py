@@ -229,6 +229,15 @@ _LLM_CLIENT_SOURCES = (
 # and import-every-module checks are invisible to the AST import graph.
 REGULAR_RULES = (
     TestRule(
+        "tests/app/acp/test_chrys_in_chrys.py",
+        (
+            "src/chrys/app/acp/**",
+            "src/chrys/app/cli/acp.py",
+            "src/chrys/orchestration/session_host.py",
+            "src/chrys/orchestration/engine/state/controls.py",
+        ),
+    ),
+    TestRule(
         "tests/service/session/test_workspace_persistence.py", ("tests/support/fixtures/workspace_legacy/chat-*.json",)
     ),
     TestRule(

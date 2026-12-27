@@ -473,9 +473,6 @@ def make_backend_handler(
     def handle_approval_response(response: ApprovalResponse) -> object | None:
         return _call_screen_hook(screen, "_handle_approval_response", response)
 
-    async def save_approval_default(_mode: str) -> None:
-        pass
-
     def post_gc_message(message: object) -> None:
         messages = getattr(screen, "_gc_messages", None)
         if isinstance(messages, list):
@@ -520,8 +517,6 @@ def make_backend_handler(
             refresh_notification_settings=lambda: _call_screen_hook(screen, "_refresh_notification_settings"),
             refresh_trajectory_verify_commands=lambda: _call_screen_hook(screen, "_refresh_trajectory_verify_commands"),
             settings_reloaded=lambda: None,
-            approval_default_saved=lambda _mode: None,
-            save_approval_default=save_approval_default,
         ),
         live_diff=live_diff,
     )

@@ -103,7 +103,7 @@ async def test_approvals_keep_the_original_request_across_retries_and_replace_it
             )
 
     async def select_mode(event: WorkflowRunAccepted) -> None:
-        await host.event_bus.publish(SetApprovalMode(mode=mode, persist=False))
+        await host.event_bus.publish(SetApprovalMode(mode=mode))
 
     await host.event_bus.subscribe(WorkflowRunAccepted, select_mode)
     await host.event_bus.subscribe(ApprovalRequest, approve)

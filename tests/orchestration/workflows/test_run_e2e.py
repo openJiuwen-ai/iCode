@@ -291,7 +291,7 @@ async def test_an_approval_mode_change_during_the_run_reaches_the_live_agent_nod
 
     async def _switch_to_manual(event: InvocationStarted) -> None:
         if event.origin.kind == "workflow_node":
-            await host.event_bus.publish(SetApprovalMode(mode="manual", persist=False))
+            await host.event_bus.publish(SetApprovalMode(mode="manual"))
 
     async def _deny(event: ApprovalRequest) -> None:
         asked.append(event.tool_name)

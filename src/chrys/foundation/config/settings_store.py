@@ -555,17 +555,13 @@ class SettingsHandle:
         """
         return dict(self._confirmed)
 
-    def persist_approval_default(self, mode: str, *, persist: Callable[[str], Exception | None]) -> str:
-        """Persist a global choice and mirror it in the runtime overlay."""
-        failure = persist(mode)
-        if failure is not None:
-            raise failure
-        self.note_approval_default_written(mode)
-        return mode
+    @property
+    def approval_default_from_env(self) -> bool:
+        return self.base.controlling_source_for("approval.default_mode").layer is Source.ENV
 
     def note_approval_default_written(self, mode: str) -> None:
         """Reflect a successful file write until a manual reload reads a newer default."""
-        if self.base.controlling_source_for("approval.default_mode").layer is Source.ENV:
+        if self.approval_default_from_env:
             return
         self.override(default_approval_mode=mode)
         self._confirmed["default_approval_mode"] = self._runtime_versions["default_approval_mode"]

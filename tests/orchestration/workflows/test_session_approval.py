@@ -44,7 +44,7 @@ async def test_workflows_share_launch_mode_across_changes_new_sessions_and_resto
         await confirm(host, "echo")
         await run(host, "echo")
         session_id = host.workflow_session_id
-        await host.event_bus.publish(SetApprovalMode(mode=changed.value, persist=False), raise_handler_errors=True)
+        await host.event_bus.publish(SetApprovalMode(mode=changed.value), raise_handler_errors=True)
         await run(host, "echo")
         await run(host, "echo", new_session=True)
         for identity in (session_id, host.workflow_session_id):
@@ -82,12 +82,12 @@ async def test_workflow_scoped_approval_requests_are_ignored_and_launch_changes_
         async with capture_event_sequence(host.event_bus, ApprovalModeUpdated) as updates:
             for identity in (session_id, "unknown-session"):
                 await host.event_bus.publish(
-                    SetApprovalMode(session_id=identity, mode="manual", persist=False), raise_handler_errors=True
+                    SetApprovalMode(session_id=identity, mode="manual"), raise_handler_errors=True
                 )
             assert not updates
             assert host.engine.approval_mode is ApprovalMode.BYPASS
             for mode in ("manual", "bypass", "manual"):
-                await host.event_bus.publish(SetApprovalMode(mode=mode, persist=False), raise_handler_errors=True)
+                await host.event_bus.publish(SetApprovalMode(mode=mode), raise_handler_errors=True)
                 assert host.engine.approval_mode is ApprovalMode(mode)
             assert [event.mode for event in updates] == ["manual", "bypass", "manual"]
             assert all(event.session_id == host.session_id for event in updates)
@@ -127,7 +127,7 @@ async def test_mode_changes_during_admission_are_visible_before_the_runner_start
             await execution
         assert entered.is_set()
         for mode in ("manual", "bypass", "manual"):
-            await host.event_bus.publish(SetApprovalMode(mode=mode, persist=False), raise_handler_errors=True)
+            await host.event_bus.publish(SetApprovalMode(mode=mode), raise_handler_errors=True)
         release.set()
         result, _ = await execution
         assert result.outcome.value == "completed"

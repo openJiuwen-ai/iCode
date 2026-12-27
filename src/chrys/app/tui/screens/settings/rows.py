@@ -343,11 +343,12 @@ class SettingRow(Vertical):
             return
 
         def _on_confirm(confirmed: bool) -> None:
-            if confirmed:
+            # Another settings receipt may have repainted the row under the dialog.
+            if confirmed and self.read_only_reason is None and self._provenance.editable:
                 self._dispatch(value)
+                self.write_control(value, editable=True)
             else:
-                self.write_control(previous, editable=self._provenance.editable)
-                self.refresh_localization()
+                self.project()
 
         if allow_confirm:
             self._ports.confirm(confirm_message_for(self.spec.key), _on_confirm)

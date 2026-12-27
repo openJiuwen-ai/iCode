@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from chrys.foundation.config.settings import Settings, persist_approval_mode
+from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandle
 from chrys.foundation.events.types import (
     AgentProfileSwitch,
@@ -942,12 +942,15 @@ class AgentEngine:
 
     async def _on_set_approval_mode(self, event: SetApprovalMode) -> None:
         """Update the active approval mode on the running middleware."""
-        if event.session_id is not None and event.session_id != self._session.session_id:
+        if self._session.shutting_down:
             return
-        await self._controls.on_set_approval_mode(
-            event,
-            persist_approval_mode_fn=persist_approval_mode,
-        )
+        # A launch-wide choice also covers workflow-only hosts with no chat
+        # agent. An explicitly scoped request requires a live chat instance.
+        if event.session_id is not None and (
+            event.session_id != self._session.session_id or self._current.loaded is None
+        ):
+            return
+        await self._controls.on_set_approval_mode(event)
 
     async def _on_set_model_profile(self, event: SetModelProfile) -> None:
         """Switch the active model profile for this session only."""
