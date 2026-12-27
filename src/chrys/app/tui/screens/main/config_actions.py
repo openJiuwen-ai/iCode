@@ -497,6 +497,7 @@ class RuntimeConfigController:
 
     async def on_agent_config_result(self, result: str) -> None:
         """Handle agent config modal result — reload and optionally switch."""
+        from chrys.foundation.config.errors import ConfigError
         from chrys.foundation.events.types import AgentProfileSwitch, SettingsReload
 
         runtime = self._state.runtime
@@ -511,7 +512,7 @@ class RuntimeConfigController:
             preferred = previous or registry.get(current)
             try:
                 profile = registry.reload_main_after_edit(preferred)
-            except OSError as exc:
+            except (ConfigError, OSError) as exc:
                 self._view.notify(config_error_display(exc), title=_AGENT_TITLE.bind(), severity="error")
                 return
             if profile is None:

@@ -9,13 +9,16 @@ import logging
 import re
 import unicodedata
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
+from chrys.foundation.config.errors import ConfigError
 from chrys.foundation.config.settings import DEFAULT_AGENT_PROFILE
+from chrys.foundation.i18n import DisplayPath, msg
 from chrys.service.profiles.agents.loader import (
     AgentProfileLoadError,
     load_profile_from_yaml,
@@ -28,6 +31,11 @@ if TYPE_CHECKING:
     from chrys.service.profiles.file_scan import ProfileDirScan
 
 logger = logging.getLogger(__name__)
+
+_UNVERIFIED_CHILD = msg(
+    "profiles.reload_unverified_child",
+    fallback="Cannot verify the sub-agents of {parent}. Check {path} and retry the reload.",
+)
 
 # Stable hardcoded ids for built-in profiles.  Mirrors what is stamped into
 # the YAML files under ``service/profiles/agents/builtins/``.  Used by the legacy-id
@@ -554,6 +562,35 @@ class AgentProfileRegistry:
         self.source_fingerprints[previous.name] = fingerprints.get(previous.name)
         return True
 
+    def check_retained_references(self, previous: dict[str, AgentProfile], invalid: Iterable[Path]) -> None:
+        """A partial read may preserve known bindings, but must not create a new one from mixed versions."""
+        retained = {self.sources[path]: path for path in invalid if path in self.sources}
+        if not retained:
+            return
+
+        def identity(profile: AgentProfile | None) -> str | int | None:
+            # Only the very same retained object can vouch for a legacy profile without an ID.
+            return (profile.id or id(profile)) if profile else None
+
+        ids = Counter(profile.id for profile in self._profiles.values() if profile.id)
+        for parent in self._profiles.values():
+            refs = [ref for ref in parent.sub_agents.agents if parent.name in retained or ref.profile in retained]
+            if not refs:
+                continue
+            old = previous.get(parent.name)
+            known = set()
+            if old is not None and identity(old) == identity(parent):
+                known = {
+                    (ref.profile, ref.tool_name, identity(previous.get(ref.profile))) for ref in old.sub_agents.agents
+                }
+            for ref in refs:
+                child = self.get(ref.profile)
+                # A retained file may still claim an ID that moved to a readable file.
+                ambiguous = child is not None and ref.profile in retained and ids[child.id] > 1
+                if ambiguous or (ref.profile, ref.tool_name, identity(child)) not in known:
+                    path = retained.get(parent.name) or retained[ref.profile]
+                    raise ConfigError(_UNVERIFIED_CHILD.bind(parent=parent.name, path=DisplayPath(path)))
+
     def _load_user_files(self, target: Path, *, previous: AgentProfileRegistry | None = None) -> int:
         from chrys.service.profiles.agents.serializer import profile_directory_lock
 
@@ -629,6 +666,8 @@ class AgentProfileRegistry:
                 name = previous.sources.get(path)
                 if name is not None:
                     self.retain_invalid(path, previous.get(name), previous.source_fingerprints)
+            if scan.invalid:
+                self.check_retained_references(previous._profiles | previous.managed, scan.invalid)
         return registered
 
     def canonicalize_profile_files(
@@ -981,12 +1020,12 @@ class AgentProfileRegistry:
         """Build a pristine built-in profile while retaining user-owned integrations."""
         template = self.get_builtin_template(name)
         if template is None:
-            msg = f"Agent profile is not built-in: {name}"
-            raise ValueError(msg)
+            message = f"Agent profile is not built-in: {name}"
+            raise ValueError(message)
         current = preserve_from or self._profiles.get(name)
         if current is None:
-            msg = f"Agent profile not found: {name}"
-            raise ValueError(msg)
+            message = f"Agent profile not found: {name}"
+            raise ValueError(message)
         template.skills = deepcopy(current.skills)
         template.tools.mcp = deepcopy(current.tools.mcp)
         template.memory = deepcopy(current.memory)

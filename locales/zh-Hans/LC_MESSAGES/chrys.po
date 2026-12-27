@@ -1024,6 +1024,13 @@ msgstr "无法整理 {path}：{reason}"
 msgid "profiles.reload_stale"
 msgstr "刷新期间配置发生了变化，请再次执行 /reload。"
 
+#. English: Cannot verify the sub-agents of {parent}. Check {path} and retry
+#. the reload.
+#. chrys-meta={"fingerprint":"b139a9f0e81ec929a19beef16eacf1633846a5bc0f8bcb0af0a51cb0ebf9080d","multiline":false,"placeholders":["parent","path"]}
+#: src/chrys/service/profiles/agents/registry.py
+msgid "profiles.reload_unverified_child"
+msgstr "无法确认 {parent} 的子智能体引用。请检查 {path} 后重新加载。"
+
 #. English: Images cannot be added while the agent is responding.  Wait for the
 #. current response to finish, then send the image in a new message.
 #. chrys-meta={"fingerprint":"19fea43b9400b956c1585d69dd8a2dced2973043a74b02ffcb5751a5677e9458","multiline":true,"placeholders":[]}

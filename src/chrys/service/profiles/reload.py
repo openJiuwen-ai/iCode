@@ -125,6 +125,7 @@ class ProfileReload:
                     kept.append(location)
                 else:
                     skipped.append(location)
+            self.agents.check_retained_references(self._old_definitions[0], scan.invalid)
             # Preserve the input paths: normalization may rename these files before
             # the launch agent is resolved. An absent tracked source cannot match by name.
             self._source_successors = {
