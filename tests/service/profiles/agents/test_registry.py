@@ -147,6 +147,40 @@ def test_remove_can_skip_sub_agent_ref_cascade(monkeypatch) -> None:
     assert saved == []
 
 
+@pytest.mark.parametrize("scenario", ["canonical", "migrate", "unreadable"])
+def test_reload_main_after_edit_requires_a_locked_complete_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    from chrys.foundation.util.lock import FileLock
+
+    (tmp_path / "Code.yaml").write_text("name: Code\nid: b011c0de0001\nsub_agent_only: true\n", encoding="utf-8")
+    registry = AgentProfileRegistry()
+    registry.load_all(tmp_path)
+    before = registry.snapshot()
+    (tmp_path / "QA.yaml").write_text("name: QA\nid: b0119a000005\nsub_agent_only: true\n", encoding="utf-8")
+    filename = "Spare.yml" if scenario == "migrate" else "Spare.yaml"
+    (tmp_path / filename).write_text("name: Spare\nid: 0123456789ab\n", encoding="utf-8")
+    iterdir = _Path.iterdir
+
+    def list_profiles(directory):
+        if directory == tmp_path:
+            if scenario == "unreadable":
+                raise PermissionError("cannot list profiles")
+            # A second writer must be unable to enter even on the no-migration path.
+            with pytest.raises(TimeoutError), FileLock(directory / ".profiles.lock", timeout=0):
+                pass
+        return iterdir(directory)
+
+    monkeypatch.setattr(_Path, "iterdir", list_profiles)
+    if scenario == "unreadable":
+        with pytest.raises(PermissionError, match="cannot list profiles"):
+            registry.reload_main_after_edit(None)
+        assert registry.snapshot() == before
+    else:
+        assert registry.reload_main_after_edit(None).name == "Spare"
+        assert (tmp_path / "Spare.yaml").is_file()
+
+
 def test_snapshot_restore_restores_registry_metadata(tmp_path: Path) -> None:
     reg = AgentProfileRegistry()
     reg.load_all(user_dir=tmp_path)

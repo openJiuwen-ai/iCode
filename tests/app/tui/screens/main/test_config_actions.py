@@ -145,17 +145,22 @@ def test_agent_config_saved_uses_profile_description_port() -> None:
         profile_descriptions=_ProfileDescriptions(),
     )
 
-    controller.on_agent_config_saved("Code Renamed", "CodeProfile")
+    from chrys.service.profiles.agents.schema import AgentProfile
+
+    renamed = AgentProfile(name="CodeProfile", id="0123456789ab")
+    controller.on_agent_config_saved("Code Renamed", renamed)
 
     assert state.runtime.profile == "Code Renamed"
-    assert state.runtime.pending_active_switch == "CodeProfile"
+    assert state.runtime.pending_active_switch is renamed
     assert profile_updates == ["Code Renamed"]
     assert subtitle_updates == [True]
     assert view.chat_profiles == ["Code Renamed"]
     assert view.status_profiles == [("Code Renamed", "description for CodeProfile")]
 
 
-@pytest.mark.parametrize("change", ["retire-fallback", "remove-override", "replace-spare"])
+@pytest.mark.parametrize(
+    "change", ["retire-fallback", "remove-override", "replace-spare", "swap", "ordinary-retire", "ordinary-rename"]
+)
 async def test_agent_config_switch_uses_a_current_main_agent(change: str) -> None:
     from chrys.foundation.events.types import AgentProfileSwitch
     from chrys.service.profiles.agents.edits import AgentProfileEdits
@@ -166,7 +171,7 @@ async def test_agent_config_switch_uses_a_current_main_agent(change: str) -> Non
     registry.load_all()
     bus = EventBus()
     state = MainScreenState()
-    state.runtime.profile = "Spare" if change == "remove-override" else "Code"
+    state.runtime.profile = "Spare" if change in {"remove-override", "swap"} else "Code"
     controller = RuntimeConfigController(
         state=state,
         services=MainScreenServices(bus=bus, agent_registry=registry),
@@ -183,7 +188,7 @@ async def test_agent_config_switch_uses_a_current_main_agent(change: str) -> Non
     if change == "retire-fallback":
         fallback = AgentProfileEdits(registry).save([("Code", replace(registry.get("Code"), sub_agent_only=True))])
         assert fallback.name == "QA"
-        controller.on_agent_config_saved(None, fallback.name)
+        controller.on_agent_config_saved(None, fallback)
         other = AgentProfileRegistry()
         other.load_all()
         AgentProfileEdits(other).save([("QA", replace(other.get("QA"), sub_agent_only=True))])
@@ -193,7 +198,40 @@ async def test_agent_config_switch_uses_a_current_main_agent(change: str) -> Non
         registry.save(AgentProfile(name="Spare", id="fedcba987654"))
         fallback = editor.save([("Code", replace(registry.get("Code"), sub_agent_only=True))])
         assert fallback.id == "fedcba987654"
-        controller.on_agent_config_saved(None, fallback.name)
+        controller.on_agent_config_saved(None, fallback)
+    elif change == "swap":
+        for name in ("Code", "QA"):
+            registry.save(replace(registry.get(name), sub_agent_only=True))
+        registry.save(AgentProfile(name="Alpha", id="aaaaaaaaaaaa"))
+        registry.save(AgentProfile(name="Beta", id="bbbbbbbbbbbb"))
+        registry.load_all()
+        editor = AgentProfileEdits(registry)
+        other = AgentProfileRegistry()
+        other.load_all()
+        AgentProfileEdits(other).save(
+            [
+                ("Alpha", replace(other.get("Alpha"), name="Beta")),
+                ("Beta", replace(other.get("Beta"), name="Alpha")),
+            ]
+        )
+        fallback = editor.delete("Spare")
+        assert (fallback.name, fallback.id) == ("Alpha", "bbbbbbbbbbbb")
+        controller.on_agent_config_saved(None, fallback)
+    elif change.startswith("ordinary"):
+        other = AgentProfileRegistry()
+        other.load_all()
+        if change == "ordinary-retire":
+            AgentProfileEdits(other).save([("Code", replace(other.get("Code"), sub_agent_only=True))])
+        else:
+            AgentProfileEdits(other).save([("Spare", replace(other.get("Spare"), name="Changed"))])
+        await controller.on_agent_config_result("updated")
+        if change == "ordinary-retire":
+            assert switches == [("QA", "fallback", False)]
+        else:
+            assert not switches
+            assert registry.get("Spare") is None
+            assert registry.get_by_id("0123456789ab").name == "Changed"
+        return
     else:
         override = registry.save(replace(registry.get("Code"), sub_agent_only=True))
         registry.load_user_profiles()
@@ -201,10 +239,10 @@ async def test_agent_config_switch_uses_a_current_main_agent(change: str) -> Non
         override.unlink()
         fallback = editor.delete("Spare")
         assert fallback.name == "Code"
-        controller.on_agent_config_saved(None, fallback.name)
+        controller.on_agent_config_saved(None, fallback)
 
     await controller.on_agent_config_result("switched")
-    expected = "Code" if change == "remove-override" else "Spare"
+    expected = {"remove-override": "Code", "swap": "Alpha"}.get(change, "Spare")
     assert switches == [(expected, "fallback", False)]
 
 
@@ -964,7 +1002,7 @@ async def test_changes_that_are_not_the_users_pick_leave_the_prompt_card_alone(
     elif change == "model_settings_deleted":
         await controller.on_model_config_result("deleted")
     elif change == "agent_config_rename":
-        controller.on_agent_config_saved("Code Renamed", "QA")
+        controller.on_agent_config_saved("Code Renamed", controller._services.agent_registry.get("QA"))
         await controller.on_agent_config_result("")
     elif change == "agent_config_fallback":
         await controller.on_agent_config_result("switched")

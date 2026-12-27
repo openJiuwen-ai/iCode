@@ -38,6 +38,7 @@ from chrys.foundation.events.types import (
     Error,
     Event,
     ModelProfileSwitched,
+    ProfileSwitched,
     RollbackResult,
     SessionClear,
     SessionNew,
@@ -58,6 +59,7 @@ from chrys.foundation.i18n import DisplayBlock
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
 from chrys.orchestration.engine.session_lifecycle import SESSION_RESTART_FAILED
+from chrys.orchestration.engine.state.lifecycle_permits import RebuildPermitDenied
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import ModelConfig
@@ -579,6 +581,39 @@ async def test_a_hash_pick_makes_the_agent_the_session_s_and_the_default(
     assert engine.session.new_session_agent == "QA"
     await _publish(engine, (SessionNew()))
     _assert_defaults(engine, agent="QA")
+
+
+@pytest.mark.parametrize("target_id", ["alpha", "beta"])
+async def test_same_name_fallback_installs_the_edited_agent(
+    agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, target_id: str
+) -> None:
+    original = replace(_profile("Alpha"), id="alpha")
+    started = await _start(agent_engine, monkeypatch, tmp_path, agent=original, agents=(original,))
+    engine = started.engine
+    target = replace(original, id=target_id, instructions="Updated instructions.")
+    started.agents.register(target)
+
+    await _publish(engine, AgentProfileSwitch(profile_name="Alpha", source="fallback"))
+
+    assert engine.session.agent_profile is not None and engine.session.agent_profile.id == target.id
+    assert engine.current.manifest.profile_instructions == target.instructions
+    assert engine.session.launch_agent == target
+
+
+async def test_superseded_same_name_fallback_does_not_confirm_a_stale_build(
+    agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    started = await _start(agent_engine, monkeypatch, tmp_path)
+    engine = started.engine
+    started.agents.register(replace(_CODE, instructions="Updated instructions."))
+
+    async def superseded(_token: Any) -> RebuildPermitDenied:
+        return RebuildPermitDenied(reason="superseded", code="runtime_mutation_superseded", message="Newer build")
+
+    monkeypatch.setattr(engine.permits, "acquire_rebuild_permit", superseded)
+    async with capture_event_sequence(engine.event_bus, ProfileSwitched, Error) as seen:
+        await _publish(engine, AgentProfileSwitch(profile_name="Code", source="fallback"))
+    assert len(seen) == 1 and isinstance(seen[0], Error) and seen[0].code == "runtime_mutation_superseded"
 
 
 async def test_fallback_after_renaming_both_agents_keeps_the_launch_agent(

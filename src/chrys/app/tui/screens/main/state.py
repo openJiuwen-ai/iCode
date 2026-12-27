@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.workspace import Workspace
     from chrys.orchestration.engine.engine import AgentEngine
     from chrys.service.profiles.agents.registry import AgentProfileRegistry
+    from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.state.store import StateStore
     from chrys.service.workspaces.registry import WorkspaceRegistry
@@ -202,11 +203,11 @@ class RuntimeState:
     """
     hook_render_pending: bool = False
     """A render of the last snapshot is queued: later snapshots in the same pump only replace what it reads."""
-    # Set when a Save inside the agent config modal renames the active profile.
+    # Keep the identity chosen at commit, even if an older registry maps its name to a different ID.
     # The engine switch waits for the modal to close (``on_agent_config_result``):
     # switching sooner would tear down the live agent while the modal's panels
     # still reference the old profile object.
-    pending_active_switch: str | None = None
+    pending_active_switch: AgentProfile | None = None
 
     def keep_hook_snapshot_of(self, session_id: str) -> None:
         """Forget every session's hook snapshot but *session_id*'s."""

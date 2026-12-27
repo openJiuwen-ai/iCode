@@ -225,7 +225,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         active_model_profile_id: str = "",
         workspace_cwd: str | None = None,
         workspace_roots: list[str] | None = None,
-        on_saved: Callable[[str | None, str | None], None] | None = None,
+        on_saved: Callable[[str | None, AgentProfile | None], None] | None = None,
         read_only: bool = False,
     ) -> None:
         self._registry = registry
@@ -279,13 +279,8 @@ class AgentsConfigScreen(BaseDialog[str]):
                         self._original_active_profile_name = p.name
                         break
         self._active_profile_name = self._original_active_profile_name
-        # Sync callback fired after each successful Save (no dismiss).
-        # Args: (new_display_label, new_registry_name).
-        # ``new_display_label`` is non-None when the active profile's
-        # display label changed (caller refreshes main-screen widgets).
-        # ``new_registry_name`` is non-None when the active profile's
-        # registry name changed (caller queues an engine switch for
-        # modal Close).
+        # Refresh a changed label immediately. Pass the saved profile on
+        # rename or promotion so Close can follow its ID across further edits.
         self._on_saved = on_saved
         super().__init__()
 
@@ -758,12 +753,15 @@ class AgentsConfigScreen(BaseDialog[str]):
         config = copy.deepcopy(profile.sub_agents)
         for ref in config.agents:
             ref.profile = option.get(ref.profile, ref.profile)
+        draft = self._drafts[self._selected_draft_key]
         pane.mount(
             SubAgentsConfigPanel(
                 config,
                 registry=self._registry,
                 available_profiles=profiles,
-                current_profile_name=self._selected_draft_key,
+                current_profile_name=draft.key,
+                # Editing Basic replaces the draft profile while the cards stay mounted.
+                resolve_profile=lambda key: draft.profile if key == draft.key else profiles.get(key),
                 read_only=self._read_only,
             )
         )
@@ -2027,7 +2025,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         self._notify_prompt_backups()
 
         active_new_display: str | None = None
-        active_new_name: str | None = None
+        switch_to: AgentProfile | None = None
         for draft in dirty_drafts:
             if draft.original_name != self._active_profile_name:
                 continue
@@ -2036,7 +2034,8 @@ class AgentsConfigScreen(BaseDialog[str]):
             if display != self._current_profile:
                 active_new_display = self._current_profile = display
             if updated.name != self._active_profile_name:
-                active_new_name = self._active_profile_name = updated.name
+                self._active_profile_name = updated.name
+                switch_to = updated
             break
 
         self._set_dismiss_intent(_DismissIntent.UPDATED)
@@ -2070,9 +2069,9 @@ class AgentsConfigScreen(BaseDialog[str]):
 
         # Notify the caller of any active-profile change so main-screen widgets
         # refresh immediately and registry-name renames queue a switch for Close.
-        if (active_new_display is not None or active_new_name is not None) and self._on_saved is not None:
-            self._on_saved(active_new_display, active_new_name)
-        elif active_new_name is not None:
+        if (active_new_display is not None or switch_to is not None) and self._on_saved is not None:
+            self._on_saved(active_new_display, switch_to)
+        elif switch_to is not None:
             self._set_dismiss_intent(_DismissIntent.SWITCHED)
 
         # A save can retire the session-active profile from main duty (the
@@ -2091,4 +2090,4 @@ class AgentsConfigScreen(BaseDialog[str]):
         self._current_profile = profile.display_name or profile.name
         self._set_dismiss_intent(_DismissIntent.SWITCHED)
         if self._on_saved is not None:
-            self._on_saved(None, profile.name)
+            self._on_saved(None, profile)

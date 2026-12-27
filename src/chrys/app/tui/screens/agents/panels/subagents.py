@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from rich.markup import escape
@@ -154,7 +155,7 @@ class SubAgentCard(ConfigCard):
         index: int,
         available_profiles: list[tuple[Text, str]],
         registry: AgentProfileRegistry | None = None,
-        profile_lookup: dict[str, AgentProfile] | None = None,
+        profile_lookup: Callable[[str], AgentProfile | None] | None = None,
         max_concurrency_text: str | None = None,
         read_only: bool = False,
     ) -> None:
@@ -166,7 +167,7 @@ class SubAgentCard(ConfigCard):
         self._index = index
         self._available_profiles = available_profiles
         self._registry = registry
-        self._profile_lookup = profile_lookup or {}
+        self._profile_lookup = profile_lookup
         self._profile_user_modified = False
         super().__init__(index=index, read_only=read_only)
 
@@ -178,7 +179,7 @@ class SubAgentCard(ConfigCard):
                 render_str(localizer, _DEFAULT_PROFILE_NAME.bind()),
                 render_str(localizer, _DEFAULT_PROFILE_DESCRIPTION.bind()),
             )
-        p = self._profile_lookup.get(profile_name)
+        p = self._profile_lookup(profile_name) if self._profile_lookup else None
         if p is None and self._registry is not None:
             p = self._registry.get(profile_name)
         if p is None:
@@ -255,9 +256,14 @@ class SubAgentCard(ConfigCard):
             return
         if event.value != self._profile_name:
             self._profile_user_modified = True
-        profile_name = ""
-        if isinstance(event.value, str) and event.value:
-            profile_name = event.value
+        self._update_hints(event.value)
+
+    def on_show(self) -> None:
+        with contextlib.suppress(NoMatches):
+            self._update_hints(self.query_one(f"#sa-profile-{self._index}", Select).value)
+
+    def _update_hints(self, value: object) -> None:
+        profile_name = value if isinstance(value, str) else ""
         name_hint, desc_hint = self._profile_hints(profile_name)
         with contextlib.suppress(Exception):
             self.query_one(f"#sa-tool-name-{self._index}", Input).placeholder = name_hint
@@ -314,7 +320,7 @@ class SubAgentCard(ConfigCard):
             return False
 
     def effective_tool_name(self, cfg: dict) -> str:
-        selected = self._profile_lookup.get(cfg["profile"])
+        selected = self._profile_lookup(cfg["profile"]) if self._profile_lookup else None
         return cfg["tool_name"] or (selected.name if selected is not None else cfg["profile"])
 
     def validate(self) -> list[str]:
@@ -425,12 +431,14 @@ class SubAgentsConfigPanel(VerticalScroll):
         current_profile_name: str = "",
         available_profiles: list[AgentProfile] | dict[str, AgentProfile] | None = None,
         read_only: bool = False,
+        resolve_profile: Callable[[str], AgentProfile | None] | None = None,
     ) -> None:
         from chrys.service.profiles.agents.schema import SubAgentsConfig as SAC
 
         self._config = sub_agents_config or SAC()
         self._registry = registry
         self._current_profile_name = current_profile_name
+        self._resolve_profile = resolve_profile
         self._available_profile_overrides = available_profiles
         self._read_only = read_only
         self._max_concurrency_overrides: list[str | None] = [None for _ref in self._config.agents]
@@ -497,7 +505,7 @@ class SubAgentsConfigPanel(VerticalScroll):
                     index=i,
                     available_profiles=options if ref.profile == self._current_profile_name else available,
                     registry=self._registry,
-                    profile_lookup=profile_lookup,
+                    profile_lookup=self._resolve_profile or profile_lookup.get,
                     max_concurrency_text=self._max_concurrency_override_for_index(i),
                     read_only=self._read_only,
                 )

@@ -58,6 +58,7 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.main.ports import ProfileDescriptionProvider, RuntimeConfigView, StartWorker
     from chrys.app.tui.screens.main.settings_coordinator import SettingsCoordinator
     from chrys.foundation.events.types import SessionOnlySwitch
+    from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
 
 
@@ -446,7 +447,7 @@ class RuntimeConfigController:
             self._start_agent_config_result,
         )
 
-    def on_agent_config_saved(self, new_display: str | None, new_registry_name: str | None) -> None:
+    def on_agent_config_saved(self, new_display: str | None, switch_to: AgentProfile | None) -> None:
         """Handle a mid-modal Save from AgentsConfigScreen."""
         if new_display is not None:
             self._state.runtime.profile = new_display
@@ -454,7 +455,7 @@ class RuntimeConfigController:
             self._callbacks.update_subtitle()
             with contextlib.suppress(Exception):
                 self._view.set_chat_profile(new_display)
-            lookup_name = new_registry_name or self.resolve_profile_name()
+            lookup_name = switch_to.name if switch_to is not None else self.resolve_profile_name()
             desc = (
                 self._profile_descriptions.get_profile_description(lookup_name)
                 if self._profile_descriptions is not None
@@ -463,8 +464,8 @@ class RuntimeConfigController:
             with contextlib.suppress(Exception):
                 self._view.set_status_profile(new_display, description=desc)
 
-        if new_registry_name is not None:
-            self._state.runtime.pending_active_switch = new_registry_name
+        if switch_to is not None:
+            self._state.runtime.pending_active_switch = switch_to
 
     def _start_agent_config_result(self, result: str) -> None:
         self._callbacks.start_worker(partial(self.on_agent_config_result, result))
@@ -479,21 +480,26 @@ class RuntimeConfigController:
         from chrys.foundation.events.types import AgentProfileSwitch, SettingsReload
 
         registry = self._services.agent_registry
-        if registry is not None and (pending_switch is not None or result == "switched"):
-            profile = registry.reload_main_after_edit(pending_switch)
+        if registry is not None:
+            current = self.resolve_profile_name()
+            preferred = pending_switch or registry.get(current)
+            try:
+                profile = registry.reload_main_after_edit(preferred)
+            except OSError as exc:
+                self._view.notify(config_error_display(exc), title=_AGENT_TITLE.bind(), severity="error")
+                return
             if profile is None:
                 self._view.notify(_NO_MAIN_AGENTS.bind(), title=_AGENT_TITLE.bind(), severity="warning", timeout=5)
                 self._callbacks.debug("AgentConfig", "no main-eligible profiles remain")
                 return
-            await self._services.bus.publish(AgentProfileSwitch(profile_name=profile.name, source="fallback"))
-            if pending_switch != profile.name:
-                label = profile.display_name or profile.name
-                self._view.notify(_AGENT_SWITCHED.bind(label=label), title=_AGENT_TITLE.bind())
-            self._callbacks.debug("AgentConfig", f"switched → {profile.name}")
-            return
+            if pending_switch is not None or result == "switched" or profile.name != current:
+                await self._services.bus.publish(AgentProfileSwitch(profile_name=profile.name, source="fallback"))
+                if pending_switch is None or pending_switch.name != profile.name:
+                    label = profile.display_name or profile.name
+                    self._view.notify(_AGENT_SWITCHED.bind(label=label), title=_AGENT_TITLE.bind())
+                self._callbacks.debug("AgentConfig", f"switched → {profile.name}")
+                return
 
-        if registry is not None:
-            registry.load_user_profiles(registry.directory)
         await self._services.bus.publish(SettingsReload())
         self._view.notify(_CONFIGURATION_UPDATED.bind(), title=_SETTINGS_TITLE.bind())
         self._callbacks.debug("AgentConfig", result)

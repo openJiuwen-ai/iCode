@@ -371,17 +371,21 @@ class RuntimeControls:
             )
             return
 
+        def already_active() -> bool:
+            current = self._session.agent_profile
+            # Closing the editor can replace a definition even when its name
+            # and ID survive. A fallback must install that registry revision.
+            if event.source == "fallback":
+                return current is new_profile
+            return current is not None and current.name == new_profile.name
+
         permit = await self._permits.acquire_rebuild_permit(token)
         if isinstance(permit, RebuildPermitDenied):
-            if await self._publish_profile_satisfied_or_denied(event.profile_name, permit, token.session_id):
+            if await self._publish_profile_satisfied_or_denied(already_active(), permit, token.session_id):
                 self._record_new_session_agent(event, new_profile)
             return
         try:
-            if (
-                self._current.loaded is not None
-                and self._session.agent_profile
-                and new_profile.name == self._session.agent_profile.name
-            ):
+            if self._current.loaded is not None and already_active():
                 await self._bus.publish(self._profile_switched_snapshot(permit.token.session_id))
                 return
             if self._current.loaded is None:
@@ -393,8 +397,7 @@ class RuntimeControls:
             try:
                 # Whenever the requested agent is in force, also when it already
                 # was or a step after the commit failed: the pick stands.
-                current = self._session.agent_profile
-                if current is not None and current.name == new_profile.name:
+                if already_active():
                     self._record_new_session_agent(event, new_profile)
             finally:
                 self._permits.release_rebuild_permit(permit)
@@ -516,13 +519,11 @@ class RuntimeControls:
 
     async def _publish_profile_satisfied_or_denied(
         self,
-        profile_name: str,
+        satisfied: bool,
         denied: RebuildPermitDenied,
         session_id: str | None,
     ) -> bool:
-        if _denial_allows_already_satisfied_success(denied) and (
-            self._session.agent_profile is not None and self._session.agent_profile.name == profile_name
-        ):
+        if _denial_allows_already_satisfied_success(denied) and satisfied:
             await self._bus.publish(self._profile_switched_snapshot(session_id))
             return True
         await self._publish_rebuild_denied(denied, session_id)

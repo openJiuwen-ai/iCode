@@ -366,6 +366,27 @@ async def test_clone_of_parent_reusing_child_name_keeps_child_reference() -> Non
         assert [ref.profile for ref in saved.sub_agents.agents] == ["Helper"]
 
 
+async def test_open_subagent_panel_tracks_a_renamed_self_reference() -> None:
+    registry = _profiles()
+    child = registry.get("Child")
+    child.sub_agents.agents = [SubAgentRef("Child"), SubAgentRef("Other")]
+    registry.register(child, source=registry.save(child))
+    async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
+        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await _activate_agent_config_tab(screen, pilot, "basic")
+        await _rename(screen, pilot)
+        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await wait_for(
+            lambda: "Helper" in screen.query_one("#sa-tool-name-0", Input).placeholder,
+            pilot=pilot,
+            description="self-reference hint follows the new default alias",
+        )
+        screen.query_one("#sa-tool-name-1", Input).value = "Child"
+        await _submit(screen, pilot, screen.query_one("#ac-save", Button))
+    saved = load_profile_from_yaml(registry.directory / "Helper.yaml")
+    assert [(ref.profile, ref.tool_name) for ref in saved.sub_agents.agents] == [("Helper", ""), ("Other", "Child")]
+
+
 async def test_subagent_alias_can_reuse_a_renamed_childs_old_name() -> None:
     registry = _profiles()
     parent = make_profile("Parent", id="0123456789ad", display_name="Parent Agent", description="Uses two children")

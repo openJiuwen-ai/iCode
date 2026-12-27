@@ -477,24 +477,18 @@ class AgentProfileRegistry:
                 logger.warning("Failed to load builtin agent profile %s: %s", path.name, e)
         return loaded
 
-    def reload_main_after_edit(self, preferred: str | None) -> AgentProfile | None:
-        """Revalidate a deferred switch when the editor closes.
+    def reload_main_after_edit(self, preferred: AgentProfile | None) -> AgentProfile | None:
+        """Resolve the committed choice against one complete, current directory view."""
+        from chrys.service.profiles.agents.serializer import profile_directory_lock
 
-        Start from the templates so deleted overrides cannot survive an
-        incremental load. A second editor can also rename or retire the pick.
-        """
-        previous = self.get(preferred) if preferred else None
-        view = self.reload_base()
-        view.load_user_profiles(self.directory)
-        self.install_reload(view)
-
-        if previous is not None:
-            candidate = self.get_native_profile(previous.name, previous.id)
-            if candidate is not None and not candidate.sub_agent_only:
-                return candidate
-        # The old identity is no longer eligible. Choose again from the
-        # current main agents, including a restored builtin or a new profile.
-        return next(iter(self.list_profiles(include_managed=False)), None)
+        with profile_directory_lock(self.directory):
+            view = self.reload_base()
+            # Startup's best-effort load can mask a failed scan as an empty
+            # directory. Keep the running registry intact on failure instead.
+            view._load_user_files(self.directory)
+            selected = resolve_new_session_profile(view, preferred or "", DEFAULT_AGENT_PROFILE)
+            self.install_reload(view)
+            return selected
 
     def load_user_profiles(self, directory: Path | None = None) -> int:
         """Load user-defined agent profiles from a directory.
@@ -559,11 +553,15 @@ class AgentProfileRegistry:
 
                 loaded = self.canonicalize_profile_files(scan.loaded, target, move=move)
                 try:
-                    if self.migrate_builtin_prompts():
-                        scan = scan_profile_dir(target)
-                        loaded = self.canonicalize_profile_files(scan.loaded, target, move=move)
+                    migrated = self.migrate_builtin_prompts()
                 except (OSError, ValueError) as exc:
                     logger.warning("Builtin prompt backup is pending; original files were preserved: %s", exc)
+                else:
+                    if migrated:
+                        scan = scan_profile_dir(target)
+                        if scan.directory_error:
+                            raise scan.directory_error
+                        loaded = self.canonicalize_profile_files(scan.loaded, target, move=move)
                 for path, profile in loaded:
                     if not profile.id:
                         self._migrate_legacy_id_if_needed(profile, target)
