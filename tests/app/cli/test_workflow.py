@@ -43,6 +43,7 @@ from chrys.foundation.events.types import (
 from chrys.foundation.i18n import Localizer
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.workflow_session import WorkflowIdentity, WorkflowSessionSelection, WorkspaceSnapshot
+from chrys.orchestration import session_host
 from chrys.orchestration.session_host import (
     ChrysSessionHost,
     WorkflowRunRejectedError,
@@ -354,8 +355,11 @@ class FakeHost:
         self.workflow_session_dir = type(self).session_dir
         self.loaded_workflow_session = ""
         self.run_kwargs: dict[str, Any] | None = None
-        self.engine = SimpleNamespace(workflows=SimpleNamespace(result=self._result))
+        self._engine = SimpleNamespace(workflows=SimpleNamespace(result=self._result))
         FakeHost.instances.append(self)
+
+    run_workflow_until_final = ChrysSessionHost.run_workflow_until_final
+    workflow_diagnostics = ChrysSessionHost.workflow_diagnostics
 
     def _result(self, run_id: str) -> WorkflowRunResult | None:
         assert run_id == "run-1"
@@ -509,8 +513,8 @@ def test_run_captured_output_precedes_the_summary_line(
         "load": {"text": "loading\n  step 2 \x1b[2Jdone\n", "truncated": True},
         "native": {"text": "stray print"},
     }
-    read = create_autospec(workflow_cli.read_run_output, return_value=diagnostics)
-    monkeypatch.setattr(workflow_cli, "read_run_output", read)
+    read = create_autospec(session_host.read_run_output, return_value=diagnostics)
+    monkeypatch.setattr(session_host, "read_run_output", read)
     fake_host.session_dir = tmp_path
 
     assert workflow_cli.main(["run", "chain", *(["-q"] if quiet else [])]) == 0
@@ -536,8 +540,8 @@ def test_run_with_a_closed_stderr_still_writes_the_report(
     fake_host: type[FakeHost], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     fake_host.result = _result(RunOutcome.COMPLETED)
-    read = create_autospec(workflow_cli.read_run_output, return_value={"native": {"text": "stray print"}})
-    monkeypatch.setattr(workflow_cli, "read_run_output", read)
+    read = create_autospec(session_host.read_run_output, return_value={"native": {"text": "stray print"}})
+    monkeypatch.setattr(session_host, "read_run_output", read)
     fake_host.session_dir = tmp_path
     stderr = FailingTextStream()
     monkeypatch.setattr(sys, "stderr", stderr)

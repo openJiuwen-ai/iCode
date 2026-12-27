@@ -2971,7 +2971,8 @@
         ["awaitable", "await self.turns.prompt(message, on_event=observe if on_event is not None or keep_events else None)", "unresolved"]
       ],
       "ChrysSessionHost.run_workflow_until_final": [
-        ["wrapper", "async for event in self.iter_workflow_events(target, input_text=input_text, timeout=timeout)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.iter_workflow_events"]
+        ["async_context", "async with aclosing(events)", "unresolved"],
+        ["async_iteration", "async for event in events", "unresolved"]
       ],
       "ChrysSessionHost.shutdown": [
         ["awaitable", "await self._engine.shutdown()", "unresolved"]
@@ -2981,6 +2982,9 @@
         ["thread_pool", "await asyncio.to_thread(discover_profiles, workspace.primary_cwd if workspace else Path.cwd(), self._agent_registry, self._model_registry)", "unresolved"],
         ["awaitable", "await self._engine.reset_after_failed_startup_restore(reload_settings=False)", "unresolved"],
         ["awaitable", "await self._engine.start(profile, workspace_id=self._workspace_id, workspace=self._launch_workspace(), workspace_snapshot=self._workspace_snapshot)", "unresolved"]
+      ],
+      "ChrysSessionHost.workflow_diagnostics": [
+        ["thread_pool", "await asyncio.to_thread(read_run_output, run_dir(directory, result.run_id))", "unresolved"]
       ],
       "collect_workspace_warnings": [
         ["awaitable", "await bus.subscribe(Warning, collect_workspace_warning)", "unresolved"],

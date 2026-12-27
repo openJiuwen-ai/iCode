@@ -231,6 +231,29 @@ class WorkflowCatalog:
         self._previews[source.canonical_path] = _Observed(preview, shadowing)
         return preview
 
+    def confirm_prepared(self, preview: WorkflowPreview, *, trust: bool, binding_digest: str | None) -> bool:
+        """Apply explicit approvals. Return False when the caller still needs to show bindings."""
+        digest = preview.binding_digest
+        if binding_digest is not None and (not digest or binding_digest != digest):
+            raise ValueError("The workflow plugin binding digest does not match. Review the workflow again.")
+        builtin = preview.source.source_kind == SOURCE_KIND_BUILTIN
+        if builtin and not digest:
+            return True
+        ledger = self.ledger()
+        entry = preview.ledger_entry()
+        if not trust and not builtin:
+            # An unchanged source can build a different graph. A binding
+            # approval must never silently approve a changed definition.
+            recorded = ledger.recorded(
+                entry.canonical_path, entry.source_kind, entry.execution_scope, workflow_id=entry.workflow_id
+            )
+            if recorded is None or recorded.spec_digest != entry.spec_digest:
+                raise WorkflowPreviewError(REJECT_NOT_CONFIRMED, "Workflow definition changed.")
+        if digest and binding_digest is None and not ledger.is_confirmed(entry):
+            return False
+        ledger.confirm(entry)
+        return True
+
     def confirm(self, preview: WorkflowPreview) -> None:
         self.ledger().confirm(preview.ledger_entry())
 

@@ -114,7 +114,9 @@ from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.state.store import AmbiguousSessionIdError as AmbiguousSessionIdError
 from chrys.service.state.store import JsonFileStateStore, StartupSessionInUseError, StateStore
 from chrys.service.workflows.discovery import Discovery
+from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED
+from chrys.service.workflows.store import read_run_output
 from chrys.service.workspaces.registry import RegistrySnapshot
 
 _AGENT_PROFILE_NOT_FOUND = msg(
@@ -890,7 +892,7 @@ class ChrysSessionHost:
         input_text: str = "",
         timeout: float = 0.0,
         include_node_activity: bool = False,
-    ) -> AsyncIterator[Event]:
+    ) -> AsyncGenerator[Event]:
         """Run one workflow and yield backend events until its ``WorkflowRunFinished``.
 
         Raises :class:`WorkflowRunRejectedError` when the engine refuses the
@@ -1003,21 +1005,37 @@ class ChrysSessionHost:
         *,
         input_text: str = "",
         timeout: float = 0.0,
+        on_event: Callable[[Event], None] | None = None,
+        include_node_activity: bool = False,
     ) -> WorkflowRunResult:
-        """Run one workflow to its terminal outcome and return the full result (outputs included)."""
+        """Return this run's terminal result, optionally rendering its correlated events."""
         run_id = ""
-        async for event in self.iter_workflow_events(
-            target,
-            input_text=input_text,
-            timeout=timeout,
-        ):
-            if isinstance(event, WorkflowRunAccepted):
-                run_id = event.run_id
+        events = self.iter_workflow_events(
+            target, input_text=input_text, timeout=timeout, include_node_activity=include_node_activity
+        )
+        async with aclosing(events):
+            async for event in events:
+                if isinstance(event, WorkflowRunAccepted):
+                    run_id = event.run_id
+                if on_event is not None:
+                    on_event(event)
         result = self._engine.workflows.result(run_id)
         if result is None:
             error_message = "Workflow run ended without a recorded result."
             raise RuntimeError(error_message)
         return result
+
+    async def workflow_diagnostics(self, result: WorkflowRunResult) -> dict[str, object] | None:
+        """Read bounded diagnostics for this session's recorded run off the event loop."""
+        directory = self.workflow_session_dir
+        if directory is None:
+            return None
+        if self._engine.workflows.result(result.run_id) is not result:
+            raise ValueError("The workflow result does not belong to this host.")
+        try:
+            return await asyncio.to_thread(read_run_output, run_dir(directory, result.run_id))
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
 
     async def cancel_workflow(self) -> None:
         """Request cancellation of the active workflow run, if any."""
