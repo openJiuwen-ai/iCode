@@ -16,7 +16,7 @@ import dataclasses
 import logging
 import weakref
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -75,6 +75,7 @@ class SettingsCoordinatorCallbacks:
     list_themes: Callable[[], Sequence[str]]
     save_notifications: Callable[[NotificationSettings], None]
     notification_service: Callable[[], NotificationService]
+    reload_settings: Callable[[SettingsReload], Awaitable[None]]
     turn_lifecycle_task: Callable[[], asyncio.Task[None] | None]
     turn_in_progress: Callable[[], bool]
     apply_approval_defer_while_judging: Callable[[bool], None]
@@ -475,7 +476,7 @@ class SettingsCoordinator:
                 return
             self._reload_dirty = False
             self._ack = False
-            await self._services.bus.publish(SettingsReload())
+            await self._callbacks.reload_settings(SettingsReload())
             if not self._ack:
                 self._reload_dirty = True
                 return

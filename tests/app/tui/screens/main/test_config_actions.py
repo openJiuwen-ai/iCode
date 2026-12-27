@@ -321,6 +321,90 @@ async def test_rejected_reload_retries_until_confirmed_and_notifies_once() -> No
     assert len(view.notifications) == 1
 
 
+@pytest.mark.parametrize("applied", [True, False])
+async def test_manual_pick_after_rejected_rename_only_retries_if_the_pick_failed(applied: bool) -> None:
+    from chrys.foundation.events.types import AgentProfileSwitch
+    from chrys.service.profiles.agents.edits import AgentProfileEdits
+
+    controller, registry, bus, _ = _agent_editor()
+    renamed = replace(registry.get("Alpha"), name="Beta")
+    AgentProfileEdits(registry).save([("Alpha", renamed)])
+    controller.on_agent_config_saved(None, renamed)
+    sessions = _confirmation_session_handler(controller._state, controller._services)
+    await bus.subscribe(ProfileSwitched, sessions.on_profile_switched)
+
+    async def respond(event: AgentProfileSwitch) -> None:
+        if event.source == "user" and applied:
+            await bus.publish(
+                ProfileSwitched(from_profile="Alpha", to_profile=event.profile_name), raise_handler_errors=True
+            )
+            event.applied = True
+
+    await bus.subscribe(AgentProfileSwitch, respond)
+    async with capture_event_sequence(bus, AgentProfileSwitch, SettingsReload) as requests:
+        await controller.on_agent_config_result("updated")
+        await controller.switch_agent_profile("Beta")
+        await controller.on_agent_config_result("")
+    expected = [("fallback", "Beta"), ("user", "Beta")]
+    if not applied:
+        expected.append(("fallback", "Beta"))
+    assert [(e.source, e.profile_name) if isinstance(e, AgentProfileSwitch) else "reload" for e in requests] == expected
+
+
+async def test_settings_reload_can_finish_an_ordinary_edit_after_the_first_rebuild_failed() -> None:
+    controller, _, bus, _ = _agent_editor()
+    calls = []
+
+    async def respond(command: SettingsReload) -> None:
+        calls.append(command)
+        if len(calls) == 2:
+            command.applied = True
+            command.refreshed_agent = ("Alpha", "0123456789ab")
+
+    await bus.subscribe(SettingsReload, respond)
+    await controller.on_agent_config_result("updated")
+    await controller.reload_settings(SettingsReload())
+    await controller.on_agent_config_result("")
+    assert len(calls) == 2
+
+
+async def test_manual_pick_cannot_clear_an_edit_saved_while_waiting_for_confirmation() -> None:
+    from chrys.foundation.events.types import AgentProfileSwitch
+
+    controller, registry, bus, _ = _agent_editor()
+    controller.on_agent_config_saved(None, registry.get("QA"))
+    sessions = _confirmation_session_handler(controller._state, controller._services)
+    await bus.subscribe(ProfileSwitched, sessions.on_profile_switched)
+
+    async def respond(event: AgentProfileSwitch) -> None:
+        controller.on_agent_config_saved(None, registry.get("Code"))
+        await bus.publish(ProfileSwitched(from_profile="Alpha", to_profile="QA"), raise_handler_errors=True)
+        event.applied = True
+
+    await bus.subscribe(AgentProfileSwitch, respond)
+    await controller.switch_agent_profile("QA")
+    assert controller._state.runtime.pending_agent_switch is registry.get("Code")
+
+
+@pytest.mark.parametrize("refreshed", [None, ("Beta", "other"), ("Beta", "0123456789ab")])
+async def test_model_pick_only_confirms_the_agent_it_refreshed(
+    monkeypatch: pytest.MonkeyPatch, refreshed: tuple[str, str] | None
+) -> None:
+    controller, registry, bus, _ = _agent_editor()
+    target = replace(registry.get("Alpha"), name="Beta")
+    controller.on_agent_config_saved(None, target)
+    monkeypatch.setattr("chrys.service.profiles.models.env_bridge.activate_model_profile", lambda _: None)
+
+    async def respond(event: SettingsReload) -> None:
+        event.applied = True
+        event.refreshed_agent = refreshed
+
+    await bus.subscribe(SettingsReload, respond)
+    await controller.on_model_picked("local")
+    expected = None if refreshed == (target.name, target.id) else target
+    assert controller._state.runtime.pending_agent_switch is expected
+
+
 @pytest.mark.parametrize("local_rename", [True, False])
 async def test_reopen_after_rejected_switch_follows_profile_id(local_rename: bool) -> None:
     from textual.widgets import Button, Input, OptionList
@@ -348,6 +432,11 @@ async def test_reopen_after_rejected_switch_follows_profile_id(local_rename: boo
     await bus.subscribe(AgentProfileSwitch, respond)
     await controller.on_agent_config_result("updated")
     assert switches == [("Gamma", saved.id)]
+    if not local_rename:
+        # The picker must still offer the new owner of the running agent's old name.
+        controller.on_profile_tag_clicked()
+        picker, _ = view.pushed[-1]
+        assert picker._current_profile != replacement.name
     controller.open_agent_config()
     screen, _ = view.pushed[-1]
     assert isinstance(screen, AgentsConfigScreen)

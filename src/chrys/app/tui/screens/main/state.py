@@ -184,9 +184,10 @@ class RunState:
 
 @dataclass(frozen=True, slots=True)
 class PendingAgentEdit:
-    """A saved edit awaiting application. Without a switch, reload the current agent."""
+    """The target of a saved edit. An ordinary save has no known target until the directory scan."""
 
-    switch_to: AgentProfile | None = None
+    target: AgentProfile | None = None
+    switch: bool = False
 
 
 @dataclass
@@ -195,7 +196,7 @@ class RuntimeState:
 
     profile: str = ""
     profile_name: str = ""
-    """The active agent's profile name, its identity; ``profile`` is its display label."""
+    """The running agent's last confirmed name. ``profile`` is its display label."""
     main_usage_source_id: str = ""
     details: AgentRuntimeDetails = field(default_factory=AgentRuntimeDetails)
     details_confirmed: bool = False
@@ -214,12 +215,20 @@ class RuntimeState:
 
     @property
     def pending_agent_switch(self) -> AgentProfile | None:
-        return self.pending_agent_edit.switch_to if self.pending_agent_edit else None
+        edit = self.pending_agent_edit
+        return edit.target if edit and edit.switch else None
 
-    def defer_agent_edit(self, switch_to: AgentProfile | None = None) -> PendingAgentEdit:
-        """Remember the latest choice before a directory read or engine request can fail."""
-        self.pending_agent_edit = PendingAgentEdit(switch_to)
-        return self.pending_agent_edit
+    @property
+    def active_registry_name(self) -> str:
+        """A pending replacement means the running name may now belong to a different agent."""
+        return self.profile_name if self.pending_agent_switch is None else ""
+
+    def confirm_agent_edit(self, edit: PendingAgentEdit | None) -> bool:
+        """Consume only the edit that preceded a successful request, never a later save."""
+        if self.pending_agent_edit is not edit:
+            return False
+        self.pending_agent_edit = None
+        return True
 
     def keep_hook_snapshot_of(self, session_id: str) -> None:
         """Forget every session's hook snapshot but *session_id*'s."""

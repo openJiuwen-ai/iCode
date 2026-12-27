@@ -2244,7 +2244,7 @@
         ["awaitable", "await self._bus.publish(Error(code='no_registry', message='No profile registry configured \u2014 cannot switch profiles', display_message=_CONTROLS_NO_REGISTRY.bind(), session_id=self._session.session_id))", "unresolved"],
         ["awaitable", "await self._bus.publish(Error(code='profile_not_found', message=f\"Profile '{event.profile_name}' not found\", display_message=_CONTROLS_PROFILE_NOT_FOUND.bind(profile_name=event.profile_name), session_id=self._session.session_id))", "unresolved"],
         ["awaitable", "await self._permits.acquire_rebuild_permit(token)", "unresolved"],
-        ["wrapper", "await self._publish_profile_satisfied_or_denied(already_active(), permit, token.session_id)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._publish_profile_satisfied_or_denied"],
+        ["wrapper", "await self._publish_profile_satisfied_or_denied(active, permit, token.session_id)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._publish_profile_satisfied_or_denied"],
         ["awaitable", "await self._bus.publish(self._profile_switched_snapshot(permit.token.session_id))", "unresolved"],
         ["awaitable", "await self._lifecycle.start_with_rebuild_permit(permit, new_profile, operation='switch')", "unresolved"],
         ["awaitable", "await self._bus.publish(self._profile_switched_snapshot(permit.token.session_id))", "unresolved"],

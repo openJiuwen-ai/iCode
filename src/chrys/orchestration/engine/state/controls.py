@@ -345,6 +345,15 @@ class RuntimeControls:
             await self._bus.publish(prejudge_warning)
         await self._bus.publish(updated)
 
+    def _profile_in_force(self, target: AgentProfile) -> bool:
+        """A native pick installs the requested definition. Plugin builds refresh their own root."""
+        current = self._session.agent_profile
+        if current is None or self._current.loaded is None:
+            return False
+        if is_managed_agent_name(target.name):
+            return current.name == target.name and current.id == target.id
+        return current is target
+
     async def on_profile_switch(self, event: AgentProfileSwitch) -> None:
         """Handle agent profile switch — preserves conversation history."""
         token = self._permits.capture_control_token()
@@ -360,7 +369,7 @@ class RuntimeControls:
             return
 
         new_profile = self._agent_registry.get(event.profile_name)
-        if new_profile is None:
+        if new_profile is None or new_profile.sub_agent_only:
             await self._bus.publish(
                 Error(
                     code="profile_not_found",
@@ -371,37 +380,27 @@ class RuntimeControls:
             )
             return
 
-        def already_active() -> bool:
-            # A start names the target before its build can fail.
-            if self._current.loaded is None:
-                return False
-            current = self._session.agent_profile
-            # Closing the editor can replace a definition even when its name
-            # and ID survive. A fallback must install that registry revision.
-            if event.source == "fallback":
-                return current is new_profile
-            return current is not None and current.name == new_profile.name
-
         permit = await self._permits.acquire_rebuild_permit(token)
         if isinstance(permit, RebuildPermitDenied):
-            if await self._publish_profile_satisfied_or_denied(already_active(), permit, token.session_id):
+            active = self._profile_in_force(new_profile)
+            if await self._publish_profile_satisfied_or_denied(active, permit, token.session_id):
                 self._record_new_session_agent(event, new_profile)
                 event.applied = True
             return
         try:
-            if already_active():
+            if self._profile_in_force(new_profile):
                 await self._bus.publish(self._profile_switched_snapshot(permit.token.session_id))
             elif self._current.loaded is None:
                 await self._lifecycle.start_with_rebuild_permit(permit, new_profile, operation="switch")
                 await self._bus.publish(self._profile_switched_snapshot(permit.token.session_id))
             else:
                 await self._lifecycle.reload_with_rebuild_permit(permit, new_profile, operation="switch")
-            event.applied = already_active()
+            event.applied = self._profile_in_force(new_profile)
         finally:
             try:
                 # Whenever the requested agent is in force, also when it already
                 # was or a step after the commit failed: the pick stands.
-                if already_active():
+                if self._profile_in_force(new_profile):
                     self._record_new_session_agent(event, new_profile)
             finally:
                 self._permits.release_rebuild_permit(permit)
@@ -415,8 +414,8 @@ class RuntimeControls:
         if isinstance(launch, str) or (launch is not None and is_managed_agent_name(launch.name)):
             return
         registry = self._agent_registry
-        kept = registry.get_native_profile(launch.name, launch.id) if registry and launch else None
-        self._session.launch_agent = kept if kept is not None and not kept.sub_agent_only else profile
+        kept = registry.match_main(launch) if registry and launch else None
+        self._session.launch_agent = kept or profile
 
     async def on_session_only_switch(self, event: SessionOnlySwitch) -> None:
         """Switch this session's own agent and/or model in one rebuild, or neither (a prompt shortcut's).
@@ -480,7 +479,7 @@ class RuntimeControls:
             elif model_for_agent(self._model_registry, settings, target) == model.id:
                 # It runs there anyway (the agent's own, or the session's already): nothing to ask for.
                 model = None
-        wants_agent = agent is not None and (current is None or agent.name != current.name)
+        wants_agent = agent is not None and not self._profile_in_force(agent)
         wants_model = model is not None and model.id != self._settings_handle.settings.model_profile
         if not wants_agent and not wants_model:
             event.applied = True
@@ -507,11 +506,9 @@ class RuntimeControls:
                 if started and not committed:
                     # A start names its agent before it builds; one that failed leaves neither half behind.
                     self._session.agent_profile = current
-                in_force = self._session.agent_profile
                 event.applied = (
                     committed
-                    and in_force is not None
-                    and in_force.name == target.name
+                    and self._profile_in_force(target)
                     and (model is None or self._settings_handle.settings.model_profile == model.id)
                 )
             finally:
@@ -871,8 +868,9 @@ class RuntimeControls:
                         )
                     )
 
-                # Pull the latest active profile instance from the registry so edits
-                # saved to user YAML (e.g. MCP enabled/disabled) take effect immediately.
+                # A model or settings change can refresh the running agent, but
+                # must not select another one after an unsuccessful switch.
+                refreshed = None
                 profile_for_restart = self._session.agent_profile
                 if profile_for_restart is not None and profiles is not None and profiles.agents is not None:
                     if selected is None:
@@ -894,14 +892,14 @@ class RuntimeControls:
                         private_model = is_private_model(selected.model.profile_id)
                         if not private_model and not is_model_profile_selectable(resolved) and not cleared_default:
                             raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=previous_model.name))
-                    profile_for_restart = selected
+                    refreshed = profile_for_restart = selected
                 elif profile_for_restart is not None and self._agent_registry is not None:
-                    refreshed = self._agent_registry.get(profile_for_restart.name)
+                    refreshed = self._agent_registry.match_main(profile_for_restart)
                     if refreshed is not None:
                         profile_for_restart = refreshed
                     else:
                         logger.warning(
-                            "Active profile '%s' missing from registry during settings reload; reusing current profile.",
+                            "Active profile '%s' unavailable during settings reload; reusing current profile.",
                             profile_for_restart.name,
                         )
                 if event.manual and profile_for_restart is not None:
@@ -1043,6 +1041,8 @@ class RuntimeControls:
                 )
                 if shadowed:
                     report.append(_RELOAD_SHADOWED.bind(keys=DisplaySequence(tuple(shadowed))))
+            if refreshed is not None:
+                event.refreshed_agent = (refreshed.name, refreshed.id)
             event.applied = True
             await self._publish_settings_reloaded(tuple(report), manual=event.manual)
         finally:

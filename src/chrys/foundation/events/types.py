@@ -511,6 +511,8 @@ class SettingsReload(Event):
     """The default model was just set for the whole process: what this session settled on earlier ends."""
     applied: bool = field(default=False, compare=False)
     """Set by the engine once the reloaded settings are installed."""
+    refreshed_agent: tuple[str, str] | None = field(default=None, compare=False)
+    """The (name, id) loaded from the registry. Empty when keeping the previous definition."""
 
 
 @dataclass

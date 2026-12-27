@@ -584,8 +584,9 @@ async def test_a_hash_pick_makes_the_agent_the_session_s_and_the_default(
 
 
 @pytest.mark.parametrize("target_id", ["alpha", "beta"])
-async def test_same_name_fallback_installs_the_edited_agent(
-    agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, target_id: str
+@pytest.mark.parametrize("source", ["fallback", "user", "shortcut"])
+async def test_same_name_choice_installs_the_edited_agent(
+    agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, target_id: str, source: str
 ) -> None:
     original = replace(_profile("Alpha"), id="alpha")
     started = await _start(agent_engine, monkeypatch, tmp_path, agent=original, agents=(original,))
@@ -593,13 +594,17 @@ async def test_same_name_fallback_installs_the_edited_agent(
     target = replace(original, id=target_id, instructions="Updated instructions.")
     started.agents.register(target)
 
-    switch = AgentProfileSwitch(profile_name="Alpha", source="fallback")
+    switch = (
+        SessionOnlySwitch(agent="Alpha")
+        if source == "shortcut"
+        else AgentProfileSwitch(profile_name="Alpha", source=source)
+    )
     await _publish(engine, switch)
 
     assert switch.applied is True
     assert engine.session.agent_profile is not None and engine.session.agent_profile.id == target.id
     assert engine.current.manifest.profile_instructions == target.instructions
-    assert engine.session.launch_agent == target
+    assert engine.session.launch_agent == (original if source == "shortcut" else target)
 
 
 async def test_superseded_same_name_fallback_does_not_confirm_a_stale_build(
@@ -698,6 +703,39 @@ async def test_a_dollar_pick_drops_the_session_model_and_becomes_the_default(
     assert _default_model(engine) == SAVED_MODEL
     await _publish(engine, (SessionNew()))
     _assert_defaults(engine, model=SAVED_MODEL)
+
+
+@pytest.mark.parametrize("change", ["renamed", "deleted", "sub-agent-only"])
+async def test_model_pick_after_rejected_fallback_does_not_adopt_a_reused_agent_name(
+    agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: str
+) -> None:
+    original = replace(_profile("Alpha"), id="0123456789ab")
+    started = await _start(agent_engine, monkeypatch, tmp_path, agent=original, agents=(original, _QA))
+    engine = started.engine
+    started.agents.register(replace(original, id="0123456789ac", instructions="Someone else's instructions."))
+    renamed = replace(
+        original, name="Gamma", instructions="Edited instructions.", sub_agent_only=change == "sub-agent-only"
+    )
+    if change != "deleted":
+        started.agents.register(renamed)
+
+    fallback = AgentProfileSwitch(profile_name="Gamma" if change == "renamed" else "QA", source="fallback")
+    denied = RebuildPermitDenied(reason="superseded", code="runtime_mutation_superseded", message="Newer build")
+    with monkeypatch.context() as patch:
+        acquire = engine.permits.acquire_rebuild_permit
+        patch.setattr(engine.permits, "acquire_rebuild_permit", create_autospec(acquire, return_value=denied))
+        await _publish(engine, fallback)
+    assert not fallback.applied and engine.session.agent_profile is original
+
+    await asyncio.to_thread(activate_model_profile, SAVED_MODEL)
+    command = SettingsReload(model_chosen=True)
+    await _publish(engine, command)
+
+    assert _model(engine) == SAVED_MODEL
+    assert command.refreshed_agent == ((renamed.name, renamed.id) if change == "renamed" else None)
+    assert engine.session.agent_profile is not None and engine.session.agent_profile.id == original.id
+    expected = renamed if change == "renamed" else original
+    assert engine.current.manifest.profile_instructions == expected.instructions
 
 
 async def test_a_reload_keeps_the_session_model_until_its_profile_is_deleted(

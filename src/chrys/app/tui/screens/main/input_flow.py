@@ -281,12 +281,17 @@ class InputFlowController:
     async def _switch_session(self, switch: PendingSwitch) -> bool:
         """Have the engine switch this session's own agent and model; whether it did, in this same session."""
         generation = self._services.session_generation()
+        edit = self._state.runtime.pending_agent_edit
         event = SessionOnlySwitch(agent=switch.agent, model_profile=switch.model_profile)
         if await self._publish_submit(event):
             return False
         if event.model_left_out:
             self._model_left_out()
-        return event.applied and self._services.session_generation() == generation
+        if not event.applied or self._services.session_generation() != generation:
+            return False
+        if switch.agent:
+            self._state.runtime.confirm_agent_edit(edit)
+        return True
 
     async def on_prompt_commands_running(self, event: PromptCommandsRunning) -> None:
         """The engine runs the commands of the message in flight: say so until they end."""

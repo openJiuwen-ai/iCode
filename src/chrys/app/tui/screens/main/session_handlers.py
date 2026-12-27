@@ -1338,10 +1338,6 @@ class SessionHandler:
 
         to_label = event.to_display_name or event.to_profile
         from_label = event.from_display_name or event.from_profile
-        # An explicit switch elsewhere supersedes the editor's outstanding choice.
-        pending = self._state.runtime.pending_agent_switch
-        if event.from_profile != event.to_profile and (pending is None or pending.name != event.to_profile):
-            self._state.runtime.pending_agent_edit = None
         self._state.runtime.profile_name = event.to_profile
         s.runtime_metadata = event.runtime_details
         self._state.runtime.details_confirmed = True

@@ -144,6 +144,7 @@ class _Harness:
                 list_themes=lambda: ["textual-dark", "chrys", "chrys-legacy"],
                 save_notifications=self.saved_notifications.append,
                 notification_service=lambda: self.notification_service,
+                reload_settings=self.bus.publish,
                 turn_lifecycle_task=lambda: self.turn_task,
                 turn_in_progress=lambda: self.turn_running,
             ),

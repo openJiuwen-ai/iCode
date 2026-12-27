@@ -378,6 +378,17 @@ class AgentProfileRegistry:
             return self._profiles.get(name)
         return self.get_by_id(profile_id, disambiguating_name=name, include_managed=False)
 
+    def match_main(self, previous: AgentProfile) -> AgentProfile | None:
+        """Find this main agent in the current registry, without choosing a replacement."""
+        if is_managed_agent_name(previous.name):
+            # Plugin identities are scoped to their route and source.
+            match = self.managed.get(previous.name)
+            if match is None or match.id != previous.id:
+                return None
+        else:
+            match = self.get_native_profile(previous.name, previous.id)
+        return match if match is not None and not match.sub_agent_only else None
+
     def get_by_id(
         self, profile_id: str, *, disambiguating_name: str = "", include_managed: bool = True
     ) -> AgentProfile | None:
@@ -1027,17 +1038,13 @@ def resolve_new_session_profile(
     """Resolve a known launch choice against the current public profiles."""
     if isinstance(launch, str):
         return resolve_launch_profile(registry, launch)
-    if is_managed_agent_name(launch.name):
-        # Neither a native ID collision nor a new source at the same route can take over this choice.
-        kept = registry.managed.get(launch.name)
-        if kept is not None and kept.id == launch.id and not kept.sub_agent_only:
-            return kept
-        fallback = resolve_launch_profile(registry, default_agent)
-        return fallback if fallback is not None and fallback.name != launch.name else None
-    kept = registry.get_native_profile(launch.name, launch.id)
-    if kept is not None and not kept.sub_agent_only:
+    kept = registry.match_main(launch)
+    if kept is not None:
         return kept
-    return resolve_launch_profile(registry, default_agent)
+    fallback = resolve_launch_profile(registry, default_agent)
+    if is_managed_agent_name(launch.name) and fallback is not None and fallback.name == launch.name:
+        return None
+    return fallback
 
 
 def resolve_launch_profile(registry: AgentProfileRegistry, preferred_name: str) -> AgentProfile | None:
