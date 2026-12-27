@@ -210,6 +210,34 @@ async def test_reentrant_mode_change_cannot_rewind_the_approval_badge(
         assert main.header_approval_mode is ApprovalMode.BYPASS
 
 
+async def test_delayed_approval_update_shows_the_live_mode_after_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+
+    app = await _approval_app(tmp_path, monkeypatch)
+    release = {mode: asyncio.Event() for mode in ("manual", "bypass")}
+
+    async def delay_update(event: ApprovalModeUpdated) -> None:
+        if event.revision:
+            await release[event.mode].wait()
+
+    await app._bus.subscribe(ApprovalModeUpdated, delay_update)
+    async with app.run_test():
+        main = app._main_screen
+        assert main is not None
+        approvals = main._config_actions._callbacks.approvals
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(approvals.set_mode("manual"), eager_start=True)
+            second = tasks.create_task(approvals.set_mode("bypass"), eager_start=True)
+            assert app._engine.approval_mode is ApprovalMode.BYPASS
+            release["manual"].set()
+            assert (await first).mode == "manual"
+            second.cancel()
+        assert second.cancelled()
+        assert main.header_approval_mode is main._state.runtime.approval_mode is ApprovalMode.BYPASS
+
+
 async def test_approval_write_receipt_survives_a_later_successful_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

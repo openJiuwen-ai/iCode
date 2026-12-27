@@ -27,6 +27,7 @@ from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandl
 from chrys.foundation.events.types import (
     AgentProfileSwitch,
     AgentRuntimeDetails,
+    ApprovalModeUpdated,
     BackgroundTaskStop,
     Error,
     InvocationAborted,
@@ -499,6 +500,10 @@ class AgentEngine:
     def approval_mode(self) -> ApprovalMode:
         """Live approval mode (updated by ``SetApprovalMode``)."""
         return self._session.approval_mode
+
+    def approval_update(self) -> ApprovalModeUpdated:
+        """Read the current mode and revision, including changes still awaiting delivery."""
+        return self._session.approval_update()
 
     def stop_approval_mode_changes(self) -> None:
         """Refuse new SDK commands while the host drains work before shutdown."""

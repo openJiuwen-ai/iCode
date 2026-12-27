@@ -1861,11 +1861,20 @@ class BackendEventHandler:
 
     async def on_approval_mode_updated(self, event: ApprovalModeUpdated) -> None:
         """Sync the header badge + local cache from the backend's mode."""
+        if not self._callbacks.accept_approval_update(event):
+            return
+        # A newer choice can already be live even if its caller is cancelled
+        # before the corresponding update reaches this screen.
+        provider = self._services.engine_provider
+        if provider is not None:
+            live = provider().approval_update()
+            if live.revision > event.revision:
+                event = live
         try:
             mode = ApprovalMode(event.mode)
         except ValueError:
             return
-        if event.revision >= self._approval_revision and self._callbacks.accept_approval_update(event):
+        if event.revision >= self._approval_revision:
             self._approval_revision = event.revision
             self._show_approval_mode(mode)
 
