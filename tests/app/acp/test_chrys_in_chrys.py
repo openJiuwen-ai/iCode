@@ -322,6 +322,80 @@ async def _remote_session(client: _FakeClient, home: Path, workspace: Path):
 
 @pytest.mark.asyncio
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_configuration_matches_local_sdk_over_real_stdio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from chrys.foundation.config.process_env import freeze_process_env
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.sdk import (
+        ModelProfileEdits,
+        SessionDefaults,
+        UserAgentProfiles,
+        agent_profile_summary,
+        model_profile_summary,
+    )
+    from chrys.service.profiles.models.serializer import profile_to_dict
+
+    home, workspace = tmp_path / "child", tmp_path / "workspace"
+    workspace.mkdir()
+    for config in (home / ".chrys", home / "appdata" / "chrys"):
+        _write_nested_profiles(config, base_url="http://127.0.0.1:1/v1")
+    platform = platform_with_config_dir(tmp_path / "local")
+    monkeypatch.setattr("chrys.foundation.platform.get_platform", lambda: platform)
+    freeze_process_env()  # Opt in to user settings, as the ACP child does at startup.
+    defaults = SessionDefaults(load_settings())
+    models = ModelProfileEdits(ModelProfileRegistry())
+    registry = AgentProfileRegistry()
+    registry.load_all()
+    profiles = UserAgentProfiles(registry)
+
+    async with _remote_session(_FakeClient(), home, workspace) as (agent, hello):
+        sid = (await agent.new_session(cwd=str(workspace))).session_id
+        remote = SessionExtensions(agent, hello, sid)
+        key = "rollback.snapshots_keep"
+        initial = defaults.read([key])[key].base
+        for value in (5, None):
+            stored = defaults.write(key, value)
+            result = await remote.set_config_option("rollback_snapshots_keep", value)
+            snapshot = defaults.read([key], session=defaults.for_workspace(str(workspace)))[key]
+            row = next(item for item in await remote.settings_options() if item["settingKey"] == key)
+            assert stored == snapshot.stored == value
+            assert snapshot.session == snapshot.base == (initial if value is None else value)
+            assert result["value"] == row["value"] == ("" if stored is None else str(stored))
+            assert row["baseValue"] == str(snapshot.base)
+            assert row["baseSource"] == snapshot.base_source.name.lower()
+            assert row["sessionValue"] == str(snapshot.session)
+            assert snapshot.session_source is not None
+            assert row["sessionSource"] == snapshot.session_source.name.lower()
+
+        model = ModelProfile(
+            id="alt", name="Alternative", model_id="model-2", api_key="private", http_headers='{"X-Token":"private"}'
+        )
+        local_path = models.save(model)
+        saved = await agent.ext_method("profiles/models/write", {"profile": profile_to_dict(model)})
+        summary = model_profile_summary(model)
+        assert saved["profile"] == summary
+        assert {"api_key", "http_headers", "chat_options", "base_url"}.isdisjoint(summary)
+        assert summary in (await agent.ext_method("profiles/models/list", {}))["models"]
+
+        data = {"id": "second", "name": "Second", "model": {"profile_id": model.id}, "instructions": "private  \nnotes"}
+        local = profiles.write(data)
+        saved = await agent.ext_method("profiles/agents/write", {"profile": data})
+        assert saved["profile"] == {**agent_profile_summary(local.profile), "builtin": False}
+        assert "instructions" not in saved["profile"]
+        assert saved["profile"] in (await agent.ext_method("profiles/agents/list", {}))["agents"]
+        edit = {**data, "id": "", "description": "Edited"}
+        local = profiles.write(edit)
+        saved = await agent.ext_method("profiles/agents/write", {"profile": edit})
+        assert local.profile.id == saved["profile"]["id"] == "second"
+        deleted = await agent.ext_method("profiles/agents/delete", {"name": "Second"})
+        assert profiles.delete("Second") == deleted["deleted"] is True
+        deleted = await agent.ext_method("profiles/models/delete", {"id": model.id})
+        assert models.delete(model.id).deleted == deleted["deleted"] is True
+        assert not local.path.exists() and not local_path.exists()
+        await agent.close_session(session_id=sid)
+
+
+@pytest.mark.asyncio
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_rollback_preview_and_commit_match_local_sdk_over_real_stdio(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

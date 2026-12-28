@@ -36,7 +36,8 @@ from chrys.app.tui.widgets.config_card import CardListChanged
 from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.i18n import DisplayBlock, MessageDef, MessageRef, msg
-from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict, retarget_children
+from chrys.sdk import AgentProfileEdits
+from chrys.service.profiles.agents.edits import ProfileEditConflict, retarget_children
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
@@ -1484,11 +1485,8 @@ class AgentsConfigScreen(BaseDialog[str]):
         }
         # Deletion is immediate. A pending unlink has not removed the saved reference.
         if draft.original_name is not None:
-            for profile in self._registry.list_profiles(include_sub_agent_only=True):
-                if profile.name != draft.original_name and any(
-                    ref.profile == draft.original_name for ref in profile.sub_agents.agents
-                ):
-                    referencing.setdefault(profile.name, profile.display_name or profile.name)
+            for profile in self._registry.profiles_referencing(draft.original_name, include_managed=True):
+                referencing.setdefault(profile.name, profile.display_name or profile.name)
         return list(referencing.values())
 
     def _remaining_visible_after_delete(self, draft: _AgentDraft) -> list[AgentProfile]:

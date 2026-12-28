@@ -4,23 +4,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from chrys.service.profiles.models.loader import scan_profile_dir
+from chrys.service.profiles.models.serializer import user_profiles_dir as _default_user_dir
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from chrys.service.profiles.file_scan import ProfileDirScan
     from chrys.service.profiles.models.schema import ModelProfile
 
 logger = logging.getLogger(__name__)
-
-
-def _default_user_dir() -> Path:
-    from chrys.foundation.platform import get_platform
-
-    return get_platform().config_dir / "models"
 
 
 class ModelProfileRegistry:
@@ -37,6 +35,7 @@ class ModelProfileRegistry:
         self._user_dir: Path | None = None
         self.sources: dict[Path, ModelProfile] = {}
         self.revision = 0
+        self.refresh_lock = asyncio.Lock()
 
     @property
     def directory(self) -> Path:
@@ -46,6 +45,11 @@ class ModelProfileRegistry:
     def user_directory(self) -> Path | None:
         """The directory this registry actually loaded from, never a host default."""
         return self._user_dir
+
+    @property
+    def uninitialized(self) -> bool:
+        """An empty registry with no directory has yet to load user files."""
+        return self._user_dir is None and not self._profiles and not self.managed
 
     def reload_base(self) -> ModelProfileRegistry:
         view = ModelProfileRegistry()
@@ -68,6 +72,15 @@ class ModelProfileRegistry:
         elif self._user_dir is not None:
             self.sources[self._user_dir / f"{profile.id}.yaml"] = profile
         self.revision += 1
+
+    def register_sources(self, sources: Iterable[tuple[Path, ModelProfile]]) -> None:
+        """An edit writes <id>.yaml alongside a legacy file. Prefer it only within this scan."""
+        canonical = {}
+        for path, profile in sources:
+            self.register(profile, source=path)
+            if path.name == f"{profile.id}.yaml":
+                canonical[profile.id] = profile
+        self._profiles.update(canonical)
 
     def get(self, profile_id: str) -> ModelProfile | None:
         """Get a registered model profile by ID."""
@@ -101,15 +114,13 @@ class ModelProfileRegistry:
         # (avoids the user creating two profiles that only differ in
         # case and then being unable to tell them apart in listings).
         seen_names: dict[str, str] = {}
-        # Duplicate ids collapse into a single registry entry (the later file
-        # wins), silently hiding the earlier profile.  Warn so the user knows a
-        # file is shadowed instead of losing it on the next delete.
+        # Deleting a profile removes every file with its ID. Warn about shadowed copies.
         seen_ids: dict[str, Path] = {}
         for path, profile in profiles.loaded:
             if profile.id in seen_ids:
                 logger.warning(
                     "Duplicate model profile id %r found (files: %s, %s) — "
-                    "the later file overrides the earlier one; rename or delete one to avoid losing it.",
+                    "the canonical <id>.yaml takes precedence, otherwise the later file wins.",
                     profile.id,
                     seen_ids[profile.id],
                     path,
@@ -127,7 +138,7 @@ class ModelProfileRegistry:
                 )
             else:
                 seen_names[key] = profile.id
-            self.register(profile, source=path)
+        self.register_sources(profiles.loaded)
         return len(profiles.loaded)
 
     def load_profiles(self, directory: Path | None = None) -> int:

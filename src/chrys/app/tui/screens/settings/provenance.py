@@ -7,7 +7,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from chrys.foundation.config.settings import Settings
-from chrys.foundation.config.settings_store import LoadedSettings
+from chrys.foundation.config.settings_store import LoadedSettings, is_user_setting_overridden
 from chrys.foundation.config.spec import SettingOrigin, Source, specs_by_key
 from chrys.foundation.config.warnings import warning_display_message
 from chrys.foundation.i18n import DisplayPath, MessageRef, msg
@@ -36,8 +36,6 @@ _HINT_SEALED = msg(
     fallback="The saved value was rejected, so the built-in default is in effect.",
 )
 
-_GREYED_LAYERS = frozenset({Source.WORKDIR, Source.ENV})
-
 
 @dataclass(frozen=True, slots=True)
 class ProvenanceView:
@@ -51,7 +49,7 @@ class ProvenanceView:
 
 def is_greyed_layer(origin: SettingOrigin) -> bool:
     """Whether the winning layer is one the panel cannot write over."""
-    return origin.layer in _GREYED_LAYERS
+    return is_user_setting_overridden(origin)
 
 
 def provenance_view(loaded: LoadedSettings, key: str) -> ProvenanceView:

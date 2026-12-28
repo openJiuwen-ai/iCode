@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -223,6 +224,7 @@ class AgentProfileRegistry:
         self.sources: dict[Path, str] = {}
         self.source_fingerprints: dict[str, str | None] = {}
         self.revision = 0
+        self.refresh_lock = asyncio.Lock()
         self.prompt_backups: list[str] = []
 
     @property
@@ -463,6 +465,11 @@ class AgentProfileRegistry:
             profiles = [p for p in profiles if not p.sub_agent_only]
         return profiles
 
+    def register_template(self, profile: AgentProfile) -> None:
+        """Install a packaged definition without claiming a user override file."""
+        self.register(profile)
+        self.sources = {path: name for path, name in self.sources.items() if name != profile.name}
+
     def load_builtins(self) -> int:
         """Load all built-in agent profile definitions from service/profiles/agents/builtins/*.yaml.
 
@@ -499,9 +506,7 @@ class AgentProfileRegistry:
                         path.name,
                     )
                 self._builtin_profiles[profile.name] = deepcopy(profile)
-                self.register(profile)
-                if self._user_dir is not None:
-                    self.sources.pop(self._user_dir / f"{profile.name}.yaml", None)
+                self.register_template(profile)
                 loaded += 1
             except AgentProfileLoadError as e:
                 logger.warning("Failed to load builtin agent profile %s: %s", path.name, e)
@@ -1000,6 +1005,10 @@ class AgentProfileRegistry:
         """Check whether a profile was loaded from the builtins directory."""
         return name in self._builtin_profiles
 
+    def protects_builtin_name(self, name: str) -> bool:
+        """User-only scans can see overrides without templates. In-memory hosts own their names."""
+        return self.is_builtin(name) or (self._user_dir is not None and name in BUILTIN_PROFILE_NAMES)
+
     def resolve_builtin_filename(self, name: str) -> str | None:
         """Resolve a name that could address a builtin's shadow on a caseless filesystem.
 
@@ -1037,11 +1046,11 @@ class AgentProfileRegistry:
         template.extensions = list(current.extensions)
         return template
 
-    def profiles_referencing(self, name: str) -> list[AgentProfile]:
-        """Return other profiles whose sub-agent references a removal would change."""
+    def profiles_referencing(self, name: str, *, include_managed: bool = False) -> list[AgentProfile]:
+        """Show managed parents in deletion previews but never rewrite them."""
         return [
             profile
-            for profile in self._profiles.values()
+            for profile in self.list_profiles(include_sub_agent_only=True, include_managed=include_managed)
             if profile.name != name and any(ref.profile == name for ref in profile.sub_agents.agents)
         ]
 

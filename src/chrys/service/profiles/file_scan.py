@@ -10,7 +10,7 @@ import ntpath
 import os
 import stat
 import sys
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -178,11 +178,12 @@ def profile_fingerprint(path: Path) -> str | None:
 
 
 def scan_profiles[P](
-    directory: Path,
+    directory: Path | None,
     parse: Callable[[Path, str], P],
     load_error: type[ProfileLoadError],
     *,
     skip_hidden: bool,
+    tracked_paths: Iterable[Path] = (),
 ) -> ProfileDirScan[P]:
     """Keep the fingerprint of the bytes parsed, including malformed documents.
 
@@ -190,23 +191,28 @@ def scan_profiles[P](
     deletion, including a failure after the filesystem returned some entries.
     """
     scan = ProfileDirScan[P](directory=directory)
-    try:
-        files = _PROFILE_FILES.get()
-        paths = files.iterdir(directory) if files else list(directory.iterdir())
-    except FileNotFoundError as exc:
+    files = _PROFILE_FILES.get()
+    paths: list[Path] = []
+    if directory is not None:
         try:
-            directory.lstat()
-        except FileNotFoundError:
+            paths = files.iterdir(directory) if files else list(directory.iterdir())
+        except FileNotFoundError as exc:
+            try:
+                directory.lstat()
+            except FileNotFoundError:
+                pass
+            except OSError as stat_error:
+                scan.directory_error = stat_error
+                return scan
+            else:
+                scan.directory_error = exc
+                return scan
+        except OSError as exc:
+            scan.directory_error = exc
             return scan
-        except OSError as stat_error:
-            scan.directory_error = stat_error
-            return scan
-        scan.directory_error = exc
-        return scan
-    except OSError as exc:
-        scan.directory_error = exc
-        return scan
 
+    # A host can own individual files without owning their containing directory.
+    paths.extend(path for path in tracked_paths if path.parent != directory)
     for pattern in ("*.yaml", "*.yml"):
         for path in sorted(p for p in paths if p.match(pattern) and not (skip_hidden and p.name.startswith("."))):
             scan.fingerprints[path] = None
@@ -215,6 +221,10 @@ def scan_profiles[P](
                 scan.fingerprints[path] = digest_bytes(raw)
                 profile = parse(path, decode_bytes(raw, errors="strict"))
             except (OSError, UnicodeError, RecursionError, OverflowError, load_error) as exc:
+                if isinstance(exc, FileNotFoundError) and path.parent != directory:
+                    # A tracked file, unlike a listed one, may already have been removed.
+                    del scan.fingerprints[path]
+                    continue
                 # A YAML exception may echo credentials from the offending line.
                 cause = exc.__cause__
                 if isinstance(cause, yaml.MarkedYAMLError) and cause.problem_mark is not None:

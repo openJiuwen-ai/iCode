@@ -266,7 +266,7 @@ async def test_session_host_cancel_between_turns_does_not_cancel_next_turn(
 async def test_sdk_reload_does_not_import_local_profiles_into_injected_registries(
     monkeypatch, tmp_path, manual
 ) -> None:
-    from chrys.sdk import SetModelProfile, SettingsReload
+    from chrys.sdk import ModelProfileEdits, SetModelProfile, SettingsReload, refresh_edited_models
     from chrys.service.profiles.models.serializer import save_profile
 
     client = MockChatClient()
@@ -284,10 +284,63 @@ async def test_sdk_reload_does_not_import_local_profiles_into_injected_registrie
     try:
         await host.start()
         assert (await host.session_settings.apply(SetModelProfile(profile_id="mock-profile"))).applied
+        saved = ModelProfile(id="new", name="New", provider="mock", model_id="new")
+        ModelProfileEdits(models).save(saved)
+        await refresh_edited_models(models)
         assert (await host.session_settings.apply(SettingsReload(manual=manual))).applied
+        assert models.get("new") == saved
         assert host.engine.current.manifest.active_profile.model_id == "mock"
         assert models.get("mock-profile").model_id == "mock"
         assert agents.user_directory is models.user_directory is None
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_bound_reload_follows_saved_files_without_importing_the_user_directory(
+    monkeypatch, tmp_path, manual
+) -> None:
+    from chrys.sdk import ModelProfileEdits, SettingsReload, UserAgentProfiles
+    from chrys.service.profiles.agents.serializer import save_profile
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+
+    _patch_runtime(monkeypatch, [MockChatClient() for _ in range(4)], [])
+    settings, models = _make_settings_and_models()
+    profile = _make_profile()
+    profile.model.profile_id = "mock-profile"
+    agents = _make_agent_registry(profile)
+    agents.load_user_profiles(tmp_path / "embedded-agents")
+    models.load_all(tmp_path / "embedded-models")
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=agents,
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    try:
+        await host.start()
+        saved = UserAgentProfiles(agents).write({"name": "Research", "instructions": "Search"})
+        ModelProfileEdits(models).save(ModelProfile(id="saved", name="Old", model_id="old"))
+        other = UserAgentProfiles(AgentProfileRegistry())
+        latest = other.write({"name": "Research", "instructions": "Review"})
+        other.write({"name": "Unrelated"})
+        updated = ModelProfile(id="saved", name="New", model_id="new")
+        ModelProfileEdits(ModelProfileRegistry()).save(updated)
+
+        assert (await host.session_settings.apply(SettingsReload(manual=manual))).applied
+        assert agents.get("Research") == latest.profile
+        assert agents.get("Unrelated") is None
+        assert saved.path.exists() and not (agents.directory / "Research.yaml").exists()
+        assert models.get("saved") == updated
+
+        shadow = save_profile(AgentProfile(id="embedded", name="Research"), target_dir=agents.directory)
+        assert (await host.session_settings.apply(SettingsReload(manual=manual))).applied
+        assert agents.get("Research").id == "embedded"
+        shadow.unlink()
+        assert (await host.session_settings.apply(SettingsReload(manual=manual))).applied
+        assert agents.get("Research") == latest.profile
     finally:
         await host.shutdown()
 

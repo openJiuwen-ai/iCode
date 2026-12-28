@@ -47,3 +47,14 @@ def test_distinct_ids_do_not_warn(caplog: pytest.LogCaptureFixture) -> None:
     assert count == 2
     assert sorted(registry.list_ids()) == ["one", "two"]
     assert "Duplicate model profile id" not in caplog.text
+
+
+def test_only_the_current_scan_can_supply_the_canonical_model() -> None:
+    registry = ModelProfileRegistry()
+    directory = Path("/profiles")
+    registry.install_profiles(directory, _scan(("model.yaml", "model"), ("model.yml", "model")))
+    edited = registry.get("model")
+    assert edited is not None and edited.name == "model.yaml"
+    registry.install_profiles(directory, _scan(("model.yml", "model")))
+    remaining = registry.get("model")
+    assert remaining is not None and remaining.name == "model.yml"

@@ -1030,7 +1030,7 @@ async def test_cold_load_settings_failure_is_invalid_params(tmp_path, monkeypatc
     def invalid_settings(_cwd):
         raise ValueError("Saved settings could not be read.")
 
-    monkeypatch.setattr(manager, "_session_loaded_settings", invalid_settings)
+    monkeypatch.setattr(manager._defaults, "for_workspace", invalid_settings)
     with pytest.raises(RequestError) as caught:
         await server.load_session("target", cwd=str(tmp_path))
     assert caught.value.code == -32602

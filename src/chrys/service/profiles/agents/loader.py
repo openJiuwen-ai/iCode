@@ -52,6 +52,7 @@ from chrys.service.profiles.file_scan import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -888,9 +889,11 @@ def parse_agent_mapping(data: dict[str, Any], path: Path) -> AgentProfile:
         raise AgentProfileLoadError(f"Invalid agent profile structure in {path}: {e}") from e
 
 
-def _scan(directory: Path) -> ProfileDirScan[AgentProfile]:
+def _scan(directory: Path | None, *, tracked_paths: Iterable[Path] = ()) -> ProfileDirScan[AgentProfile]:
     """The mechanical read both wrappers below share; logs whatever the parser logs."""
-    return scan_profiles(directory, _parse_profile, AgentProfileLoadError, skip_hidden=True)
+    return scan_profiles(
+        directory, _parse_profile, AgentProfileLoadError, skip_hidden=True, tracked_paths=tracked_paths
+    )
 
 
 def read_profile_dir(directory: Path) -> ProfileDirScan[AgentProfile]:
@@ -904,8 +907,8 @@ def read_profile_dir(directory: Path) -> ProfileDirScan[AgentProfile]:
         return _scan(directory)
 
 
-def scan_profile_dir(directory: Path) -> ProfileDirScan[AgentProfile]:
-    scan = _scan(directory)
+def scan_profile_dir(directory: Path | None, *, tracked_paths: Iterable[Path] = ()) -> ProfileDirScan[AgentProfile]:
+    scan = _scan(directory, tracked_paths=tracked_paths)
     for path, issue in scan.invalid.items():
         logger.error(
             "Skipping invalid agent profile %s: %s (any builtin with this name stays active)", path, issue.reason

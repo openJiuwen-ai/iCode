@@ -111,6 +111,12 @@ def resolve_profile_selector(registry: ModelProfileRegistry | None, selector: st
     return None
 
 
+def canonical_model_id(registry: ModelProfileRegistry | None, selector: str) -> str:
+    """Keep the identity of an edited profile, including an unfinished draft."""
+    profile = resolve_profile_selector(registry, selector) if selector else None
+    return profile.id if profile is not None else selector
+
+
 def resolve_selectable_profile(registry: ModelProfileRegistry | None, selector: str) -> ModelProfile | None:
     """Resolve a selector to a structurally selectable profile, or ``None``.
 

@@ -1,0 +1,163 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Model file edits and the default-selection policy of an interactive editor."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from chrys.foundation.config.runtime_pointer import set_model_pointer
+from chrys.foundation.config.spec import SettingOrigin, Source
+from chrys.foundation.text.reading_order import reading_order
+from chrys.foundation.text.yaml_io import normalized_yaml_string
+from chrys.service.profiles.models import env_bridge, serializer
+from chrys.service.profiles.models.loader import parse_model_mapping, stored_profile
+from chrys.service.profiles.models.resolver import (
+    canonical_model_id,
+    resolve_profile_selector,
+    resolve_selectable_profile,
+)
+from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
+from chrys.service.profiles.reload import ProfileReload
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+
+
+@dataclass(frozen=True, slots=True)
+class ModelDeletion:
+    deleted: bool
+    missing: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ModelEditResult:
+    """The profile change committed even if saving the separate default failed."""
+
+    default_id: str
+    default_error: OSError | ValueError | None = None
+    missing: bool = False
+
+
+def _set_active(profile_id: str | None) -> None:
+    set_model_pointer(profile_id, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))
+
+
+class ModelProfileEdits:
+    """Use save/delete for plain file operations, without adopting or changing defaults."""
+
+    def __init__(self, registry: ModelProfileRegistry) -> None:
+        if registry.uninitialized:
+            registry.load_all()
+        self._registry = registry
+
+    def editable_profiles(self) -> list[ModelProfile]:
+        """Use the same reading order for the editor and for default promotion."""
+        drafts = (replace(profile) for profile in self._registry.list_profiles(include_managed=False))
+        return sorted(drafts, key=lambda p: reading_order(p.name))
+
+    def _editable_sources(self, profile_id: str, *, saving: bool = False) -> list[Path]:
+        # An embedded registry can read a different directory. Its files are
+        # not targets for user edits, even if a user profile has the same ID.
+        sources = self._registry.source_paths(profile_id)
+        target = serializer.profile_path(profile_id)
+        if any(path.parent != target.parent for path in sources):
+            raise ValueError(f"Model profile {profile_id!r} is outside the user models directory.")
+        # Check every target before removing even the first legacy copy.
+        targets = [target] if saving or not sources else sources
+        for path in targets:
+            owner = stored_profile(path)
+            if owner is not None and not sources and self._registry.get(profile_id) is not None:
+                raise ValueError(f"Model profile {profile_id!r} has no registered source for {path.name!r}.")
+            if owner is not None and owner.id != profile_id:
+                raise ValueError(f"Model profile file {path.name!r} belongs to {owner.id!r}. Reload and retry.")
+        return targets
+
+    def save(self, profile: ModelProfile | Mapping[str, object]) -> Path:
+        """Validate a complete draft with the same rules as a later reload."""
+        data = serializer.profile_to_dict(profile) if isinstance(profile, ModelProfile) else dict(profile)
+        for key, value in data.items():
+            if isinstance(value, str):
+                data[key] = normalized_yaml_string(value)
+        profile_id = data.setdefault("id", "")
+        saved = parse_model_mapping(data, Path(f"{profile_id}.yaml"))
+        self._editable_sources(saved.id, saving=True)
+        path = serializer.save_profile(saved)
+        self._registry.register(saved, source=path)
+        return path
+
+    def delete(self, profile_id: str) -> ModelDeletion:
+        # A canonical save may sit alongside the original .yml or differently named file.
+        # Every source must go or a reload will resurrect the profile.
+        sources = self._editable_sources(profile_id)
+        deleted = False
+        for path in sources:
+            if serializer.delete_profile(profile_id, path=path):
+                deleted = True
+        self._registry.remove(profile_id)
+        return ModelDeletion(deleted, not deleted and not any(path.is_file() for path in sources))
+
+    def save_edit(self, profile: ModelProfile, default_id: str) -> ModelEditResult:
+        """Preserve a selection by name across a rename. A first save claims a missing default."""
+        default_id = canonical_model_id(self._registry, default_id)
+        selector = env_bridge.get_active_profile_id()
+        active = resolve_profile_selector(self._registry, selector)
+        self.save(profile)
+        if (
+            active is not None
+            and active.id == profile.id
+            and resolve_profile_selector(self._registry, selector) is None
+        ):
+            _set_active(profile.id)
+        if profile.id == default_id or resolve_selectable_profile(self._registry, default_id) is None:
+            return _write_default(default_id, profile.id)
+        return ModelEditResult(default_id)
+
+    def delete_edit(self, profile_id: str, default_id: str, *, seed: ModelProfile | None = None) -> ModelEditResult:
+        """Repair each pointer only if it referred to the deleted profile."""
+        default_id = canonical_model_id(self._registry, default_id)
+        active = resolve_profile_selector(self._registry, env_bridge.get_active_profile_id())
+        removal = self.delete(profile_id)
+        profiles = self.editable_profiles()
+        if not profiles and seed is not None:
+            self.save(seed)
+            profiles = [seed]
+        first = next((p for p in profiles if is_model_profile_selectable(p)), None)
+        result = ModelEditResult(default_id)
+        if profile_id == default_id:
+            fallback = first or (profiles[0] if profiles else None)
+            result = _write_default(default_id, fallback.id if fallback else "")
+        if active is not None and active.id == profile_id:
+            # A dangling or hollow file default cannot replace the runtime model.
+            file_default = env_bridge.get_global_default_profile_id()
+            replacement = resolve_selectable_profile(self._registry, file_default) or first
+            _set_active(replacement.id if replacement else None)
+        return ModelEditResult(result.default_id, result.default_error, missing=removal.missing)
+
+
+def _write_default(previous: str, selected: str) -> ModelEditResult:
+    try:
+        env_bridge.set_global_default_profile_id(selected)
+    except (OSError, ValueError) as exc:
+        return ModelEditResult(previous, default_error=exc)
+    return ModelEditResult(selected)
+
+
+async def refresh_edited_models(registry: ModelProfileRegistry | None) -> None:
+    """Refresh files on editor close and adopt the saved default only without a usable selection."""
+    if registry is not None:
+        profiles = ProfileReload(None, registry)
+        await asyncio.to_thread(profiles.scan, read_only=True, bound_only=True)
+        profiles.check_versions()
+        profiles.install()
+    active_id = env_bridge.get_active_profile_id()
+    if active_id and (registry is None or resolve_selectable_profile(registry, active_id) is not None):
+        return
+    default_id = await asyncio.to_thread(env_bridge.get_global_default_profile_id)
+    if default_id and (registry is None or resolve_selectable_profile(registry, default_id) is not None):
+        _set_active(default_id)

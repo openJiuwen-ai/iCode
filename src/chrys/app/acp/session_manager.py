@@ -8,12 +8,9 @@ import asyncio
 import contextlib
 import logging
 import os
-import tempfile
-import threading
 import uuid
 from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable, Sequence
-from copy import deepcopy
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Final, TypeGuard, TypeVar, cast
@@ -40,21 +37,10 @@ from chrys.app.workspace_commands import (
     WORKSPACE_UPDATE_FAILED,
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
-from chrys.foundation.config.context import EvalContext
 from chrys.foundation.config.errors import ConfigValueError
-from chrys.foundation.config.process_settings import reattribute_command_line, route_restart_settings
-from chrys.foundation.config.runtime_pointer import (
-    MODEL_POINTER_ENV,
-    MODEL_POINTER_KEY,
-    SessionDefaultModel,
-    model_selection_revision,
-    set_model_pointer,
-)
-from chrys.foundation.config.settings_store import LoadedSettings, load_settings, persist
-from chrys.foundation.config.spec import SettingOrigin, Source
-from chrys.foundation.config.user_settings import flatten_user_doc, user_settings_path
+from chrys.foundation.config.runtime_pointer import MODEL_POINTER_KEY
+from chrys.foundation.config.settings_store import LoadedSettings
 from chrys.foundation.config.warnings import settings_warning_events
-from chrys.foundation.config.yaml_store import read_yaml_doc
 from chrys.foundation.errors.display import with_display_hint
 from chrys.foundation.events.types import (
     AgentLoadFailed,
@@ -89,7 +75,6 @@ from chrys.foundation.models.workspace import (
     same_directory,
 )
 from chrys.foundation.platform.files import surrogate_safe_text
-from chrys.foundation.text.yaml_io import dump_yaml
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
 from chrys.foundation.util.session_ids import SESSION_SHORT_ID_LEN, session_short_id
@@ -106,25 +91,26 @@ from chrys.sdk import (
     ApprovalModeResult,
     ApprovalModes,
     EventSubscription,
+    ModelProfileEdits,
     RollbackPreview,
+    SessionDefaults,
     SessionEvents,
     SessionRollbacks,
     SessionSettings,
     SessionTransitions,
     SettingsChange,
+    UserAgentProfileError,
+    UserAgentProfiles,
+    agent_profile_summary,
+    model_profile_summary,
 )
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mutations.types import RestoreOutcome, exclusion_reason_label
-from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
-from chrys.service.profiles.agents.loader import AgentProfileLoadError, is_filename_safe_profile_name
-from chrys.service.profiles.agents.loader import load_profile_from_yaml as load_agent_profile_from_yaml
+from chrys.service.profiles.agents.loader import is_filename_safe_profile_name, parse_mcp_server
 from chrys.service.profiles.agents.loader import read_profile_dir as read_agent_profile_dir
 from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_selector
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
-from chrys.service.profiles.agents.serializer import delete_profile as delete_agent_profile
-from chrys.service.profiles.agents.serializer import profile_directory_lock
 from chrys.service.profiles.agents.serializer import profile_to_dict as agent_profile_to_dict
-from chrys.service.profiles.agents.serializer import stored_profile_name as stored_agent_profile_name
 from chrys.service.profiles.diagnostics import (
     ProfileMissFacts,
     profile_miss_facts,
@@ -132,14 +118,10 @@ from chrys.service.profiles.diagnostics import (
     selectable_model_labels,
 )
 from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
-from chrys.service.profiles.models.loader import load_profile_from_yaml as load_model_profile_from_yaml
+from chrys.service.profiles.models.loader import ModelProfileLoadError
 from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
-from chrys.service.profiles.models.resolver import is_managed_model_route, stable_model_selector
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
-from chrys.service.profiles.models.serializer import delete_profile as delete_model_profile
-from chrys.service.profiles.models.serializer import save_profile as save_model_profile
-from chrys.service.profiles.reload import ProfileReload
 from chrys.service.state.replay import RestoreLocation
 from chrys.service.state.store import (
     ChatSessionMeta,
@@ -610,7 +592,7 @@ class AcpSessionManager:
         model_registry: ModelProfileRegistry | None = None,
         on_successful_turn: Callable[[], None] | None = None,
     ) -> None:
-        self._loaded_settings = loaded_settings
+        self._defaults = SessionDefaults(loaded_settings)
         self._profile_name = profile_name
         self._approval_mode = approval_mode
         self._process_cwd = _resolve_dir(process_cwd) if process_cwd is not None else None
@@ -630,13 +612,6 @@ class AcpSessionManager:
         self._delete_claims: dict[str, ManagedSession | None] = {}
         # Serialize fresh starts while they derive settings and open a host.
         self._lock = asyncio.Lock()
-        # Guards the whole global-settings transaction — document write, model
-        # pointer, published base settings — so the three can never disagree.
-        # A thread lock, not an asyncio one: these run under
-        # ``asyncio.to_thread`` because they touch the settings file, so two
-        # config requests genuinely execute them in parallel. Reentrant because
-        # the refresh takes it for its own callers as well as inside a write.
-        self._global_settings_lock = threading.RLock()
 
     @property
     def state_store(self) -> StateStore:
@@ -664,7 +639,7 @@ class AcpSessionManager:
         """Return available agent profile summaries."""
         self.load_registries()
         return [
-            _agent_profile_info(profile, builtin=self._agent_registry.is_builtin(profile.name))
+            {**agent_profile_summary(profile), "builtin": self._agent_registry.is_builtin(profile.name)}
             for profile in self._agent_registry.list_profiles(include_sub_agent_only=True)
         ]
 
@@ -688,42 +663,26 @@ class AcpSessionManager:
         # the dates and sets the parser made; the reply must be plain JSON.
         return to_json_object(_redact_agent_profile_secrets(data))
 
-    @staticmethod
-    def _stored_agent_profile_name(name: str) -> str | None:
-        """Read disk ownership without trusting the process's cached registry."""
-        try:
-            return stored_agent_profile_name(name)
-        except AgentProfileLoadError as err:
-            msg = f"Cannot verify ownership of agent profile file for {name!r}; refusing to modify it. {err}"
-            raise AcpSessionError(msg) from err
-
-    @staticmethod
-    def _require_agent_profile_file_owner(name: str, stored_name: str | None) -> None:
-        """Reject mutations through a filename that currently belongs to another profile."""
-        if stored_name is not None and stored_name != name:
-            msg = f"Agent profile file for {name!r} belongs to {stored_name!r}; refusing to modify it."
-            raise AcpSessionError(msg)
-
     def write_agent_profile(self, data: dict[str, object]) -> dict[str, object]:
-        """Validate and persist an agent profile.
+        """Interpret masked fields from a prior read without exposing them in the reply."""
 
-        Masked MCP and ACP values (``"***"``) coming back from a prior read
-        are restored from the stored profile so a round-trip never destroys
-        real secrets.
-        """
         if not data.get("name"):
-            msg = "Agent profile name is required."
-            raise AcpSessionError(msg)
+            raise AcpSessionError("Agent profile name is required.")
         self.load_registries()
-        with profile_directory_lock(_agent_profile_directory()):
-            return self._write_agent_profile_locked(data)
+        name = _safe_profile_file_stem(data["name"], field_name="agent profile name")
+        try:
+            saved = UserAgentProfiles(self._agent_registry).write(
+                {**data, "name": name}, restore_masked=self._restore_agent_masks
+            )
+        except UserAgentProfileError as exc:
+            raise AcpSessionError(str(exc)) from exc
+        return {
+            "profile": {**agent_profile_summary(saved.profile), "builtin": self._agent_registry.is_builtin(name)},
+            "path": str(saved.path),
+            **({"ignored_fields": list(saved.ignored_fields)} if saved.ignored_fields else {}),
+        }
 
-    def _write_agent_profile_locked(self, data: dict[str, object]) -> dict[str, object]:
-        profile_data = dict(data)
-        profile_data["name"] = _safe_profile_file_stem(profile_data["name"], field_name="agent profile name")
-        name = str(profile_data["name"])
-        self._require_agent_profile_file_owner(name, self._stored_agent_profile_name(name))
-        profile_data.setdefault("id", uuid.uuid4().hex[:12])
+    def _restore_agent_masks(self, profile_data: dict[str, object]) -> None:
         existing = self._agent_registry.get(str(profile_data["name"]))
         ambiguous_identity = False
         if existing is None:
@@ -753,113 +712,32 @@ class AcpSessionManager:
             acp_restoration = _restore_masked_acp_secrets(profile_data, existing)
         _reject_unresolved_masked_mcp_secrets(profile_data, restoration=mcp_restoration)
         _reject_unresolved_masked_acp_secrets(profile_data, restoration=acp_restoration)
-        profile = _agent_profile_from_data(profile_data)
-        profile.name = _safe_profile_file_stem(profile.name, field_name="agent profile name")
-        ignored_fields: list[str] = []
-        if template := self._agent_registry.get_builtin_template(profile.name):
-            if "instructions" in profile_data and profile.instructions != template.instructions:
-                ignored_fields.append("instructions")
-            compaction = profile_data.get("compaction")
-            if (
-                isinstance(compaction, dict)
-                and "last_words_template" in compaction
-                and profile.compaction.last_words_template != template.compaction.last_words_template
-            ):
-                ignored_fields.append("compaction.last_words_template")
-        self._agent_registry.enforce_builtin_prompts(profile)
-        path = self._agent_registry.save(profile, user_dir=_agent_profile_directory())
-        self._agent_registry.register(profile)
-        return {
-            "profile": _agent_profile_info(profile, builtin=self._agent_registry.is_builtin(profile.name)),
-            "path": str(path),
-            **({"ignored_fields": ignored_fields} if ignored_fields else {}),
-        }
 
     def delete_agent_profile(self, name: str) -> dict[str, object]:
-        """Delete a user agent profile from disk and registry."""
-        self.load_registries()
-        with profile_directory_lock(_agent_profile_directory()):
-            return self._delete_agent_profile_locked(name)
 
-    def _delete_agent_profile_locked(self, name: str) -> dict[str, object]:
+        self.load_registries()
         name = _safe_profile_file_stem(name, field_name="agent profile name")
-        if self._agent_registry.is_builtin(name):
-            msg = f"Built-in agent profiles cannot be deleted; reset {name!r} instead."
-            raise AcpSessionError(msg)
-        if self._agent_registry.get(name) is None and (
-            builtin_name := self._agent_registry.resolve_builtin_filename(name)
-        ):
-            # No registered profile owns this spelling, but its filename may
-            # address a built-in's shadow on a case-insensitive filesystem.
-            msg = f"Built-in agent profiles cannot be deleted; reset {builtin_name!r} instead."
-            raise AcpSessionError(msg)
-        stored_name = self._stored_agent_profile_name(name)
-        self._require_agent_profile_file_owner(name, stored_name)
-        if stored_name is None:
-            return {"name": name, "deleted": False}
-        if self._agent_registry.get(name) is not None:
-            # Removal also saves changed user parents. Check the entire write
-            # set before deleting the child or changing any registry entries.
-            for parent in self._agent_registry.profiles_referencing(name):
-                if not self._agent_registry.is_builtin(parent.name):
-                    parent_owner = self._stored_agent_profile_name(parent.name)
-                    if parent_owner is None:
-                        # Do not recreate stale parents: multiple absent paths
-                        # can alias each other once cascade starts saving them.
-                        msg = (
-                            f"Parent agent profile file for {parent.name!r} is missing; "
-                            "refusing to recreate it during deletion."
-                        )
-                        raise AcpSessionError(msg)
-                    self._require_agent_profile_file_owner(parent.name, parent_owner)
         try:
-            AgentProfileEdits(self._agent_registry, directory=_agent_profile_directory()).delete(name, cascade=True)
-        except ProfileEditConflict as exc:
-            raise AcpSessionError(
-                f"Cannot verify ownership of agent profile file for {exc.name!r}. Reload and retry."
-            ) from exc
-        return {"name": name, "deleted": True}
+            deleted = UserAgentProfiles(self._agent_registry).delete(name)
+        except UserAgentProfileError as exc:
+            raise AcpSessionError(str(exc)) from exc
+        return {"name": name, "deleted": deleted}
 
     def reset_agent_profile(self, name: str) -> dict[str, object]:
-        """Reset a built-in agent while retaining Skills, MCP, Memory, and Extensions settings."""
-        self.load_registries()
-        with profile_directory_lock(_agent_profile_directory()):
-            return self._reset_agent_profile_locked(name)
 
-    def _reset_agent_profile_locked(self, name: str) -> dict[str, object]:
+        self.load_registries()
         name = _safe_profile_file_stem(name, field_name="agent profile name")
-        current = self._agent_registry.get(name)
-        template = self._agent_registry.get_builtin_template(name)
-        if current is None or template is None:
-            msg = f"Built-in agent profile not found: {name}"
-            raise AcpSessionError(msg)
-        stored_name = self._stored_agent_profile_name(name)
-        if stored_name == name:
-            self._agent_registry.migrate_builtin_prompts(_agent_profile_directory())
-        reset = self._agent_registry.build_builtin_reset(name, preserve_from=current)
-        if _agent_profile_reset_comparison_dict(reset) == _agent_profile_reset_comparison_dict(template):
-            changed = reset != current
-            # Only the actual owner may remove the file. A known twin is
-            # preserved; unreadable ownership already raised before this point.
-            if stored_name == name:
-                changed = delete_agent_profile(name) or changed
-        else:
-            changed = reset != current
-            if changed:
-                self._require_agent_profile_file_owner(name, stored_name)
-                self._agent_registry.save(reset, user_dir=_agent_profile_directory())
-        if changed:
-            self._agent_registry.register(reset)
-        return {
-            "profile": _agent_profile_info(reset, builtin=True),
-            "changed": changed,
-        }
+        try:
+            reset, changed = UserAgentProfiles(self._agent_registry).reset(name)
+        except UserAgentProfileError as exc:
+            raise AcpSessionError(str(exc)) from exc
+        return {"profile": {**agent_profile_summary(reset), "builtin": True}, "changed": changed}
 
     def list_model_profiles(self, *, selectable_only: bool = False) -> list[dict[str, object]]:
         """Return available model profile summaries."""
         self.load_registries()
         return [
-            _model_profile_info(profile)
+            model_profile_summary(profile)
             for profile in self._model_registry.list_profiles()
             if not selectable_only or is_model_profile_selectable(profile)
         ]
@@ -876,7 +754,7 @@ class AcpSessionManager:
         return profile
 
     def read_model_profile(self, profile_id: str) -> dict[str, object]:
-        """Return one model profile as JSON-like data without secrets."""
+        """Return the legacy local editor payload with its API key masked."""
         data = jsonable_dataclass(self.get_model_profile(profile_id))
         data["api_key"] = "***" if data.get("api_key") else ""
         # NOTE: only api_key is masked. ``http_headers`` and ``chat_options`` are
@@ -920,118 +798,68 @@ class AcpSessionManager:
                 )
                 raise AcpSessionError(msg)
             profile_data.setdefault("id", uuid.uuid4().hex[:12])
-        profile_data["id"] = _safe_profile_file_stem(profile_data["id"], field_name="model profile id")
-        profile = _model_profile_from_data(profile_data)
-        profile.id = _safe_profile_file_stem(profile.id, field_name="model profile id")
-        path = save_model_profile(profile)
-        self._model_registry.register(profile)
-        return {"profile": _model_profile_info(profile), "path": str(path)}
+        profile_id = _safe_profile_file_stem(profile_data["id"], field_name="model profile id")
+        profile_data["id"] = profile_id
+        try:
+            path = ModelProfileEdits(self._model_registry).save(profile_data)
+        except (ModelProfileLoadError, ValueError) as exc:
+            raise AcpSessionError(str(exc)) from exc
+        profile = self.get_model_profile(profile_id)
+        return {"profile": model_profile_summary(profile), "path": str(path)}
 
     def delete_model_profile(self, profile_id: str) -> dict[str, object]:
         """Delete a model profile from disk and registry."""
         self.load_registries()
         profile_id = _safe_profile_file_stem(profile_id, field_name="model profile id")
-        source_paths = self._model_registry.source_paths(profile_id)
-        deleted = False
-        # The same id may be registered from several files (an edit-save writes the
-        # canonical ``<id>.yaml`` next to the ``.yml`` it was loaded from). Remove
-        # every one of them, or a reload will resurrect the profile from the file
-        # that was left behind.  ``delete_model_profile`` validates ownership.
-        for path in source_paths:
-            if delete_model_profile(profile_id, path=path):
-                deleted = True
-        if not source_paths:
-            deleted = delete_model_profile(profile_id)
-        # Always drop the in-memory entry.  The file may already be gone (deleted
-        # externally), and leaving a stale entry keeps the profile selectable
-        # until the next process restart.
-        self._model_registry.remove(profile_id)
-        return {"id": profile_id, "deleted": deleted}
+        try:
+            result = ModelProfileEdits(self._model_registry).delete(profile_id)
+        except (ModelProfileLoadError, ValueError) as exc:
+            raise AcpSessionError(str(exc)) from exc
+        return {"id": profile_id, "deleted": result.deleted}
 
     def set_config_option(self, key: str, value: object) -> dict[str, object]:
-        """Persist a supported Chrys config option to the user settings document.
+        """Persist one option without reloading a session."""
+        commit = self._prepare_config_option(key, value)
+        return commit()
 
-        Validation is the settings store's own: the same coercer that will
-        read the value back judges it on the way in, and a rejected value
-        never reaches the file.
-
-        No ``os.environ`` mirror: a mirrored value would come back as the
-        ``ENV`` layer and outrank the very document this just wrote. The one
-        exception is the model pointer, whose environment entry is this
-        process's live selection channel, not a configuration source.
-
-        Document, pointer and published settings move together under one lock.
-        Concurrent requests reach this from separate worker threads, and the
-        pointer outranks the document it was written from — so two clients
-        setting a model interleaved can otherwise commit one profile to disk
-        and install the other as the live pointer, leaving a process whose
-        model changes when it restarts.
-        """
+    def _prepare_config_option(self, key: str, value: object) -> Callable[[], dict[str, object]]:
+        """Translate the legacy empty-string removal convention at the wire boundary."""
         option = _config_option(key)
-        text_value = "" if value is None else str(value)
-        with self._global_settings_lock:
-            result = (
-                persist({option.setting_key: text_value}) if text_value else persist({}, remove=(option.setting_key,))
-            )
+        text = "" if value is None else str(value)
+        save = self._defaults.prepare_write(option.setting_key, text or None, models=self._model_registry)
+
+        def commit() -> dict[str, object]:
             try:
-                result.require_saved()
+                stored = save()
             except ConfigValueError as exc:
-                msg = f"Could not save config option {key!r}. {exc}"
-                raise AcpSessionError(msg) from exc
-            stored = result.written[option.setting_key] if text_value else ""
-            if option.env_alias == MODEL_POINTER_ENV:
-                pointer = str(stored) if stored else None
-                set_model_pointer(pointer, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))
-            self._refresh_default_settings()
-        return {
-            "key": key,
-            "envKey": option.env_alias,
-            "settingKey": option.setting_key,
-            "value": _config_display_value(stored),
-        }
+                raise AcpSessionError(f"Could not save config option {key!r}. {exc}") from exc
+            return {
+                "key": key,
+                "envKey": option.env_alias,
+                "settingKey": option.setting_key,
+                "value": _config_display_value(stored),
+            }
+
+        return commit
 
     def get_config_options(self, session_id: str | None = None) -> dict[str, object]:
-        """Return supported config options: durable values plus provenance.
-
-        ``value`` is what the user document stores. The effective pair is
-        named ``baseValue``/``baseSource`` because without a ``session_id``
-        the manager — which holds many sessions — can only answer for its
-        base settings, not claim any one session's view. Passing a
-        ``session_id`` adds ``sessionValue``/``sessionSource`` read from that
-        session's own loaded settings.
-
-        The whole snapshot is taken inside the same transaction lock the
-        writers hold. Without it this read falls into the gap a write leaves
-        between committing the document and republishing the base settings —
-        the document's file lock is released at the first of those, not the
-        second — and the reply pairs the newly stored ``value`` with the
-        superseded ``baseValue``/``baseSource``, which is exactly the
-        contradiction the three fields exist to rule out. Taking the lock
-        before the document's own is the order every writer uses.
-        """
-        with self._global_settings_lock:
-            session_loaded = self.get(session_id).host.engine.loaded_settings if session_id else None
-            doc = read_yaml_doc(user_settings_path()) or {}
-            keys = frozenset(option.setting_key for option in _SUPPORTED_CONFIG_OPTIONS)
-            values, _ = flatten_user_doc(doc, keys)
-            base = self._loaded_settings
-            base_values = asdict(base.settings)
-            session_values = asdict(session_loaded.settings) if session_loaded is not None else {}
-        fields = _config_setting_fields()
-
+        """Project only the public options and keep their original wire order."""
+        session = self.get(session_id).host.engine.loaded_settings if session_id else None
+        values = self._defaults.read((option.setting_key for option in _SUPPORTED_CONFIG_OPTIONS), session=session)
         options: list[dict[str, object]] = []
         for option in _SUPPORTED_CONFIG_OPTIONS:
+            snapshot = values[option.setting_key]
             entry: dict[str, object] = {
                 "key": option.logical_key,
                 "envKey": option.env_alias,
                 "settingKey": option.setting_key,
-                "value": _config_display_value(values.get(option.setting_key, "")),
-                "baseValue": _config_display_value(base_values[fields[option.setting_key]]),
-                "baseSource": base.source_for(option.setting_key).layer.name.lower(),
+                "value": _config_display_value(snapshot.stored),
+                "baseValue": _config_display_value(snapshot.base),
+                "baseSource": snapshot.base_source.name.lower(),
             }
-            if session_loaded is not None:
-                entry["sessionValue"] = _config_display_value(session_values[fields[option.setting_key]])
-                entry["sessionSource"] = session_loaded.source_for(option.setting_key).layer.name.lower()
+            if snapshot.session_source is not None:
+                entry["sessionValue"] = _config_display_value(snapshot.session)
+                entry["sessionSource"] = snapshot.session_source.name.lower()
             options.append(entry)
         payload: dict[str, object] = {"options": options}
         if session_id:
@@ -1136,7 +964,7 @@ class AcpSessionManager:
             mcp_overlay = _mcp_overlay(mcp_servers)
             # Off-thread: the load reads settings files. Derived per session
             # because each session's cwd names its own project trust domain.
-            session_loaded = await asyncio.to_thread(self._session_loaded_settings, resolved_cwd)
+            session_loaded = await asyncio.to_thread(self._defaults.for_workspace, resolved_cwd)
             if warnings is not None:
                 warnings.extend(settings_warning_events(session_loaded))
             host, title_updater = self._build_host(
@@ -1216,7 +1044,7 @@ class AcpSessionManager:
                     if additional_directories is not None
                     else None
                 )
-                session_loaded = await asyncio.to_thread(self._session_loaded_settings, resolved_cwd)
+                session_loaded = await asyncio.to_thread(self._defaults.for_workspace, resolved_cwd)
                 host, title_updater = self._build_host(
                     profile_name="",
                     session_id=canonical_id,
@@ -1791,7 +1619,7 @@ class AcpSessionManager:
             result = await self._reload_settings_locked(
                 session, warnings=warnings, follow_process_model=follow_process_model
             )
-        await asyncio.to_thread(self._refresh_default_settings)
+        await asyncio.to_thread(self._defaults.refresh)
         return result
 
     async def _reload_settings_locked(
@@ -1845,7 +1673,7 @@ class AcpSessionManager:
             unfinished = str(exc)
         try:
             async with asyncio.timeout_at(deadline):
-                await asyncio.to_thread(self._refresh_default_settings, strict=True)
+                await asyncio.to_thread(self._defaults.refresh, strict=True)
         except Exception:
             # Installed already, and a new session reads the files for itself.
             logger.warning("Could not refresh the ACP defaults after a full reload", exc_info=True)
@@ -1885,21 +1713,12 @@ class AcpSessionManager:
         """
         session = self.get(session_id)
         async with self._mutating_session(session):
-            choosing_model = _config_option(key).env_alias == MODEL_POINTER_ENV
-            if choosing_model and isinstance(value, str) and value and not is_managed_model_route(value):
-                # Another editor may have reassigned the name. Resolve it against
-                # current files without changing the live registry before the save.
-                models = self._model_registry
-                if models.user_directory is not None and models.get(value) is None:
-                    profiles = ProfileReload(None, models)
-                    await asyncio.to_thread(profiles.scan, read_only=True)
-                    profiles.check_versions()
-                    models = profiles.models
-                value = stable_model_selector(models, value)
+            save = self._prepare_config_option(key, value)
             # Let the settings write finish even if the caller cancels while it takes the file lock.
-            result = await finish_close(asyncio.create_task(asyncio.to_thread(self.set_config_option, key, value)))
-            await self._reload_settings_locked(session, warnings=warnings, follow_process_model=choosing_model)
-        await asyncio.to_thread(self._refresh_default_settings)
+            result = await finish_close(asyncio.create_task(asyncio.to_thread(save)))
+            await self._reload_settings_locked(
+                session, warnings=warnings, follow_process_model=result["settingKey"] == MODEL_POINTER_KEY
+            )
         return result
 
     async def set_workspace(
@@ -2407,85 +2226,6 @@ class AcpSessionManager:
         )
         raise AcpSessionError(msg)
 
-    def _session_loaded_settings(self, cwd: str) -> LoadedSettings:
-        """Derive one session's settings under its own project trust domain.
-
-        The manager's base settings are deliberately workdir-free — a
-        manager-level project layer would leak one session's trust decisions
-        into every other — so each session re-loads with its resolved cwd as
-        the project root. Everything process-wide still flows from the base:
-        RESTART values are held at what this process is running on, the
-        command line keeps the credit for what it decided, and the launch-time
-        ``--ask-user-timeout`` is carried across as the CLI layer it is, since
-        a re-read of the environment cannot produce it. Under the global
-        settings lock so the base read cannot straddle a concurrent write's
-        document/publish gap.
-        """
-        with self._global_settings_lock:
-            base = self._loaded_settings
-            candidate = load_settings(
-                workdir=Path(cwd),
-                eval_context=EvalContext(
-                    frontend_default_max_transient_retries=base.settings.frontend_default_max_transient_retries
-                ),
-            )
-            candidate = _past_stale_seeded_pointer(candidate)
-            loaded, _deferred = route_restart_settings(reattribute_command_line(candidate, base), base)
-            return loaded.overlay(Source.CLI, ask_user_timeout_seconds=base.settings.ask_user_timeout_seconds)
-
-    def _refresh_default_settings(self, *, strict: bool = False) -> None:
-        # Read, route and publish as one step. Every writer refreshes after its
-        # own write, so serializing this makes the last refresh to publish also
-        # the last to read — without the lock, two clients configuring two
-        # sessions at once can have the slower one publish a snapshot taken
-        # before the faster one's write, and every session created afterwards
-        # runs on settings that are on disk but not in this manager. Taken here
-        # rather than only at the write sites because a reload refreshes too.
-        with self._global_settings_lock:
-            # The launch-time ``--ask-user-timeout`` is a CLI value, not something a
-            # settings reload can produce, so it is carried across as the
-            # layer it came from rather than folded into the new load.
-            timeout = self._loaded_settings.settings.ask_user_timeout_seconds
-            # RESTART routing applies to future sessions too: one process, one
-            # value, so a host built after this refresh must not act on a value
-            # the already-running hosts cannot. The deferred keys need no report
-            # here — the session that triggered the refresh had its own reload,
-            # which already said so on its bus.
-            #
-            # Strict after a full reload: an unreadable file then raises, leaving
-            # the defaults as they were. That read's model is for the session that
-            # asked; these defaults say what a new session will get.
-            if strict:
-                load_settings(manual_reload=True, session_scoped_model=True)
-            fresh = _past_stale_seeded_pointer(load_settings())
-            loaded, _deferred = route_restart_settings(fresh, self._loaded_settings)
-            self._loaded_settings = loaded.overlay(Source.CLI, ask_user_timeout_seconds=timeout)
-
-
-def _past_stale_seeded_pointer(loaded: LoadedSettings) -> LoadedSettings:
-    """Let the file's current model through a pointer that startup seeded from an older version of it.
-
-    Startup parks the file's model in the process pointer, credited to the file,
-    and the pointer outranks the file on every later load. A session built after
-    the file changed would start on what it used to say, so it takes the file's
-    value now and keeps it until a process-wide model choice is made.
-    A pointer from any other source (a shell export, a process-wide selection)
-    is a real choice and stands, as it does when the file cannot be read.
-    """
-    origin = loaded.source_for(MODEL_POINTER_KEY)
-    value = loaded.file_model
-    if origin.layer is not Source.USER or loaded.document_error is not None or loaded.settings.model_profile == value:
-        return loaded
-    settled = SessionDefaultModel(
-        value, origin if value else SettingOrigin(layer=Source.DEFAULT), model_selection_revision()
-    )
-    return replace(
-        loaded,
-        settings=replace(loaded.settings, model_profile=value),
-        provenance={**loaded.provenance, MODEL_POINTER_KEY: settled.origin},
-        session_default_model=settled,
-    )
-
 
 def _report_line(line: MessageRef) -> dict[str, JsonValue] | None:
     """One line of a full reload's summary, saying what an ACP server does rather than what the TUI does."""
@@ -2611,28 +2351,6 @@ def _workspace_from_dirs(
     return Workspace(primary_cwd=primary_cwd, working_dirs=dirs)
 
 
-def _agent_profile_directory() -> Path:
-    from chrys.foundation.platform import get_platform
-
-    return get_platform().config_dir / "agents"
-
-
-def _agent_profile_from_data(data: dict[str, object]) -> AgentProfile:
-    with tempfile.TemporaryDirectory(prefix="chrys-agent-profile-") as temp_dir:
-        stem = _safe_profile_file_stem(data.get("name", "profile"), field_name="agent profile name")
-        path = Path(temp_dir) / f"{stem}.yaml"
-        path.write_text(dump_yaml(data), encoding="utf-8")
-        return load_agent_profile_from_yaml(path)
-
-
-def _model_profile_from_data(data: dict[str, object]) -> ModelProfile:
-    with tempfile.TemporaryDirectory(prefix="chrys-model-profile-") as temp_dir:
-        stem = _safe_profile_file_stem(data.get("id", "model"), field_name="model profile id")
-        path = Path(temp_dir) / f"{stem}.yaml"
-        path.write_text(dump_yaml(data), encoding="utf-8")
-        return load_model_profile_from_yaml(path)
-
-
 def _mcp_config_from_data(data: dict[str, object]) -> MCPServerConfig:
     payload = dict(data)
     if "name" not in payload:
@@ -2648,26 +2366,7 @@ def _mcp_config_from_data(data: dict[str, object]) -> MCPServerConfig:
     # ACP client-supplied headers must stay literal; profile-owned YAML is the
     # only MCP path that resolves {{ENV_VAR}} templates.
     payload["resolve_header_templates"] = False
-    agent = _agent_profile_from_data(
-        {
-            "name": "MCP Test",
-            "id": "mcp-test",
-            "tools": {"mcp": [payload]},
-        }
-    )
-    if not agent.tools.mcp:
-        msg = "MCP server config is invalid."
-        raise AcpSessionError(msg)
-    return agent.tools.mcp[0]
-
-
-def _config_setting_fields() -> dict[str, str]:
-    """Map each supported setting key to its ``Settings`` attribute name."""
-    from chrys.foundation.config.settings import Settings
-    from chrys.foundation.config.spec import field_names_by_key
-
-    names = field_names_by_key(Settings)
-    return {option.setting_key: names[option.setting_key] for option in _SUPPORTED_CONFIG_OPTIONS}
+    return parse_mcp_server(payload)
 
 
 def _config_display_value(stored: object) -> str:
@@ -2888,30 +2587,6 @@ def _session_info(meta: ChatSessionMeta, cwd: str, roots: list[str]) -> acp_sche
     )
 
 
-def _agent_profile_info(profile: AgentProfile, *, builtin: bool) -> dict[str, object]:
-    return {
-        "id": profile.id,
-        "name": profile.name,
-        "displayName": profile.display_name,
-        "description": profile.description,
-        "subAgentOnly": profile.sub_agent_only,
-        "builtin": builtin,
-    }
-
-
-def _agent_profile_reset_comparison_dict(profile: AgentProfile) -> dict[str, Any]:
-    """Serialize after normalizing the order-insensitive Skills extension list."""
-    normalized = deepcopy(profile)
-    normalized.skills.script_extensions = sorted(normalized.skills.script_extensions)
-    data = agent_profile_to_dict(normalized)
-    data.pop("instructions", None)
-    if isinstance(compaction := data.get("compaction"), dict):
-        compaction.pop("last_words_template", None)
-        if not compaction:
-            data.pop("compaction")
-    return data
-
-
 _MASK = "***"
 
 
@@ -3130,19 +2805,6 @@ def _safe_profile_file_stem(value: object, *, field_name: str) -> str:
         msg = f"{field_name} must be a filename-safe value, not a path."
         raise AcpSessionError(msg)
     return stem
-
-
-def _model_profile_info(profile: ModelProfile) -> dict[str, object]:
-    return {
-        "id": profile.id,
-        "name": profile.name,
-        "provider": profile.provider,
-        "apiStyle": profile.api_style,
-        "modelId": profile.model_id,
-        "maxContextTokens": profile.max_context_tokens,
-        "stream": profile.stream,
-        "vision": profile.vision,
-    }
 
 
 def jsonable_dataclass(value: object) -> dict[Any, Any]:

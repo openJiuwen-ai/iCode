@@ -834,10 +834,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         return coordinator if isinstance(coordinator, SettingsCoordinator) else None
 
     def _on_settings_written(self, result: PersistResult) -> None:
-        handle = cast("ChrysApp", self.app).settings_handle
-        handle.confirm_written(result.written)
-        if "approval.default_mode" in result.written:
-            handle.note_approval_default_written(result.written["approval.default_mode"])
+        result.confirm(cast("ChrysApp", self.app).settings_handle)
         coordinator = self._existing_settings_coordinator()
         if coordinator is not None:
             coordinator.on_written(result)

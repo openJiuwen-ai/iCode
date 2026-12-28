@@ -11,9 +11,9 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from chrys.app.acp import session_manager
 from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionManager
+from chrys.orchestration import session_defaults
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.state.store import JsonFileStateStore
 from chrys.service.workspaces.registry import WorkspaceRegistry
@@ -27,7 +27,7 @@ from tests.support.workspace_registry import save_chat_session
 async def workspace_acp(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncIterator[AcpSessionManager]:
     loaded, profiles, models = mock_workspace_runtime(monkeypatch)
     monkeypatch.setattr(
-        session_manager, "load_settings", create_autospec(session_manager.load_settings, return_value=loaded)
+        session_defaults, "load_settings", create_autospec(session_defaults.load_settings, return_value=loaded)
     )
     async with running_acp_manager(
         loaded,

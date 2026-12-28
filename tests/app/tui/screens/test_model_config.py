@@ -421,6 +421,28 @@ async def test_first_save_with_no_global_default_promotes_and_close_adopts() -> 
     assert os.environ["CHRYS_MODEL_PROFILE"] == "model-a"
 
 
+async def test_model_save_requests_reload_after_default_write_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chrys.service.profiles.models import env_bridge
+
+    def deny_default(_profile_id: str) -> None:
+        raise PermissionError("read-only settings")
+
+    monkeypatch.setattr(env_bridge, "set_global_default_profile_id", deny_default)
+    registry, original = single_profile_registry()
+    async with open_model_config(registry) as (screen, _pilot):
+        screen.query_one("#mc-name", Input).value = "Updated"
+        with pytest.raises(PermissionError, match="read-only settings"):
+            await screen._save_only()
+        assert screen._cancel_result() == "updated"
+        assert screen.query_one("#mc-list", OptionList).get_option(original.id).prompt.plain == "Updated"
+
+    reloaded = ModelProfileRegistry()
+    reloaded.load_all()
+    saved = reloaded.get(original.id)
+    assert saved is not None and saved.name == "Updated"
+    assert env_bridge.get_global_default_profile_id() == ""
+
+
 async def test_save_does_not_override_existing_global_default() -> None:
     from chrys.service.profiles.models.env_bridge import (
         get_global_default_profile_id,

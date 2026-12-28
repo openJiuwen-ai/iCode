@@ -21,6 +21,7 @@ from chrys.foundation.config.warnings import settings_warning_events
 from chrys.foundation.events.types import Warning
 from chrys.orchestration.local_session import load_local_profiles
 from chrys.orchestration.startup import bootstrap_runtime
+from chrys.sdk import agent_profile_summary, model_profile_summary
 from chrys.service.plugins.runtime import discover_profiles
 from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_selector
 from chrys.service.profiles.agents.registry import resolve_profile_selector as resolve_agent_profile_selector
@@ -214,32 +215,17 @@ def _write_json(payload: dict[str, object]) -> None:
 def _agent_payload(row: _AgentRow) -> dict[str, object]:
     profile = row.profile
     return {
-        "id": profile.id,
-        "name": profile.name,
-        "displayName": profile.display_name,
-        "description": profile.description,
+        **agent_profile_summary(profile),
         "default": row.is_default,
         "model": row.model,
         "source": row.source,
         "kind": "acp" if profile.acp is not None else "kernel",
-        "subAgentOnly": profile.sub_agent_only,
         "launchableAsMain": profile.acp is None and not profile.sub_agent_only,
     }
 
 
 def _model_payload(row: _ModelRow) -> dict[str, object]:
-    profile = row.profile
-    return {
-        "id": profile.id,
-        "name": profile.name,
-        "provider": profile.provider,
-        "apiStyle": profile.api_style,
-        "modelId": profile.model_id,
-        "maxContextTokens": profile.max_context_tokens,
-        "stream": profile.stream,
-        "vision": profile.vision,
-        "active": row.is_active,
-    }
+    return {**model_profile_summary(row.profile), "active": row.is_active}
 
 
 def _print_agents(rows: list[_AgentRow]) -> None:

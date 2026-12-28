@@ -155,6 +155,7 @@ class _Harness:
 
     def _on_written(self, result: PersistResult) -> None:
         # The queue is built before the coordinator; resolve it late.
+        result.confirm(self.handle)
         self.coordinator.on_written(result)
 
     async def install_engine(self, *, reject: bool = False, reinstall: Settings | None = None) -> None:
@@ -247,7 +248,7 @@ async def test_written_values_project_until_the_live_settings_catch_up(monkeypat
     # The reload installs the new document: desired is pruned, projection reads live.
     h.handle.install(LoadedSettings(settings=Settings(session_title_auto=False), provenance={}))
     h.coordinator.on_reloaded()
-    assert h.coordinator._desired == {}
+    assert h.coordinator._edits._desired == {}
     assert h.coordinator.projected_value(_RELOAD_KEY) is False
 
 
@@ -298,14 +299,14 @@ async def test_greyed_layers_project_the_value_in_force_and_drop_desired(monkeyp
     h.coordinator.on_written(_written(**{_RELOAD_KEY: False}))
 
     assert h.coordinator.projected_value(_RELOAD_KEY) is True
-    assert h.coordinator._desired == {}
+    assert h.coordinator._edits._desired == {}
 
 
 async def test_restart_keys_are_pending_only_while_they_differ_from_the_process_value(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     h = _Harness(monkeypatch)
-    assert h.coordinator.restart_in_force[_RESTART_KEY] is False
+    assert h.coordinator._edits.restart_in_force[_RESTART_KEY] is False
     assert h.coordinator.restart_pending_keys() == frozenset()
 
     h.coordinator.on_written(_written(**{_RESTART_KEY: True}))
@@ -322,7 +323,7 @@ async def test_restart_keys_are_pending_only_while_they_differ_from_the_process_
     h.coordinator.on_written(_written(**{_RESTART_KEY: True}))
     h.handle.install(LoadedSettings(settings=Settings(otel_enabled=True), provenance={}))
     h.coordinator.on_reloaded()
-    assert h.coordinator.restart_in_force[_RESTART_KEY] is False
+    assert h.coordinator._edits.restart_in_force[_RESTART_KEY] is False
     assert h.coordinator.projected_value(_RESTART_KEY) is True
 
 
@@ -334,7 +335,7 @@ async def test_default_writes_are_projected_and_live_keys_are_ignored(monkeypatc
     h.coordinator.on_written(_written(**{_LIVE_KEY: "chrys-legacy"}))
 
     assert h.coordinator.projected_value("approval.default_mode") == "auto"
-    assert h.coordinator._desired == {}  # the shared handle already matches the write
+    assert h.coordinator._edits._desired == {}  # the shared handle already matches the write
     assert h.dialog.reprojections == 2
 
 
@@ -349,7 +350,7 @@ async def test_closing_flushes_then_publishes_one_reload_and_acks_it(monkeypatch
     assert h.recorder.calls == [({_RELOAD_KEY: False}, ())]
     assert h.reloads == 1
     assert h.coordinator.reload_dirty() is False
-    assert h.coordinator._desired == {}
+    assert h.coordinator._edits._desired == {}
     assert h.coordinator._finalize_task is None
 
 
@@ -628,7 +629,7 @@ async def test_an_external_reload_prunes_desired_but_keeps_the_dirty_flag(monkey
     h.handle.install(LoadedSettings(settings=Settings(session_title_auto=False), provenance={}))
     h.coordinator.on_reloaded()
 
-    assert h.coordinator._desired == {}
+    assert h.coordinator._edits._desired == {}
     assert h.coordinator.reload_dirty() is True
     assert h.dialog.reprojections == 2
 

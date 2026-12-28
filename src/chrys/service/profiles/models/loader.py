@@ -17,6 +17,7 @@ from chrys.service.profiles.file_scan import (
     ProfileDirScan,
     ProfileLoadError,
     is_filename_safe_profile_name,
+    read_profile_bytes,
     read_profile_mapping,
     scan_profiles,
     silent_profile_read,
@@ -34,6 +35,7 @@ from chrys.service.profiles.models.schema import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -219,13 +221,23 @@ def load_profile_from_yaml(path: Path) -> ModelProfile:
         ModelProfileLoadError: If the file cannot be read or is missing required fields.
     """
     try:
-        text = decode_bytes(path.read_bytes(), errors="strict")
+        text = decode_bytes(read_profile_bytes(path), errors="strict")
     except FileNotFoundError as e:
         raise ModelProfileLoadError(f"Model profile file not found: {path}") from e
     except (OSError, UnicodeError) as e:
         raise ModelProfileLoadError(f"Cannot read model profile file {path}: {e}") from e
 
     return _parse_profile(path, text)
+
+
+def stored_profile(path: Path) -> ModelProfile | None:
+    """Only a missing file means the path has no owner."""
+    try:
+        return load_profile_from_yaml(path)
+    except ModelProfileLoadError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            return None
+        raise
 
 
 def _parse_profile(path: Path, text: str) -> ModelProfile:
@@ -315,18 +327,16 @@ def parse_model_mapping(data: dict[str, Any], path: Path) -> ModelProfile:
         raise ModelProfileLoadError(f"Invalid model profile structure in {path}: {e}") from e
 
 
-def _scan(directory: Path) -> ProfileDirScan[ModelProfile]:
-    return scan_profiles(directory, _parse_profile, ModelProfileLoadError, skip_hidden=False)
-
-
 def read_profile_dir(directory: Path) -> ProfileDirScan[ModelProfile]:
     """Read *directory* without reporting on it: for a "why did this miss" re-read."""
     with silent_profile_read():
-        return _scan(directory)
+        return scan_profile_dir(directory)
 
 
-def scan_profile_dir(directory: Path) -> ProfileDirScan[ModelProfile]:
-    scan = _scan(directory)
+def scan_profile_dir(directory: Path | None, *, tracked_paths: Iterable[Path] = ()) -> ProfileDirScan[ModelProfile]:
+    scan = scan_profiles(
+        directory, _parse_profile, ModelProfileLoadError, skip_hidden=False, tracked_paths=tracked_paths
+    )
     for path, issue in scan.invalid.items():
         logger.warning("Skipping invalid model profile %s: %s", path, issue.reason)
     return scan

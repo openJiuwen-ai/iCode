@@ -13,9 +13,10 @@ from typing import TYPE_CHECKING, Literal
 
 from chrys.app.tui.screens.main.model_indicator import model_lock_notice
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, PendingAgentEdit
-from chrys.foundation.config.errors import config_error_display
+from chrys.foundation.config.errors import ConfigError, config_error_display
 from chrys.foundation.i18n import msg
 from chrys.sdk import AgentProfileSwitch, ApprovalMode, ApprovalModes, SessionSettings, SettingsReload
+from chrys.service.profiles.models.resolver import canonical_model_id
 
 _BUSY_TITLE = msg("tui.config.title.busy", fallback="Busy")
 _MODEL_LOCKED_TITLE = msg("tui.config.title.model_locked", fallback="Model Locked")
@@ -66,7 +67,6 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.main.settings_coordinator import SettingsCoordinator
     from chrys.sdk import InputReceipt
     from chrys.service.profiles.agents.schema import AgentProfile
-    from chrys.service.profiles.models.registry import ModelProfileRegistry
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,21 +99,6 @@ def resolve_approval_mode(arg: str, current: ApprovalMode) -> ApprovalMode:
         ApprovalMode.AUTO: ApprovalMode.BYPASS,
         ApprovalMode.BYPASS: ApprovalMode.MANUAL,
     }[current]
-
-
-def _canonical_active_model_profile_id(
-    model_registry: ModelProfileRegistry | None,
-    profile_selector: str = "",
-) -> str:
-    """Canonicalize an explicit model-profile selector without consulting other state."""
-    from chrys.service.profiles.models.resolver import resolve_profile_selector
-
-    if not profile_selector or model_registry is None:
-        return profile_selector
-    profile = resolve_profile_selector(model_registry, profile_selector)
-    if profile is None:
-        return profile_selector
-    return profile.id
 
 
 class RuntimeConfigController:
@@ -319,7 +304,7 @@ class RuntimeConfigController:
             self._view.push_screen(
                 ModelConfigScreen(
                     registry,
-                    _canonical_active_model_profile_id(registry, global_default_profile_id),
+                    canonical_model_id(registry, global_default_profile_id),
                     read_only=self._config_read_only(),
                 ),
                 _on_result,
@@ -343,42 +328,18 @@ class RuntimeConfigController:
         if not result:
             return
 
-        registry = self._services.model_registry
-        if registry is not None:
-            directory, profiles = await asyncio.to_thread(registry.read_profiles)
-            registry.install_profiles(directory, profiles)
-        await self._adopt_global_default_when_nothing_active()
+        from chrys.sdk import refresh_edited_models
+
+        try:
+            await refresh_edited_models(self._services.model_registry)
+        except ConfigError as exc:
+            self._view.notify(config_error_display(exc), title=_MODEL_SETTINGS_TITLE.bind(), severity="error")
+            return
         # The engine drops whatever the reload finds gone (the session's own model included).
         await self.reload_settings(SettingsReload())
         if result == "updated":
             self._view.notify(_MODEL_PROFILE_UPDATED.bind(), title=_MODEL_SETTINGS_TITLE.bind())
         self._callbacks.debug("ModelConfig", result)
-
-    async def _adopt_global_default_when_nothing_active(self) -> None:
-        """Point the runtime at the file default when no usable profile is active.
-
-        Saving a first model profile claims the empty global default; the
-        closing reload should then resolve that profile instead of the
-        built-in placeholder. A process pointer that still resolves to a
-        selectable profile is never overridden — explicit selections keep
-        winning. A dangling or hollow pointer (its profile was deleted or
-        the models directory changed behind our back) carries no selection
-        worth preserving, so it is repointed like the empty case; without
-        a registry to validate against, any non-empty pointer is preserved.
-        """
-        from chrys.service.profiles.models.env_bridge import get_active_profile_id, get_global_default_profile_id
-        from chrys.service.profiles.models.resolver import resolve_selectable_profile
-
-        registry = self._services.model_registry
-        active_id = get_active_profile_id()
-        if active_id and (registry is None or resolve_selectable_profile(registry, active_id) is not None):
-            return
-        default_id = await asyncio.to_thread(get_global_default_profile_id)
-        if default_id and (registry is None or resolve_selectable_profile(registry, default_id) is not None):
-            from chrys.foundation.config.runtime_pointer import set_model_pointer
-            from chrys.foundation.config.spec import SettingOrigin, Source
-
-            set_model_pointer(default_id, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))
 
     def resolve_profile_name(self) -> str:
         """The current agent's profile name; matched by display name only until the engine reports it."""
@@ -462,7 +423,7 @@ class RuntimeConfigController:
                 plugin_context=self.plugin_tool_context(),
                 active_profile_name=active_name,
                 model_registry=self._services.model_registry,
-                active_model_profile_id=_canonical_active_model_profile_id(
+                active_model_profile_id=canonical_model_id(
                     self._services.model_registry,
                     self._services.active_model_profile_id,
                 ),
@@ -502,7 +463,6 @@ class RuntimeConfigController:
 
     async def on_agent_config_result(self, result: str) -> None:
         """Handle agent config modal result — reload and optionally switch."""
-        from chrys.foundation.config.errors import ConfigError
 
         runtime = self._state.runtime
         if not result and runtime.pending_agent_edit is None:
