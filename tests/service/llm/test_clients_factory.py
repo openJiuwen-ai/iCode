@@ -936,6 +936,12 @@ _ROUTE_HOOKS = {
 }
 
 
+def _assert_verified(verify: object) -> None:
+    assert isinstance(verify, ssl.SSLContext)
+    assert verify.verify_mode == ssl.CERT_REQUIRED
+    assert verify.check_hostname is True
+
+
 def _pop_hook_names(kwargs: dict[str, Any]) -> dict[str, list[str]]:
     """Remove the client's event hooks from *kwargs* and return their qualified names."""
     return {event: [hook.__qualname__ for hook in hooks] for event, hooks in kwargs.pop("event_hooks").items()}
@@ -959,7 +965,8 @@ def test_profile_http_client_default_profile_builds_the_sdk_default_client(monke
 
     assert isinstance(client, _Spy)
     assert _pop_hook_names(calls[0]) == _ROUTE_HOOKS
-    assert calls == [{"verify": True, "timeout": timeout, "follow_redirects": True}]
+    _assert_verified(calls[0].pop("verify"))
+    assert calls == [{"timeout": timeout, "follow_redirects": True}]
 
 
 def test_profile_http_client_raw_http_logging_prebuilds_with_event_hooks(
@@ -987,7 +994,7 @@ def test_profile_http_client_raw_http_logging_prebuilds_with_event_hooks(
     )
 
     assert isinstance(client, _Spy)
-    assert calls[0]["verify"] is True
+    _assert_verified(calls[0]["verify"])
     assert calls[0]["timeout"] is timeout
     assert calls[0]["follow_redirects"] is True
     assert _pop_hook_names(calls[0]) == {
@@ -1047,7 +1054,7 @@ def test_profile_http_client_bypass_proxy_disables_proxy_mounts_without_env_patc
     assert isinstance(client, _Spy)
     assert snapshots == ["original.example"]
     assert os.environ["NO_PROXY"] == "original.example"
-    assert client.kwargs["verify"] is True
+    _assert_verified(client.kwargs["verify"])
     assert client.kwargs["timeout"] is timeout
     assert client.kwargs["mounts"] == {
         "http://": None,
@@ -1127,6 +1134,7 @@ async def test_profile_http_client_bypass_proxy_reaches_origin_when_proxy_env_is
 
 @pytest.mark.asyncio
 async def test_profile_http_client_verify_ssl_false_accepts_self_signed_https(
+    monkeypatch: pytest.MonkeyPatch,
     direct_route,
     local_http_server,
     self_signed_server_ssl_context,
@@ -1134,25 +1142,20 @@ async def test_profile_http_client_verify_ssl_false_accepts_self_signed_https(
     """Owned model HTTP clients thread verify=False into actual TLS handshakes."""
     import httpx
 
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
     async with local_http_server(
         b"self-signed",
         scheme="https",
         ssl_context=self_signed_server_ssl_context,
     ) as server:
-        control = httpx.AsyncClient(timeout=LOOPBACK_TIMEOUT, trust_env=False)
-        try:
+        async with _build_profile_http_client(_profile(), LOOPBACK_TIMEOUT) as control:
             with pytest.raises(httpx.ConnectError) as info:
                 await control.get(f"{server.url}/tls")
             assert_certificate_verification_failed(info.value)
-        finally:
-            await control.aclose()
 
-        client = _build_profile_http_client(_profile(verify_ssl=False), LOOPBACK_TIMEOUT)
-        assert client is not None
-        try:
+        async with _build_profile_http_client(_profile(verify_ssl=False), LOOPBACK_TIMEOUT) as client:
             response = await client.get(f"{server.url}/tls")
-        finally:
-            await client.aclose()
 
     assert response.text == "self-signed"
     assert server.hits == ["GET /tls HTTP/1.1"]
