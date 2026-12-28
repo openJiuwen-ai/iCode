@@ -55,6 +55,12 @@ def _require_filename_safe_id(profile_id: str) -> None:
         raise ValueError(msg)
 
 
+def profile_path(profile_id: str) -> Path:
+    """Resolve a safe canonical file for user edits."""
+    _require_filename_safe_id(profile_id)
+    return user_profiles_dir() / f"{profile_id}.yaml"
+
+
 def save_profile(profile: ModelProfile) -> Path:
     """Serialize *profile* to YAML and write to ``~/.chrys/models/{id}.yaml``.
 
@@ -63,10 +69,8 @@ def save_profile(profile: ModelProfile) -> Path:
     Raises:
         ValueError: If ``profile.id`` is not filename-safe.
     """
-    _require_filename_safe_id(profile.id)
-    target_dir = user_profiles_dir()
-    target_dir.mkdir(parents=True, exist_ok=True)
-    path = target_dir / f"{profile.id}.yaml"
+    path = profile_path(profile.id)
+    path.parent.mkdir(parents=True, exist_ok=True)
     data = profile_to_dict(profile)
     text = dump_yaml(data)
     path.write_text(text, encoding="utf-8")

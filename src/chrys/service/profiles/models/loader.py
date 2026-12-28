@@ -17,6 +17,7 @@ from chrys.service.profiles.file_scan import (
     ProfileDirScan,
     ProfileLoadError,
     is_filename_safe_profile_name,
+    read_profile_bytes,
     read_profile_mapping,
     scan_profiles,
     silent_profile_read,
@@ -219,13 +220,23 @@ def load_profile_from_yaml(path: Path) -> ModelProfile:
         ModelProfileLoadError: If the file cannot be read or is missing required fields.
     """
     try:
-        text = decode_bytes(path.read_bytes(), errors="strict")
+        text = decode_bytes(read_profile_bytes(path), errors="strict")
     except FileNotFoundError as e:
         raise ModelProfileLoadError(f"Model profile file not found: {path}") from e
     except (OSError, UnicodeError) as e:
         raise ModelProfileLoadError(f"Cannot read model profile file {path}: {e}") from e
 
     return _parse_profile(path, text)
+
+
+def stored_profile(path: Path) -> ModelProfile | None:
+    """Only a missing file means the path has no owner."""
+    try:
+        return load_profile_from_yaml(path)
+    except ModelProfileLoadError as exc:
+        if isinstance(exc.__cause__, FileNotFoundError):
+            return None
+        raise
 
 
 def _parse_profile(path: Path, text: str) -> ModelProfile:

@@ -53,10 +53,7 @@ class ModelProfileRegistry:
         view = ModelProfileRegistry()
         view.managed = self.managed.copy()
         view._user_dir = self._user_dir
-        # A directory rescan can only replace files it actually owns.
-        directory = self.directory
-        view.sources = {path: p for path, p in self.sources.items() if path.parent != directory}
-        disk_ids = {p.id for path, p in self.sources.items() if path not in view.sources}
+        disk_ids = {p.id for p in self.sources.values()}
         view._profiles = {key: p for key, p in self._profiles.items() if key not in disk_ids}
         return view
 

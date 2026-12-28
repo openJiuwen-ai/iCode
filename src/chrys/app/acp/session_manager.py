@@ -118,6 +118,7 @@ from chrys.service.profiles.diagnostics import (
     selectable_model_labels,
 )
 from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
+from chrys.service.profiles.models.loader import ModelProfileLoadError
 from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
@@ -799,7 +800,10 @@ class AcpSessionManager:
             profile_data.setdefault("id", uuid.uuid4().hex[:12])
         profile_id = _safe_profile_file_stem(profile_data["id"], field_name="model profile id")
         profile_data["id"] = profile_id
-        path = ModelProfileEdits(self._model_registry).save(profile_data)
+        try:
+            path = ModelProfileEdits(self._model_registry).save(profile_data)
+        except (ModelProfileLoadError, ValueError) as exc:
+            raise AcpSessionError(str(exc)) from exc
         profile = self.get_model_profile(profile_id)
         return {"profile": model_profile_summary(profile), "path": str(path)}
 
@@ -807,7 +811,10 @@ class AcpSessionManager:
         """Delete a model profile from disk and registry."""
         self.load_registries()
         profile_id = _safe_profile_file_stem(profile_id, field_name="model profile id")
-        result = ModelProfileEdits(self._model_registry).delete(profile_id)
+        try:
+            result = ModelProfileEdits(self._model_registry).delete(profile_id)
+        except (ModelProfileLoadError, ValueError) as exc:
+            raise AcpSessionError(str(exc)) from exc
         return {"id": profile_id, "deleted": result.deleted}
 
     def set_config_option(self, key: str, value: object) -> dict[str, object]:

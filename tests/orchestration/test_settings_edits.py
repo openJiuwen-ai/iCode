@@ -187,3 +187,32 @@ async def test_closing_editor_after_external_removal_adopts_remaining_default(mo
     path.unlink()
     await refresh_edited_models(registry)
     assert env_bridge.get_active_profile_id() == "b"
+
+
+@pytest.mark.asyncio
+async def test_embedded_reload_rechecks_only_the_user_models_saved_by_this_editor(tmp_path: Path) -> None:
+    directory = tmp_path / "embedded"
+    directory.mkdir()
+    registry = ModelProfileRegistry()
+    registry.load_all(directory)
+    editor = ModelProfileEdits(registry)
+    user = ModelProfile(id="a", name="User", model_id="one")
+    path = editor.save(user)
+    ModelProfileEdits(ModelProfileRegistry()).save(ModelProfile(id="other", name="Unrelated"))
+    shadow = directory / "a.yaml"
+    shadow.write_text("id: a\nname: Embedded\nmodel_id: two\n", encoding="utf-8")
+    await refresh_edited_models(registry)
+    assert registry.get("a") == ModelProfile(id="a", name="Embedded", model_id="two")
+    shadow.unlink()
+    await refresh_edited_models(registry)
+    assert registry.get("a") == user
+    assert registry.source_paths("a") == [path]
+    assert registry.get("other") is None
+
+    path.write_text("id: b\nname: New owner\n", encoding="utf-8")
+    await refresh_edited_models(registry)
+    assert registry.get("a") is None
+    assert not registry.source_paths("a")
+    with pytest.raises(ValueError, match="belongs to"):
+        editor.delete("a")
+    assert path.exists()

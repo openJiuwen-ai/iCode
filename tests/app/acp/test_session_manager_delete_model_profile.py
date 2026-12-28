@@ -138,3 +138,38 @@ def test_delete_model_profile_after_edit_save_removes_all_sources(
     reloaded = ModelProfileRegistry()
     reloaded.load_all()
     assert reloaded.get("model") is None
+
+
+@pytest.mark.parametrize("action", ["write", "delete"])
+async def test_changed_file_owner_refuses_an_edit_before_touching_any_source(
+    action: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from acp import RequestError
+
+    from chrys.app.acp.server import ChrysAcpServer
+
+    platform = platform_with_config_dir(tmp_path)
+    monkeypatch.setattr("chrys.foundation.platform.get_platform", lambda: platform)
+    manager, registry = _manager_with_model()
+    registry.load_all()
+    original = Path(manager.write_model_profile({"id": "model", "name": "Original"})["path"])
+    legacy = original.with_suffix(".yml")
+    legacy.write_bytes(original.read_bytes())
+    registry.load_all()
+    original.write_text("id: other\nname: Other\n", encoding="utf-8")
+    before = original.read_bytes(), legacy.read_bytes()
+
+    server = ChrysAcpServer(manager, initial_vision=False)
+    params = {"id": "model"} if action == "delete" else {"profile": {"id": "model", "name": "Updated"}}
+    with pytest.raises(RequestError) as failure:
+        await server.ext_method(f"profiles/models/{action}", params)
+    assert failure.value.code == -32602
+    assert (original.read_bytes(), legacy.read_bytes()) == before
+
+
+def test_model_receipt_matches_reload_after_yaml_whitespace_cleanup() -> None:
+    manager, _ = _manager_with_model()
+    reply = manager.write_model_profile({"id": "model", "name": "Foo  \nBar", "model_id": "one"})
+    fresh, registry = _manager_with_model()
+    registry.load_all()
+    assert reply["profile"] == fresh.list_model_profiles()[0]

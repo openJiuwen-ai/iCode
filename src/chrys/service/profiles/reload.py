@@ -22,6 +22,7 @@ from chrys.service.profiles.agents.registry import (
 )
 from chrys.service.profiles.agents.serializer import profile_directory_lock
 from chrys.service.profiles.file_scan import profile_fingerprint
+from chrys.service.profiles.models.loader import ModelProfileLoadError, stored_profile
 from chrys.service.profiles.models.loader import scan_profile_dir as scan_models
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 
@@ -82,6 +83,20 @@ class ProfileReload:
         """An embedded session must not import unrelated profiles from the host defaults."""
         kept: list[str] = []
         skipped: list[str] = []
+        if self.models is not None:
+            directory = self.models.user_directory if bound_only else self.models.directory
+            # An embedded editor can save individual user files outside its own
+            # directory. Recheck those files first, then let the directory win.
+            for path, previous in self._old_models.items():
+                if path.parent == directory:
+                    continue
+                try:
+                    current = stored_profile(path)
+                except ModelProfileLoadError:
+                    kept.append(str(path))
+                    current = previous
+                if current is not None and current.id == previous.id:
+                    self.models.register(current, source=path)
         if self.models is not None and (not bound_only or self.models.user_directory is not None):
             files = scan_models(self.models.directory)
             self._model_files = files

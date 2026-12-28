@@ -12,8 +12,9 @@ from typing import TYPE_CHECKING
 from chrys.foundation.config.runtime_pointer import set_model_pointer
 from chrys.foundation.config.spec import SettingOrigin, Source
 from chrys.foundation.text.reading_order import reading_order
+from chrys.foundation.text.yaml_io import normalized_yaml_string
 from chrys.service.profiles.models import env_bridge, serializer
-from chrys.service.profiles.models.loader import parse_model_mapping
+from chrys.service.profiles.models.loader import parse_model_mapping, stored_profile
 from chrys.service.profiles.models.resolver import (
     canonical_model_id,
     resolve_profile_selector,
@@ -60,23 +61,32 @@ class ModelProfileEdits:
         drafts = (replace(profile) for profile in self._registry.list_profiles(include_managed=False))
         return sorted(drafts, key=lambda p: reading_order(p.name))
 
-    def _editable_sources(self, profile_id: str) -> list[Path]:
+    def _editable_sources(self, profile_id: str, *, saving: bool = False) -> list[Path]:
         # An embedded registry can read a different directory. Its files are
         # not targets for user edits, even if a user profile has the same ID.
         sources = self._registry.source_paths(profile_id)
-        directory = serializer.user_profiles_dir()
-        if any(path.parent != directory for path in sources):
+        target = serializer.profile_path(profile_id)
+        if any(path.parent != target.parent for path in sources):
             raise ValueError(f"Model profile {profile_id!r} is outside the user models directory.")
-        return sources
+        # Check every target before removing even the first legacy copy.
+        targets = [target] if saving or not sources else sources
+        for path in targets:
+            owner = stored_profile(path)
+            if owner is not None and owner.id != profile_id:
+                raise ValueError(f"Model profile file {path.name!r} belongs to {owner.id!r}. Reload and retry.")
+        return targets
 
     def save(self, profile: ModelProfile | Mapping[str, object]) -> Path:
         """Validate a complete draft with the same rules as a later reload."""
         data = serializer.profile_to_dict(profile) if isinstance(profile, ModelProfile) else dict(profile)
+        for key, value in data.items():
+            if isinstance(value, str):
+                data[key] = normalized_yaml_string(value)
         profile_id = data.setdefault("id", "")
         saved = parse_model_mapping(data, Path(f"{profile_id}.yaml"))
-        self._editable_sources(saved.id)
+        self._editable_sources(saved.id, saving=True)
         path = serializer.save_profile(saved)
-        self._registry.register(saved, source=path if self._registry.user_directory is not None else None)
+        self._registry.register(saved, source=path)
         return path
 
     def delete(self, profile_id: str) -> ModelDeletion:
@@ -87,8 +97,6 @@ class ModelProfileEdits:
         for path in sources:
             if serializer.delete_profile(profile_id, path=path):
                 deleted = True
-        if not sources:
-            deleted = serializer.delete_profile(profile_id)
         self._registry.remove(profile_id)
         return ModelDeletion(deleted, not deleted and not any(path.is_file() for path in sources))
 
