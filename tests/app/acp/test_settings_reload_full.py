@@ -691,6 +691,20 @@ async def test_setting_the_default_model_option_is_followed_by_a_session_that_ha
     assert model_in_use(session) == C
 
 
+async def test_saving_a_named_default_uses_the_current_owner_after_an_external_rename(acp: Acp) -> None:
+    session = await acp.open("one")
+    await acp.server.ext_method("profiles/models/write", {"profile": {"id": B, "name": "Production"}})
+    # A second editor moved the name while this ACP session stayed open.
+    save_model(mock_model(B, "Development"))
+    save_model(mock_model(C, "Production"))
+
+    saved = await acp.set_option(session, "model_profile", "Production")
+
+    assert saved["value"] == get_model_pointer()[0] == C
+    assert session.host.engine.settings_handle.base.file_model == C
+    assert model_in_use(session) == model_in_use(await acp.open("two")) == C
+
+
 @pytest.mark.parametrize("reuse_name", [False, True])
 async def test_saving_a_named_default_keeps_the_model_after_rename(acp: Acp, reuse_name: bool) -> None:
     session = await acp.open("one")

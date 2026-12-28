@@ -139,10 +139,11 @@ from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
 from chrys.service.profiles.models.loader import load_profile_from_yaml as load_model_profile_from_yaml
 from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
-from chrys.service.profiles.models.resolver import stable_model_selector
+from chrys.service.profiles.models.resolver import is_managed_model_route, stable_model_selector
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 from chrys.service.profiles.models.serializer import delete_profile as delete_model_profile
 from chrys.service.profiles.models.serializer import save_profile as save_model_profile
+from chrys.service.profiles.reload import ProfileReload
 from chrys.service.state.store import (
     ChatSessionMeta,
     JsonFileStateStore,
@@ -1849,8 +1850,16 @@ class AcpSessionManager:
         session = self.get(session_id)
         async with self._mutating_session(session):
             choosing_model = _config_option(key).env_alias == MODEL_POINTER_ENV
-            if choosing_model and isinstance(value, str):
-                value = stable_model_selector(self._model_registry, value)
+            if choosing_model and isinstance(value, str) and value and not is_managed_model_route(value):
+                # Another editor may have reassigned the name. Resolve it against
+                # current files without changing the live registry before the save.
+                models = self._model_registry
+                if models.user_directory is not None and models.get(value) is None:
+                    profiles = ProfileReload(None, models)
+                    await asyncio.to_thread(profiles.scan, read_only=True)
+                    profiles.check_versions()
+                    models = profiles.models
+                value = stable_model_selector(models, value)
             # Let the settings write finish even if the caller cancels while it takes the file lock.
             result = await finish_close(asyncio.create_task(asyncio.to_thread(self.set_config_option, key, value)))
             await self._reload_settings_locked(session, warnings=warnings, follow_process_model=choosing_model)

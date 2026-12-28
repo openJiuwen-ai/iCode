@@ -622,7 +622,10 @@ the target session follows it at once, other sessions without a model of their o
 at their next reload, and new sessions start with it. Without such a choice, a new
 session starts from the settings file as it is at that moment.
 
-When `session/set_config_option` receives a unique, selectable local model name for `model_profile`, it saves and returns the resolved model ID. Workspace-specific plugin routes keep their original spelling.
+When a client explicitly sets `model_profile` by display name through
+`session/set_config_option`, iCode checks the latest saved profiles. If the name
+identifies a single selectable local model, iCode saves and returns its ID.
+Workspace-specific plugin routes keep their original spelling.
 
 If the saved default names a model by display name, the session keeps its resolved ID from startup through settings reloads and workspace changes while the same selection and profile remain available. Reusing that name for another model does not switch the session.
 
