@@ -35,6 +35,7 @@ from chrys.service.profiles.models.schema import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -326,18 +327,16 @@ def parse_model_mapping(data: dict[str, Any], path: Path) -> ModelProfile:
         raise ModelProfileLoadError(f"Invalid model profile structure in {path}: {e}") from e
 
 
-def _scan(directory: Path) -> ProfileDirScan[ModelProfile]:
-    return scan_profiles(directory, _parse_profile, ModelProfileLoadError, skip_hidden=False)
-
-
 def read_profile_dir(directory: Path) -> ProfileDirScan[ModelProfile]:
     """Read *directory* without reporting on it: for a "why did this miss" re-read."""
     with silent_profile_read():
-        return _scan(directory)
+        return scan_profile_dir(directory)
 
 
-def scan_profile_dir(directory: Path) -> ProfileDirScan[ModelProfile]:
-    scan = _scan(directory)
+def scan_profile_dir(directory: Path | None, *, tracked_paths: Iterable[Path] = ()) -> ProfileDirScan[ModelProfile]:
+    scan = scan_profiles(
+        directory, _parse_profile, ModelProfileLoadError, skip_hidden=False, tracked_paths=tracked_paths
+    )
     for path, issue in scan.invalid.items():
         logger.warning("Skipping invalid model profile %s: %s", path, issue.reason)
     return scan

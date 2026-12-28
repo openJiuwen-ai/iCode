@@ -22,7 +22,6 @@ from chrys.service.profiles.agents.registry import (
 )
 from chrys.service.profiles.agents.serializer import profile_directory_lock
 from chrys.service.profiles.file_scan import profile_fingerprint
-from chrys.service.profiles.models.loader import ModelProfileLoadError, stored_profile
 from chrys.service.profiles.models.loader import scan_profile_dir as scan_models
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 
@@ -85,20 +84,7 @@ class ProfileReload:
         skipped: list[str] = []
         if self.models is not None:
             directory = self.models.user_directory if bound_only else self.models.directory
-            # An embedded editor can save individual user files outside its own
-            # directory. Recheck those files first, then let the directory win.
-            for path, previous in self._old_models.items():
-                if path.parent == directory:
-                    continue
-                try:
-                    current = stored_profile(path)
-                except ModelProfileLoadError:
-                    kept.append(str(path))
-                    current = previous
-                if current is not None and current.id == previous.id:
-                    self.models.register(current, source=path)
-        if self.models is not None and (not bound_only or self.models.user_directory is not None):
-            files = scan_models(self.models.directory)
+            files = scan_models(directory, tracked_paths=self._old_models)
             self._model_files = files
             if files.directory_error is not None:
                 raise ConfigError(_DIRECTORY_FAILED.bind(path=DisplayPath(self.models.directory)))
@@ -113,7 +99,11 @@ class ProfileReload:
                         skipped.append(location)
                         continue
                     kept.append(location)
-                sources.append((path, model))
+                if path.parent == directory:
+                    sources.append((path, model))
+                elif model.id == self._old_models[path].id:
+                    # Keep only the saved identity. The bound directory takes precedence.
+                    self.models.register(model, source=path)
             self.models.register_sources(sources)
         if self.agents is not None and (not bound_only or self.agents.user_directory is not None):
             scan = scan_agents(self.agents.directory)
@@ -179,7 +169,7 @@ class ProfileReload:
     def _normalize(self) -> None:
         """Recheck disk inputs *after* the build, before applying any agent migrations."""
         if self.models is not None and self._model_files is not None:
-            current = scan_models(self.models.directory)
+            current = scan_models(self._model_files.directory, tracked_paths=self._old_models)
             if current.directory_error or current.fingerprints != self._model_files.fingerprints:
                 raise ConfigError(_STALE.bind())
         if self.agents is None or self._agent_files is None:

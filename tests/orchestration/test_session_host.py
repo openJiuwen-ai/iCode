@@ -266,7 +266,7 @@ async def test_session_host_cancel_between_turns_does_not_cancel_next_turn(
 async def test_sdk_reload_does_not_import_local_profiles_into_injected_registries(
     monkeypatch, tmp_path, manual
 ) -> None:
-    from chrys.sdk import SetModelProfile, SettingsReload
+    from chrys.sdk import ModelProfileEdits, SetModelProfile, SettingsReload, refresh_edited_models
     from chrys.service.profiles.models.serializer import save_profile
 
     client = MockChatClient()
@@ -284,7 +284,11 @@ async def test_sdk_reload_does_not_import_local_profiles_into_injected_registrie
     try:
         await host.start()
         assert (await host.session_settings.apply(SetModelProfile(profile_id="mock-profile"))).applied
+        saved = ModelProfile(id="new", name="New", provider="mock", model_id="new")
+        ModelProfileEdits(models).save(saved)
+        await refresh_edited_models(models)
         assert (await host.session_settings.apply(SettingsReload(manual=manual))).applied
+        assert models.get("new") == saved
         assert host.engine.current.manifest.active_profile.model_id == "mock"
         assert models.get("mock-profile").model_id == "mock"
         assert agents.user_directory is models.user_directory is None

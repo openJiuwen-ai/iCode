@@ -11,7 +11,9 @@ import pytest
 from chrys.foundation.config.errors import ConfigError
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.serializer import save_profile
+from chrys.service.profiles.models.edits import ModelProfileEdits
 from chrys.service.profiles.models.registry import ModelProfileRegistry
+from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.profiles.reload import ProfileReload
 
 
@@ -49,6 +51,24 @@ def test_scan_prepares_agent_rename_missing_id_and_plan_cleanup_without_writing(
     assert again.get("New") == profile
     save_profile(profile, target_dir=agents.directory)
     assert {p.name for p in agents.directory.glob("*.yaml")} == {"New.yaml"}
+
+
+@pytest.mark.parametrize("injected", [False, True])
+def test_saved_model_outside_the_registry_directory_is_rechecked_before_install(tmp_path: Path, injected: bool) -> None:
+    models = ModelProfileRegistry()
+    if injected:
+        models.register(ModelProfile(id="host", name="Host"))
+    else:
+        models.load_all(tmp_path / "embedded")
+    original = ModelProfile(id="a", name="Saved", model_id="one")
+    path = ModelProfileEdits(models).save(original)
+    candidate = ProfileReload(None, models)
+    candidate.scan(bound_only=True)
+    assert candidate.models.get("a") == original
+    write(path, "id: a\nname: Saved\nmodel_id: two\n")
+    with pytest.raises(ConfigError, match="changed while reloading"):
+        candidate.normalize()
+    assert models.get("a") == original
 
 
 def test_last_valid_model_is_kept_by_source_even_for_duplicate_ids(tmp_path):

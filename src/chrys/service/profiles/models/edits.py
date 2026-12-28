@@ -150,7 +150,7 @@ async def refresh_edited_models(registry: ModelProfileRegistry | None) -> None:
     """Refresh files on editor close and adopt the saved default only without a usable selection."""
     if registry is not None:
         profiles = ProfileReload(None, registry)
-        await asyncio.to_thread(profiles.scan, read_only=True)
+        await asyncio.to_thread(profiles.scan, read_only=True, bound_only=True)
         profiles.check_versions()
         profiles.install()
     active_id = env_bridge.get_active_profile_id()
