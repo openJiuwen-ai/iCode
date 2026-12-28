@@ -52,6 +52,7 @@ from chrys.foundation.events.types import (
 from chrys.foundation.models.workspace_operations import WorkspaceOperation
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mutations.rollback_preview import RollbackPreview
+from chrys.service.state.replay import SessionHistory
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -75,6 +76,7 @@ __all__ = [
     "RetryUnavailable",
     "RollbackPreview",
     "SessionEvents",
+    "SessionHistory",
     "SessionRollbacks",
     "SessionSettings",
     "SessionTransitions",

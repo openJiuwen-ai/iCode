@@ -73,6 +73,7 @@ from chrys.foundation.events.types import (
     ModelProfileSwitched,
     ProfileSwitched,
     RollbackResult,
+    SessionRestored,
     SessionTransitionResult,
     SetModelProfile,
     SettingsReload,
@@ -112,6 +113,7 @@ from chrys.sdk import (
     ApprovalMode,
     ApprovalModeResult,
     ApprovalModes,
+    EventSubscription,
     RollbackPreview,
     SessionEvents,
     SessionRollbacks,
@@ -145,6 +147,7 @@ from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_
 from chrys.service.profiles.models.serializer import delete_profile as delete_model_profile
 from chrys.service.profiles.models.serializer import save_profile as save_model_profile
 from chrys.service.profiles.reload import ProfileReload
+from chrys.service.state.replay import RestoreLocation
 from chrys.service.state.store import (
     ChatSessionMeta,
     JsonFileStateStore,
@@ -586,6 +589,7 @@ class ManagedLoadResult:
     session: ManagedSession
     reused_existing: bool
     recovered_from_sidecar: bool = False
+    transcript: SessionTranscript | None = None
 
 
 class AcpSessionManager:
@@ -1224,8 +1228,20 @@ class AcpSessionManager:
                     warnings.append(registry_unreadable_warning(canonical_id, snapshot.error))
                 raise AcpSessionError(str(exc)) from exc
             host.engine.pin_ask_user_timeout()
+            transcript = None
+
+            async def restored(event: SessionRestored) -> None:
+                nonlocal transcript
+                if event.session_id == canonical_id and event.replay is not None:
+                    transcript = event.replay.transcript
+
             try:
-                await self._start_host(host, warnings)
+                observer = SessionEvents(host.event_bus)
+                try:
+                    await observer.observe(EventSubscription(SessionRestored, restored))
+                    await self._start_host(host, warnings)
+                finally:
+                    await observer.close()
                 if host.session_id != canonical_id or host.engine.current.loaded is None:
                     raise AcpSessionError("Session history was restored, but no live runtime is available.")
             except BaseException as exc:
@@ -1249,6 +1265,7 @@ class AcpSessionManager:
                 session=managed,
                 reused_existing=False,
                 recovered_from_sidecar=host.engine.recovered_from_sidecar,
+                transcript=transcript,
             )
 
     def _saved_session_lock(self, session_id: str) -> asyncio.Lock:
@@ -2330,15 +2347,16 @@ class AcpSessionManager:
     ) -> Workspace | None:
         snapshot = store_workspace_snapshot(self._state_store) if snapshot is None else snapshot
         workspace = snapshot.session_workspace(meta.session_id)
-        saved_cwd = _catalog_cwd(meta.primary_cwd, workspace)
+        location = RestoreLocation.check(meta.primary_cwd, workspace)
+        saved_cwd = location.path
         if not saved_cwd:
             msg = (
                 f"Session '{session_short_id(meta.session_id)}' has no saved cwd metadata and cannot be loaded "
                 "over ACP."
             )
             raise AcpSessionError(msg)
-        resolved = resolve_workspace_directory(saved_cwd) if workspace is not None else saved_cwd
-        if resolved is None or not os.path.isdir(resolved):
+        resolved = location.resolved
+        if resolved is None:
             if workspace is not None:
                 raise AcpSessionError(str(MissingWorkspacePrimary(saved_cwd, workspace_name=workspace.name)))
             msg = (

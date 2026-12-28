@@ -46,7 +46,6 @@ from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.widgets import PromptDraft
 from chrys.app.tui.widgets.btw import BtwPanel
 from chrys.app.tui.widgets.chat.delegations import SubAgentLink
-from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotKey, FileSnapshotPayload
 from chrys.app.tui.widgets.chat.messages import ERROR_RETRY_ACTION
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.session_json import SessionJsonPanel
@@ -83,6 +82,7 @@ from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.text.draft_references import DraftReferences
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.mutations.file_snapshot import FileSnapshotKey, FileSnapshotPayload
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
 from chrys.service.trajectory.session import trajectory_events_path
 

@@ -23,12 +23,12 @@ from typing import TYPE_CHECKING, Any
 from textual.widget import Widget
 
 from chrys.app.tui.widgets.chat.delegations import Delegation
-from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotPayload
 from chrys.app.tui.widgets.chat.ports import ChatMountPort, StatusCleanupPort, TranscriptUiPort
 from chrys.app.tui.widgets.chat.renderers.ask_user import AskUserToolCall
 from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
 from chrys.app.tui.widgets.chat.tool_call import ToolGroup
 from chrys.foundation.events.types import InvocationStarted
+from chrys.service.mutations.file_snapshot import FileSnapshotPayload
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable

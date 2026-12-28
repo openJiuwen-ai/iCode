@@ -165,17 +165,20 @@ class SessionTranscript:
 
 @dataclass(frozen=True, slots=True)
 class SessionReplay:
-    """Chat state, history and title metadata selected together for the TUI."""
+    """Chat state, history and title metadata selected from one checkpoint. Transcript-only consumers skip state decoding."""
 
     state: dict[str, Any]
     transcript: SessionTranscript
     meta: SessionMeta | None = None
 
     @classmethod
-    def from_saved_state(cls, state: dict[str, Any], meta: SessionMeta | None) -> SessionReplay:
+    def from_saved_state(
+        cls, state: dict[str, Any], meta: SessionMeta | None, *, include_state: bool = True
+    ) -> SessionReplay:
         decoded: dict[str, Any] = {}
-        with contextlib.suppress(KeyError, ValueError, TypeError):
-            decoded = deserialize_state(state)
+        if include_state:
+            with contextlib.suppress(KeyError, ValueError, TypeError):
+                decoded = deserialize_state(state)
         folds = transcript_folds(state, decoded_blocks=decoded.get("compressed_msgs"))
         return cls(decoded, _transcript(state, folds), meta)
 
@@ -314,7 +317,7 @@ class StateStore(Protocol):
         include_folds: bool = False,
     ) -> SessionTranscript | None: ...
     async def load_session_for_replay(
-        self, session_id: str, *, prefer_recovery: bool = False
+        self, session_id: str, *, prefer_recovery: bool = False, include_state: bool = True
     ) -> SessionReplay | None: ...
     async def load_session_meta(
         self, session_id: str, *, prefer_recovery: bool = False, strict: bool = False
@@ -1801,7 +1804,9 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
             self._load_session_transcript_sync, session_id, prefer_recovery=prefer_recovery, include_folds=include_folds
         )
 
-    def _load_session_for_replay_sync(self, session_id: str, *, prefer_recovery: bool = False) -> SessionReplay | None:
+    def _load_session_for_replay_sync(
+        self, session_id: str, *, prefer_recovery: bool = False, include_state: bool = True
+    ) -> SessionReplay | None:
         # The backend owns checkpoint repairs. Replay only reads the selected archive.
         checkpoint, _, _ = self._select_checkpoint(
             session_id, prefer_recovery=prefer_recovery, include_legacy=True, owns_active_lock=True
@@ -1814,11 +1819,15 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         meta = None
         with contextlib.suppress(KeyError, OSError, ValueError, TypeError):
             meta = self._session_meta_from_envelope(raw, size_bytes=_dir_size(self._session_dir(session_id)))
-        return SessionReplay.from_saved_state(raw.get("state", {}), meta)
+        return SessionReplay.from_saved_state(raw.get("state", {}), meta, include_state=include_state)
 
-    async def load_session_for_replay(self, session_id: str, *, prefer_recovery: bool = False) -> SessionReplay | None:
+    async def load_session_for_replay(
+        self, session_id: str, *, prefer_recovery: bool = False, include_state: bool = True
+    ) -> SessionReplay | None:
         """Decode chat state and build the transcript from the same selected envelope."""
-        return await asyncio.to_thread(self._load_session_for_replay_sync, session_id, prefer_recovery=prefer_recovery)
+        return await asyncio.to_thread(
+            self._load_session_for_replay_sync, session_id, prefer_recovery=prefer_recovery, include_state=include_state
+        )
 
     async def load_session_raw(
         self,

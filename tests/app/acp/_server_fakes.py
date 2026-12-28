@@ -338,6 +338,7 @@ class _LoadResult:
     session: _LoadedSession
     reused_existing: bool = False
     recovered_from_sidecar: bool = False
+    transcript: None = None
 
 
 class _FakeManager:

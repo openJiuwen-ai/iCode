@@ -49,7 +49,6 @@ from chrys.app.tui.support.workspace_mru import schedule_workspace_mru_touches
 from chrys.app.tui.util.context_pressure import context_pressure_message
 from chrys.app.tui.widgets import PromptDraft
 from chrys.app.tui.widgets.chat.agent_transcript_surface import AnswerSegments
-from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotPayload, FileSnapshotRef, should_externalize_snapshot
 from chrys.app.tui.widgets.chat.messages import ERROR_RETRY_ACTION
 from chrys.app.tui.widgets.chrome.app_header import APPROVAL_MODE_MESSAGES
 from chrys.app.tui.widgets.chrome.input_bar import INPUT_RETRY
@@ -150,6 +149,7 @@ from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
 from chrys.orchestration.workdir_migration import MIGRATION_NOTICE
 from chrys.sdk import is_input_refusal
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.mutations.file_snapshot import FileSnapshotPayload, FileSnapshotRef, should_externalize_snapshot
 from chrys.service.mutations.types import FileHashDiff, recovery_notices
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
 from chrys.service.state.store import StateStore

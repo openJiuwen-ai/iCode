@@ -1808,8 +1808,8 @@
         ["awaitable", "await self._bus.publish(Warning(code='service_session_incompatible', message=format_message(service_warning), display_message=service_warning, session_id=event.session_id))", "unresolved"],
         ["awaitable", "await self._bus.publish(Warning(code='sub_agents_reload_discarded', message=f'{len(paused_records)} paused sub-agent(s) from a previous session were discarded: {tool_names}', display_message=_RESTORE_SUB_AGENTS_DISCARDED.bind(discarded=len(paused_records), names=DisplaySequence(tuple(discarded_tools))), session_id=event.session_id))", "unresolved"],
         ["awaitable", "await self._writer.save_current_session(raise_on_error=bool(paused_records))", "unresolved"],
-        ["awaitable", "await store.load_session_for_replay(event.session_id)", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(SessionReplay.from_saved_state, checkpoint.saved_state, meta)", "unresolved"],
+        ["awaitable", "await store.load_session_for_replay(event.session_id, include_state=interactive)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(SessionReplay.from_saved_state, checkpoint.saved_state, meta, include_state=interactive)", "unresolved"],
         ["wrapper", "await record_workspace_use(self.workspaces.registry, session_workspace)", "unresolved", "chrys.orchestration.engine.workspaces.record_workspace_use"],
         ["awaitable", "await self._bus.publish(SessionRestored(workspace=session_workspace, session_id=event.session_id, agent_profile=profile_name, display_name=profile.display_name if profile else '', initial_agent_profile=meta.agent_profile_history[0] if meta is not None and meta.agent_profile_history else profile.display_name if profile else profile_name, message_count=meta.message_count if meta else 0, cwd_warning=cwd_warning, primary_cwd=target_cwd, recovered_from_sidecar=recovered_from_sidecar, replay=replay, working_dirs=[working_dir.path for working_dir in session_workdirs(self._session.workspace)]))", "unresolved"],
         ["wrapper", "await self._fire_session_restored_hook(restored_session_id=event.session_id, profile_name=profile_name)", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._fire_session_restored_hook"],
@@ -2972,6 +2972,9 @@
       ],
       "ChrysSessionHost.cancel_workflow": [
         ["awaitable", "await self._bus.publish(WorkflowCancelRequest(run_id=run_id, session_id=self.workflow_session_id or None))", "unresolved"]
+      ],
+      "ChrysSessionHost.history": [
+        ["awaitable", "await self._state_store.load_session_transcript(self.session_id, prefer_recovery=self._engine.recovered_from_sidecar, include_folds=True)", "unresolved"]
       ],
       "ChrysSessionHost.iter_workflow_events": [
         ["sync_primitive", "async with self._run_lock", "unresolved"],
@@ -6677,6 +6680,16 @@
         ["wrapper", "await finish_close(worker)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ]
     },
+    "chrys.service.state.replay": {
+      "SessionHistory.location": [
+        ["awaitable", "await self._store.load_session_meta(session_id, prefer_recovery=True)", "unresolved"],
+        ["wrapper", "await run_abandonable('icode-workspace-folders', RestoreLocation.check, saved_cwd, workspace)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
+      ],
+      "SessionHistory.replay": [
+        ["awaitable", "await self._store.load_session_for_replay(event.session_id, prefer_recovery=event.recovered_from_sidecar)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(self._project, event.session_id, loaded)", "unresolved"]
+      ]
+    },
     "chrys.service.state.store": {
       "JsonFileStateStore.delete_session": [
         ["thread_pool", "await asyncio.to_thread(self._delete_session_sync, session_id, allow_active=allow_active)", "unresolved"]
@@ -6703,7 +6716,7 @@
         ["thread_pool", "await asyncio.to_thread(self._load_session_sync, session_id, prefer_recovery=prefer_recovery, owns_active_lock=owns_active_lock)", "unresolved"]
       ],
       "JsonFileStateStore.load_session_for_replay": [
-        ["thread_pool", "await asyncio.to_thread(self._load_session_for_replay_sync, session_id, prefer_recovery=prefer_recovery)", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(self._load_session_for_replay_sync, session_id, prefer_recovery=prefer_recovery, include_state=include_state)", "unresolved"]
       ],
       "JsonFileStateStore.load_session_meta": [
         ["thread_pool", "await asyncio.to_thread(self._load_session_meta_sync, session_id, prefer_recovery=prefer_recovery, strict=strict)", "unresolved"]

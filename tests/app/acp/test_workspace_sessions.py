@@ -303,6 +303,30 @@ async def test_acp_prompt_admission_waits_for_rollback(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def test_cold_load_replays_the_accepted_checkpoint(
+    workspace_acp, save_acp_chat, connected_acp, tmp_path, monkeypatch
+):
+    from chrys.kernel import Message
+
+    await save_acp_chat("saved-a", tmp_path, messages=[Message("user", ["accepted"])])
+    server, client = connected_acp
+    read = workspace_acp.state_store.load_session_transcript
+    reads = []
+
+    async def record_read(*args, **kwargs):
+        reads.append(args)
+        return await read(*args, **kwargs)
+
+    monkeypatch.setattr(workspace_acp.state_store, "load_session_transcript", record_read)
+    await server.load_session("saved-a", cwd=str(tmp_path))
+    assert not reads
+    assert [n.update.content.text for n in client.updates if n.update.session_update == "user_message_chunk"] == [
+        "accepted"
+    ]
+    await server.load_session("saved-a", cwd=str(tmp_path))
+    assert len(reads) == 1
+
+
 async def test_acp_concurrent_loads_install_one_host(
     workspace_acp, save_acp_chat, connected_acp, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

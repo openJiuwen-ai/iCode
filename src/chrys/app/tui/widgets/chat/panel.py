@@ -71,7 +71,6 @@ from chrys.app.tui.widgets.chat.chrome import (
 )
 from chrys.app.tui.widgets.chat.context_fold import ContextFoldWidget
 from chrys.app.tui.widgets.chat.delegations import Delegation, DelegationsChanged
-from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotKey, FileSnapshotPayload
 from chrys.app.tui.widgets.chat.fold_gap import show_fold_gaps
 from chrys.app.tui.widgets.chat.guide_fold import (
     GuideFoldRequested,
@@ -118,6 +117,7 @@ from chrys.app.tui.widgets.chat.transcript_reader import TranscriptReader
 from chrys.app.tui.widgets.chat.waiting_row import waits_after
 from chrys.app.tui.widgets.sidebar.toc_types import TocItem
 from chrys.app.tui.widgets.welcome import WelcomeWidget
+from chrys.service.mutations.file_snapshot import FileSnapshotKey, FileSnapshotPayload
 
 logger = logging.getLogger(__name__)
 

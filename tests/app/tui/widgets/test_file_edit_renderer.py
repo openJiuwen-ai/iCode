@@ -23,12 +23,6 @@ from chrys.app.tui.theme import (
     CHRYS_THEME,
     TUI_VARIABLE_DEFAULTS,
 )
-from chrys.app.tui.widgets.chat.file_snapshot import (
-    FileSnapshotRef,
-    file_snapshot_inline_char_limit,
-    should_externalize_snapshot,
-    snapshot_payload_from_hashes,
-)
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.renderers.file_edit import (
     _EDIT_FILE_INLINE_MAX_DISPLAY_LINES,
@@ -49,6 +43,12 @@ from chrys.app.tui.widgets.file_preview import WRITE_FILE_PREVIEW_MAX_LINE_CHARS
 from chrys.foundation.config.process_settings import reset_process_settings
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE
 from chrys.foundation.tool_result_metadata import TOOL_FAILED_METADATA_KEY
+from chrys.service.mutations.file_snapshot import (
+    FileSnapshotRef,
+    file_snapshot_inline_char_limit,
+    should_externalize_snapshot,
+    snapshot_payload_from_hashes,
+)
 from chrys.service.mutations.store import SnapshotStore
 from tests.support.paths import SRC_ROOT
 from tests.support.tui_helpers import ChatPanelApp, open_process_for

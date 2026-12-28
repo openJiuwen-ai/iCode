@@ -388,6 +388,19 @@ async def test_rollback_preview_and_commit_match_local_sdk_over_real_stdio(
                 assert (receipt.error.code if receipt.error else None) == wire["errorCode"]
                 assert host.engine.current_turn_number == 1
             assert sum(m == "chrys/rollback_result" for m, _ in client.ext_notifications) == 1
+            await agent.close_session(session_id=sid)
+            await agent.load_session(cwd=str(workspace), session_id=sid)
+            history = await extensions.history(str(workspace))
+            local_history = await host.history()
+            assert local_history is not None
+            assert (
+                [turn.turn_number for turn in local_history.turns]
+                == [row["turnNumber"] for row in history["turns"]]
+                == [1]
+            )
+            assert [item["role"] for item in local_history.messages] == [
+                row["message"]["role"] for row in history["messages"]
+            ]
             assert len(model.main_requests) == 2
             await agent.close_session(session_id=sid)
     finally:

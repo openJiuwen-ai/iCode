@@ -51,7 +51,6 @@ from chrys.app.tui.support.gc_freeze import (
 from chrys.app.tui.util.spinner import SPINNER_FRAMES
 from chrys.app.tui.util.static_update import refresh_static_geometry, update_static_in_place
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
-from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotPayload
 from chrys.app.tui.widgets.chat.fold_gap import FoldGap
 from chrys.app.tui.widgets.chat.fold_rows import (
     FOLDED_ARROW,
@@ -103,6 +102,7 @@ from chrys.foundation.tool_result_metadata import (
     tool_result_metadata_failure_state,
     tool_result_metadata_is_rejected,
 )
+from chrys.service.mutations.file_snapshot import FileSnapshotPayload
 from chrys.service.tools.builtins.sleep import MAX_SLEEP_SECONDS, normalize_sleep_seconds
 
 # Protocol attributes expected on any tool widget (BaseToolCard or custom renderer):

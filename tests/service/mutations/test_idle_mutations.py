@@ -333,7 +333,7 @@ def test_rollback_and_diff_degrade_safely_after_idle_mutation_cleanup(tmp_path: 
         _build_session_entries,
         _entry_is_metadata_only_change,
     )
-    from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotRef, snapshot_payload_from_hashes
+    from chrys.service.mutations.file_snapshot import FileSnapshotRef, snapshot_payload_from_hashes
 
     diff = read_diff_content(store, m_mod.before_hash, m_mod.after_hash)
     assert diff.available is False

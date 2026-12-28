@@ -57,6 +57,9 @@ class SessionExtensions:
             warning_codes=tuple(result["warningCodes"]),
         )
 
+    async def history(self, cwd: str) -> dict[str, Any]:
+        return await self._call("session/history", cwd=cwd)
+
     async def retry(self, text: str | None = None) -> dict[str, Any]:
         return await self._call("session/retry", **({"text": text} if text is not None else {}))
 

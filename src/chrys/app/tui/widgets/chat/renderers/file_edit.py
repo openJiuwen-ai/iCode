@@ -30,7 +30,6 @@ from chrys.app.tui.i18n import render_str, render_text, widget_localizer
 from chrys.app.tui.support.gc_freeze import GcAbsorbReason, GcAbsorbRequested
 from chrys.app.tui.util.static_update import update_static_in_place
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
-from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotPayload, FileSnapshotRef
 from chrys.app.tui.widgets.chat.tool_call import (
     TOOL_CARD_REJECTED,
     BaseToolCard,
@@ -41,6 +40,7 @@ from chrys.app.tui.widgets.chat.tool_call import (
 from chrys.app.tui.widgets.chat.tool_view_builders import ToolViewDiff, build_output_views
 from chrys.foundation.i18n import msg
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE
+from chrys.service.mutations.file_snapshot import FileSnapshotPayload, FileSnapshotRef
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult

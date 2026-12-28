@@ -113,7 +113,7 @@ from chrys.service.profiles.file_scan import unreadable_notes
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import bind_saved_model_name
 from chrys.service.state.store import AmbiguousSessionIdError as AmbiguousSessionIdError
-from chrys.service.state.store import JsonFileStateStore, StartupSessionInUseError, StateStore
+from chrys.service.state.store import JsonFileStateStore, SessionTranscript, StartupSessionInUseError, StateStore
 from chrys.service.workflows.discovery import Discovery
 from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED
@@ -451,6 +451,14 @@ class ChrysSessionHost:
     @property
     def session_settings(self) -> SessionSettings:
         return SessionSettings(self._bus, session_id=lambda: self.session_id)
+
+    async def history(self) -> SessionTranscript | None:
+        """Read the current session's persisted transcript, including compressed segments."""
+        if not self.session_id:
+            return None
+        return await self._state_store.load_session_transcript(
+            self.session_id, prefer_recovery=self._engine.recovered_from_sidecar, include_folds=True
+        )
 
     @property
     def rollbacks(self) -> SessionRollbacks:

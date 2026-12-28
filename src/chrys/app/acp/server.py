@@ -681,6 +681,9 @@ class ChrysAcpServer:
                     check_active()
                     await self._send_warning(session.session_id, warning)
                 check_active()
+                # Each replay owns a distinct mapping. Keep current targets usable until it succeeds.
+                previous_answers = session.answer_message_ids.copy()
+                session.answer_message_ids = previous_answers
                 await self._send_session_restored(session.session_id)
                 check_active()
                 answer_message_ids = await replay_session_history(
@@ -688,11 +691,14 @@ class ChrysAcpServer:
                     self._manager.state_store,
                     session.session_id,
                     prefer_recovery=result.recovered_from_sidecar,
+                    transcript=result.transcript,
                     tool_kind_resolver=session.host.engine.tool_kind_for_name,
                     check_active=check_active,
                 )
                 check_active()
-                session.answer_message_ids = answer_message_ids
+                # A newer replay, turn or rollback owns its own retry targets.
+                if session.answer_message_ids is previous_answers:
+                    session.answer_message_ids = answer_message_ids
                 await self._send_runtime_update(session.session_id)
                 check_active()
                 await self._send_plan_update(session.session_id)

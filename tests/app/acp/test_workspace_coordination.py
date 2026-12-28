@@ -104,6 +104,7 @@ async def test_acp_session_catalog_probes_do_not_block_unrelated_sessions(
         return resolve(path)
 
     monkeypatch.setattr(session_manager, "resolve_workspace_directory", delayed_resolve)
+    monkeypatch.setattr("chrys.service.state.replay.resolve_workspace_directory", delayed_resolve)
     request = {
         "list": lambda: server.list_sessions(cwd=str(primary)),
         "list-disjoint": lambda: server.list_sessions(cwd=str(unrelated_cwd)),

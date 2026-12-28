@@ -822,6 +822,8 @@ def test_main_chat_uses_the_session_boundary() -> None:
     ):
         assert call not in source
     handlers = (MAIN_SCREEN / "session_handlers.py").read_text(encoding="utf-8")
+    assert "MutationTracker" not in handlers
+    assert "load_session_for_replay" not in handlers
     assert ".bus.publish(request)" not in handlers
     assert ".bus.publish(command)" not in handlers
     inputs = (MAIN_SCREEN / "input_flow.py").read_text(encoding="utf-8")
