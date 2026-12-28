@@ -19,6 +19,7 @@ from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
 from chrys.foundation.config.settings import DEFAULT_AGENT_PROFILE, Settings
 from chrys.foundation.config.warnings import settings_warning_events
 from chrys.foundation.events.types import Warning
+from chrys.orchestration.local_session import load_local_profiles
 from chrys.orchestration.startup import bootstrap_runtime
 from chrys.service.plugins.runtime import discover_profiles
 from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_selector
@@ -86,11 +87,7 @@ def agents_main(argv: list[str] | None = None) -> int:
     _ = args.command
 
     settings = _prepare_runtime()
-    agent_registry = AgentProfileRegistry()
-    model_registry = ModelProfileRegistry()
-    agent_registry.load_all()
-    model_registry.load_all()
-    discover_profiles(_profile_workdir(), agent_registry, model_registry)
+    agent_registry, model_registry = load_local_profiles(_profile_workdir(), read_only=False)
 
     profiles = sorted(
         agent_registry.list_profiles(include_sub_agent_only=True),

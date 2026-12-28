@@ -19,7 +19,10 @@ from chrys.foundation.events.types import (
     Event,
     ModelProfileSwitched,
     ProfileSwitched,
+    SessionClear,
+    SessionNew,
     SessionOnlySwitch,
+    SessionRestore,
     SessionTransitionResult,
     SetApprovalMode,
     SetModelProfile,
@@ -33,6 +36,7 @@ from chrys.foundation.events.types import (
     UserRollback,
     Warning,
 )
+from chrys.foundation.models.workspace_operations import WorkspaceOperation
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mutations.rollback_preview import RollbackPreview
 
@@ -57,6 +61,7 @@ __all__ = [
     "RollbackPreview",
     "SessionRollbacks",
     "SessionSettings",
+    "SessionTransitions",
     "SessionTurns",
     "SetModelProfile",
     "SettingsChange",
@@ -215,6 +220,24 @@ class SessionTurns:
                 if observe is not None:
                     await observe(item)
         raise RuntimeError("Session ended without a turn outcome.")
+
+
+class SessionTransitions:
+    """Start fresh, clear or restore using the engine's single transition transaction."""
+
+    def __init__(self, bus: EventBus) -> None:
+        self._bus = bus
+
+    async def apply(self, command: SessionNew | SessionClear | SessionRestore) -> SessionTransitionResult | None:
+        """Leave the receipt on the request too if cancellation crosses the commit point."""
+        if (
+            isinstance(command, SessionRestore)
+            and command.workspace_id
+            and command.workspace_operation == WorkspaceOperation.NONE
+        ):
+            command.workspace_operation = WorkspaceOperation.SELECT
+        await self._bus.publish(command)
+        return command.result
 
 
 class SessionRollbacks:

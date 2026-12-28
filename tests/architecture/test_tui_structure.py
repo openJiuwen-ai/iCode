@@ -808,3 +808,19 @@ def _call_name(node: ast.expr) -> str:
     if isinstance(node, ast.Attribute):
         return node.attr
     return ""
+
+
+def test_main_chat_uses_the_session_boundary() -> None:
+    """Keep engine construction and lifecycle calls out of the terminal frontend."""
+    source = (TUI / "app.py").read_text(encoding="utf-8")
+    for call in (
+        "assemble_agent_engine(",
+        "self._engine.prepare(",
+        "self._engine.reset_after_failed_startup_restore(",
+        "self._engine.start(",
+        "self._engine.shutdown(",
+    ):
+        assert call not in source
+    handlers = (MAIN_SCREEN / "session_handlers.py").read_text(encoding="utf-8")
+    assert ".bus.publish(request)" not in handlers
+    assert ".bus.publish(command)" not in handlers

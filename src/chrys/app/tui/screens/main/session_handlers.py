@@ -69,7 +69,6 @@ from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.todos import parse_todo_items
 from chrys.foundation.models.workspace import Workspace, WorkspaceConfirmation
-from chrys.foundation.models.workspace_operations import WorkspaceOperation
 from chrys.foundation.platform import safe_getcwd
 from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY
 from chrys.foundation.util.abandonable import run_abandonable
@@ -489,7 +488,7 @@ class SessionHandler:
                 # Only /clear deletes the source session. Recheck it after the UI callbacks.
                 if isinstance(command, SessionClear) and source != self._session_action_owner():
                     return
-                await self.bus.publish(command)
+                await self._services.transitions.apply(command)
             finally:
                 if command.result is not None:
                     await self._callbacks.finish_transition(command.result)
@@ -764,7 +763,6 @@ class SessionHandler:
             request = SessionRestore(
                 session_id=session_id,
                 primary_cwd=primary_cwd,
-                workspace_operation=WorkspaceOperation.SELECT if workspace_id else WorkspaceOperation.NONE,
                 workspace_id=workspace_id,
                 confirmation=confirmation,
                 workspace_snapshot=snapshot,
@@ -780,15 +778,14 @@ class SessionHandler:
             raise ValueError("A chat restore requires a session ID.")
         attempt.request = request
         try:
-            await self.bus.publish(request)
+            result = await self._services.transitions.apply(request)
         except asyncio.CancelledError:
             if request.result is not None and not attempt.startup:
                 self._release_restore_ui(attempt)
                 await self._callbacks.finish_transition(request.result)
             raise
         finally:
-            result = request.result
-            if result is not None and result.error is not None:
+            if request.result is not None and request.result.error is not None:
                 self._cancel_restore_load(attempt)
         if result is None:
             return RestoreRequest.SKIPPED

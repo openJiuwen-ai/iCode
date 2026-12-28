@@ -2901,6 +2901,22 @@
         ["awaitable", "await result.get_final_response()", "unresolved"]
       ]
     },
+    "chrys.orchestration.local_session": {
+      "LocalSession.close": [
+        ["awaitable", "await self._engine.shutdown()", "unresolved"],
+        ["awaitable", "await after_turns()", "unresolved"]
+      ],
+      "LocalSession.prepare_restore": [
+        ["awaitable", "await self._engine.prepare(fallback)", "unresolved"]
+      ],
+      "LocalSession.reset_failed_restore": [
+        ["awaitable", "await self._engine.reset_after_failed_startup_restore(reload_settings=reload_settings)", "unresolved"]
+      ],
+      "LocalSession.start_new": [
+        ["awaitable", "await self._engine.start(profile)", "unresolved"],
+        ["awaitable", "await self._engine.start(profile, workspace_id=workspace_id, workspace=workspace, workspace_snapshot=workspace_snapshot)", "unresolved"]
+      ]
+    },
     "chrys.orchestration.plugin_test": {
       "run_test": [
         ["thread_pool", "await asyncio.to_thread(_target, config_dir, primary_cwd, plugin_id, component_id)", "unresolved"],
@@ -2933,8 +2949,8 @@
       "ChrysSessionHost._start": [
         ["wrapper", "await self.restore_session(self._restore_session_id)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.restore_session"],
         ["thread_pool", "await asyncio.to_thread(discover_profiles, workspace.primary_cwd if workspace else Path.cwd(), self._agent_registry, self._model_registry)", "unresolved"],
-        ["awaitable", "await self._engine.reset_after_failed_startup_restore(reload_settings=False)", "unresolved"],
-        ["awaitable", "await self._engine.start(profile, workspace_id=self._workspace_id, workspace=self._launch_workspace(), workspace_snapshot=self._workspace_snapshot)", "unresolved"]
+        ["awaitable", "await self._local.reset_failed_restore(reload_settings=False)", "unresolved"],
+        ["awaitable", "await self._local.start_new(profile, workspace_id=self._workspace_id, workspace=self._launch_workspace(), workspace_snapshot=self._workspace_snapshot)", "unresolved"]
       ],
       "ChrysSessionHost._turn_events": [
         ["sync_primitive", "async with self._run_lock", "unresolved"],
@@ -2984,8 +3000,8 @@
       ],
       "ChrysSessionHost.restore_session": [
         ["wrapper", "await self._resolve_restore_session_id(session_id)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._resolve_restore_session_id"],
-        ["awaitable", "await self._engine.prepare()", "unresolved"],
-        ["awaitable", "await self._bus.publish(request)", "unresolved"]
+        ["awaitable", "await self._local.prepare_restore()", "unresolved"],
+        ["awaitable", "await SessionTransitions(self._bus).apply(request)", "unresolved"]
       ],
       "ChrysSessionHost.run_until_final": [
         ["awaitable", "await _run()", "unresolved"],
@@ -3000,7 +3016,7 @@
       ],
       "ChrysSessionHost.shutdown": [
         ["wrapper", "await self._cancel_startup()", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._cancel_startup"],
-        ["awaitable", "await self._engine.shutdown()", "unresolved"]
+        ["awaitable", "await self._local.close()", "unresolved"]
       ],
       "ChrysSessionHost.start": [
         ["shield", "await asyncio.shield(self._startup_drain)", "unresolved"],
@@ -4233,6 +4249,9 @@
         ["awaitable", "await self._bus.subscribe(topic, collect)", "unresolved"],
         ["awaitable", "await self._bus.publish(command)", "unresolved"],
         ["awaitable", "await self._bus.unsubscribe(topic, collect)", "unresolved"]
+      ],
+      "SessionTransitions.apply": [
+        ["awaitable", "await self._bus.publish(command)", "unresolved"]
       ],
       "SessionTurns._execute": [
         ["async_context", "async with aclosing(self._run(command))", "unresolved"],
