@@ -48,6 +48,14 @@ ACP escape hatches:
 Param keys are camelCase; most request handlers also accept the legacy
 `session_id` spelling. Unknown methods raise JSON-RPC `method_not_found`.
 
+Keep reading stdout while a request is pending, including during approval.
+The server queues up to 64 frames within one stdio byte budget, including the
+frame being written. Up to 64 more callers can wait for capacity. A response
+too large for one frame returns JSON-RPC error `-32603` with its request ID
+when the error fits. Check session state before retrying a mutating request.
+A broken pipe, a stalled asynchronous write (30 seconds), excess waiting
+callers or an update that cannot fit in one frame closes the connection.
+
 ### Capability discovery
 
 `initialize` declares the extension surface under `agentCapabilities._meta.chrys`:

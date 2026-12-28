@@ -912,3 +912,52 @@ async def test_a_failure_after_the_install_answers_what_was_installed(acp: Acp) 
     assert (reply["installed"], reply["complete"]) == (True, False)
     assert reply["detail"] == "A later step failed."
     assert model_in_use(session) == B
+
+
+async def test_sdk_settings_bind_manual_reload_to_the_current_session(acp: Acp) -> None:
+    session = await acp.open("one")
+    controls = session.host.session_settings
+    command = ev.SettingsReload(manual=True)
+    receipt = await controls.apply(command)
+    assert isinstance(receipt.result, ev.SettingsReloaded)
+    assert receipt.result.session_id == session.session_id
+    assert receipt.applied and not command.applied
+    with pytest.raises(ValueError, match="session"):
+        await controls.apply(ev.SettingsReload(session_id="other"))
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_stop_while_waiting_for_model_load_does_not_start_a_prompt(acp: Acp, monkeypatch, retry: bool) -> None:
+    session = await acp.open("one")
+    host = session.host
+    if retry:
+        acp.model.failures.append(ValueError("first attempt failed"))
+        assert (await host.turns.prompt("first")).kind == "error"
+    calls = acp.model.call_count
+    loading, release, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    idle = host.engine.permits.wait_for_agent_load_idle
+
+    async def observe_gate() -> None:
+        waiting.set()
+        await idle()
+
+    async def pause(_event: ev.AgentLoadStarted) -> None:
+        loading.set()
+        await release.wait()
+
+    await host.event_bus.subscribe(ev.AgentLoadStarted, pause)
+    async with asyncio.TaskGroup() as tasks:
+        switch = tasks.create_task(host.session_settings.apply(ev.SetModelProfile(profile_id=B)))
+        try:
+            await wait_for(lambda: loading.is_set() or switch.done(), description="model switch in progress")
+            assert loading.is_set()
+            monkeypatch.setattr(host.engine.permits, "wait_for_agent_load_idle", observe_gate)
+            prompt = tasks.create_task(host.turns.retry() if retry else host.turns.prompt("do not execute"))
+            await wait_for(lambda: waiting.is_set() or prompt.done(), description="prompt waiting for model")
+            assert waiting.is_set() and not prompt.done()
+            await host.turns.cancel()
+        finally:
+            release.set()
+    assert switch.result().applied
+    assert prompt.result().kind == "cancelled"
+    assert acp.model.call_count == calls

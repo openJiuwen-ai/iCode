@@ -966,6 +966,7 @@ class ChrysAcpServer:
             session = self._manager.get(session_id)
             if not session.reserve_turn():
                 raise _TurnInFlight({"details": f"Session {session_id} is running a turn."})
+            cancels = session.cancels_requested
             try:
                 async with session.prompt_lock:
                     try:
@@ -977,11 +978,12 @@ class ChrysAcpServer:
                         # Cumulative usage before the turn: the response reports the
                         # turn's own spend, and only this snapshot says where it began.
                         baseline_usage = self._cumulative_usage(session_id)
-                        operation = start(session, observe)
                         execution_started = True
                         self._session_pending_approvals[session_id] = pending_approvals
                         try:
-                            outcome = await operation
+                            if session.cancels_requested != cancels:
+                                raise _CancelledBeforeTurn
+                            outcome = await start(session, observe)
                         except RetryUnavailable as exc:
                             execution_started = False
                             raise invalid_params(
@@ -1273,7 +1275,7 @@ class ChrysAcpServer:
                         target_turn=target_turn,
                         revert_changes=revert_changes,
                         selected_paths=selected_paths,
-                        synchronize=self._replay_rollback,
+                        synchronize=functools.partial(self._replay_rollback, require_transcript=True),
                     )
                 except Exception as exc:
                     raise _request_error(exc) from exc
@@ -2159,7 +2161,9 @@ class ChrysAcpServer:
         with contextlib.suppress(ConnectionError):
             await self._replay_rollback(session, result)
 
-    async def _replay_rollback(self, session: ManagedSession, result: RollbackResult) -> None:
+    async def _replay_rollback(
+        self, session: ManagedSession, result: RollbackResult, *, require_transcript: bool = False
+    ) -> None:
         session.answer_message_ids = {}
         await self._client_or_error().ext_notification("chrys/rollback_result", _rollback_result_payload(result))
         if result.target_turn > 0:
@@ -2167,6 +2171,7 @@ class ChrysAcpServer:
                 self._client_or_error(),
                 self._manager.state_store,
                 session.session_id,
+                require_transcript=require_transcript,
                 tool_kind_resolver=self._manager.tool_kind_resolver(session),
             )
             await self._send_runtime_update(session)

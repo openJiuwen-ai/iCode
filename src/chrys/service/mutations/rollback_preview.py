@@ -11,9 +11,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from chrys.service.mutations.coordination import MutationCoordinator
-    from chrys.service.mutations.store import FileProbe
     from chrys.service.mutations.tracker import MutationTracker
-    from chrys.service.mutations.types import RollbackPlan
+    from chrys.service.mutations.types import RollbackPlan, ShellEndpoint
 
 
 def plan_for_target(tracker: MutationTracker, target_turn: int) -> RollbackPlan | None:
@@ -72,7 +71,7 @@ class RollbackPreview:
 class FileEvidence:
     """The eligible set, backup identities and bounded probes of the live endpoints."""
 
-    entries: tuple[tuple[str, str | None, bool, FileProbe], ...] = ()
+    entries: tuple[tuple[str, str | None, bool, ShellEndpoint], ...] = ()
     recovery: tuple[tuple[str, str | None], ...] = ()
     recovery_only: tuple[str, ...] = ()
     exclusions: tuple[tuple[str, str], ...] = ()
@@ -80,12 +79,27 @@ class FileEvidence:
     blocked: bool = False
 
     @classmethod
-    def capture(cls, tracker: MutationTracker, plan: RollbackPlan | None) -> FileEvidence:
+    def capture(cls, tracker: MutationTracker, plan: RollbackPlan | None) -> tuple[FileEvidence, RollbackPlan | None]:
+        from chrys.service.mutations.types import RollbackExclusionReason, ShellEndpoint, SnapshotSkipReason
+
         if plan is None:
-            return cls()
-        return cls(
+            return cls(), None
+        endpoints = {}
+        unavailable = {}
+        for path, _ in plan.entries:
+            live = tracker.store.probe(path)
+            # Large and binary outputs have no digest. The restore path can
+            # still verify their filesystem revision before replacing them.
+            revision = tracker.store.revision(path) if live.skip_reason is not None else ()
+            if live.skip_reason is SnapshotSkipReason.UNREADABLE or (live.skip_reason is not None and not revision):
+                unavailable[path] = RollbackExclusionReason.UNVERIFIED_CONTENT
+            else:
+                endpoints[path] = ShellEndpoint(live.content_hash, live.is_symlink, live.skip_reason, revision)
+        if unavailable:
+            plan = plan.exclude_unavailable(unavailable).exclude_blocked_moves()
+        evidence = cls(
             entries=tuple(
-                (path, saved.content_hash, saved.is_symlink, tracker.store.probe(path)) for path, saved in plan.entries
+                (path, saved.content_hash, saved.is_symlink, endpoints[path]) for path, saved in plan.entries
             ),
             recovery=tuple((snap.path, snap.content_hash) for snap in plan.recovery_snapshots),
             recovery_only=plan.recovery_only_paths(),
@@ -93,12 +107,11 @@ class FileEvidence:
             warnings=tuple(warning.code for warning in plan.warnings),
             blocked=plan.blocked_by_missing_backup,
         )
+        return evidence, plan
 
     def guard_writes(self, plan: RollbackPlan) -> RollbackPlan:
         """Extend the existing final write checks to file-tool edits as well as shell edits."""
-        from chrys.service.mutations.types import ShellEndpoint
-
         endpoints = dict(plan.endpoints)
         for path, _, _, live in self.entries:
-            endpoints.setdefault(path, ShellEndpoint(live.content_hash, live.is_symlink, live.skip_reason))
+            endpoints.setdefault(path, live)
         return replace(plan, endpoints=endpoints)

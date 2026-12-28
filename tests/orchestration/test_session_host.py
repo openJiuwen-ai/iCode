@@ -20,6 +20,7 @@ from chrys.foundation.events.types import (
     AgentLoadFinished,
     AgentLoadStarted,
     AgentRuntimeUpdated,
+    ApprovalModeUpdated,
     ApprovalRequest,
     AskUserResponse,
     Error,
@@ -136,34 +137,6 @@ async def test_session_host_initial_workspace_uses_validated_cwd(
         assert Path(host.engine.workspace.primary_cwd) == workdir
     finally:
         await host.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_session_host_defers_observing_unfinished_cancelled_run_task(monkeypatch: pytest.MonkeyPatch) -> None:
-    observed: list[BaseException | None] = []
-
-    def _record_exception(task: asyncio.Task[object]) -> None:
-        if task.done() and not task.cancelled():
-            observed.append(task.exception())
-
-    monkeypatch.setattr(ChrysSessionHost, "_observe_task_exception", staticmethod(_record_exception))
-
-    async def _fail_later() -> None:
-        await asyncio.sleep(0)
-        raise RuntimeError("late failure")
-
-    task = asyncio.create_task(_fail_later())
-
-    ChrysSessionHost._observe_or_defer_task_exception(task)
-    assert observed == []
-
-    with pytest.raises(RuntimeError, match="late failure"):
-        await task
-    await asyncio.sleep(0)
-
-    assert len(observed) == 1
-    assert isinstance(observed[0], RuntimeError)
-    assert str(observed[0]) == "late failure"
 
 
 @pytest.mark.asyncio
@@ -1187,7 +1160,10 @@ async def test_session_host_retries_the_failed_turn_with_the_note_in_history(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exit_kind", ["cancel", "observer_error", "complete", "observer_cancel"])
+@pytest.mark.parametrize(
+    "exit_kind",
+    ["cancel", "observer_error", "complete", "observer_cancel", "observer_mode", "cancel_twice", "external_cancel"],
+)
 async def test_sdk_owns_one_result_and_drains_or_interrupts_a_backlogged_turn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exit_kind: str
 ) -> None:
@@ -1207,6 +1183,8 @@ async def test_sdk_owns_one_result_and_drains_or_interrupts_a_backlogged_turn(
     entered = asyncio.Event()
     release = asyncio.Event()
     produced, received, interrupted = [], [], []
+    interrupt_started, finish_interrupt = asyncio.Event(), asyncio.Event()
+    mode_updates = []
 
     async def burst(_: UserMessage) -> None:
         for index in range(256):
@@ -1215,18 +1193,25 @@ async def test_sdk_owns_one_result_and_drains_or_interrupts_a_backlogged_turn(
 
     async def interrupt(event: UserInterrupt) -> None:
         interrupted.append(event.session_id)
-        if exit_kind == "observer_cancel":
+        if exit_kind == "cancel_twice":
+            interrupt_started.set()
+            await finish_interrupt.wait()
+        if exit_kind in ("observer_cancel", "external_cancel"):
             # A cancellation can publish while the stream has no free slots.
             for _ in range(66):
                 await host.event_bus.publish(Warning(session_id=host.session_id, code="interrupted"))
 
     async def observe(event: Event) -> None:
+        if isinstance(event, ApprovalModeUpdated):
+            mode_updates.append(event)
         if isinstance(event, Warning) and event.code == "probe":
             received.append(int(event.message))
             entered.set()
             await release.wait()
             if exit_kind == "observer_cancel" and len(received) == 1:
                 await host.turns.cancel()
+            if exit_kind == "observer_mode" and len(received) == 1:
+                await asyncio.gather(host.approval_modes.set_mode("manual"))
             if exit_kind == "observer_error":
                 raise LookupError("consumer left")
 
@@ -1242,22 +1227,33 @@ async def test_sdk_owns_one_result_and_drains_or_interrupts_a_backlogged_turn(
             assert 0 < len(produced) < 256
             with pytest.raises(RuntimeError, match="Concurrent turns"):
                 await host.turns.prompt("overlap")
-            if exit_kind == "cancel":
+            if exit_kind == "external_cancel":
+                # ACP releases a blocked permission wait only after the interrupt.
+                await asyncio.wait_for(host.turns.cancel(), timeout=3)
+            if exit_kind in ("cancel", "cancel_twice"):
                 task.cancel()
+            if exit_kind == "cancel_twice":
+                await interrupt_started.wait()
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+                finish_interrupt.set()
             release.set()
-            if exit_kind == "complete":
-                assert await task == EndTurn(final_text="done")
+            if exit_kind in ("complete", "observer_mode"):
+                assert await asyncio.wait_for(task, timeout=3) == EndTurn(final_text="done")
+                assert len(mode_updates) == int(exit_kind == "observer_mode")
                 assert received == produced == list(range(256))
                 assert not interrupted
-            elif exit_kind == "observer_cancel":
+            elif exit_kind in ("observer_cancel", "external_cancel"):
                 assert isinstance(await asyncio.wait_for(task, timeout=3), Cancelled)
                 assert interrupted == [host.session_id]
                 assert received == produced
             else:
-                with pytest.raises(asyncio.CancelledError if exit_kind == "cancel" else LookupError):
+                with pytest.raises(asyncio.CancelledError if exit_kind.startswith("cancel") else LookupError):
                     await task
                 assert interrupted == [host.session_id]
         finally:
+            finish_interrupt.set()
             release.set()
             await asyncio.gather(task, return_exceptions=True)
         await host.event_bus.unsubscribe(UserMessage, burst)

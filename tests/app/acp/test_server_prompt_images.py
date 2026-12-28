@@ -198,3 +198,17 @@ async def test_prompt_images_are_compressed_to_the_session_image_limit() -> None
     image = message.prepared_contents[1]
     assert image.media_type == "image/jpeg"
     assert len(base64.b64decode(image.uri.split(",", 1)[1])) <= limit
+
+
+@pytest.mark.anyio
+async def test_cancel_while_waiting_for_the_prompt_lock_starts_no_turn() -> None:
+    host = _CancellableHost(event_bus=EventBus(), vision_enabled=True)
+    manager = _CancellingManager(host)
+    server = _server(manager)
+    session = manager.get("s1")
+    async with session.prompt_lock:
+        prompt = asyncio.create_task(server.prompt([image_block(_IMAGE, "image/png")], session_id="s1"))
+        await wait_for(lambda: bool(session.turns_reserved), description="prompt queued behind preview")
+        await server.cancel("s1")
+    assert (await prompt).stop_reason == "cancelled"
+    assert host.log == ["cancel"]

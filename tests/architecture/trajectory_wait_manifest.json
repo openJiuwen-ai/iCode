@@ -1405,7 +1405,7 @@
       "TurnCoordinator.on_user_message": [
         ["awaitable", "await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id)", "unresolved"],
         ["wrapper", "await self._start_pre_admission_preparation(preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._start_pre_admission_preparation"],
-        ["wrapper", "await self._admit_user_message(event, preparation_tracker=preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._admit_user_message"],
+        ["wrapper", "await self._admit_user_message(event, interrupt_revision, preparation_tracker=preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._admit_user_message"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.PREPARATION_FAILED)", "unresolved"]
       ],
       "TurnCoordinator.on_user_retry": [
@@ -1552,6 +1552,7 @@
         ["awaitable", "await self._bus.publish(Error(code='retry_missing_user_anchor', message='Cannot retry without a real user message in history.', display_message=_RETRY_MISSING_USER_ANCHOR.bind(), recoverable=True, session_id=self._session.session_id))", "unresolved"],
         ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.REJECTED)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
         ["wrapper", "await self._wait_for_pre_admission_gate(self._turn_state.lease.wait_for_prompt_admission_open, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._wait_for_pre_admission_gate"],
+        ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.CANCELLED)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
         ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.CONFLICT)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
         ["awaitable", "await self._bus.publish(Warning(code='sub_agent_paused', message='Resolve paused sub-agent(s) first (Retry/Abort on the card) before retrying the main run.', display_message=_RETRY_SUB_AGENT_PAUSED.bind(), session_id=self._session.session_id))", "unresolved"],
         ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.CONFLICT)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
@@ -1613,7 +1614,7 @@
       "RetryCoordinator.handle_user_retry": [
         ["awaitable", "await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id)", "unresolved"],
         ["wrapper", "await self._start_pre_admission_preparation(preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._start_pre_admission_preparation"],
-        ["wrapper", "await self._handle_user_retry(event, preparation_tracker=preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._handle_user_retry"],
+        ["wrapper", "await self._handle_user_retry(event, interrupt_revision, preparation_tracker=preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._handle_user_retry"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.PREPARATION_FAILED)", "unresolved"]
       ]
     },
@@ -2919,16 +2920,19 @@
         ["sync_primitive", "async with self._run_lock", "unresolved"],
         ["async_context", "async with self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY)", "unresolved"],
         ["async_iteration", "async for event in stream", "unresolved"],
-        ["awaitable", "await producer", "unresolved"],
-        ["wrapper", "await finish_close(interrupt)", "unresolved", "chrys.foundation.util.once_close.finish_close"],
-        ["awaitable", "await producer", "unresolved"],
         ["wrapper", "await self.cancel_current_turn()", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.cancel_current_turn"],
-        ["shield", "await asyncio.shield(producer)", "unresolved"]
+        ["wrapper", "await finish_close(asyncio.create_task(stop_producer()))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["awaitable", "await producer", "unresolved"]
       ],
       "ChrysSessionHost._turn_events.produce": [
         ["wrapper", "await self.start()", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.start"],
         ["awaitable", "await self._inputs.submit(request)", "unresolved"],
         ["awaitable", "await self._engine.wait_for_run_task()", "unresolved"]
+      ],
+      "ChrysSessionHost._turn_events.stop_producer": [
+        ["awaitable", "await producer", "unresolved"],
+        ["wrapper", "await self.cancel_current_turn()", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.cancel_current_turn"],
+        ["awaitable", "await producer", "unresolved"]
       ],
       "ChrysSessionHost.cancel_current_turn": [
         ["awaitable", "await self._inputs.cancel(self.session_id)", "unresolved"]

@@ -7,12 +7,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, TypeVar
 
 from chrys.foundation.events.types import Event
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 
 E = TypeVar("E", bound=Event)
 logger = logging.getLogger(__name__)
@@ -39,8 +41,8 @@ class EventBus:
       ``app.tui.widgets.chat.tool_registry``). Making publish fire-and-forget
       would silently re-open mid-mount routing races there.
     * ``stream()`` buffers events. An independent reader can set a capacity
-      to backpressure a fast publisher. A reader publishing to its own stream
-      must leave it unbounded, or it could wait for itself to make room.
+      to backpressure a fast publisher. Inline replies from the reader itself
+      share the FIFO but cannot wait for their own consumer to make room.
     """
 
     def __init__(self) -> None:
@@ -96,13 +98,41 @@ class EventBus:
         return _EventStream(self, event_types, capacity)
 
 
+_inline_readers: ContextVar[set[asyncio.Task[object]] | None] = ContextVar("inline_readers", default=None)
+
+
+@contextmanager
+def stream_control(reader: asyncio.Task[object] | None) -> Generator[None]:
+    """An observer or interrupt can publish replies needed to unblock this reader."""
+    readers = {reader} if reader is not None else set()
+    with _inline_readers.set(readers):
+        try:
+            yield
+        finally:
+            # Detached tasks inherit the context, but cannot keep the reader
+            # alive or bypass backpressure after the control call returns.
+            readers.clear()
+
+
+class _StreamQueue(asyncio.Queue[Event]):
+    """Keep control replies in the same FIFO without waiting for their own reader."""
+
+    reader: asyncio.Task[object] | None = None
+
+    def full(self) -> bool:
+        if not super().full() or self.reader is asyncio.current_task():
+            return False
+        readers = _inline_readers.get()
+        return not readers or self.reader not in readers
+
+
 class _EventStream:
     """A scoped stream. finish() unblocks writers and lets the reader drain the tail."""
 
     def __init__(self, bus: EventBus, event_types: tuple[type[Event], ...], capacity: int) -> None:
         self._bus = bus
         self._event_types = event_types
-        self._queue: asyncio.Queue[Event] = asyncio.Queue(maxsize=capacity)
+        self._queue = _StreamQueue(maxsize=capacity)
         self._warned_high_water = False
 
     async def _deliver(self, event: Event) -> None:
@@ -130,12 +160,15 @@ class _EventStream:
         self.finish()
 
     def finish(self) -> None:
+        self._queue.reader = None
         self._queue.shutdown()
 
     def __aiter__(self) -> AsyncIterator[Event]:
         return self
 
     async def __anext__(self) -> Event:
+        if self._queue.maxsize:
+            self._queue.reader = asyncio.current_task()
         try:
             return await self._queue.get()
         except asyncio.QueueShutDown:

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings
-from chrys.foundation.events.bus import EventBus
+from chrys.foundation.events.bus import EventBus, stream_control
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentLoadFinished,
@@ -418,7 +418,7 @@ class ChrysSessionHost:
         self._run_lock = asyncio.Lock()
         self._inputs = TurnInputs(self._bus)
         self._cancel_requested = False
-        self._reader_cancel: Callable[[], bool] | None = None
+        self._turn_reader: asyncio.Task[object] | None = None
         self._last_turn_outcome: TurnOutcome | None = None
         self._engine = assemble_agent_engine(
             self._bus,
@@ -445,7 +445,7 @@ class ChrysSessionHost:
 
     @property
     def session_settings(self) -> SessionSettings:
-        return SessionSettings(self._bus, session_id=self.session_id)
+        return SessionSettings(self._bus, session_id=lambda: self.session_id)
 
     @property
     def rollbacks(self) -> SessionRollbacks:
@@ -659,7 +659,7 @@ class ChrysSessionHost:
     async def cancel_current_turn(self) -> None:
         """Interrupt the active turn without waiting for the admission lock."""
         self._cancel_requested = True
-        if self._reader_cancel is None or not self._reader_cancel():
+        with stream_control(self._turn_reader):
             await self._inputs.cancel(self.session_id)
 
     async def _turn_events(self, command: UserMessage | UserRetry) -> AsyncGenerator[Event | TurnOutcome]:
@@ -696,20 +696,21 @@ class ChrysSessionHost:
             final: InvocationMessage | None = None
             error: Error | None = None
             question: QuestionToUser | None = None
-            interrupt: asyncio.Task[None] | None = None
-            reader = asyncio.current_task()
 
-            def interrupt_reader() -> bool:
-                # An observer is the only consumer. Awaiting a cascade that emits
-                # to a full queue here would wait for this very callback to return.
-                nonlocal interrupt
-                if asyncio.current_task() is not reader:
-                    return False
-                if interrupt is None:
-                    interrupt = asyncio.create_task(self._inputs.cancel(self.session_id))
-                return True
+            async def stop_producer() -> None:
+                # Keep admission until interrupt and producer have settled,
+                # including when the caller cancels a second time.
+                if not admitted:
+                    producer.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await producer
+                    return
+                try:
+                    await self.cancel_current_turn()
+                finally:
+                    await producer
 
-            self._reader_cancel = interrupt_reader
+            self._turn_reader = asyncio.current_task()
             try:
                 async for event in stream:
                     if not self._event_belongs_to_session(event, self.session_id, self._restore_session_id):
@@ -723,28 +724,15 @@ class ChrysSessionHost:
                     elif isinstance(event, QuestionToUser) and question is None:
                         question = event
                         if not self._allow_user_interaction:
-                            interrupt_reader()
+                            await self.cancel_current_turn()
                     yield event
-                await producer
             finally:
-                self._reader_cancel = None
+                self._turn_reader = None
                 stream.finish()
-                if interrupt is not None:
-                    await finish_close(interrupt)
                 if not producer.done():
-                    if not admitted:
-                        producer.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await producer
-                    else:
-                        try:
-                            if interrupt is None:
-                                await self.cancel_current_turn()
-                            await asyncio.shield(producer)
-                        finally:
-                            self._observe_or_defer_task_exception(producer)
+                    await finish_close(asyncio.create_task(stop_producer()))
                 else:
-                    self._observe_task_exception(producer)
+                    await producer
             outcome = self._resolve_run_outcome(final=final, error=error, question=question)
             self._last_turn_outcome = outcome
             yield outcome
@@ -1027,11 +1015,11 @@ class ChrysSessionHost:
 
     async def workflow_diagnostics(self, result: WorkflowRunResult) -> dict[str, object] | None:
         """Read bounded diagnostics for this session's recorded run off the event loop."""
-        directory = self.workflow_session_dir
-        if directory is None:
-            return None
         if self._engine.workflows.result(result.run_id) is not result:
             raise ValueError("The workflow result does not belong to this host.")
+        directory = self._state_store.session_dir(result.session_id) if result.session_id else self.workflow_session_dir
+        if directory is None:
+            return None
         try:
             return await asyncio.to_thread(read_run_output, run_dir(directory, result.run_id))
         except (OSError, ValueError) as exc:
@@ -1091,20 +1079,6 @@ class ChrysSessionHost:
         return event.session_id == session_id or (
             restore_session_id is not None and event.session_id == restore_session_id
         )
-
-    @staticmethod
-    def _observe_task_exception(task: asyncio.Task[object]) -> None:
-        """Mark a completed helper task's exception as retrieved."""
-        if task.done() and not task.cancelled():
-            task.exception()
-
-    @classmethod
-    def _observe_or_defer_task_exception(cls, task: asyncio.Task[object]) -> None:
-        """Observe a helper task now, or once it finishes after caller cancellation."""
-        if task.done():
-            cls._observe_task_exception(task)
-            return
-        task.add_done_callback(cls._observe_task_exception)
 
     def _final_text(self, outcome: TurnOutcome) -> str:
         if isinstance(outcome, Errored | Refused):

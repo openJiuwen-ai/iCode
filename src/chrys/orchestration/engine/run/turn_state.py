@@ -98,6 +98,8 @@ class TurnRuntimeState:
     """Turn product state; lease owns the unique task and all lifetime fences."""
 
     lease: ExecutionLease = field(default_factory=ExecutionLease)
+    # Inputs waiting for admission have no hook operation to invalidate yet.
+    interrupt_revision: int = 0
     current_input: CurrentTurnInput = field(default_factory=CurrentTurnInput)
     # A guided retry replaces the recovery input, but still runs under the opener's grant.
     active_shortcut_pin: ManagedComponentPin | None = field(default=None, repr=False)

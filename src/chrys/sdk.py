@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
+from chrys.foundation.events.bus import stream_control
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentProfileSwitch,
@@ -209,7 +211,8 @@ class SessionTurns:
                 if not isinstance(item, Event):
                     return item
                 if observe is not None:
-                    await observe(item)
+                    with stream_control(asyncio.current_task()):
+                        await observe(item)
         raise RuntimeError("Session ended without a turn outcome.")
 
 
@@ -275,7 +278,7 @@ def list_workflows(catalog: WorkflowCatalog) -> tuple[list[WorkflowSummary], tup
 
 type SettingsChange = AgentProfileSwitch | SetModelProfile | SettingsReload
 type SettingsUpdate = ProfileSwitched | ModelProfileSwitched | SettingsReloaded
-_settings_request: ContextVar[str | None] = ContextVar("settings_request", default=None)
+_settings_request: ContextVar[object | None] = ContextVar("settings_request", default=None)
 
 
 @dataclass(frozen=True)
@@ -291,11 +294,20 @@ class SettingsReceipt:
 class SessionSettings:
     """Correlate a rebuild with its inline reply, including work it awaits in child tasks."""
 
-    def __init__(self, bus: EventBus, *, session_id: str | None = None) -> None:
+    def __init__(self, bus: EventBus, *, session_id: str | Callable[[], str | None] | None = None) -> None:
         self._bus = bus
         self._session_id = session_id
 
     async def apply(self, command: SettingsChange) -> SettingsReceipt:
+        sid = self._session_id() if callable(self._session_id) else self._session_id
+        if sid is not None and command.session_id is not None and sid != command.session_id:
+            raise ValueError("Settings change targets a different session.")
+        # Each dispatch owns its mutable reply fields, even when the caller reuses a command.
+        command = replace(command, session_id=sid if sid is not None else command.session_id)
+        if isinstance(command, AgentProfileSwitch | SettingsReload):
+            command.applied = False
+        if isinstance(command, SettingsReload):
+            command.refreshed_agent = None
         if isinstance(command, AgentProfileSwitch):
             expected = ProfileSwitched
         elif isinstance(command, SetModelProfile):
@@ -305,11 +317,13 @@ class SessionSettings:
         result: SettingsUpdate | Error | AgentLoadFailed | None = None
         warnings: list[Warning] = []
 
+        request = object()
+
         async def collect(event: SettingsUpdate | Error | AgentLoadFailed | Warning) -> None:
             nonlocal result
-            if _settings_request.get() != command.event_id:
+            if _settings_request.get() is not request:
                 return
-            if self._session_id is not None and self._session_id != event.session_id:
+            if sid is not None and sid != event.session_id:
                 return
             if isinstance(event, Warning):
                 warnings.append(event)
@@ -317,7 +331,7 @@ class SessionSettings:
                 result = event
 
         topics = (expected, Error, AgentLoadFailed, Warning)
-        with _settings_request.set(command.event_id):
+        with _settings_request.set(request):
             for topic in topics:
                 await self._bus.subscribe(topic, collect)
             try:

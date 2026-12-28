@@ -213,3 +213,28 @@ async def test_bounded_reader_drains_in_order_and_detach_wakes_a_blocked_publish
         assert not blocked.done()
     await blocked
     assert not bus._streams
+
+
+@pytest.mark.asyncio
+async def test_control_replies_keep_fifo_and_detached_tasks_lose_the_exemption() -> None:
+    bus = EventBus()
+    release = asyncio.Event()
+    first, reply, later = (UserMessage(text=text) for text in ("first", "reply", "later"))
+
+    async def detached() -> None:
+        await release.wait()
+        await bus.publish(later)
+
+    async with asyncio.TaskGroup() as tasks, bus.stream(UserMessage, capacity=1) as stream:
+        await bus.publish(first)
+        assert await anext(stream) is first
+        await bus.publish(first)
+        with bus_module.stream_control(asyncio.current_task()):
+            await asyncio.gather(bus.publish(reply))
+            background = tasks.create_task(detached())
+        release.set()
+        await asyncio.sleep(0)
+        assert not background.done()
+        assert await anext(stream) is first
+        assert await anext(stream) is reply
+        assert await anext(stream) is later

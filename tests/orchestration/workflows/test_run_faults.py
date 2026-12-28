@@ -1923,3 +1923,22 @@ async def test_restoring_another_session_during_a_run_is_refused_to_its_requeste
         assert host.engine.execution() == ExecutionSnapshot("idle")
     finally:
         await host.shutdown()
+
+
+async def test_diagnostics_follow_the_run_after_starting_another_session(tmp_path, monkeypatch):
+    patch_runtime(monkeypatch, [MockChatClient(responses=[])])
+    project = make_workdir(tmp_path)
+    write_workflow(project, "chain", CHAIN)
+    host = make_host(tmp_path, project=project)
+    try:
+        await confirm(host, "chain")
+        first = await host.run_workflow_until_final(host.workflow_target("chain"), input_text="first")
+        original = await host.workflow_diagnostics(first)
+        assert original is not None
+        second = await host.run_workflow_until_final(
+            host.workflow_target("chain", new_session=True), input_text="second"
+        )
+        assert first.session_id != second.session_id == host.workflow_session_id
+        assert await host.workflow_diagnostics(first) == original
+    finally:
+        await host.shutdown()

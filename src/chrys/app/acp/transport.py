@@ -32,13 +32,13 @@ _MAX_SENDERS = 64
 _WRITE_TIMEOUT = 30.0
 
 
-def _encode_frame(payload: dict[str, Any], remaining: int) -> bytes:
+def _encode_frame(payload: dict[str, Any], remaining: int) -> bytes | None:
     # The SDK's ASCII escapes make character counts exact byte counts.
     # Stop before extending the frame past the limit, including the newline.
     frame = BytesIO()
     for part in json.JSONEncoder(separators=(",", ":")).iterencode(payload):
         if frame.tell() + len(part) >= remaining:
-            raise ConnectionError("ACP output exceeds the stdio limit")
+            return None
         frame.write(part.encode("ascii"))
     frame.write(b"\n")
     return frame.getvalue()
@@ -54,6 +54,8 @@ class AbortableMessageSender(MessageSender):
         *,
         on_failure: Callable[[ConnectionError], None] | None = None,
     ) -> None:
+        self._admission = asyncio.Lock()
+        self._waiting = 0
         self._pending: set[asyncio.Future[None]] = set()
         self._pending_bytes = 0
         self._on_failure = on_failure
@@ -64,19 +66,57 @@ class AbortableMessageSender(MessageSender):
         if self._closed:
             # A handler finishing during SDK shutdown can still submit its RPC reply.
             return
-        if self._writer.is_closing():
-            self._fail("ACP output closed")
-        if self._failed:
-            raise ConnectionError("ACP output disconnected")
-        if len(self._pending) >= _MAX_SENDERS:
+        # Preserve send order while a burst drains. No waiting sender holds
+        # a second encoded frame. Each in-flight frame has its own deadline.
+        # Allow one more burst to wait without growing an unbounded task queue.
+        if self._waiting >= _MAX_SENDERS:
             self._fail("Too many pending ACP writes")
             raise ConnectionError("Too many pending ACP writes")
-
+        self._waiting += 1
         try:
-            data = _encode_frame(payload, DEFAULT_STDIO_BUFFER_LIMIT_BYTES - self._pending_bytes)
-        except ConnectionError as exc:
-            self._fail(str(exc))
+            async with self._admission:
+                sent = await self._admit(payload)
+        finally:
+            self._waiting -= 1
+        try:
+            # Cancellation must not give back a frame's budget before it drains.
+            await asyncio.shield(sent)
+            if self._writer.is_closing():
+                self._fail("ACP output closed")
+                raise ConnectionError("ACP output closed")
+        except ConnectionError:
             raise
+        except Exception as exc:
+            raise ConnectionError(str(exc) or type(exc).__name__) from exc
+
+    async def _admit(self, payload: dict[str, Any]) -> asyncio.Future[None]:
+        while True:
+            if self._closed:
+                raise asyncio.CancelledError
+            if self._writer.is_closing():
+                self._fail("ACP output closed")
+            if self._failed:
+                raise ConnectionError("ACP output disconnected")
+            data = None
+            if len(self._pending) < _MAX_SENDERS:
+                data = _encode_frame(payload, DEFAULT_STDIO_BUFFER_LIMIT_BYTES - self._pending_bytes)
+            if data is not None:
+                break
+            if self._pending:
+                await asyncio.wait(self._pending)
+                continue
+
+            # Only responses can be replaced with a correlated JSON-RPC error.
+            # A dropped stream update would leave the client out of sync.
+            reason = "ACP output exceeds the stdio limit"
+            if "id" in payload and ("result" in payload or "error" in payload):
+                reply = {"jsonrpc": "2.0", "id": payload["id"], "error": {"code": -32603, "message": reason}}
+                data = _encode_frame(reply, DEFAULT_STDIO_BUFFER_LIMIT_BYTES)
+                if data is not None:
+                    break
+            self._fail(reason)
+            raise ConnectionError(reason)
+
         size = len(data)
         loop = asyncio.get_running_loop()
         sent: asyncio.Future[None] = loop.create_future()
@@ -98,17 +138,7 @@ class AbortableMessageSender(MessageSender):
 
         sent.add_done_callback(release)
         self._queue.put_nowait(_PendingSend(data, sent))
-        del data
-        try:
-            # Cancellation must not give back a frame's budget before it drains.
-            await asyncio.shield(sent)
-            if self._writer.is_closing():
-                self._fail("ACP output closed")
-                raise ConnectionError("ACP output closed")
-        except ConnectionError:
-            raise
-        except Exception as exc:
-            raise ConnectionError(str(exc) or type(exc).__name__) from exc
+        return sent
 
     async def close(self) -> None:
         if self._closed:

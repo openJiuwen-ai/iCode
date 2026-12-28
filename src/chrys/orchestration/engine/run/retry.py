@@ -195,12 +195,13 @@ class RetryCoordinator:
     async def handle_user_retry(self, event: UserRetry) -> None:
         """Handle retry requests and route them to immediate or pending execution."""
         event.accepted = False
+        interrupt_revision = self._turn_state.interrupt_revision
         if await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id):
             return
         preparation_tracker = PreAdmissionPreparationTracker()
         try:
             await self._start_pre_admission_preparation(preparation_tracker)
-            await self._handle_user_retry(event, preparation_tracker=preparation_tracker)
+            await self._handle_user_retry(event, interrupt_revision, preparation_tracker=preparation_tracker)
         except asyncio.CancelledError:
             preparation = preparation_tracker.preparation
             pending_owns_preparation = self._turn_state.lease.pending_retry.preparation_trace is preparation
@@ -238,6 +239,7 @@ class RetryCoordinator:
     async def _handle_user_retry(
         self,
         event: UserRetry,
+        interrupt_revision: int,
         *,
         preparation_tracker: PreAdmissionPreparationTracker,
     ) -> None:
@@ -305,6 +307,9 @@ class RetryCoordinator:
             break
 
         try:
+            if interrupt_revision != self._turn_state.interrupt_revision:
+                await self._finish_preparation(preparation, PreparationOutcome.CANCELLED)
+                return
             if self._fsm.state is EngineState.PENDING_RETRY:
                 await self._finish_preparation(preparation, PreparationOutcome.CONFLICT)
                 return

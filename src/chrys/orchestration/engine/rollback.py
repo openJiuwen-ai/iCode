@@ -441,7 +441,7 @@ class RollbackController:
             return FileEvidence(), None
         augment = peer_check(tracker, self._session.mutation_coordinator)
         plan = preview_plan(tracker, target, self._session.workspace_cwd(), augment)
-        return FileEvidence.capture(tracker, plan), plan
+        return FileEvidence.capture(tracker, plan)
 
     async def _files_under_permit(self, target: int) -> tuple[FileEvidence, RollbackPlan | None]:
         await finish_close(asyncio.create_task(self._lifecycle.refresh_mutation_attribution(force=True)))
@@ -505,7 +505,10 @@ class RollbackController:
         requested = set(selected)
         if view.blocked or len(requested) != len(selected) or not requested.issubset(view.paths):
             return None
-        if any(probe.skip_reason is not None for path, _, _, probe in pending.files.entries if path in requested):
+        # The picker can demote a checked destination to a copy when its
+        # source is unchecked. Preserve that promise without expanding writes.
+        copies = set(event.recovery_only).difference(view.recovery_only)
+        if not copies.issubset(set(view.paths) - requested):
             return None
         files, _ = await self._files_under_permit(target)
         if files != pending.files or self._version() != pending.version:
@@ -513,7 +516,7 @@ class RollbackController:
         # Explicitly pin the write set. A later peer check may narrow it but
         # can never promote an unselected or export-only file to a write.
         event.selected_paths = selected
-        event.recovery_only = view.recovery_only
+        event.recovery_only = view.recovery_only + tuple(sorted(copies))
         return files
 
     async def on_user_rollback(
@@ -879,8 +882,9 @@ class RollbackController:
                         await _stage_recovery(store, recovery_group, blob_contents, result, pending)
                     if swap_group and store is not None:
                         swap_directory = await _stage_recovery(store, swap_group, blob_contents, result, pending)
-                    if recovery_group or swap_group:
-                        plan = plan.without_recovery_snapshots()
+                    # Recovery is settled, even if there was nothing to export.
+                    # Later write guards must not trigger a second export.
+                    plan = plan.without_recovery_snapshots()
                     for w in plan.warnings:
                         if (
                             w.message is RollbackFileWarning.DETECTION_INCOMPLETE
