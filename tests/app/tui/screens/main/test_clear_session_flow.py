@@ -895,7 +895,7 @@ async def test_chdir_cancel_after_agent_load_started_releases_claim_and_loading(
     controller = WorkspaceController(
         state=state,
         services=screen._services,
-        view=SimpleNamespace(notify=lambda *_a, **_k: None),  # type: ignore[arg-type]
+        view=SimpleNamespace(is_attached=True, notify=lambda *_a, **_k: None),  # type: ignore[arg-type]
         callbacks=WorkspaceCallbacks(
             start_worker=lambda fn: fn,
             debug=lambda *_a: None,
@@ -1257,7 +1257,7 @@ async def test_chdir_failure_preserves_same_session_settings_reload_load_dialog(
     controller = WorkspaceController(
         state=state,
         services=screen._services,
-        view=SimpleNamespace(notify=lambda *_a, **_k: None),  # type: ignore[arg-type]
+        view=SimpleNamespace(is_attached=True, notify=lambda *_a, **_k: None),  # type: ignore[arg-type]
         callbacks=WorkspaceCallbacks(
             start_worker=lambda fn: fn,
             debug=lambda *_a: None,

@@ -20852,13 +20852,13 @@ msgstr "用法：/workspace {syntax}"
 
 #. English: To add reference folders, use /workspace add-folder <path>.
 #. chrys-meta={"fingerprint":"3af627eea1ab33511a6d482c7d7570b21e2f427fed9e2fb81cc5b0af14ace805","multiline":false,"placeholders":[]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.add_reference_folders_hint"
 msgstr "要添加参考文件夹，可以用 /workspace add-folder <路径>。"
 
 #. English: Workspace “{name}” is already absent.
 #. chrys-meta={"fingerprint":"2c3ec50076e6ca0adb3c7c6b6ef57aa5271e7fabca7efa3c2019f16aa2722ff8","multiline":false,"placeholders":["name"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.already_absent"
 msgstr "工作区“{name}”已不存在。"
 
@@ -20876,7 +20876,7 @@ msgstr "已创建工作区“{name}”，并把这个会话移了进去。"
 
 #. English: Created workspace “{name}”.
 #. chrys-meta={"fingerprint":"a0e0170489ec952f392433d7777a7852d3b2a187611ec606d5000d2d5d9a0f13","multiline":false,"placeholders":["name"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.created_only"
 msgstr "已创建工作区“{name}”。"
 
@@ -20900,75 +20900,75 @@ msgstr "未指定（当前）"
 
 #. English: Deleted workspace “{name}”.
 #. chrys-meta={"fingerprint":"f025e039750740e02a0159253c716b1800bba9784e092002e09a2e744c2a64b8","multiline":false,"placeholders":["name"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.deleted"
 msgstr "已删除工作区“{name}”。"
 
 #. English: Deleted workspace “{name}”. This session is now Unspecified.
 #. chrys-meta={"fingerprint":"e58502a32f7005a4916f990bdbbffd8f1155ea0b5df25aea3bab4bcbad78bf35","multiline":false,"placeholders":["name"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.deleted_current"
 msgstr "已删除工作区“{name}”。这个会话现在是“未指定”。"
 
 #. English: Workspace changes will take effect the next time you open this
 #. session.
 #. chrys-meta={"fingerprint":"0d003e20da2a85b14326da31e115ca11ced3b7b7538c69f837ff57dc12af0410","multiline":false,"placeholders":[]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.edit_applies_on_reopen"
 msgstr "工作区改动将在下次打开这个会话时生效。"
 
 #. English: Added reference folder {path}.
 #. chrys-meta={"fingerprint":"37edd83ac8a2644e1fd972b395adda3976c10e9ba94bb9b4fba7efa8a6c61257","multiline":false,"placeholders":["path"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.folder_added"
 msgstr "已添加参考文件夹 {path}。"
 
 #. English: {path} is already a reference folder.
 #. chrys-meta={"fingerprint":"409c80b77fd4d5a596ee2132133a6b0d5bd43f41c0f4c784296bb977eb29a20c","multiline":false,"placeholders":["path"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.folder_already_registered"
 msgstr "{path} 已在参考文件夹列表中。"
 
 #. English: Several reference folders point to {path}. Enter the folder as the
 #. workspace lists it.
 #. chrys-meta={"fingerprint":"40b61793265e7b652428c30660044713e0c5c0ec6f62dc78784f0b914349ab46","multiline":false,"placeholders":["path"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.folder_ambiguous"
 msgstr "有多个参考文件夹指向 {path}。请按工作区中列出的路径输入。"
 
 #. English: {path} is already the primary folder.
 #. chrys-meta={"fingerprint":"409ad27b8c52aeaad92ecab97d6436c1adb918e55eeac91df2e51663890e06ee","multiline":false,"placeholders":["path"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.folder_is_primary"
 msgstr "{path} 已是主文件夹。"
 
 #. English: Folder does not exist: {path}.
 #. chrys-meta={"fingerprint":"0454c714b5896fd775c039baa6985fd57d8abb9a2cddd4a825d6a54268dc1fc6","multiline":false,"placeholders":["path"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.folder_missing"
 msgstr "文件夹不存在：{path}。"
 
 #. English: No reference folder matches {path}.
 #. chrys-meta={"fingerprint":"c30e78d7e22de280f5537d3173470478293918d970b6a8ad22ffcdbda8efad9e","multiline":false,"placeholders":["path"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.folder_not_registered"
 msgstr "没有找到与 {path} 匹配的参考文件夹。"
 
 #. English: {path} overlaps with the primary folder {primary}.
 #. chrys-meta={"fingerprint":"a70cbac2f5d5e994ba25bcaf0a4d5bf4e545bc489cbd8b9aa505c6d155994b6d","multiline":false,"placeholders":["path","primary"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.folder_overlaps_primary"
 msgstr "{path} 与主文件夹 {primary} 重叠。"
 
 #. English: {path} overlaps with the reference folder {reference}.
 #. chrys-meta={"fingerprint":"cffc0713bd58a1275d8211b21fc0bc7ce25df0289ce292aa33a926174e9442fd","multiline":false,"placeholders":["path","reference"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.folder_overlaps_reference"
 msgstr "{path} 与参考文件夹 {reference} 重叠。"
 
 #. English: Removed reference folder {path}.
 #. chrys-meta={"fingerprint":"d7ff48e41e38be19c574c37dd10028185b4fb9d55edf26e0dd77f21224ba3477","multiline":false,"placeholders":["path"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.folder_removed"
 msgstr "已移除参考文件夹 {path}。"
 
@@ -21007,7 +21007,7 @@ msgstr "已把这个会话移到工作区“{name}”。要在工作区里开始
 #. English: This session is not in a workspace. Use /workspace switch <name> to
 #. enter one.
 #. chrys-meta={"fingerprint":"a21af098c90d413616b38a816508d430a69183749a906ec56d3c4db645dd279a","multiline":false,"placeholders":[]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.not_in_workspace"
 msgstr "这个会话不在工作区里。输入 /workspace switch <名称> 进入工作区。"
 
@@ -21021,14 +21021,14 @@ msgstr "工作区“{name}”的主文件夹是 {path}。在编辑器里打开�
 
 #. English: Renamed the workspace to “{name}”.
 #. chrys-meta={"fingerprint":"75e761f746e5347e8315333d4e122b60aa598ec221f77567eee0310e1c9e8137","multiline":false,"placeholders":["name"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.renamed"
 msgstr "已将工作区改名为“{name}”。"
 
 #. English: Workspace “{name}” was replaced elsewhere, so nothing was deleted.
 #. Check the workspace list and try again.
 #. chrys-meta={"fingerprint":"9f6d2045798f87eb41ac192391353f6bd787201559cd98bf761ea70cceb8ad76","multiline":false,"placeholders":["name"]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.replaced_elsewhere"
 msgstr "工作区“{name}”已在别处被替换，没有删除任何工作区。请查看工作区列表后重试。"
 
@@ -21046,7 +21046,7 @@ msgstr "未知的工作区动作“{action}”。输入 /workspace 查看用法�
 
 #. English: Unspecified is a reserved item and cannot be deleted.
 #. chrys-meta={"fingerprint":"14d0c4398f1226c355ef22b5c6405b18fc0fb75b9640b1c88e8d27e0156efd9f","multiline":false,"placeholders":[]}
-#: src/chrys/app/workspace_commands.py
+#: src/chrys/service/workspaces/commands.py
 msgid "workspaces.commands.unspecified_delete"
 msgstr "未指定是保留项，不能删除。"
 

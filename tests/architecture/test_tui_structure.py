@@ -826,6 +826,9 @@ def test_main_chat_uses_the_session_boundary() -> None:
     assert "load_session_for_replay" not in handlers
     assert ".bus.publish(request)" not in handlers
     assert ".bus.publish(command)" not in handlers
+    for name in ("workspace_picker_actions.py", "workspace_actions.py"):
+        source = (MAIN_SCREEN / name).read_text(encoding="utf-8")
+        assert ".bus.publish(command)" not in source and ".bus.publish(event)" not in source
     inputs = (MAIN_SCREEN / "input_flow.py").read_text(encoding="utf-8")
     for field in ("submit.blocked", "event.started_turn", "event.prepared_contents", "event.accepted"):
         assert field not in inputs

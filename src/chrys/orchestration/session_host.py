@@ -452,6 +452,10 @@ class ChrysSessionHost:
     def session_settings(self) -> SessionSettings:
         return SessionSettings(self._bus, session_id=lambda: self.session_id)
 
+    @property
+    def transitions(self) -> SessionTransitions:
+        return SessionTransitions(self._bus)
+
     async def history(self) -> SessionTranscript | None:
         """Read the current session's persisted transcript, including compressed segments."""
         if not self.session_id:
@@ -647,7 +651,7 @@ class ChrysSessionHost:
         )
 
         try:
-            result = await SessionTransitions(self._bus).apply(request)
+            result = await self.transitions.apply(request)
         finally:
             if request.result is None or request.result.runtime_session_id is None:
                 self._started = False

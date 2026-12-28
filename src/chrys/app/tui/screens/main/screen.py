@@ -542,7 +542,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             workflow_mode=lambda: self._workflow.workflow_mode,
             is_topmost=lambda: self.app.screen is self,
             wait_after_edit=self._wait_after_workspace_edit,
-            finish_transition=lambda result: self._events.finish_transition(result),  # noqa: PLW0108 — constructed later
+            apply_change=self._workspace_actions.apply_change,
             locale_controller=self._locale_controller,
         )
         self._copy_actions = CopyActionController(view=self._view_adapter, debug=self._debug)

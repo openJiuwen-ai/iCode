@@ -15,27 +15,27 @@ from chrys.app.tui.screens.dialogs.base import ask_dialog
 from chrys.app.tui.screens.workspaces.edit import WorkspaceEdit, WorkspaceEditDialog, delete_confirmation
 from chrys.app.tui.screens.workspaces.picker import WorkspacePick, WorkspacesScreen
 from chrys.app.tui.util.workspace_order import WorkspaceOrder
-from chrys.app.workspace_commands import (
-    ADD_REFERENCE_FOLDERS_HINT,
-    WORKSPACE,
-    WORKSPACE_CREATED,
-    WORKSPACE_EDIT_APPLIES_ON_REOPEN,
-    WorkspaceCommand,
-    WorkspaceCommandReply,
-    delete_workspace_request,
-    edit_workspace_request,
-    find_workspace_by_name,
-    manage_workspace,
-    parse_workspace_command,
-    workspace_change,
-)
+from chrys.app.workspace_commands import WORKSPACE, parse_workspace_command
 from chrys.foundation.errors.display import with_display_hint
-from chrys.foundation.events.types import SessionNew, SessionTransitionResult, WorkspaceChange, WorkspaceOperation
+from chrys.foundation.events.types import SessionNew, SessionTransitionResult, WorkspaceChange
 from chrys.foundation.i18n import DisplayBlock, DisplayJoined, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.models.workspace import WorkingDir, WorkspaceConfirmation, same_directory
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.util.abandonable import run_abandonable
+from chrys.service.workspaces.commands import (
+    ADD_REFERENCE_FOLDERS_HINT,
+    WORKSPACE_CREATED,
+    WORKSPACE_EDIT_APPLIES_ON_REOPEN,
+    WorkspaceCommand,
+    WorkspaceCommandReply,
+    align_membership,
+    delete_workspace_request,
+    edit_workspace_request,
+    find_workspace_by_name,
+    manage_workspace,
+    workspace_change,
+)
 from chrys.service.workspaces.paths import MissingWorkspacePrimary, resolve_workspace_directory
 from chrys.service.workspaces.registry import WorkspaceRegistryError, is_unspecified_workspace_name, workspace_not_found
 
@@ -80,9 +80,9 @@ class WorkspacePickerController:
         apply_order: Callable[[WorkspaceOrder], None],
         allow_change: Callable[[], bool],
         locale_controller: LocaleController | None = None,
-        finish_transition: Callable[[SessionTransitionResult], Awaitable[None]] | None = None,
+        apply_change: Callable[[WorkspaceChange], Awaitable[SessionTransitionResult | None]],
     ) -> None:
-        self._finish_transition = finish_transition
+        self._apply_change = apply_change
         self._state = state
         self._services = services
         self._view = view
@@ -483,16 +483,8 @@ class WorkspacePickerController:
                 self._notice(snapshot.error.display_message)
                 return False
             if workspace_id == source_id:
-                if snapshot.workspace_id_for_session(owner[0][1]) == workspace_id:
-                    return True
-                return await self._publish_change(
-                    WorkspaceChange(
-                        workspace_operation=WorkspaceOperation.ALIGN_MEMBERSHIP,
-                        workspace_id=workspace_id,
-                        session_id=owner[0][1] or None,
-                    ),
-                    owner,
-                )
+                alignment = align_membership(snapshot, owner[0][1], workspace_id)
+                return alignment is None or await self._publish_change(alignment, owner)
         primary = target.primary_cwd if target is not None else self._cwd()
         screen_generation = self._screen_generation
 
@@ -538,37 +530,7 @@ class WorkspacePickerController:
     ) -> SessionTransitionResult | None:
         if self.busy() or not self._current(owner):
             return None
-        claim = self._state.session.try_claim_transition()
-        if claim is None:
-            return None
-        with claim:
-            # Re-capture without agent_loading so an AgentLoadStarted emitted by this
-            # command does not mask its own uncommitted cancellation in finally.
-            settle_owner = self._services.workspace_action_owner(
-                self._state, workflow_mode=self._workflow_mode(), ignore_loading=True
-            )
-            try:
-                await self._services.bus.publish(event)
-            finally:
-                result = event.result
-                current_settle_owner = self._services.workspace_action_owner(
-                    self._state, workflow_mode=self._workflow_mode(), ignore_loading=True
-                )
-                still_current = self._view.is_attached and settle_owner == current_settle_owner
-                if result is not None and (result.committed or still_current):
-                    if result.error is not None:
-                        # Definition editors present their own concrete error in the existing dialog.
-                        if not event.report_error:
-                            if self._finish_transition is not None and (
-                                (result.committed and result.runtime_session_id is None)
-                                or self._state.run.agent_loading
-                            ):
-                                await self._finish_transition(replace(result, error=None))
-                        elif self._finish_transition is not None:
-                            await self._finish_transition(result)
-                    elif result.committed and self._state.run.agent_loading and self._finish_transition is not None:
-                        await self._finish_transition(result)
-        return result
+        return await self._apply_change(event)
 
     def _notice(
         self, message: MessageRef | str, *, severity: Literal["information", "warning", "error"] = "warning"

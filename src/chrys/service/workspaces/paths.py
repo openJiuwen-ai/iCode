@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from chrys.foundation.i18n import DisplayPath, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
@@ -45,6 +45,20 @@ class MissingWorkspacePrimary(ValueError):
         )
         super().__init__(format_message(primary_missing))
         self.display_message = display_message or primary_missing
+
+
+def directory_change(target: str, current: str, *, named: bool) -> Literal["missing", "same", "change"]:
+    """Check an interactive directory choice without conflating named workspace spellings."""
+    if not os.path.isdir(target):
+        return "missing"
+    if named:
+        return "same" if same_directory(target, current) else "change"
+    try:
+        if os.path.samefile(target, current):
+            return "same"
+    except OSError:
+        pass
+    return "change"
 
 
 def resolve_workspace_directory(path: str) -> str | None:

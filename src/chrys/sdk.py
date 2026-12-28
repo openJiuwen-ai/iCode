@@ -48,6 +48,7 @@ from chrys.foundation.events.types import (
     UserRetry,
     UserRollback,
     Warning,
+    WorkspaceChange,
 )
 from chrys.foundation.models.workspace_operations import WorkspaceOperation
 from chrys.service.approval.policy import ApprovalMode
@@ -89,6 +90,7 @@ __all__ = [
     "TurnObserver",
     "TurnOutcome",
     "WorkflowSummary",
+    "WorkspaceChange",
     "is_input_refusal",
     "list_workflows",
 ]
@@ -412,12 +414,14 @@ class SessionTurns:
 
 
 class SessionTransitions:
-    """Start fresh, clear or restore using the engine's single transition transaction."""
+    """Apply a single session or workspace transition and preserve its commit receipt."""
 
     def __init__(self, bus: EventBus) -> None:
         self._bus = bus
 
-    async def apply(self, command: SessionNew | SessionClear | SessionRestore) -> SessionTransitionResult | None:
+    async def apply(
+        self, command: SessionNew | SessionClear | SessionRestore | WorkspaceChange
+    ) -> SessionTransitionResult | None:
         """Leave the receipt on the request too if cancellation crosses the commit point."""
         if (
             isinstance(command, SessionRestore)

@@ -3001,7 +3001,7 @@
       "ChrysSessionHost.restore_session": [
         ["wrapper", "await self._resolve_restore_session_id(session_id)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._resolve_restore_session_id"],
         ["awaitable", "await self._local.prepare_restore()", "unresolved"],
-        ["awaitable", "await SessionTransitions(self._bus).apply(request)", "unresolved"]
+        ["awaitable", "await self.transitions.apply(request)", "unresolved"]
       ],
       "ChrysSessionHost.run_until_final": [
         ["awaitable", "await _run()", "unresolved"],

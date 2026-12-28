@@ -12,18 +12,23 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, WorkspaceActionOwner
-from chrys.foundation.events.types import SessionNew, SessionTransitionResult, SideQuestionHistoryRequested
+from chrys.foundation.events.types import (
+    SessionNew,
+    SessionTransitionResult,
+    SideQuestionHistoryRequested,
+    WorkspaceChange,
+)
 from chrys.foundation.i18n import DisplayPath, MessageRef, msg
 from chrys.foundation.models.workspace import Workspace, WorkspaceConfirmation, path_identity, same_directory
 from chrys.foundation.platform import safe_getcwd
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.util.abandonable import run_abandonable
-from chrys.service.workspaces.paths import contains
+from chrys.service.workspaces.paths import contains, directory_change
 
 if TYPE_CHECKING:
     from chrys.app.tui.i18n import LocaleController
@@ -195,45 +200,46 @@ class WorkspaceController:
             self.open_working_dir_picker()
             return
 
-        current_cwd = self.workspace_cwd()
-        resolved = resolve_workspace_path(path, base_cwd=current_cwd)
+        resolved = resolve_workspace_path(path, base_cwd=self.workspace_cwd())
+        await self._choose_directory(resolved, self._workspace_action_owner(), report_missing=True)
 
-        if not os.path.isdir(resolved):
+    async def _choose_directory(
+        self, resolved: str, owner: WorkspaceActionOwner, *, report_missing: bool = False
+    ) -> None:
+        if owner != self._workspace_action_owner():
+            return
+        choice = await run_abandonable(
+            "icode-workspace-folders",
+            directory_change,
+            resolved,
+            self.workspace_cwd(),
+            named=self._state.workspace.workspace_id is not None and not self._callbacks.workflow_mode(),
+        )
+        if owner != self._workspace_action_owner():
+            return
+        if choice == "change":
+            await self.apply_chdir(resolved, owner=owner)
+        elif choice == "missing" and report_missing:
             self._view.notify(
                 _INVALID_DIRECTORY.bind(path=DisplayPath(resolved)),
                 title=_INVALID_PATH_TITLE.bind(),
                 severity="error",
                 timeout=4,
             )
-            return
-
-        if self._already_in_directory(resolved, current_cwd):
-            return
-
-        await self.apply_chdir(resolved)
 
     def on_chdir_dialog_result(self, result: str | None, *, owner: WorkspaceActionOwner | None = None) -> None:
-        """Callback for the file dialog — apply the selected directory."""
-        if owner is not None and owner != self._workspace_action_owner():
-            return
-        if result and os.path.isdir(result) and not self._already_in_directory(result, self.workspace_cwd()):
-            self._callbacks.start_worker(partial(self.apply_chdir, result, owner=owner))
+        if result:
+            self._callbacks.start_worker(
+                partial(self._choose_directory, result, owner or self._workspace_action_owner())
+            )
 
-    def _already_in_directory(self, target: str, current: str) -> bool:
-        if self._state.workspace.workspace_id is not None and not self._callbacks.workflow_mode():
-            return same_directory(target, current)
-        try:
-            return os.path.samefile(target, current)
-        except OSError:
-            return False
-
-    def _workspace_action_owner(self) -> WorkspaceActionOwner:
-        return self._services.workspace_action_owner(self._state, workflow_mode=self._callbacks.workflow_mode())
+    def _workspace_action_owner(self, *, ignore_loading: bool = False) -> WorkspaceActionOwner:
+        return self._services.workspace_action_owner(
+            self._state, workflow_mode=self._callbacks.workflow_mode(), ignore_loading=ignore_loading
+        )
 
     async def apply_chdir(self, resolved: str, *, owner: WorkspaceActionOwner | None = None) -> None:
         """Publish a WorkspaceChange for the selected directory."""
-        from chrys.foundation.events.types import WorkspaceChange
-
         current = self._workspace_action_owner()
         if (owner is not None and owner != current) or not self._can_change_workspace():
             return
@@ -248,29 +254,39 @@ class WorkspaceController:
             allowed, confirmation = await self.confirm_workspace_leave(resolved)
             if not allowed or current != self._workspace_action_owner() or not self._can_change_workspace():
                 return
+        command = WorkspaceChange(primary_cwd=resolved, confirmation=confirmation, session_id=current[0][1] or None)
+        await self.apply_change(command)
+        self._callbacks.debug("Chdir", resolved)
+
+    async def apply_change(self, command: WorkspaceChange) -> SessionTransitionResult | None:
+        """Settle a directory or picker change, including cancellation after commit."""
         claim = self._state.session.try_claim_transition()
         if claim is None:
-            return
+            return None
         with claim:
-            # Re-capture without agent_loading so an AgentLoadStarted emitted by this
-            # command does not mask its own uncommitted cancellation in finally.
-            settle_owner = self._services.workspace_action_owner(
-                self._state, workflow_mode=self._callbacks.workflow_mode(), ignore_loading=True
-            )
-            command = WorkspaceChange(primary_cwd=resolved, confirmation=confirmation, session_id=current[0][1] or None)
+            # Loading can be started by the command itself. It does not change the owner.
+            owner = self._workspace_action_owner(ignore_loading=True)
             try:
-                await self._services.bus.publish(command)
+                await self._services.transitions.apply(command)
             finally:
-                current_settle_owner = self._services.workspace_action_owner(
-                    self._state, workflow_mode=self._callbacks.workflow_mode(), ignore_loading=True
-                )
-                if (
-                    command.result is not None
-                    and (command.result.committed or settle_owner == current_settle_owner)
-                    and self._callbacks.finish_transition is not None
+                result = command.result
+                if result is not None and (
+                    result.committed
+                    or (self._view.is_attached and owner == self._workspace_action_owner(ignore_loading=True))
                 ):
-                    await self._callbacks.finish_transition(command.result)
-        self._callbacks.debug("Chdir", resolved)
+                    await self._finish_change(command, result)
+        return result
+
+    async def _finish_change(self, command: WorkspaceChange, result: SessionTransitionResult) -> None:
+        finish = self._callbacks.finish_transition
+        if finish is None:
+            return
+        if result.error is not None and not command.report_error:
+            # The definition editor shows the error itself. Still release a load or lost runtime.
+            if self._state.run.agent_loading or (result.committed and result.runtime_session_id is None):
+                await finish(replace(result, error=None))
+        elif command.primary_cwd or result.error is not None or (result.committed and self._state.run.agent_loading):
+            await finish(result)
 
     async def _has_content_to_keep(self) -> bool:
         if self._state.run.has_messages:

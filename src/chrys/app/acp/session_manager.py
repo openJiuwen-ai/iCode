@@ -37,14 +37,7 @@ from chrys.app.workspace_commands import (
     ACP_MOVED_TO_UNSPECIFIED,
     ACP_MOVED_WITH_HISTORY,
     ACP_OPEN_PRIMARY_IN_EDITOR,
-    ADD_REFERENCE_FOLDERS_HINT,
-    WORKSPACE_CREATED,
     WORKSPACE_UPDATE_FAILED,
-    WorkspaceCommand,
-    WorkspaceCommandReply,
-    find_workspace_by_name,
-    manage_workspace,
-    workspace_change,
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.context import EvalContext
@@ -83,7 +76,6 @@ from chrys.foundation.events.types import (
     UserRollback,
     Warning,
     WorkspaceChange,
-    WorkspaceOperation,
     WorkspaceUpdated,
 )
 from chrys.foundation.i18n import DisplayPath
@@ -118,6 +110,7 @@ from chrys.sdk import (
     SessionEvents,
     SessionRollbacks,
     SessionSettings,
+    SessionTransitions,
     SettingsChange,
 )
 from chrys.service.mcp.adapter import MCPAdapter
@@ -157,6 +150,16 @@ from chrys.service.state.store import (
 )
 from chrys.service.tools.names import chrys_reserved_tool_names
 from chrys.service.trajectory.state import TurnRecord
+from chrys.service.workspaces.commands import (
+    ADD_REFERENCE_FOLDERS_HINT,
+    WORKSPACE_CREATED,
+    WorkspaceCommand,
+    WorkspaceCommandReply,
+    align_membership,
+    find_workspace_by_name,
+    manage_workspace,
+    workspace_change,
+)
 from chrys.service.workspaces.paths import (
     NAMED_PRIMARY_MISSING,
     MissingWorkspacePrimary,
@@ -1984,7 +1987,7 @@ class AcpSessionManager:
 
         await bus.subscribe(Warning, receive)
         try:
-            await bus.publish(command)
+            await SessionTransitions(bus).apply(command)
         finally:
             await bus.unsubscribe(Warning, receive)
         result = command.result
@@ -2737,14 +2740,9 @@ def select_workspace_for_acp(
     snapshot = registry.snapshot()
     if snapshot.error is not None:
         return WorkspaceCommandReply((snapshot.error.display_message,), error=True)
-    saved_id = snapshot.workspace_id_for_session(session_id)
     if is_unspecified_workspace_name(name):
         change = (
-            workspace_change(None, session_id)
-            if current is not None
-            else WorkspaceChange(workspace_operation=WorkspaceOperation.ALIGN_MEMBERSHIP, session_id=session_id)
-            if saved_id is not None
-            else None
+            workspace_change(None, session_id) if current is not None else align_membership(snapshot, session_id, None)
         )
         return WorkspaceCommandReply((ACP_MOVED_TO_UNSPECIFIED.bind(),), change)
     try:
@@ -2752,13 +2750,7 @@ def select_workspace_for_acp(
     except WorkspaceRegistryError as error:
         return WorkspaceCommandReply((error.display_message,), error=True)
     if current is not None and current.id == target.id:
-        change = (
-            WorkspaceChange(
-                workspace_operation=WorkspaceOperation.ALIGN_MEMBERSHIP, workspace_id=current.id, session_id=session_id
-            )
-            if saved_id != target.id
-            else None
-        )
+        change = align_membership(snapshot, session_id, current.id)
         return WorkspaceCommandReply(
             (ACP_ALREADY_IN_WORKSPACE.bind(name=target.name),), change, observed_workspace=target
         )

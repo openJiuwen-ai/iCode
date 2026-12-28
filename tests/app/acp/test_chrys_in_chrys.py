@@ -401,6 +401,16 @@ async def test_rollback_preview_and_commit_match_local_sdk_over_real_stdio(
             assert [item["role"] for item in local_history.messages] == [
                 row["message"]["role"] for row in history["messages"]
             ]
+            from chrys.sdk import WorkspaceChange
+
+            new_cwd = workspace / "subdir"
+            new_cwd.mkdir()
+            changed = await host.transitions.apply(
+                WorkspaceChange(session_id=host.session_id, primary_cwd=str(new_cwd))
+            )
+            wire_change = await extensions.set_workspace(str(new_cwd))
+            assert changed is not None and changed.workspace_update is not None and changed.error is None
+            assert Path(changed.workspace_update.primary_cwd) == Path(wire_change["primaryCwd"]) == new_cwd.resolve()
             assert len(model.main_requests) == 2
             await agent.close_session(session_id=sid)
     finally:

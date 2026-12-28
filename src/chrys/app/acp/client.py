@@ -57,6 +57,9 @@ class SessionExtensions:
             warning_codes=tuple(result["warningCodes"]),
         )
 
+    async def set_workspace(self, primary_cwd: str) -> dict[str, Any]:
+        return await self._call("session/set_workspace", primaryCwd=primary_cwd)
+
     async def history(self, cwd: str) -> dict[str, Any]:
         return await self._call("session/history", cwd=cwd)
 

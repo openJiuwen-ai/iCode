@@ -85,3 +85,27 @@ def test_directory_picker_provider_tolerates_missing_state_store(tmp_path: Path)
 def test_change_directory_title_definition_keeps_english_and_localizes_chinese() -> None:
     assert format_message(_CHANGE_DIRECTORY.bind()) == "Change Directory"
     assert Localizer("zh-Hans").render(_CHANGE_DIRECTORY.bind()) == "更改目录"
+
+
+async def test_chdir_ignores_uncommitted_result_after_screen_removal(tmp_path: Path) -> None:
+    from chrys.foundation.events.types import Error, SessionTransitionResult, WorkspaceChange
+
+    bus = EventBus()
+    view = _RecordingView()
+    finished = []
+
+    async def refuse(command: WorkspaceChange) -> None:
+        view.is_attached = False
+        command.result = SessionTransitionResult(
+            request_id=command.event_id, error=Error(code="workspace_change_cancelled", message="cancelled")
+        )
+
+    async def finish(result: SessionTransitionResult) -> None:
+        finished.append(result)
+
+    await bus.subscribe(WorkspaceChange, refuse)
+    callbacks = WorkspaceCallbacks(start_worker=discard_worker, debug=lambda *_args: None, finish_transition=finish)
+    controller = _make_controller(view, MainScreenServices(bus=bus), str(tmp_path), callbacks=callbacks)
+    await controller.apply_chdir(str(tmp_path / "other"))
+    assert not view.is_attached
+    assert not finished

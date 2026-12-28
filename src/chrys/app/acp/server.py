@@ -49,8 +49,6 @@ from chrys.app.workspace_commands import (
     WORKSPACE_ACTIONS,
     WORKSPACE_DESCRIPTION,
     WORKSPACE_HINT,
-    WorkspaceCommand,
-    WorkspaceCommandReply,
     parse_workspace_command,
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
@@ -135,6 +133,7 @@ from chrys.service.mutations.projection import (
     project_mutation_endpoints,
 )
 from chrys.service.mutations.types import FileMutationTextSnapshot, MutationLog
+from chrys.service.workspaces.commands import WorkspaceCommand, WorkspaceCommandReply
 
 if TYPE_CHECKING:
     from chrys.app.plugin_management import Preview
