@@ -84,6 +84,22 @@ def test_host_saves_the_named_model_by_id(monkeypatch: pytest.MonkeyPatch) -> No
     assert env_bridge.get_active_profile_id() == env_bridge.get_global_default_profile_id() == "a"
 
 
+def test_host_resolves_a_reassigned_name_without_replacing_the_live_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(MODEL_POINTER_ENV, "")
+    freeze_process_env()
+    defaults = SessionDefaults(load_settings())
+    editor = ModelProfileEdits(ModelProfileRegistry())
+    editor.save(ModelProfile(id="a", name="Production", model_id="model-a"))
+    live = ModelProfileRegistry()
+    live.load_all()
+    editor.save(ModelProfile(id="a", name="Development", model_id="model-a"))
+    editor.save(ModelProfile(id="b", name="Production", model_id="model-b"))
+
+    assert defaults.write(MODEL_POINTER_KEY, "Production", models=live) == "b"
+    assert env_bridge.get_active_profile_id() == env_bridge.get_global_default_profile_id() == "b"
+    assert live.get("b") is None
+
+
 def test_editor_removes_a_default_selected_by_name(tmp_path: Path) -> None:
     registry = ModelProfileRegistry()
     registry.load_all(tmp_path / "embedded")
@@ -94,3 +110,25 @@ def test_editor_removes_a_default_selected_by_name(tmp_path: Path) -> None:
     result = edits.delete_edit("a", env_bridge.get_global_default_profile_id())
     assert not path.exists()
     assert result.default_id == env_bridge.get_global_default_profile_id() == "b"
+
+
+def test_embedded_model_cannot_overwrite_a_user_profile_with_the_same_id(tmp_path: Path) -> None:
+    user = ModelProfileEdits(ModelProfileRegistry())
+    user_path = user.save(ModelProfile(id="a", name="User", model_id="user-model"))
+    original = user_path.read_bytes()
+    embedded = tmp_path / "embedded"
+    embedded.mkdir()
+    path = embedded / "a.yaml"
+    path.write_text("id: a\nname: Embedded\nmodel_id: embedded-model\n", encoding="utf-8")
+    registry = ModelProfileRegistry()
+    registry.load_all(embedded)
+    edits = ModelProfileEdits(registry)
+
+    with pytest.raises(ValueError, match="user models directory"):
+        edits.save_edit(ModelProfile(id="a", name="Edited", model_id="new"), "a")
+    with pytest.raises(ValueError, match="user models directory"):
+        edits.delete_edit("a", "a")
+    assert user_path.read_bytes() == original
+    assert path.exists()
+    model = registry.get("a")
+    assert model is not None and model.model_id == "embedded-model"

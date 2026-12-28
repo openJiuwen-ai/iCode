@@ -55,7 +55,17 @@ class ModelProfileEdits:
         """Use the same reading order for the editor and for default promotion."""
         return sorted(self._registry.list_profiles(include_managed=False), key=lambda p: reading_order(p.name))
 
+    def _editable_sources(self, profile_id: str) -> list[Path]:
+        # An embedded registry can read a different directory. Its files are
+        # not targets for user edits, even if a user profile has the same ID.
+        sources = self._registry.source_paths(profile_id)
+        directory = serializer.user_profiles_dir()
+        if any(path.parent != directory for path in sources):
+            raise ValueError(f"Model profile {profile_id!r} is outside the user models directory.")
+        return sources
+
     def save(self, profile: ModelProfile) -> Path:
+        self._editable_sources(profile.id)
         path = serializer.save_profile(profile)
         self._registry.register(profile, source=path if self._registry.user_directory is not None else None)
         return path
@@ -63,7 +73,7 @@ class ModelProfileEdits:
     def delete(self, profile_id: str) -> ModelDeletion:
         # A canonical save may sit alongside the original .yml or differently named file.
         # Every source must go or a reload will resurrect the profile.
-        sources = self._registry.source_paths(profile_id)
+        sources = self._editable_sources(profile_id)
         deleted = False
         for path in sources:
             if serializer.delete_profile(profile_id, path=path):

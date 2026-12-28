@@ -12,6 +12,7 @@ from chrys.service.profiles.agents.loader import load_profile_from_yaml
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.serializer import profile_to_dict
 from chrys.service.profiles.agents.user_profiles import UserAgentProfiles
+from chrys.service.profiles.reload import ProfileReload
 from tests.support.platform_fakes import platform_with_config_dir
 
 
@@ -74,3 +75,13 @@ def test_first_sdk_write_keeps_builtin_prompts() -> None:
     saved = UserAgentProfiles(registry).write({"name": "Code", "instructions": "Custom"})
     assert saved.ignored_fields == ("instructions",)
     assert saved.profile.instructions != "Custom"
+
+
+def test_writing_by_name_preserves_the_running_agent_on_reload(registry: AgentProfileRegistry) -> None:
+    profiles = UserAgentProfiles(registry)
+    previous = profiles.write({"name": "Research", "instructions": "Search"}).profile
+    edited = profiles.write({"name": "Research", "model": {"profile_id": "alt"}}).profile
+    reload = ProfileReload(registry, None)
+    reload.scan(read_only=True)
+    assert reload.updated_agent(previous) == edited
+    assert previous.id == edited.id

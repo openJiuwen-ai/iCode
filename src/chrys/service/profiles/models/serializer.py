@@ -41,7 +41,7 @@ def profile_to_dict(profile: ModelProfile) -> dict[str, Any]:
     return result
 
 
-def _user_profiles_dir() -> Path:
+def user_profiles_dir() -> Path:
     """Return the user model profiles directory."""
     from chrys.foundation.platform import get_platform
 
@@ -64,7 +64,7 @@ def save_profile(profile: ModelProfile) -> Path:
         ValueError: If ``profile.id`` is not filename-safe.
     """
     _require_filename_safe_id(profile.id)
-    target_dir = _user_profiles_dir()
+    target_dir = user_profiles_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
     path = target_dir / f"{profile.id}.yaml"
     data = profile_to_dict(profile)
@@ -89,7 +89,7 @@ def delete_profile(profile_id: str, *, path: Path | None = None) -> bool:
         ValueError: If ``profile_id`` is not filename-safe.
     """
     _require_filename_safe_id(profile_id)
-    directory = _user_profiles_dir()
+    directory = user_profiles_dir()
     if path is None:
         path = directory / f"{profile_id}.yaml"
     elif path.parent != directory:

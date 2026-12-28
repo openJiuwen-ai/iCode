@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -23,9 +24,10 @@ from chrys.foundation.config.user_settings import flatten_user_doc, user_setting
 from chrys.foundation.config.yaml_store import read_yaml_doc
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import is_managed_model_route, stable_model_selector
+from chrys.service.profiles.reload import ProfileReload
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,13 +56,28 @@ class SessionDefaults:
         A host-wide model choice also sets the process pointer. Merely editing
         a model profile or choosing a model for one session does not come here.
         """
+        commit = self.prepare_write(key, value, models=models)
+        return commit()
+
+    def prepare_write(
+        self, key: str, value: object | None, *, models: ModelProfileRegistry | None = None
+    ) -> Callable[[], object]:
+        """Capture the live registry on its owning loop before handing disk I/O to a worker."""
+        profiles = None
         if key == MODEL_POINTER_KEY and isinstance(value, str) and value and not is_managed_model_route(value):
-            # Bind the name before writing either pointer. A running host can
-            # supply its own view, including profiles outside the user directory.
-            if models is None:
-                models = ModelProfileRegistry()
-                models.load_all()
-            value = stable_model_selector(models, value)
+            if models is None or (models.user_directory is not None and models.get(value) is None):
+                # The owner of a display name may have changed in another editor.
+                profiles = ProfileReload(None, models or ModelProfileRegistry())
+            else:
+                value = stable_model_selector(models, value)
+
+        return partial(self._commit, key, value, profiles)
+
+    def _commit(self, key: str, value: object | None, profiles: ProfileReload | None) -> object:
+        if profiles is not None:
+            profiles.scan(read_only=True)
+            profiles.check_versions()
+            value = stable_model_selector(profiles.models, str(value))
         with self._lock:
             result = persist({key: value}) if value is not None else persist({}, remove=(key,))
             result.require_saved()

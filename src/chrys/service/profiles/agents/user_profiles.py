@@ -32,17 +32,19 @@ class AgentProfileWrite:
     ignored_fields: tuple[str, ...]
 
 
-def _stored_owner(name: str) -> str | None:
+def _stored_profile(name: str) -> AgentProfile | None:
     try:
-        return serializer.stored_profile_name(name)
+        return serializer.stored_profile(name)
     except AgentProfileLoadError as err:
         msg = f"Cannot verify ownership of agent profile file for {name!r}; refusing to modify it. {err}"
         raise UserAgentProfileError(msg) from err
 
 
-def _require_owner(name: str, owner: str | None) -> None:
-    if owner is not None and owner != name:
-        raise UserAgentProfileError(f"Agent profile file for {name!r} belongs to {owner!r}; refusing to modify it.")
+def _require_owner(name: str, owner: AgentProfile | None) -> None:
+    if owner is not None and owner.name != name:
+        raise UserAgentProfileError(
+            f"Agent profile file for {name!r} belongs to {owner.name!r}; refusing to modify it."
+        )
 
 
 def _override_settings(profile: AgentProfile) -> dict[str, Any]:
@@ -72,32 +74,39 @@ class UserAgentProfiles:
             # A masked read must be resolved while the same lock covers the write.
             # Neither the caller nor a later edit should see our restored secrets.
             fields = deepcopy(data)
-            fields.setdefault("id", uuid.uuid4().hex[:12])
             if restore_masked is not None:
                 restore_masked(fields)
             target = directory / f"{fields.get('name', 'profile')}.yaml"
             profile = parse_agent_mapping(fields, target)
-            # The loader joins instruction lists before YAML trims line endings.
-            # Compare later edits against the same form as the file on disk.
-            profile = _parse_profile(target, serializer.profile_yaml(profile))
             name = profile.name
-            _require_owner(name, _stored_owner(name))
-            instructions = profile.instructions
-            last_words = profile.compaction.last_words_template
-            path = self._registry.save(profile, user_dir=directory)
-            self._registry.register(profile)
+            stored = _stored_profile(name)
+            _require_owner(name, stored)
+            registry = self._registry
+            builtin = registry.is_builtin(name)
+            if "id" not in fields:
+                previous = stored or registry.get_builtin_template(name)
+                profile.id = previous.id if previous and previous.id else uuid.uuid4().hex[:12]
+            # Reparse the exact text being published, as in batch edits. This
+            # includes list instructions joined before YAML trims line endings.
+            text = serializer.profile_yaml(profile, builtin_override=builtin)
+            saved = _parse_profile(target, text)
+            if builtin:
+                registry.migrate_builtin_prompts(directory)
+            path = serializer.save_profile(saved, target_dir=directory, _prepared_yaml=text)
+            registry.register(saved)
             # Registration enforces built-in prompts. Only report an explicit attempt to change them.
             ignored = []
-            if "instructions" in fields and profile.instructions != instructions:
+            if builtin and "instructions" in fields and saved.instructions != profile.instructions:
                 ignored.append("instructions")
             compaction = fields.get("compaction")
             if (
-                isinstance(compaction, dict)
+                builtin
+                and isinstance(compaction, dict)
                 and "last_words_template" in compaction
-                and profile.compaction.last_words_template != last_words
+                and saved.compaction.last_words_template != profile.compaction.last_words_template
             ):
                 ignored.append("compaction.last_words_template")
-            return AgentProfileWrite(profile, path, tuple(ignored))
+            return AgentProfileWrite(saved, path, tuple(ignored))
 
     def delete(self, name: str) -> bool:
         """Remove a user profile and its references in one edit transaction."""
@@ -110,14 +119,14 @@ class UserAgentProfiles:
                 builtin = registry.resolve_builtin_filename(name)
             if builtin:
                 raise UserAgentProfileError(f"Built-in agent profiles cannot be deleted; reset {builtin!r} instead.")
-            owner = _stored_owner(name)
+            owner = _stored_profile(name)
             _require_owner(name, owner)
             if owner is None:
                 return False
             for parent in registry.profiles_referencing(name):
                 if registry.is_builtin(parent.name):
                     continue
-                parent_owner = _stored_owner(parent.name)
+                parent_owner = _stored_profile(parent.name)
                 if parent_owner is None:
                     msg = (
                         f"Parent agent profile file for {parent.name!r} is missing; "
@@ -142,14 +151,15 @@ class UserAgentProfiles:
             template = registry.get_builtin_template(name)
             if current is None or template is None:
                 raise UserAgentProfileError(f"Built-in agent profile not found: {name}")
-            owner = _stored_owner(name)
-            if owner == name:
+            owner = _stored_profile(name)
+            owns_override = owner is not None and owner.name == name
+            if owns_override:
                 registry.migrate_builtin_prompts(directory)
             reset = registry.build_builtin_reset(name, preserve_from=current)
             changed = reset != current
             if _override_settings(reset) == _override_settings(template):
                 # The alias may be owned by a distinct, case-variant user profile.
-                if owner == name:
+                if owns_override:
                     changed = serializer.delete_profile(name) or changed
             elif changed:
                 _require_owner(name, owner)

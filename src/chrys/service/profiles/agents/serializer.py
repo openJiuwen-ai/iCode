@@ -143,7 +143,7 @@ def _require_filename_safe_name(name: str) -> None:
         raise ValueError(msg)
 
 
-def stored_profile_name(name: str) -> str | None:
+def stored_profile(name: str) -> AgentProfile | None:
     """Read the owner of the default save/delete destination, or None if absent.
 
     Registry entries and their loading directory do not establish ownership of
@@ -160,7 +160,7 @@ def stored_profile_name(name: str) -> str | None:
         return None
     except OSError as err:
         raise AgentProfileLoadError(f"Cannot inspect agent profile file {target}: {err}") from err
-    return load_profile_from_yaml(target).name
+    return load_profile_from_yaml(target)
 
 
 # A normalization must compare and rewrite against the same revision as the editor.

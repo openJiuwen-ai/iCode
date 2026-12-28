@@ -276,16 +276,16 @@ def test_save_profile_rejects_unsafe_id_before_any_filesystem_access(
 ) -> None:
     """save_profile must raise before touching the filesystem at all.
 
-    The ``_user_profiles_dir`` accessor is monkeypatched to fail the test the
+    The ``user_profiles_dir`` accessor is monkeypatched to fail the test the
     moment it is called.  If validation ever moves below that call, this
     catches the regression immediately.
     """
     import chrys.service.profiles.models.serializer as ser
 
     def _must_not_be_called():
-        pytest.fail("_user_profiles_dir was called - validation must run before filesystem access")
+        pytest.fail("user_profiles_dir was called - validation must run before filesystem access")
 
-    monkeypatch.setattr(ser, "_user_profiles_dir", _must_not_be_called)
+    monkeypatch.setattr(ser, "user_profiles_dir", _must_not_be_called)
     with pytest.raises(ValueError, match="filename-safe"):
         save_profile(ModelProfile(id="../escaped", name="Escape"))
     with pytest.raises(ValueError, match="filename-safe"):
@@ -301,9 +301,9 @@ def test_delete_profile_rejects_unsafe_id_before_any_filesystem_access(
     import chrys.service.profiles.models.serializer as ser
 
     def _must_not_be_called():
-        pytest.fail("_user_profiles_dir was called - validation must run before filesystem access")
+        pytest.fail("user_profiles_dir was called - validation must run before filesystem access")
 
-    monkeypatch.setattr(ser, "_user_profiles_dir", _must_not_be_called)
+    monkeypatch.setattr(ser, "user_profiles_dir", _must_not_be_called)
     with pytest.raises(ValueError, match="filename-safe"):
         delete_profile("../evil")
     with pytest.raises(ValueError, match="filename-safe"):

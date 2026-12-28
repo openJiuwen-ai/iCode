@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from chrys.service.profiles.models.loader import scan_profile_dir
+from chrys.service.profiles.models.serializer import user_profiles_dir as _default_user_dir
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -17,12 +18,6 @@ if TYPE_CHECKING:
     from chrys.service.profiles.models.schema import ModelProfile
 
 logger = logging.getLogger(__name__)
-
-
-def _default_user_dir() -> Path:
-    from chrys.foundation.platform import get_platform
-
-    return get_platform().config_dir / "models"
 
 
 class ModelProfileRegistry:

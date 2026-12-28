@@ -121,9 +121,7 @@ from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
 from chrys.service.profiles.models.loader import parse_model_mapping
 from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
-from chrys.service.profiles.models.resolver import is_managed_model_route
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
-from chrys.service.profiles.reload import ProfileReload
 from chrys.service.state.replay import RestoreLocation
 from chrys.service.state.store import (
     ChatSessionMeta,
@@ -813,22 +811,30 @@ class AcpSessionManager:
         result = ModelProfileEdits(self._model_registry).delete(profile_id)
         return {"id": profile_id, "deleted": result.deleted}
 
-    def set_config_option(
-        self, key: str, value: object, *, models: ModelProfileRegistry | None = None
-    ) -> dict[str, object]:
+    def set_config_option(self, key: str, value: object) -> dict[str, object]:
+        """Persist one option without reloading a session."""
+        commit = self._prepare_config_option(key, value)
+        return commit()
+
+    def _prepare_config_option(self, key: str, value: object) -> Callable[[], dict[str, object]]:
         """Translate the legacy empty-string removal convention at the wire boundary."""
         option = _config_option(key)
         text = "" if value is None else str(value)
-        try:
-            stored = self._defaults.write(option.setting_key, text or None, models=models)
-        except ConfigValueError as exc:
-            raise AcpSessionError(f"Could not save config option {key!r}. {exc}") from exc
-        return {
-            "key": key,
-            "envKey": option.env_alias,
-            "settingKey": option.setting_key,
-            "value": _config_display_value(stored),
-        }
+        save = self._defaults.prepare_write(option.setting_key, text or None, models=self._model_registry)
+
+        def commit() -> dict[str, object]:
+            try:
+                stored = save()
+            except ConfigValueError as exc:
+                raise AcpSessionError(f"Could not save config option {key!r}. {exc}") from exc
+            return {
+                "key": key,
+                "envKey": option.env_alias,
+                "settingKey": option.setting_key,
+                "value": _config_display_value(stored),
+            }
+
+        return commit
 
     def get_config_options(self, session_id: str | None = None) -> dict[str, object]:
         """Project only the public options and keep their original wire order."""
@@ -1701,27 +1707,12 @@ class AcpSessionManager:
         """
         session = self.get(session_id)
         async with self._mutating_session(session):
-            choosing_model = _config_option(key).setting_key == MODEL_POINTER_KEY
-            models = self._model_registry
-            if (
-                choosing_model
-                and isinstance(value, str)
-                and value
-                and not is_managed_model_route(value)
-                and models.user_directory is not None
-                and models.get(value) is None
-            ):
-                # A second editor may have reassigned the name. Supply current
-                # files without changing the live registry before the save.
-                profiles = ProfileReload(None, models)
-                await asyncio.to_thread(profiles.scan, read_only=True)
-                profiles.check_versions()
-                models = profiles.models
+            save = self._prepare_config_option(key, value)
             # Let the settings write finish even if the caller cancels while it takes the file lock.
-            result = await finish_close(
-                asyncio.create_task(asyncio.to_thread(self.set_config_option, key, value, models=models))
+            result = await finish_close(asyncio.create_task(asyncio.to_thread(save)))
+            await self._reload_settings_locked(
+                session, warnings=warnings, follow_process_model=result["settingKey"] == MODEL_POINTER_KEY
             )
-            await self._reload_settings_locked(session, warnings=warnings, follow_process_model=choosing_model)
         return result
 
     async def set_workspace(
