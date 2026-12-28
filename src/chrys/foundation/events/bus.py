@@ -109,13 +109,16 @@ _inline_readers: ContextVar[set[asyncio.Task[object]] | None] = ContextVar("inli
 def stream_control(reader: asyncio.Task[object] | None) -> Generator[None]:
     """An observer or interrupt can publish replies needed to unblock this reader."""
     readers = {reader} if reader is not None else set()
-    with _inline_readers.set(readers):
-        try:
-            yield
-        finally:
-            # Detached tasks inherit the context, but cannot keep the reader
-            # alive or bypass backpressure after the control call returns.
-            readers.clear()
+    previous = _inline_readers.get()
+    _inline_readers.set(readers)
+    try:
+        yield
+    finally:
+        # Detached children must lose the exemption. A legacy iterator may
+        # close in a different task, where resetting a context token is invalid.
+        readers.clear()
+        if _inline_readers.get() is readers:
+            _inline_readers.set(previous)
 
 
 class _StreamQueue(asyncio.Queue[Event]):

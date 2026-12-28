@@ -261,23 +261,76 @@ async def test_session_host_cancel_between_turns_does_not_cancel_next_turn(
     assert second.text == "second"
 
 
-def test_session_host_coerce_user_message_does_not_mutate_input(tmp_path) -> None:
-    settings, model_registry = _make_settings_and_models()
+@pytest.mark.asyncio
+async def test_sdk_reload_does_not_import_local_profiles_into_injected_registries(monkeypatch, tmp_path) -> None:
+    from chrys.sdk import SettingsReload
+    from chrys.service.profiles.models.serializer import save_profile
+
+    client = MockChatClient()
+    _patch_runtime(monkeypatch, [client, client], [])
+    settings, models = _make_settings_and_models()
+    agents = _make_agent_registry(_make_profile())
+    save_profile(ModelProfile(id="mock-profile", name="Other", provider="mock", model_id="other"))
     host = ChrysSessionHost(
         profile_name="Headless",
         settings=settings,
-        agent_registry=_make_agent_registry(_make_profile(approval_default="skip")),
-        model_registry=model_registry,
+        agent_registry=agents,
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    try:
+        await host.start()
+        assert (await host.session_settings.apply(SettingsReload())).applied
+        assert models.get("mock-profile").model_id == "mock"
+        assert agents.user_directory is models.user_directory is None
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_sdk_input_is_owned_before_the_first_listener(monkeypatch, tmp_path, cancel: bool) -> None:
+    from chrys.sdk import Cancelled, EndTurn
+    from tests.support.waiting import wait_for
+
+    client = MockChatClient(responses=[MockResponse(text="done")])
+    _patch_runtime(monkeypatch, [client], [])
+    settings, models = _make_settings_and_models()
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
         state_store=JsonFileStateStore(tmp_path / "sessions"),
     )
     original = UserMessage(text="hello", session_id="client-session")
+    pending = []
+    release = asyncio.Event()
 
-    coerced = host._coerce_user_message(original)
+    async def observe(command: UserMessage) -> None:
+        pending.append(command)
+        await release.wait()
 
-    assert coerced is not original
-    assert coerced.text == "hello"
-    assert coerced.session_id is None
-    assert original.session_id == "client-session"
+    await host.event_bus.subscribe(UserMessage, observe)
+    try:
+        await host.start()
+        async with asyncio.TaskGroup() as tasks:
+            task = tasks.create_task(host.turns.prompt(original))
+            try:
+                await wait_for(lambda: bool(pending) or task.done(), description="input waiting for the first listener")
+                (command,) = pending
+                assert command is not original and command.text == original.text
+                assert command.session_id == host.session_id
+                if cancel:
+                    await host.turns.cancel()
+            finally:
+                release.set()
+        assert isinstance(task.result(), Cancelled if cancel else EndTurn)
+        assert len(client.call_history) == (0 if cancel else 1)
+        assert original.session_id == "client-session" and not original.cancel_requested
+    finally:
+        await host.event_bus.unsubscribe(UserMessage, observe)
+        await host.shutdown()
 
 
 @pytest.mark.asyncio

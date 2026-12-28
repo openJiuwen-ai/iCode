@@ -82,6 +82,7 @@ from chrys.service.profiles.agents.registry import (
     is_managed_agent_selector,
     resolve_launch_profile,
 )
+from chrys.service.profiles.agents.serializer import async_profile_directory_lock
 from chrys.service.profiles.models.resolver import (
     active_model_profile_fields,
     is_managed_model_id,
@@ -804,13 +805,21 @@ class RuntimeControls:
         release_pin = False
         old_effective = self._settings_handle.loaded
         old_loaded = self._settings_handle.base
-        session = (
-            self._settings_handle.session_values
-            if event.manual
-            else self._session_choice_after_reload(model_chosen=event.model_chosen)
-        )
         try:
             try:
+                if event.refresh_profiles and not event.manual:
+                    # An embedded host may supply only in-memory profiles.
+                    agents, models = self._agent_registry, self._model_registry
+                    if agents is not None and agents.user_directory is not None:
+                        async with async_profile_directory_lock(agents.user_directory):
+                            agents.reload_user_profiles_locked()
+                    if models is not None and models.user_directory is not None:
+                        models.load_all(models.user_directory)
+                session = (
+                    self._settings_handle.session_values
+                    if event.manual
+                    else self._session_choice_after_reload(model_chosen=event.model_chosen)
+                )
                 # Re-read settings from env (matches TUI behavior, which persists
                 # changes before triggering reload), for this session's workspace
                 # root — the working directory trust domain is root-derived, so the reload

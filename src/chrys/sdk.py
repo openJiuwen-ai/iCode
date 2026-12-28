@@ -4,14 +4,12 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
-from chrys.foundation.events.bus import stream_control
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentProfileSwitch,
@@ -161,10 +159,10 @@ class TurnInputs:
 
     async def submit(self, command: UserMessage | UserRetry | SessionOnlySwitch) -> None:
         """The engine fills the receipt in place, including prepared images and retry acceptance."""
-        await self._bus.publish(command)
+        await self._bus.publish(command, isolate_handler_cancellation=True)
 
     async def cancel(self, session_id: str | None = None) -> None:
-        await self._bus.publish(UserInterrupt(session_id=session_id))
+        await self._bus.publish(UserInterrupt(session_id=session_id), isolate_handler_cancellation=True)
 
     async def withdraw(self, injection_id: str) -> None:
         await self._bus.publish(UserInjectCancel(injection_id=injection_id))
@@ -215,8 +213,7 @@ class SessionTurns:
                 if not isinstance(item, Event):
                     return item
                 if observe is not None:
-                    with stream_control(asyncio.current_task()):
-                        await observe(item)
+                    await observe(item)
         raise RuntimeError("Session ended without a turn outcome.")
 
 
@@ -228,10 +225,12 @@ class SessionRollbacks:
         bus: EventBus,
         preview: Callable[[int], Awaitable[RollbackPreview]],
         *,
+        session_id: Callable[[], str | None] | None = None,
         turn_active: Callable[[], bool] | None = None,
     ) -> None:
         self._bus = bus
         self._preview = preview
+        self._session_id = session_id
         self._turn_active = turn_active or bus.in_stream_callback
 
     def _require_idle(self) -> None:
@@ -260,6 +259,8 @@ class SessionRollbacks:
         self, preview: RollbackPreview, *, revert_changes: bool = False, selected_paths: list[str] | None = None
     ) -> SessionTransitionResult:
         self._require_idle()
+        if self._session_id is not None:
+            preview.require_session(self._session_id())
         command = self.confirmation(
             preview.session_id,
             preview.preview_id,
@@ -336,6 +337,13 @@ class SessionSettings:
             command.applied = False
         if isinstance(command, SettingsReload):
             command.refreshed_agent = None
+            # Bound hosts share registries and a process default. The unbound
+            # TUI applies its own registry edits and manages the default itself.
+            if binding is not None:
+                if command.manual:
+                    command.session_scoped_model = True
+                else:
+                    command.refresh_profiles = True
         if isinstance(command, AgentProfileSwitch):
             expected = ProfileSwitched
         elif isinstance(command, SetModelProfile):

@@ -417,7 +417,7 @@ class ChrysSessionHost:
         self._started = False
         self._run_lock = asyncio.Lock()
         self._inputs = TurnInputs(self._bus)
-        self._cancel_requested = False
+        self._active_input: UserMessage | UserRetry | None = None
         self._turn_reader: asyncio.Task[object] | None = None
         self._last_turn_outcome: TurnOutcome | None = None
         self._engine = assemble_agent_engine(
@@ -450,7 +450,12 @@ class ChrysSessionHost:
     @property
     def rollbacks(self) -> SessionRollbacks:
         # The producer can finish while the reader is still rendering the final reply.
-        return SessionRollbacks(self._bus, self._engine.rollback.preview, turn_active=self._run_lock.locked)
+        return SessionRollbacks(
+            self._bus,
+            self._engine.rollback.preview,
+            session_id=lambda: self.session_id,
+            turn_active=self._run_lock.locked,
+        )
 
     @property
     def turns(self) -> SessionTurns:
@@ -659,7 +664,8 @@ class ChrysSessionHost:
 
     async def cancel_current_turn(self) -> None:
         """Interrupt the active turn without waiting for the admission lock."""
-        self._cancel_requested = True
+        if self._active_input is not None:
+            self._active_input.cancel_requested = True
         with stream_control(self._turn_reader):
             await self._inputs.cancel(self.session_id)
 
@@ -671,7 +677,8 @@ class ChrysSessionHost:
             self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY) as stream,
         ):
             self._last_turn_outcome = None
-            self._cancel_requested = False
+            request = replace(command, cancel_requested=False)
+            self._active_input = request
             admitted = False
 
             async def produce() -> None:
@@ -679,14 +686,10 @@ class ChrysSessionHost:
                 try:
                     if not self._started:
                         await self.start()
-                    if self._cancel_requested:
+                    if request.cancel_requested:
                         return
                     admitted = True
-                    request = (
-                        self._coerce_user_message(command)
-                        if isinstance(command, UserMessage)
-                        else replace(command, session_id=self.session_id)
-                    )
+                    request.session_id = self.session_id
                     await self._inputs.submit(request)
                     await self._engine.wait_for_run_task()
                 finally:
@@ -726,15 +729,22 @@ class ChrysSessionHost:
                         question = event
                         if not self._allow_user_interaction:
                             await self.cancel_current_turn()
-                    yield event
+                    with stream_control(asyncio.current_task()):
+                        yield event
             finally:
                 self._turn_reader = None
+                self._active_input = None
                 stream.finish()
                 if not producer.done():
+                    # Mark before scheduling cleanup. Startup may already be
+                    # queued to resume, or an earlier listener may hold the input.
+                    request.cancel_requested = True
                     await finish_close(asyncio.create_task(stop_producer()))
                 else:
                     await producer
-            outcome = self._resolve_run_outcome(final=final, error=error, question=question)
+            outcome = self._resolve_run_outcome(
+                final=final, error=error, question=question, cancelled=request.cancel_requested
+            )
             self._last_turn_outcome = outcome
             yield outcome
 
@@ -1095,13 +1105,14 @@ class ChrysSessionHost:
         final: InvocationMessage | None,
         error: Error | None,
         question: QuestionToUser | None,
+        cancelled: bool = False,
     ) -> TurnOutcome:
         if question is not None and not self._allow_user_interaction:
             # Headless runs have no one to answer, so a question terminates the turn.
             # Interactive hosts (e.g. ACP) answer ask_user inline, so the run continues
             # to a real final/error outcome and the question must not fail the turn.
             return Errored(error=self._question_to_error(question))
-        if self._cancel_requested:
+        if cancelled:
             return Cancelled(reason="Agent run was cancelled.")
         if error is not None and error.refused_input in ("prompt", "retry_note"):
             return Refused(error=error)
@@ -1117,11 +1128,6 @@ class ChrysSessionHost:
                 session_id=self.session_id,
             )
         )
-
-    def _coerce_user_message(self, message: str | UserMessage) -> UserMessage:
-        if isinstance(message, UserMessage):
-            return replace(message, session_id=self.session_id)
-        return UserMessage(text=message, session_id=self.session_id)
 
     @staticmethod
     def _question_to_error(event: QuestionToUser) -> Error:

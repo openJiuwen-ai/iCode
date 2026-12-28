@@ -91,8 +91,7 @@ class SessionExtensions:
     async def commit_rollback(
         self, preview: RollbackPreview, *, revert_changes: bool = False, selected_paths: list[str] | None = None
     ) -> dict[str, Any]:
-        if preview.session_id != self._session_id:
-            raise ValueError("The rollback preview belongs to a different session.")
+        preview.require_session(self._session_id)
         return await self._call(
             _COMMIT,
             previewId=preview.preview_id,

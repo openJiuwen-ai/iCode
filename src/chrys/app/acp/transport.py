@@ -97,21 +97,28 @@ class AbortableMessageSender(MessageSender):
         self._waiting += 1
         try:
             async with self._admission:
-                sent = await self._admit(payload)
+                pending = await self._admit(payload)
         finally:
             self._waiting -= 1
         try:
             # Cancellation must not give back a frame's budget before it drains.
-            await asyncio.shield(sent)
+            await asyncio.shield(pending.future)
             if self._writer.is_closing():
                 self._fail("ACP output closed")
                 raise ConnectionError("ACP output closed")
+        except asyncio.CancelledError:
+            if "method" in payload and "id" in payload:
+                # A withdrawn reverse request must not open a stale dialog.
+                # An empty write emits no frame. Keep the queue slot and
+                # budget until drain, even if write() already ran.
+                pending.payload = b""
+            raise
         except ConnectionError:
             raise
         except Exception as exc:
             raise ConnectionError(str(exc) or type(exc).__name__) from exc
 
-    async def _admit(self, payload: dict[str, Any]) -> asyncio.Future[None]:
+    async def _admit(self, payload: dict[str, Any]) -> _PendingSend:
         while True:
             if self._closed:
                 raise asyncio.CancelledError
@@ -159,8 +166,9 @@ class AbortableMessageSender(MessageSender):
                 done.exception()  # The submitting task may have been cancelled.
 
         sent.add_done_callback(release)
-        self._queue.put_nowait(_PendingSend(data, sent))
-        return sent
+        pending = _PendingSend(data, sent)
+        self._queue.put_nowait(pending)
+        return pending
 
     async def close(self) -> None:
         if self._closed:

@@ -170,6 +170,8 @@ class UserMessage(Event):
     # calls still running or waiting) and going on from its finished work
     # with this message. Ignored for a message that opens a new turn.
     steer: bool = False
+    cancel_requested: bool = field(default=False, compare=False)
+    """An interrupt arrived while the input was still being dispatched to the engine."""
 
 
 @dataclass
@@ -254,6 +256,8 @@ class UserRetry(Event):
     """Set by the engine before publish returns. True for a queued or started retry."""
     from_local_shortcut: bool = False
     """The note is an expanded local shortcut body, not a typed plugin invocation."""
+    cancel_requested: bool = field(default=False, compare=False)
+    """An interrupt arrived while the input was still being dispatched to the engine."""
 
 
 @dataclass
@@ -511,6 +515,8 @@ class SettingsReload(Event):
     """Theme names registered by the requesting TUI, when present."""
     session_scoped_model: bool = False
     """With ``manual``: the model this reload selects stays with this session, as ACP's hosts share one pointer."""
+    refresh_profiles: bool = False
+    """Reread agent and model files before an ordinary reload of a bound session."""
     follow_process_model: bool = False
     """The default model was just set for the whole process: what this session settled on earlier ends."""
     applied: bool = field(default=False, compare=False)

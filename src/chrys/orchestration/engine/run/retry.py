@@ -195,6 +195,8 @@ class RetryCoordinator:
     async def handle_user_retry(self, event: UserRetry) -> None:
         """Handle retry requests and route them to immediate or pending execution."""
         event.accepted = False
+        if event.cancel_requested:
+            return
         interrupt_revision = self._turn_state.interrupt_revision
         if await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id):
             return

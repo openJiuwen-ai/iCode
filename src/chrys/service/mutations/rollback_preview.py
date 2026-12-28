@@ -66,6 +66,10 @@ class RollbackPreview:
     warnings: tuple[str, ...]
     blocked: bool
 
+    def require_session(self, session_id: str | None) -> None:
+        if self.session_id != session_id:
+            raise ValueError("The rollback preview belongs to a different session.")
+
 
 @dataclass(frozen=True)
 class FileEvidence:

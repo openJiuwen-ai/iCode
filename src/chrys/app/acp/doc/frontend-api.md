@@ -437,6 +437,12 @@ before offering the rollback picker. Both operations must be advertised by that 
 Pass the returned preview to `commit_rollback` once, then inspect its receipt before refreshing
 the view. On disconnect, discard the binding and any outstanding previews.
 
+For file recovery, `session/diff` shows the recorded edits. Files may have changed since
+then. Restoring a selected path can overwrite edits saved **before** the preview without
+keeping a copy of those edits. Show the current file alongside the proposed restore
+before confirming. If the client cannot check the live file, offer chat-only rollback.
+Changes detected after preview invalidate the selection or leave the affected file untouched.
+
 ### Read-only queries
 
 | Method | Params | Returns |

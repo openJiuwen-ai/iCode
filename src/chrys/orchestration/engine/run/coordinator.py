@@ -397,6 +397,8 @@ class TurnCoordinator:
         returning so sequential ``EventBus.publish`` callers can render the exact
         multimodal payload that will be sent to the model.
         """
+        if event.cancel_requested:
+            return
         interrupt_revision = self._turn_state.interrupt_revision
         if await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id):
             return

@@ -914,14 +914,80 @@ async def test_a_failure_after_the_install_answers_what_was_installed(acp: Acp) 
     assert model_in_use(session) == B
 
 
+async def test_reload_settings_keeps_the_shared_registry_until_a_renamed_child_is_readable(acp: Acp) -> None:
+    from chrys.service.profiles.agents.schema import AgentProfile, SubAgentRef, SubAgentsConfig
+
+    session = await acp.open("one")
+    registry = acp.manager._agent_registry
+    directory = registry.directory
+
+    def write_parent(target: str) -> None:
+        agents = SubAgentsConfig(agents=[SubAgentRef(profile=target, tool_name="delegate")])
+        save_agent(AgentProfile(name="Alpha", id="c0ffee000001", sub_agents=agents), target_dir=directory)
+
+    write_parent("Child")
+    path = save_agent(AgentProfile(name="Child", id="c0ffee000002"), target_dir=directory)
+    registry.load_user_profiles(directory)
+    before = registry.snapshot()
+    before_build = session.host.engine.current.loaded
+    path.unlink()
+    write_parent("Helper")
+    (directory / "Helper.yaml").write_text("name: [", encoding="utf-8")
+    with pytest.raises(RequestError, match=r"Helper\.yaml"):
+        await acp.reload(session)
+    assert registry.snapshot() == before and session.host.engine.current.loaded is before_build
+
+    save_agent(AgentProfile(name="Helper", id="c0ffee000002"), target_dir=directory)
+    await acp.reload(session)
+    assert session.host.engine.current.loaded is not before_build
+    assert registry.get("Alpha").sub_agents.agents[0].profile == "Helper"
+    assert registry.get("Child") is None and registry.get("Helper").id == "c0ffee000002"
+
+
+async def test_sdk_ordinary_reload_reads_edited_profiles(acp: Acp) -> None:
+    host = (await acp.open("one")).host
+    original = host.engine.agent_profile
+    save_agent(replace(original, instructions="Edited outside the session."))
+    receipt = await host.session_settings.apply(ev.SettingsReload())
+    assert receipt.applied and receipt.refreshed_agent == (original.name, original.id)
+    assert host.engine.current.manifest.profile_instructions == "Edited outside the session."
+
+
+async def test_cancelled_input_listener_does_not_release_an_active_turn(acp: Acp) -> None:
+    host = (await acp.open("one")).host
+    acp.model.scripted = [MockResponse(text="First"), MockResponse(text="Second")]
+
+    async def listener(_event: ev.UserMessage) -> None:
+        dependency = asyncio.get_running_loop().create_future()
+        dependency.cancel()
+        await dependency
+
+    await host.event_bus.subscribe(ev.UserMessage, listener)
+    try:
+        first = await host.turns.prompt("first")
+    finally:
+        await host.event_bus.unsubscribe(ev.UserMessage, listener)
+    assert first.final_text == "First"
+    assert not host.engine.is_turn_lifecycle_active
+    assert (await host.turns.prompt("second")).final_text == "Second"
+    assert acp.model.call_count == 2
+
+
 async def test_sdk_settings_bind_manual_reload_to_the_current_session(acp: Acp) -> None:
     session = await acp.open("one")
+    other = await acp.open("two")
+    pointer = get_model_pointer()
+    edit_key(acp.settings, MODEL_POINTER_KEY, B)
     controls = session.host.session_settings
     command = ev.SettingsReload(manual=True)
     receipt = await controls.apply(command)
     assert isinstance(receipt.result, ev.SettingsReloaded)
     assert receipt.result.session_id == session.session_id
     assert receipt.applied and not command.applied
+    assert model_in_use(session) == B
+    await acp.reload(other)
+    assert model_in_use(other) == A
+    assert get_model_pointer() == pointer
     with pytest.raises(ValueError, match="session"):
         await controls.apply(ev.SettingsReload(session_id="other"))
 
@@ -1001,6 +1067,19 @@ async def test_turn_observer_cannot_wait_for_its_own_rebuild(acp: Acp, child_tas
     assert not receipt.applied and receipt.result.code == "runtime_mutation_busy"
     assert model_in_use(session) == A
     assert (await host.session_settings.apply(ev.SetModelProfile(profile_id=B))).applied
+
+
+async def test_legacy_reader_cannot_await_its_own_rebuild(acp: Acp) -> None:
+    session = await acp.open("one")
+    host = session.host
+    receipts = []
+    async for event in host.iter_turn_events("hello"):
+        if isinstance(event, ev.TurnStarted):
+            change = host.session_settings.apply(ev.SetModelProfile(profile_id=B))
+            receipts.extend(await asyncio.gather(change))
+    (receipt,) = receipts
+    assert not receipt.applied and receipt.result.code == "runtime_mutation_busy"
+    assert model_in_use(session) == A
 
 
 async def test_stale_settings_binding_cannot_change_the_active_session(acp: Acp) -> None:

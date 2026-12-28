@@ -1246,8 +1246,8 @@ async def test_sender_isolates_a_large_reply_and_drains_transient_bursts(monkeyp
         await supervisor.shutdown()
 
 
-@pytest.mark.parametrize("queued", [True, False])
-async def test_cancelled_reverse_request_releases_its_correlation(monkeypatch, queued):
+@pytest.mark.parametrize("phase", ["waiting", "queued", "sent"])
+async def test_cancelled_reverse_request_releases_its_correlation(monkeypatch, phase):
     from acp.connection import Connection
 
     from chrys.app.acp import transport
@@ -1265,7 +1265,7 @@ async def test_cancelled_reverse_request_releases_its_correlation(monkeypatch, q
         async def drain(self):
             await release.wait()
 
-    monkeypatch.setattr(transport, "_MAX_SENDERS", 1)
+    monkeypatch.setattr(transport, "_MAX_SENDERS", 1 if phase == "waiting" else 2)
     store = transport.ServerMessageStore()
     connection = Connection(
         None,
@@ -1277,25 +1277,33 @@ async def test_cancelled_reverse_request_releases_its_correlation(monkeypatch, q
     )
     try:
         async with asyncio.TaskGroup() as tasks:
-            if queued:
+            if phase != "sent":
                 tasks.create_task(connection.send_notification("session/update", {}))
                 await wait_for(lambda: bool(writes), description="output saturated")
             else:
                 release.set()
             permission = tasks.create_task(connection.send_request("session/request_permission", {}))
-            await wait_for(
-                lambda: (
-                    connection._sender._waiting == 1 if queued else bool(writes) and not connection._sender._pending
-                ),
-                description="permission waiting for capacity or response",
-            )
+
+            def ready() -> bool:
+                if phase == "waiting":
+                    return connection._sender._waiting == 1
+                if phase == "queued":
+                    return len(connection._sender._pending) == 2
+                return bool(writes) and not connection._sender._pending
+
+            await wait_for(lambda: ready() or permission.done(), description="permission " + phase)
+            assert not permission.done()
             assert len(store._outgoing) == 1
             permission.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await permission
             release.set()
         assert permission.cancelled()
         assert not store._outgoing
         await connection.send_notification("session/update", {})
-        assert len(writes) == 2
+        frames = b"".join(writes).splitlines()
+        assert len(frames) == 2
+        assert (b"session/request_permission" in frames[0]) == (phase == "sent")
     finally:
         release.set()
         await connection.close()

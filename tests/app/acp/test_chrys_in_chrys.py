@@ -375,6 +375,8 @@ async def test_rollback_preview_and_commit_match_local_sdk_over_real_stdio(
             assert here.target_turn == remote.target_turn == 1
             with pytest.raises(ValueError, match="different session"):
                 await extensions.commit_rollback(here)
+            with pytest.raises(ValueError, match="different session"):
+                await host.rollbacks.commit(remote)
             with pytest.raises(RequestError):
                 await agent.ext_method("session/commit_rollback", args)
             for first in (True, False):
