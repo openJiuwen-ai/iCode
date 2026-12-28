@@ -516,7 +516,7 @@ async def test_rollback_diff_has_no_comment_capability(tmp_path) -> None:
 
     tracker = await asyncio.to_thread(_make_tracker_with_two_changes, tmp_path)
     modal = RollbackModal(
-        tracker, [0, 1], cwd=str(tmp_path), initial_selection=0, load_plan=plan_loader(tracker, str(tmp_path))
+        [0, 1], cwd=str(tmp_path), initial_selection=0, load_preview=plan_loader(tracker, str(tmp_path))
     )
     app = _Host()
     async with app.run_test(size=(100, 30)) as pilot:

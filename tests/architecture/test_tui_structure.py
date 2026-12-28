@@ -829,6 +829,14 @@ def test_main_chat_uses_the_session_boundary() -> None:
     for name in ("workspace_picker_actions.py", "workspace_actions.py"):
         source = (MAIN_SCREEN / name).read_text(encoding="utf-8")
         assert ".bus.publish(command)" not in source and ".bus.publish(event)" not in source
+    for path in (
+        MAIN_SCREEN / "rollback_controller.py",
+        MAIN_SCREEN / "engine_read_model.py",
+        MAIN_SCREEN.parent / "diff/rollback_modal.py",
+    ):
+        source = path.read_text(encoding="utf-8")
+        assert "MutationTracker" not in source and "begin_rollback_projection" not in source
+        assert ".bus.publish(" not in source
     diff = (MAIN_SCREEN / "diff_controller.py").read_text(encoding="utf-8")
     assert ".mutation_tracker" not in diff and "SnapshotStore" not in diff
     assert "SnapshotStore" not in (MAIN_SCREEN / "event_handlers.py").read_text(encoding="utf-8")

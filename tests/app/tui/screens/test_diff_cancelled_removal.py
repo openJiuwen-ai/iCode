@@ -66,14 +66,11 @@ def _tracker(tmp_path: Path) -> MutationTracker:
 def _rollback_state(tmp_path: Path) -> SimpleNamespace:
     tracker = _tracker(tmp_path)
     return SimpleNamespace(
-        tracker=tracker,
         available_turns=[0, 1],
         current_turn=2,
         workspace_cwd=str(tmp_path),
         turn_prompts={},
-        projection_acquire=None,
-        projection_release=None,
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
 
 
@@ -122,10 +119,9 @@ async def test_closing_the_rollback_modal_while_its_preview_slot_is_cleared(tmp_
 
     tracker = _tracker(tmp_path)
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
-        load_plan=plan_loader(tracker, str(tmp_path), refresh=refresh_attribution),
+        load_preview=plan_loader(tracker, str(tmp_path), refresh=refresh_attribution),
     )
     app = _HostApp(modal)
     async with app.run_test() as pilot:
@@ -151,7 +147,7 @@ async def test_closing_the_rollback_modal_while_its_loading_shell_is_removed(tmp
         await release_state.wait()
         return _rollback_state(tmp_path)
 
-    modal = RollbackModal(tracker=None, available_turns=[], cwd=str(tmp_path), load_state=load_state)
+    modal = RollbackModal(available_turns=[], cwd=str(tmp_path), load_state=load_state)
     app = _HostApp(modal)
     async with app.run_test() as pilot:
         await wait_for(lambda: app.screen is modal and modal.is_mounted, pilot=pilot)

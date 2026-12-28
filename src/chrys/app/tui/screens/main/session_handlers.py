@@ -1033,10 +1033,9 @@ class SessionHandler:
         if loaded is not None and (loaded.transcript.folds or loaded.transcript.messages):
             rollback_targets: set[int] = set()
             try:
-                provider = self._services.engine_provider
-                engine = provider() if provider is not None else None
-                if engine is not None:
-                    rollback_targets = set(await asyncio.to_thread(engine.available_rollback_turns))
+                picker = self._services.rollback_picker()
+                if picker is not None:
+                    rollback_targets = set(await picker.targets())
             except Exception:
                 logger.warning("Unable to load restored rollback targets", exc_info=True)
 

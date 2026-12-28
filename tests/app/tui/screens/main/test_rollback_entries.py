@@ -14,7 +14,6 @@ from textual.app import App, ComposeResult
 from textual.widgets import Button, Select, TextArea
 
 from chrys.app.tui.screens.diff.rollback_modal import RollbackModal
-from chrys.app.tui.screens.main.engine_read_model import RollbackReadState
 from chrys.app.tui.screens.main.rollback_controller import RollbackController
 from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.screens.main.state import MainScreenServices
@@ -23,6 +22,7 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import RollbackResult, UserRollback
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.i18n.formatting import format_message
+from chrys.sdk import RollbackReadState
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
@@ -46,6 +46,7 @@ class _EntryEngine:
         self.workspace_primary_cwd = cwd
         self.fenced = False
         self.target_threads: list[int] = []
+        self.previews: list[int] = []
 
     @property
     def rollback(self):
@@ -53,6 +54,7 @@ class _EntryEngine:
 
     async def project_files(self, target_turn):
         assert self.fenced
+        self.previews.append(target_turn)
         return project_files(self.mutation_tracker, target_turn, self.workspace_primary_cwd)
 
     def available_rollback_turns(self) -> list[int]:
@@ -195,6 +197,11 @@ async def test_entry_confirms_exactly_when_files_or_multiple_turns_are_discarded
         state = await load()
         assert state is not None
         assert state.conversation_revision == 7
+        # Only the latest turn needs a preview to choose between a plain confirm and the picker.
+        assert engine.previews == ([] if target < current_turn - 1 else [target])
+        assert state.load_preview is not None
+        await state.load_preview(target)
+        assert engine.previews == [target]
         dismiss(None)
         assert published == []
     else:
@@ -344,13 +351,9 @@ async def test_last_turn_with_only_creation_and_missing_backup_opens_the_dialog(
     await controller.rollback_from_message(clicked_turn, on_complete=lambda: completed.append(True))
     _, load, dismiss = view.pickers[-1]
     state = await load()
-    assert state is not None and state.load_plan is not None
-    owner = await state.projection_acquire()
-    try:
-        plan = await state.load_plan(2)
-        assert plan.blocked_by_missing_backup
-    finally:
-        state.projection_release(owner)
+    assert state is not None and state.load_preview is not None
+    _, plan = await state.load_preview(2)
+    assert plan.blocked_by_missing_backup
     dismiss((2, False, None))
     [dispatch] = view.progress
     await dispatch()
@@ -535,8 +538,7 @@ async def test_deferred_picker_keeps_clicked_turn_selected_after_loading(tmp_pat
 
     async def load() -> RollbackReadState:
         return RollbackReadState(
-            tracker=tracker,
-            load_plan=plan_loader(tracker, str(tmp_path)),
+            load_preview=plan_loader(tracker, str(tmp_path)),
             available_turns=[0, 1, 2, 3],
             current_turn=4,
             conversation_revision=7,
@@ -545,7 +547,7 @@ async def test_deferred_picker_keeps_clicked_turn_selected_after_loading(tmp_pat
             turn_prompts={},
         )
 
-    modal = RollbackModal(None, [], str(tmp_path), load_state=load, initial_selection=1)
+    modal = RollbackModal([], str(tmp_path), load_state=load, initial_selection=1)
     app = _PickerHost(modal)
     async with app.run_test() as pilot:
         await wait_for(lambda: modal._content_ready, pilot=pilot, description="clicked rollback target preview")
@@ -617,8 +619,7 @@ async def test_pruned_picker_omits_session_start_and_preselects_latest_retained_
     for turn in range(1, 8):
         tracker.start_turn(turn)
     state = RollbackReadState(
-        tracker=tracker,
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
         available_turns=[2, 3, 4, 5, 6],
         current_turn=7,
         conversation_revision=7,
@@ -631,13 +632,12 @@ async def test_pruned_picker_omits_session_start_and_preselects_latest_retained_
         return state
 
     modal = RollbackModal(
-        None if deferred else tracker,
         [] if deferred else state.available_turns,
         str(tmp_path),
         current_turn=7,
         load_state=load if deferred else None,
         initial_selection=initial,
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     async with _PickerHost(modal).run_test() as pilot:
         await wait_for(lambda: modal._content_ready, pilot=pilot, description="pruned rollback picker ready")
@@ -674,7 +674,7 @@ async def test_picker_confirmation_goes_back_to_the_projecting_engine(workspace_
     controller = _controller(engine, view, engine.event_bus)
     controller.show_rollback("")
     initial, load, dismiss = view.pickers[0]
-    modal = RollbackModal(None, [], str(tmp_path), load_state=load, initial_selection=initial)
+    modal = RollbackModal([], str(tmp_path), load_state=load, initial_selection=initial)
     host = _ModalHostApp(modal)
     async with host.run_test() as pilot:
         await _wait_for_content_ready(modal, pilot)
@@ -725,7 +725,7 @@ async def test_picker_refreshes_peer_claims_before_the_first_preview(workspace_c
         return tracker.with_locked_log(demote)
 
     monkeypatch.setattr(engine.mutation_coordinator, "reclassify", reclassify)
-    modal = RollbackModal(None, [], str(tmp_path), load_state=load, initial_selection=initial)
+    modal = RollbackModal([], str(tmp_path), load_state=load, initial_selection=initial)
     async with _ModalHostApp(modal).run_test() as pilot:
         await _wait_for_content_ready(modal, pilot)
         pane = modal.query_one(DiffPeriodPane)

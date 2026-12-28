@@ -43,7 +43,6 @@ if TYPE_CHECKING:
         QuestionDialogHandle,
         QuestionDialogResult,
     )
-    from chrys.app.tui.screens.main.engine_read_model import RollbackReadState
     from chrys.app.tui.widgets import PromptDraft
     from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
     from chrys.app.tui.widgets.chrome.status_bar import TrailCount
@@ -54,6 +53,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.hook_executions import HookExecutionView
     from chrys.foundation.models.invocations import ContentChannel
     from chrys.foundation.models.todos import TodoItem
+    from chrys.sdk import RollbackReadState
     from chrys.service.mutations.diff_entries import DiffFileEntry
     from chrys.service.state.store import StateStore
 

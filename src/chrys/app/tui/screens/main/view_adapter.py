@@ -92,8 +92,6 @@ if TYPE_CHECKING:
     from chrys.app.tui.app import ChrysApp
     from chrys.app.tui.i18n import LocaleController
     from chrys.app.tui.screens.diff import RollbackProgressModal
-    from chrys.app.tui.screens.diff.rollback_modal import RollbackModalState
-    from chrys.app.tui.screens.main.engine_read_model import RollbackReadState
     from chrys.app.tui.screens.main.screen import MainScreen
     from chrys.app.tui.screens.main.state import MainScreenState
     from chrys.app.tui.util.diff_entries import DiffFocus
@@ -105,6 +103,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.invocations import ContentChannel
     from chrys.foundation.models.session_surface import SessionSurface
     from chrys.foundation.models.todos import TodoItem
+    from chrys.sdk import RollbackReadState
     from chrys.service.approval.judge import JudgeVerdict
     from chrys.service.mutations.diff_entries import DiffFileEntry, DiffLoadResult
     from chrys.service.state.folds import FoldItem
@@ -859,13 +858,10 @@ class MainScreenViewAdapter:
     ) -> None:
         from chrys.app.tui.screens.diff import RollbackModal
 
-        # RollbackReadState explicitly provides every RollbackModalState member.
-        modal_load_state = cast("Callable[[], Awaitable[RollbackModalState | None]]", load_state)
         modal = RollbackModal(
-            tracker=None,
             available_turns=[],
             cwd=cwd,
-            load_state=modal_load_state,
+            load_state=load_state,
             locale_controller=self._locale_controller,
             initial_selection=initial_selection,
         )

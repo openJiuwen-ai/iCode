@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import Literal
@@ -35,6 +36,12 @@ def read_diff_content(store: SnapshotStore, before_hash: str | None, after_hash:
     """Decode exactly the same endpoints on every file-change surface."""
     before = store.read_blob(before_hash) if before_hash else None
     after = store.read_blob(after_hash) if after_hash else None
+    return decode_diff_content(before_hash, after_hash, before, after)
+
+
+def decode_diff_content(
+    before_hash: str | None, after_hash: str | None, before: bytes | None, after: bytes | None
+) -> DiffContent:
     before_available = before_hash is None or before is not None
     after_available = after_hash is None or after is not None
     available = before_available and after_available
@@ -209,3 +216,39 @@ def merge_mutation_source(current: str, source: str) -> str:
     if current == MutationSource.IMPLICIT.value or source == MutationSource.IMPLICIT.value:
         return MutationSource.IMPLICIT.value
     return source or current
+
+
+def is_within_cwd(rel_path: str) -> bool:
+    """Check if a relative path stays within the CWD (doesn't escape with ..)."""
+    return not rel_path.startswith("..") and not os.path.isabs(rel_path)
+
+
+def entry_display_key(entry: DiffFileEntry) -> str:
+    """Key matching where an entry renders in the change-list tree."""
+    display_path = entry.rel_path if is_within_cwd(entry.rel_path) else entry.path
+    return os.path.normpath(display_path)
+
+
+def filter_and_dedupe_entries(entries: list[DiffFileEntry]) -> list[DiffFileEntry]:
+    """Collapse duplicate tree rows and drop entries with no visible change."""
+    latest_by_key: dict[str, DiffFileEntry] = {}
+    key_order: list[str] = []
+    for entry in entries:
+        key = entry_display_key(entry)
+        if key not in latest_by_key:
+            key_order.append(key)
+            latest_by_key[key] = entry
+            continue
+        # Builders should already aggregate by file. If an older session
+        # or live source still hands us duplicates, the later entry reflects
+        # the newest net state for that tree row.  Badges are sticky
+        # across the collapse (any contested/inferred row marks the key).
+        prev = latest_by_key[key]
+        latest_by_key[key] = replace(
+            entry,
+            source=merge_mutation_source(prev.source, entry.source),
+            contested=prev.contested or entry.contested,
+            inferred=prev.inferred or entry.inferred,
+            last_changed_at=max(prev.last_changed_at, entry.last_changed_at),
+        )
+    return [latest_by_key[key] for key in key_order if entry_has_visible_change(latest_by_key[key])]

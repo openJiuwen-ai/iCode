@@ -1170,7 +1170,7 @@ def test_same_path_no_op_turn_does_not_block_newer_turn_rollback(tmp_path: Path)
 
 def test_same_content_rewrite_intact_backup_restores_original_and_matches_modal_preview(tmp_path: Path) -> None:
     """An intact same-content rewrite preserves the original snapshot across later turns."""
-    from chrys.app.tui.screens.diff.rollback_modal import _build_cumulative_entries
+    from chrys.service.mutations.rollback_entries import _build_cumulative_entries
 
     target = tmp_path / "same.txt"
     target.write_text("A", encoding="utf-8")
@@ -1208,7 +1208,7 @@ def test_same_content_rewrite_intact_backup_restores_original_and_matches_modal_
 
 def test_failed_edit_on_missing_file_does_not_shadow_later_move_source(tmp_path: Path) -> None:
     """A no-op failed edit on a nonexistent file must not overwrite a later turn's move source snapshot."""
-    from chrys.app.tui.screens.diff.rollback_modal import _build_cumulative_entries
+    from chrys.service.mutations.rollback_entries import _build_cumulative_entries
 
     src = tmp_path / "user.txt"
     dst = tmp_path / "archive.txt"
@@ -1249,7 +1249,7 @@ def test_failed_edit_on_missing_file_does_not_shadow_later_move_source(tmp_path:
 
 def test_same_content_rewrite_missing_backup_preview_matches_newer_turn_plan(tmp_path: Path) -> None:
     """When an earlier no-op backup is missing, modal preview uses the same newer snapshot as the plan."""
-    from chrys.app.tui.screens.diff.rollback_modal import _build_cumulative_entries
+    from chrys.service.mutations.rollback_entries import _build_cumulative_entries
 
     target = tmp_path / "same.txt"
     target.write_text("A", encoding="utf-8")

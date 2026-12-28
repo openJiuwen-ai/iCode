@@ -1589,7 +1589,7 @@ class AcpSessionManager:
                     reserved = False
                     cancelled = None
                     try:
-                        await session.host.event_bus.publish(command)
+                        await SessionTransitions(session.host.event_bus).apply(command)
                     except asyncio.CancelledError as exc:
                         cancelled = exc
                     result = command.result
