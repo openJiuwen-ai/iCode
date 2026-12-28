@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -34,6 +35,7 @@ class ModelProfileRegistry:
         self._user_dir: Path | None = None
         self.sources: dict[Path, ModelProfile] = {}
         self.revision = 0
+        self.refresh_lock = asyncio.Lock()
 
     @property
     def directory(self) -> Path:

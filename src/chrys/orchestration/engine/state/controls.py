@@ -808,10 +808,7 @@ class RuntimeControls:
         try:
             try:
                 if event.bound_profiles and not event.manual:
-                    bound = ProfileReload(self._agent_registry, self._model_registry)
-                    await asyncio.to_thread(bound.prepare_bound_refresh)
-                    bound.check_versions()
-                    bound.install()
+                    await ProfileReload.refresh_bound(self._agent_registry, self._model_registry)
                 session = (
                     self._settings_handle.session_values
                     if event.manual

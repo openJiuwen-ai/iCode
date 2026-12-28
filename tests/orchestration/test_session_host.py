@@ -302,9 +302,10 @@ async def test_bound_reload_follows_saved_files_without_importing_the_user_direc
     monkeypatch, tmp_path, manual
 ) -> None:
     from chrys.sdk import ModelProfileEdits, SettingsReload, UserAgentProfiles
+    from chrys.service.profiles.agents.serializer import save_profile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
 
-    _patch_runtime(monkeypatch, [MockChatClient(), MockChatClient()], [])
+    _patch_runtime(monkeypatch, [MockChatClient() for _ in range(4)], [])
     settings, models = _make_settings_and_models()
     profile = _make_profile()
     profile.model.profile_id = "mock-profile"
@@ -333,6 +334,13 @@ async def test_bound_reload_follows_saved_files_without_importing_the_user_direc
         assert agents.get("Unrelated") is None
         assert saved.path.exists() and not (agents.directory / "Research.yaml").exists()
         assert models.get("saved") == updated
+
+        shadow = save_profile(AgentProfile(id="embedded", name="Research"), target_dir=agents.directory)
+        assert (await host.session_settings.apply(SettingsReload(manual=manual))).applied
+        assert agents.get("Research").id == "embedded"
+        shadow.unlink()
+        assert (await host.session_settings.apply(SettingsReload(manual=manual))).applied
+        assert agents.get("Research") == latest.profile
     finally:
         await host.shutdown()
 

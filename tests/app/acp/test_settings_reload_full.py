@@ -219,6 +219,20 @@ async def test_the_report_does_not_claim_which_settings_took_effect(acp: Acp) ->
     assert lines["controls.settings_restart_required"] == "Not applied by this reload: ui.chat.image_graphics"
 
 
+async def test_sessions_can_reload_and_save_different_settings_concurrently(acp: Acp) -> None:
+    one, two = await acp.open("one"), await acp.open("two")
+    assert await asyncio.gather(acp.reload(one), acp.reload(two)) == [{}, {}]
+
+    await asyncio.gather(
+        acp.set_option(one, "theme", "nord"),
+        acp.set_option(two, "rollback_snapshots_keep", "7"),
+    )
+    for session, key, expected in ((one, "theme", "nord"), (two, "rollback_snapshots_keep", "7")):
+        options = acp.manager.get_config_options(session.session_id)["options"]
+        option = next(row for row in options if row["key"] == key)
+        assert option["value"] == option["sessionValue"] == expected
+
+
 @pytest.mark.parametrize("change", ["replace", "rename", "rename-on-option"])
 async def test_ordinary_reload_tracks_the_running_agent_until_an_explicit_pick(acp: Acp, change: str) -> None:
     session = await acp.open("one")

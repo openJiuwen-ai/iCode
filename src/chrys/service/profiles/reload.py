@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 from contextlib import nullcontext
@@ -79,6 +80,20 @@ class ProfileReload:
         ):
             raise ConfigError(_STALE.bind())
 
+    @classmethod
+    async def refresh_bound(cls, agents: AgentProfileRegistry | None, models: ModelProfileRegistry | None) -> None:
+        """Serialize only the refresh step for sessions sharing either registry."""
+        # Capture versions only after the preceding refresh has installed its view.
+        # Edits still advance the revision and must invalidate an in-flight scan.
+        async with (
+            agents.refresh_lock if agents is not None else nullcontext(),
+            models.refresh_lock if models is not None else nullcontext(),
+        ):
+            bound = cls(agents, models)
+            await asyncio.to_thread(bound.prepare_bound_refresh)
+            bound.check_versions()
+            bound.install()
+
     def prepare_bound_refresh(self) -> None:
         """Ordinary settings changes refresh the host's files before rebuilding."""
         directory = self.agents.user_directory if self.agents is not None else None
@@ -124,14 +139,15 @@ class ProfileReload:
                 or self.agents.get("Plan") is not None
                 or any(p.name == "Plan" for _, p in scan.loaded)
             )
-            local_names = {p.name for path, p in scan.loaded if path.parent == directory}
+            # Register individually saved files first. Bound definitions take
+            # precedence but keep the other source tracked for future reloads.
             for path, agent in scan.loaded:
                 if path.parent != directory:
-                    # Only follow files saved by this host. Never migrate them
-                    # into the bound directory or shadow its own definitions.
                     old = self._old_agents[path]
-                    if old is not None and agent.name == old.name and agent.name not in local_names:
+                    if old is not None and agent.name == old.name:
                         self.agents.register(agent, source=path, fingerprint=scan.fingerprints[path])
+            for path, agent in scan.loaded:
+                if path.parent != directory:
                     continue
                 # Read-only scans can recover a built-in ID but cannot persist a new custom one.
                 needs_id = not agent.id and (not read_only or agent.name in BUILTIN_PROFILE_NAMES)

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -223,6 +224,7 @@ class AgentProfileRegistry:
         self.sources: dict[Path, str] = {}
         self.source_fingerprints: dict[str, str | None] = {}
         self.revision = 0
+        self.refresh_lock = asyncio.Lock()
         self.prompt_backups: list[str] = []
 
     @property
