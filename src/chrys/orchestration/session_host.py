@@ -710,6 +710,11 @@ class ChrysSessionHost:
         """Interrupt the active turn without waiting for the admission lock."""
         if self._active_input is not None:
             self._active_input.cancel_requested = True
+            if not self._started and self._turn_stream is not None:
+                # No engine turn to interrupt yet. Stream cleanup cancels only
+                # this prompt's startup waiter, preserving any explicit prewarm.
+                self._turn_stream.finish()
+                return
         with stream_control(self._turn_stream.reader if self._turn_stream else None):
             await self._inputs.cancel(self.session_id)
 

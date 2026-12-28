@@ -1407,6 +1407,41 @@ async def test_shutdown_from_inline_load_listener_unwinds_startup(monkeypatch, t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("prewarm", [False, True])
+async def test_sdk_cancel_during_startup_releases_the_turn(monkeypatch, tmp_path, prewarm) -> None:
+    from chrys.sdk import Cancelled, EndTurn
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
+
+    host = _startup_host(monkeypatch, tmp_path)
+    loading, release = asyncio.Event(), asyncio.Event()
+    create = builder_module.create_client
+
+    async def slow_create(*args, **kwargs):
+        loading.set()
+        await release.wait()
+        return await create(*args, **kwargs)
+
+    monkeypatch.setattr(builder_module, "create_client", slow_create)
+    try:
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks:
+            prompt = tasks.create_task(host.turns.prompt("first"))
+            await loading.wait()
+            if prewarm:
+                warm = tasks.create_task(host.start())
+                await wait_for(lambda: host._startup_waiters == 2, description="prewarm joined first load")
+            await host.turns.cancel()
+            await wait_for(prompt.done, description="cancelled prompt released before startup completes")
+            assert isinstance(prompt.result(), Cancelled)
+            if prewarm:
+                assert not warm.done()
+            release.set()
+        assert await host.turns.prompt("next") == EndTurn(final_text="done")
+    finally:
+        release.set()
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["prewarm_first", "prompt_first", "during_cleanup", "close_during_cleanup"])
 async def test_cancelling_first_startup_waiter_preserves_the_other(monkeypatch, tmp_path, case) -> None:
     from chrys.sdk import Cancelled, EndTurn
