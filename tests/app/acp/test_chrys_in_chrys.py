@@ -382,6 +382,10 @@ async def test_configuration_matches_local_sdk_over_real_stdio(tmp_path: Path, m
         assert saved["profile"] == {**agent_profile_summary(local.profile), "builtin": False}
         assert "instructions" not in saved["profile"]
         assert saved["profile"] in (await agent.ext_method("profiles/agents/list", {}))["agents"]
+        edit = {**data, "id": "", "description": "Edited"}
+        local = profiles.write(edit)
+        saved = await agent.ext_method("profiles/agents/write", {"profile": edit})
+        assert local.profile.id == saved["profile"]["id"] == "second"
         deleted = await agent.ext_method("profiles/agents/delete", {"name": "Second"})
         assert profiles.delete("Second") == deleted["deleted"] is True
         deleted = await agent.ext_method("profiles/models/delete", {"id": model.id})

@@ -118,7 +118,6 @@ from chrys.service.profiles.diagnostics import (
     selectable_model_labels,
 )
 from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
-from chrys.service.profiles.models.loader import parse_model_mapping
 from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
@@ -800,8 +799,8 @@ class AcpSessionManager:
             profile_data.setdefault("id", uuid.uuid4().hex[:12])
         profile_id = _safe_profile_file_stem(profile_data["id"], field_name="model profile id")
         profile_data["id"] = profile_id
-        profile = parse_model_mapping(profile_data, Path(f"{profile_id}.yaml"))
-        path = ModelProfileEdits(self._model_registry).save(profile)
+        path = ModelProfileEdits(self._model_registry).save(profile_data)
+        profile = self.get_model_profile(profile_id)
         return {"profile": model_profile_summary(profile), "path": str(path)}
 
     def delete_model_profile(self, profile_id: str) -> dict[str, object]:

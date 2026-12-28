@@ -5,25 +5,27 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from chrys.foundation.config.runtime_pointer import set_model_pointer
 from chrys.foundation.config.spec import SettingOrigin, Source
 from chrys.foundation.text.reading_order import reading_order
 from chrys.service.profiles.models import env_bridge, serializer
+from chrys.service.profiles.models.loader import parse_model_mapping
 from chrys.service.profiles.models.resolver import (
     canonical_model_id,
     resolve_profile_selector,
     resolve_selectable_profile,
 )
-from chrys.service.profiles.models.schema import is_model_profile_selectable
+from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
+from chrys.service.profiles.reload import ProfileReload
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Mapping
 
     from chrys.service.profiles.models.registry import ModelProfileRegistry
-    from chrys.service.profiles.models.schema import ModelProfile
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,11 +51,14 @@ class ModelProfileEdits:
     """Use save/delete for plain file operations, without adopting or changing defaults."""
 
     def __init__(self, registry: ModelProfileRegistry) -> None:
+        if registry.uninitialized:
+            registry.load_all()
         self._registry = registry
 
     def editable_profiles(self) -> list[ModelProfile]:
         """Use the same reading order for the editor and for default promotion."""
-        return sorted(self._registry.list_profiles(include_managed=False), key=lambda p: reading_order(p.name))
+        drafts = (replace(profile) for profile in self._registry.list_profiles(include_managed=False))
+        return sorted(drafts, key=lambda p: reading_order(p.name))
 
     def _editable_sources(self, profile_id: str) -> list[Path]:
         # An embedded registry can read a different directory. Its files are
@@ -64,10 +69,14 @@ class ModelProfileEdits:
             raise ValueError(f"Model profile {profile_id!r} is outside the user models directory.")
         return sources
 
-    def save(self, profile: ModelProfile) -> Path:
-        self._editable_sources(profile.id)
-        path = serializer.save_profile(profile)
-        self._registry.register(profile, source=path if self._registry.user_directory is not None else None)
+    def save(self, profile: ModelProfile | Mapping[str, object]) -> Path:
+        """Validate a complete draft with the same rules as a later reload."""
+        data = serializer.profile_to_dict(profile) if isinstance(profile, ModelProfile) else dict(profile)
+        profile_id = data.setdefault("id", "")
+        saved = parse_model_mapping(data, Path(f"{profile_id}.yaml"))
+        self._editable_sources(saved.id)
+        path = serializer.save_profile(saved)
+        self._registry.register(saved, source=path if self._registry.user_directory is not None else None)
         return path
 
     def delete(self, profile_id: str) -> ModelDeletion:
@@ -132,8 +141,10 @@ def _write_default(previous: str, selected: str) -> ModelEditResult:
 async def refresh_edited_models(registry: ModelProfileRegistry | None) -> None:
     """Refresh files on editor close and adopt the saved default only without a usable selection."""
     if registry is not None:
-        directory, profiles = await asyncio.to_thread(registry.read_profiles, registry.user_directory)
-        registry.install_profiles(directory, profiles)
+        profiles = ProfileReload(None, registry)
+        await asyncio.to_thread(profiles.scan, read_only=True)
+        profiles.check_versions()
+        profiles.install()
     active_id = env_bridge.get_active_profile_id()
     if active_id and (registry is None or resolve_selectable_profile(registry, active_id) is not None):
         return

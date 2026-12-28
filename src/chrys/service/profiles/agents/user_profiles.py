@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from chrys.service.profiles.agents import serializer
 from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
 from chrys.service.profiles.agents.loader import AgentProfileLoadError, _parse_profile, parse_agent_mapping
+from chrys.service.profiles.agents.registry import BUILTIN_PROFILE_NAMES
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -83,7 +84,9 @@ class UserAgentProfiles:
             _require_owner(name, stored)
             registry = self._registry
             builtin = registry.is_builtin(name)
-            if "id" not in fields:
+            if name in BUILTIN_PROFILE_NAMES and not builtin:
+                raise UserAgentProfileError(f"Load the built-in template before editing {name!r}.")
+            if not profile.id:
                 previous = stored or registry.get_builtin_template(name)
                 profile.id = previous.id if previous and previous.id else uuid.uuid4().hex[:12]
             # Reparse the exact text being published, as in batch edits. This
@@ -93,7 +96,7 @@ class UserAgentProfiles:
             if builtin:
                 registry.migrate_builtin_prompts(directory)
             path = serializer.save_profile(saved, target_dir=directory, _prepared_yaml=text)
-            registry.register(saved)
+            registry.register(saved, source=path if registry.user_directory is not None else None)
             # Registration enforces built-in prompts. Only report an explicit attempt to change them.
             ignored = []
             if builtin and "instructions" in fields and saved.instructions != profile.instructions:
@@ -114,8 +117,8 @@ class UserAgentProfiles:
         with serializer.profile_directory_lock(directory):
             registry = self._registry
             # An unregistered spelling may alias the built-in's file on a caseless volume.
-            builtin = name if registry.is_builtin(name) else None
-            if registry.get(name) is None:
+            builtin = name if name in BUILTIN_PROFILE_NAMES else None
+            if not builtin and registry.get(name) is None:
                 builtin = registry.resolve_builtin_filename(name)
             if builtin:
                 raise UserAgentProfileError(f"Built-in agent profiles cannot be deleted; reset {builtin!r} instead.")
@@ -156,6 +159,7 @@ class UserAgentProfiles:
             if owns_override:
                 registry.migrate_builtin_prompts(directory)
             reset = registry.build_builtin_reset(name, preserve_from=current)
+            source = None
             changed = reset != current
             if _override_settings(reset) == _override_settings(template):
                 # The alias may be owned by a distinct, case-variant user profile.
@@ -163,7 +167,7 @@ class UserAgentProfiles:
                     changed = serializer.delete_profile(name) or changed
             elif changed:
                 _require_owner(name, owner)
-                registry.save(reset, user_dir=directory)
+                source = serializer.save_profile(reset, target_dir=directory, builtin_override=True)
             if changed:
-                registry.register(reset)
+                registry.register(reset, source=source)
             return reset, changed

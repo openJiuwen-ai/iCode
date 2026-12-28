@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
+from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
 from chrys.service.profiles.agents.loader import load_profile_from_yaml
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
+from chrys.service.profiles.agents.schema import AgentProfile
 from chrys.service.profiles.agents.serializer import profile_to_dict
-from chrys.service.profiles.agents.user_profiles import UserAgentProfiles
+from chrys.service.profiles.agents.user_profiles import UserAgentProfileError, UserAgentProfiles
 from chrys.service.profiles.reload import ProfileReload
 from tests.support.platform_fakes import platform_with_config_dir
 
@@ -77,11 +79,29 @@ def test_first_sdk_write_keeps_builtin_prompts() -> None:
     assert saved.profile.instructions != "Custom"
 
 
-def test_writing_by_name_preserves_the_running_agent_on_reload(registry: AgentProfileRegistry) -> None:
+@pytest.mark.parametrize("edit", [{"name": "Research"}, profile_to_dict(AgentProfile(name="Research"))])
+def test_writing_by_name_preserves_the_running_agent_on_reload(
+    registry: AgentProfileRegistry, edit: dict[str, object]
+) -> None:
     profiles = UserAgentProfiles(registry)
     previous = profiles.write({"name": "Research", "instructions": "Search"}).profile
-    edited = profiles.write({"name": "Research", "model": {"profile_id": "alt"}}).profile
+    edited = profiles.write({**edit, "model": {"profile_id": "alt"}}).profile
     reload = ProfileReload(registry, None)
     reload.scan(read_only=True)
     assert reload.updated_agent(previous) == edited
     assert previous.id == edited.id
+
+
+def test_user_only_registry_cannot_delete_a_builtin_override(registry: AgentProfileRegistry) -> None:
+    profiles = UserAgentProfiles(registry)
+    saved = profiles.write({"name": "Code", "skills": {"paths": ["work"]}})
+    parent = profiles.write({"name": "Lead", "sub_agents": {"agents": [{"profile": "Code"}]}})
+    partial = AgentProfileRegistry()
+    partial.load_user_profiles()
+
+    with pytest.raises(ProfileEditConflict):
+        AgentProfileEdits(partial).delete("Code", cascade=True)
+    with pytest.raises(UserAgentProfileError, match="Built-in"):
+        UserAgentProfiles(partial).delete("Code")
+    assert load_profile_from_yaml(saved.path).skills.paths == ["work"]
+    assert load_profile_from_yaml(parent.path).sub_agents.agents[0].profile == "Code"

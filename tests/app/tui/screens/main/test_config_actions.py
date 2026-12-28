@@ -1149,6 +1149,24 @@ def _confirmation_session_handler(state: MainScreenState, services: MainScreenSe
     return handler
 
 
+async def test_close_reports_unreadable_model_directory_without_announcing_success(tmp_path: Path) -> None:
+    directory = tmp_path / "models"
+    registry = ModelProfileRegistry()
+    registry.load_all(directory)
+    directory.write_text("not a directory", encoding="utf-8")
+    view = _View()
+    controller = RuntimeConfigController(
+        state=MainScreenState(),
+        services=MainScreenServices(bus=EventBus(), model_registry=registry),
+        view=cast(Any, view),
+        callbacks=_callbacks(),
+    )
+
+    await controller.on_model_config_result("updated")
+
+    assert [severity for _, _, severity, _ in view.notifications] == ["error"]
+
+
 async def test_close_keeps_existing_process_pointer(monkeypatch: pytest.MonkeyPatch) -> None:
     from chrys.service.profiles.models.env_bridge import set_global_default_profile_id
 

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal
 
 from chrys.app.tui.screens.main.model_indicator import model_lock_notice
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, PendingAgentEdit
-from chrys.foundation.config.errors import config_error_display
+from chrys.foundation.config.errors import ConfigError, config_error_display
 from chrys.foundation.i18n import msg
 from chrys.sdk import AgentProfileSwitch, ApprovalMode, ApprovalModes, SessionSettings, SettingsReload
 from chrys.service.profiles.models.resolver import canonical_model_id
@@ -330,7 +330,11 @@ class RuntimeConfigController:
 
         from chrys.sdk import refresh_edited_models
 
-        await refresh_edited_models(self._services.model_registry)
+        try:
+            await refresh_edited_models(self._services.model_registry)
+        except ConfigError as exc:
+            self._view.notify(config_error_display(exc), title=_MODEL_SETTINGS_TITLE.bind(), severity="error")
+            return
         # The engine drops whatever the reload finds gone (the session's own model included).
         await self.reload_settings(SettingsReload())
         if result == "updated":
@@ -459,7 +463,6 @@ class RuntimeConfigController:
 
     async def on_agent_config_result(self, result: str) -> None:
         """Handle agent config modal result — reload and optionally switch."""
-        from chrys.foundation.config.errors import ConfigError
 
         runtime = self._state.runtime
         if not result and runtime.pending_agent_edit is None:

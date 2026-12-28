@@ -65,7 +65,11 @@ class SessionDefaults:
         """Capture the live registry on its owning loop before handing disk I/O to a worker."""
         profiles = None
         if key == MODEL_POINTER_KEY and isinstance(value, str) and value and not is_managed_model_route(value):
-            if models is None or (models.user_directory is not None and models.get(value) is None):
+            if (
+                models is None
+                or models.uninitialized
+                or (models.user_directory is not None and models.get(value) is None)
+            ):
                 # The owner of a display name may have changed in another editor.
                 profiles = ProfileReload(None, models or ModelProfileRegistry())
             else:

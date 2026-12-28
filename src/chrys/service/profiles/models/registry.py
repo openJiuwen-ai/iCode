@@ -44,11 +44,19 @@ class ModelProfileRegistry:
         """The directory this registry actually loaded from, never a host default."""
         return self._user_dir
 
+    @property
+    def uninitialized(self) -> bool:
+        """An empty registry with no directory has yet to load user files."""
+        return self._user_dir is None and not self._profiles and not self.managed
+
     def reload_base(self) -> ModelProfileRegistry:
         view = ModelProfileRegistry()
         view.managed = self.managed.copy()
         view._user_dir = self._user_dir
-        disk_ids = {p.id for p in self.sources.values()}
+        # A directory rescan can only replace files it actually owns.
+        directory = self.directory
+        view.sources = {path: p for path, p in self.sources.items() if path.parent != directory}
+        disk_ids = {p.id for path, p in self.sources.items() if path not in view.sources}
         view._profiles = {key: p for key, p in self._profiles.items() if key not in disk_ids}
         return view
 
