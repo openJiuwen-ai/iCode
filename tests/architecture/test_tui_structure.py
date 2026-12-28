@@ -824,3 +824,6 @@ def test_main_chat_uses_the_session_boundary() -> None:
     handlers = (MAIN_SCREEN / "session_handlers.py").read_text(encoding="utf-8")
     assert ".bus.publish(request)" not in handlers
     assert ".bus.publish(command)" not in handlers
+    inputs = (MAIN_SCREEN / "input_flow.py").read_text(encoding="utf-8")
+    for field in ("submit.blocked", "event.started_turn", "event.prepared_contents", "event.accepted"):
+        assert field not in inputs

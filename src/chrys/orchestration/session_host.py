@@ -725,7 +725,7 @@ class ChrysSessionHost:
             self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY) as stream,
         ):
             self._last_turn_outcome = None
-            request = replace(command, cancel_requested=False)
+            request = replace(command, cancel_requested=False, admission_cancelled=False)
             self._active_input = request
             admitted = False
 
@@ -796,7 +796,10 @@ class ChrysSessionHost:
                 else:
                     await producer
             outcome = self._resolve_run_outcome(
-                final=final, error=error, question=question, cancelled=request.cancel_requested
+                final=final,
+                error=error,
+                question=question,
+                cancelled=request.cancel_requested or request.admission_cancelled,
             )
             self._last_turn_outcome = outcome
             yield outcome

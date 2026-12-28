@@ -16,6 +16,7 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import AgentRuntimeUpdated, RuntimeSkillDetails, UserMessage, Warning
 from chrys.foundation.models.workspace import Workspace
 from chrys.kernel import Message
+from chrys.orchestration.engine.execution import PreAdmissionPreparationTracker
 from chrys.orchestration.engine.run.active_injection import ActiveTurnInjector
 from chrys.orchestration.engine.run.prompt_content import PromptContentPreparer
 from chrys.orchestration.engine.run.retry import RetryCoordinator
@@ -219,10 +220,9 @@ async def test_staged_refresh_is_abandoned_when_its_build_changes(refresh_compon
         state.lease.run_task = asyncio.current_task()
         task = asyncio.create_task(
             injector.inject(
-                "use captured",
-                created_at=None,
+                UserMessage(text="use captured"),
                 route="fsm_active",
-                reject_images_without_target=True,
+                tracker=PreAdmissionPreparationTracker(),
             )
         )
     else:

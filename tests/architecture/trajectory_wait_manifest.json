@@ -763,7 +763,7 @@
         ["awaitable", "await checkpoints.flush()", "unresolved"]
       ],
       "build_agent._on_injection_batch_consumed._publish_results": [
-        ["awaitable", "await bus.publish(UserInjectResult(text=consumed.text, consumed=True, created_at=consumed.created_at, injection_id=consumed.injection_id, item_id=consumed.analytics_item_id, session_id=session_id))", "unresolved"]
+        ["awaitable", "await bus.publish(UserInjectResult(text=consumed.text, consumed=True, created_at=consumed.created_at, injection_id=consumed.injection_id, item_id=consumed.analytics_item_id, session_id=session_id), isolate_handler_cancellation=True)", "unresolved"]
       ]
     },
     "chrys.orchestration.engine.build.loaded": {
@@ -1146,17 +1146,17 @@
     "chrys.orchestration.engine.run.active_injection": {
       "ActiveTurnInjector._admit_checked": [
         ["awaitable", "await self._gate.evaluate(operation, injected=True, target_operation_id=preparation.committed_operation_id if preparation is not None else None, trajectory_context=preparation.context if preparation is not None else None)", "unresolved"],
-        ["wrapper", "await self.publish_abandoned(target, text, created_at, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.publish_abandoned"],
+        ["wrapper", "await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.publish_abandoned"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.CANCELLED)", "unresolved"],
-        ["wrapper", "await self.abandon_if_target_stale(target, text, created_at, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.abandon_if_target_stale"],
+        ["wrapper", "await self.abandon_if_target_stale(target, text, event.timestamp, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.abandon_if_target_stale"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.TARGET_STALE)", "unresolved"],
-        ["wrapper", "await self.publish_abandoned(target, text, created_at, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.publish_abandoned"],
+        ["wrapper", "await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.publish_abandoned"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.TARGET_STALE)", "unresolved"],
         ["awaitable", "await self._gate.handle_decision(decision, refused_input='injection', session_id=target.session_id)", "unresolved"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.REJECTED)", "unresolved"],
         ["wrapper", "await self._reject_injected_images(text, session_id=target.session_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector._reject_injected_images"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.IMAGE_REJECTED)", "unresolved"],
-        ["wrapper", "await self._commit_side_effects(target, text, decision, operation=operation, created_at=created_at, publish_abandoned=True, injection_id=injection_id, ownership=ownership, steer=steer)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector._commit_side_effects"],
+        ["wrapper", "await self._commit_side_effects(target, event, decision, operation=operation, tracker=tracker)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector._commit_side_effects"],
         ["wrapper", "await self._steer(target, result)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector._steer"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.CANCELLED)", "unresolved"],
         ["awaitable", "await preparation.finished(outcome=result)", "unresolved"]
@@ -1174,16 +1174,7 @@
         ["wrapper", "await self._publish_staged_runtime_skill_refresh(committed, session_id=target.session_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector._publish_staged_runtime_skill_refresh"]
       ],
       "ActiveTurnInjector._commit_side_effects._abandon": [
-        ["wrapper", "await self.publish_abandoned(target, text, created_at, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.publish_abandoned"]
-      ],
-      "ActiveTurnInjector._inject": [
-        ["wrapper", "await self._reject_injected_images(text)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector._reject_injected_images"],
-        ["awaitable", "await preparation.finished(outcome=PreparationOutcome.IMAGE_REJECTED)", "unresolved"],
-        ["wrapper", "await self.publish_abandoned(target, text, created_at, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.publish_abandoned"],
-        ["awaitable", "await preparation.finished(outcome=PreparationOutcome.ABANDONED_NO_TARGET)", "unresolved"],
-        ["awaitable", "await self._bus.publish(error)", "unresolved"],
-        ["awaitable", "await preparation.finished(outcome=PreparationOutcome.REJECTED)", "unresolved"],
-        ["wrapper", "await self._admit_checked(target, operation, text, created_at=created_at, injection_id=injection_id, ownership=ownership, steer=steer)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector._admit_checked"]
+        ["wrapper", "await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.publish_abandoned"]
       ],
       "ActiveTurnInjector._publish_staged_runtime_skill_refresh": [
         ["awaitable", "await self._skills.publish_committed_refresh(committed, session_id=session_id)", "unresolved"]
@@ -1204,10 +1195,16 @@
         ["wrapper", "await self.publish_abandoned(target, text, created_at, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.publish_abandoned"]
       ],
       "ActiveTurnInjector.inject": [
-        ["wrapper", "await self._inject(text, created_at=created_at, route=route, reject_images_without_target=reject_images_without_target, injection_id=injection_id, ownership=ownership, steer=steer, from_local_shortcut=from_local_shortcut)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector._inject"]
+        ["wrapper", "await self._reject_injected_images(text)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector._reject_injected_images"],
+        ["awaitable", "await preparation.finished(outcome=PreparationOutcome.IMAGE_REJECTED)", "unresolved"],
+        ["wrapper", "await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.publish_abandoned"],
+        ["awaitable", "await preparation.finished(outcome=PreparationOutcome.ABANDONED_NO_TARGET)", "unresolved"],
+        ["awaitable", "await self._bus.publish(error)", "unresolved"],
+        ["awaitable", "await preparation.finished(outcome=PreparationOutcome.REJECTED)", "unresolved"],
+        ["wrapper", "await self._admit_checked(target, operation, event, tracker)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector._admit_checked"]
       ],
       "ActiveTurnInjector.publish_abandoned": [
-        ["awaitable", "await self._bus.publish(UserInjectResult(text=text, consumed=False, created_at=created_at, injection_id=injection_id, session_id=target.session_id if target is not None else self._session.session_id))", "unresolved"]
+        ["awaitable", "await self._bus.publish(UserInjectResult(text=text, consumed=False, created_at=created_at, injection_id=injection_id, session_id=target.session_id if target is not None else self._session.session_id), isolate_handler_cancellation=True)", "unresolved"]
       ],
       "ActiveTurnInjector.steer_pending": [
         ["wrapper", "await self._steer(target, _Queued(injection, target.conversation.active_handle))", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector._steer"]
@@ -1290,7 +1287,7 @@
     },
     "chrys.orchestration.engine.run.coordinator": {
       "TurnCoordinator._abandon_cancelled_injection_submit": [
-        ["awaitable", "await self._bus.publish(UserInjectResult(text=event.text, consumed=False, created_at=event.timestamp, injection_id=event.injection_id, session_id=self._session.session_id))", "unresolved"]
+        ["awaitable", "await self._bus.publish(UserInjectResult(text=event.text, consumed=False, created_at=event.timestamp, injection_id=event.injection_id, session_id=self._session.session_id), isolate_handler_cancellation=True)", "unresolved"]
       ],
       "TurnCoordinator._admit_user_message": [
         ["wrapper", "await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._wait_for_pre_admission_gate"],
@@ -1298,9 +1295,9 @@
         ["awaitable", "await self._bus.publish(Error(code='not_ready', message='Engine not started', display_message=_COORDINATOR_ENGINE_NOT_STARTED.bind(), session_id=self._session.session_id))", "unresolved"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.NOT_READY)", "unresolved"],
         ["wrapper", "await self._refuse_shortcut_injection(event, preparation)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._refuse_shortcut_injection"],
-        ["awaitable", "await self._injector.inject(event.text, created_at=event.timestamp, route='fsm_active', reject_images_without_target=True, injection_id=event.injection_id, preparation=preparation, preparation_tracker=preparation_tracker, steer=event.steer, from_local_shortcut=event.prompt_shortcut is not None)", "unresolved"],
+        ["awaitable", "await self._injector.inject(event, route='fsm_active', tracker=preparation_tracker)", "unresolved"],
         ["wrapper", "await self._refuse_shortcut_injection(event, preparation)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._refuse_shortcut_injection"],
-        ["awaitable", "await self._injector.inject(event.text, created_at=event.timestamp, route='executor_fallback', reject_images_without_target=True, injection_id=event.injection_id, preparation=preparation, preparation_tracker=preparation_tracker, steer=event.steer, from_local_shortcut=event.prompt_shortcut is not None)", "unresolved"],
+        ["awaitable", "await self._injector.inject(event, route='executor_fallback', tracker=preparation_tracker)", "unresolved"],
         ["wrapper", "await self._wait_for_pre_admission_gate(self._wait_for_existing_run_task, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._wait_for_pre_admission_gate"],
         ["wrapper", "await self._wait_for_pre_admission_gate(self._turn_state.lease.wait_for_prompt_admission_open, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._wait_for_pre_admission_gate"],
         ["wrapper", "await self._wait_for_pre_admission_gate(self._turn_state.lease.wait_for_active_admissions_idle, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._wait_for_pre_admission_gate"],
@@ -1388,11 +1385,11 @@
         ["wrapper", "await self._start_pre_admission_preparation(preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._start_pre_admission_preparation"],
         ["wrapper", "await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._wait_for_pre_admission_gate"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.NOT_READY)", "unresolved"],
-        ["awaitable", "await self._injector.inject(event.text, created_at=event.timestamp, route='fsm_active', reject_images_without_target=False, injection_id=event.injection_id, preparation=preparation, preparation_tracker=preparation_tracker, steer=event.steer)", "unresolved"],
+        ["awaitable", "await self._injector.inject(event, route='fsm_active', tracker=preparation_tracker)", "unresolved"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.PREPARATION_FAILED)", "unresolved"]
       ],
       "TurnCoordinator.on_user_inject_cancel": [
-        ["awaitable", "await self._bus.publish(UserInjectResult(text=removed.text, consumed=False, created_at=removed.created_at, injection_id=injection_id, session_id=self._session.session_id))", "unresolved"]
+        ["awaitable", "await self._bus.publish(UserInjectResult(text=removed.text, consumed=False, created_at=removed.created_at, injection_id=injection_id, session_id=self._session.session_id), isolate_handler_cancellation=True)", "unresolved"]
       ],
       "TurnCoordinator.on_user_inject_steer": [
         ["awaitable", "await self._injector.steer_pending(event.injection_id)", "unresolved"]
@@ -1442,7 +1439,7 @@
         ["thread_pool", "asyncio.to_thread(tracker.capture_baseline, self._session.turn_number)", "unresolved"]
       ],
       "TurnFinalizer._drain_abandoned_injections": [
-        ["awaitable", "await self._bus.publish(UserInjectResult(text=injection.text, consumed=False, created_at=injection.created_at, injection_id=injection.injection_id, session_id=self._session.session_id))", "unresolved"]
+        ["awaitable", "await self._bus.publish(UserInjectResult(text=injection.text, consumed=False, created_at=injection.created_at, injection_id=injection.injection_id, session_id=self._session.session_id), isolate_handler_cancellation=True)", "unresolved"]
       ],
       "TurnFinalizer._record_trajectory_after_save": [
         ["awaitable", "await recorder.mutation_summary(summary, checkpoint=self._persistence.checkpoint_for(self._session.session_id))", "unresolved"],
@@ -1694,7 +1691,7 @@
     },
     "chrys.orchestration.engine.run.runtime_skills": {
       "RuntimeSkillRefresher._publish_runtime_update": [
-        ["awaitable", "await self._bus.publish(manifest.runtime_update(session_id))", "unresolved"]
+        ["awaitable", "await self._bus.publish(manifest.runtime_update(session_id), isolate_handler_cancellation=True)", "unresolved"]
       ],
       "RuntimeSkillRefresher.publish_committed_refresh": [
         ["wrapper", "await publish_skill_warnings(self._bus, committed.warnings, session_id=session_id)", "unresolved", "chrys.orchestration.skill_warnings.publish_skill_warnings"],
@@ -3045,7 +3042,7 @@
     },
     "chrys.orchestration.skill_warnings": {
       "publish_skill_warnings": [
-        ["awaitable", "await bus.publish(Warning(request_id=request_id, code=warning.code, message=warning.message, display_message=warning.display_message, session_id=session_id))", "unresolved"]
+        ["awaitable", "await bus.publish(Warning(request_id=request_id, code=warning.code, message=warning.message, display_message=warning.display_message, session_id=session_id), isolate_handler_cancellation=True)", "unresolved"]
       ]
     },
     "chrys.orchestration.sub_agents.acp_policy": {
@@ -4267,17 +4264,24 @@
       "SessionTurns.retry": [
         ["wrapper", "await self._execute(UserRetry(text=text or ''), on_event)", "unresolved", "chrys.sdk.SessionTurns._execute"]
       ],
+      "TurnInputs._control": [
+        ["awaitable", "await self._bus.publish(action, isolate_handler_cancellation=True)", "unresolved"]
+      ],
       "TurnInputs.cancel": [
-        ["awaitable", "await self._bus.publish(UserInterrupt(session_id=session_id), isolate_handler_cancellation=True)", "unresolved"]
+        ["wrapper", "await self._control(UserInterrupt(session_id=session_id))", "unresolved", "chrys.sdk.TurnInputs._control"]
       ],
       "TurnInputs.steer": [
-        ["awaitable", "await self._bus.publish(action)", "unresolved"]
+        ["wrapper", "await self._control(UserInjectSteer(injection_id=injection_id))", "unresolved", "chrys.sdk.TurnInputs._control"]
       ],
       "TurnInputs.submit": [
-        ["awaitable", "await self._bus.publish(command, isolate_handler_cancellation=True)", "unresolved"]
+        ["awaitable", "await self._bus.subscribe(Error, capture)", "unresolved"],
+        ["awaitable", "await self._bus.subscribe(Warning, capture)", "unresolved"],
+        ["awaitable", "await self._bus.publish(command, isolate_handler_cancellation=True)", "unresolved"],
+        ["awaitable", "await self._bus.unsubscribe(Warning, capture)", "unresolved"],
+        ["awaitable", "await self._bus.unsubscribe(Error, capture)", "unresolved"]
       ],
       "TurnInputs.withdraw": [
-        ["awaitable", "await self._bus.publish(UserInjectCancel(injection_id=injection_id))", "unresolved"]
+        ["wrapper", "await self._control(UserInjectCancel(injection_id=injection_id))", "unresolved", "chrys.sdk.TurnInputs._control"]
       ]
     },
     "chrys.service.acp_client._transport": {

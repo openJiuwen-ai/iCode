@@ -45,6 +45,7 @@ from chrys.foundation.events.types import (
     UserInjectResult,
     UserInterrupt,
     UserMessage,
+    UserRetry,
 )
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.kernel import AgentResponse, AgentSession, ChatResponse, ChatResponseUpdate, Content
@@ -722,7 +723,12 @@ async def test_a_bare_continue_removes_the_half_answer_it_asks_for_again(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A bare Continue drops the interrupted pass's answer from history and asks again; the transcript drops what it names."""
+
+    async def admit_continue(event: UserRetry) -> None:
+        event.accepted = not event.text
+
     bus = EventBus()
+    await bus.subscribe(UserRetry, admit_continue)
     app = make_chrys_app(tmp_path, engine=SessionGenerationEngine(), event_bus=bus)
     async with app.run_test(size=(120, 36)) as pilot:
         main = app._main_screen

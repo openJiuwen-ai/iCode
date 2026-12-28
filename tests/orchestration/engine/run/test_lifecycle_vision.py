@@ -170,7 +170,7 @@ class _Bus:
     def __init__(self) -> None:
         self.events: list[Any] = []
 
-    async def publish(self, event: Any) -> None:
+    async def publish(self, event: Any, *, isolate_handler_cancellation: bool = False) -> None:
         self.events.append(event)
 
 

@@ -157,6 +157,7 @@ class UserMessage(Event):
     # a new turn — also for an injection submit whose run ended before it was
     # admitted, so the frontend shows that turn instead of a queued injection.
     started_turn: bool = field(default=False, compare=False)
+    queued: bool = field(default=False, compare=False)
     # A client-supplied id for this message (ACP ``messageId``), echoed back on
     # the replay of this exact message. ``None`` for every frontend that has no
     # id of its own; the backend mints one before the turn starts.
@@ -172,6 +173,8 @@ class UserMessage(Event):
     steer: bool = False
     cancel_requested: bool = field(default=False, compare=False)
     """An interrupt arrived while the input was still being dispatched to the engine."""
+    admission_cancelled: bool = field(default=False, compare=False)
+    """The engine stopped this submission during admission."""
 
 
 @dataclass
@@ -237,6 +240,8 @@ class InvocationSideQuestionEnded(InvocationEvent):
 class UserInterrupt(Event):
     """User interrupts the current agent execution."""
 
+    accepted: bool = field(default=False, compare=False)
+
 
 @dataclass
 class UserRetry(Event):
@@ -258,6 +263,8 @@ class UserRetry(Event):
     """The note is an expanded local shortcut body, not a typed plugin invocation."""
     cancel_requested: bool = field(default=False, compare=False)
     """An interrupt arrived while the input was still being dispatched to the engine."""
+    admission_cancelled: bool = field(default=False, compare=False)
+    """The engine stopped this submission during admission."""
 
 
 @dataclass
@@ -269,6 +276,7 @@ class UserInject(Event):
     """Frontend-assigned id correlating this injection with cancel/result events."""
     steer: bool = False
     """Steer instead of waiting for the next model call: see ``UserMessage.steer``."""
+    queued: bool = field(default=False, compare=False)
 
 
 @dataclass
@@ -290,6 +298,7 @@ class UserInjectCancel(Event):
     """
 
     injection_id: str = ""
+    accepted: bool = field(default=False, compare=False)
 
 
 @dataclass

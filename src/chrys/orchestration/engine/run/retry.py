@@ -195,6 +195,7 @@ class RetryCoordinator:
     async def handle_user_retry(self, event: UserRetry) -> None:
         """Handle retry requests and route them to immediate or pending execution."""
         event.accepted = False
+        event.admission_cancelled = False
         if event.cancel_requested:
             return
         interrupt_revision = self._turn_state.interrupt_revision
@@ -204,6 +205,8 @@ class RetryCoordinator:
         try:
             await self._start_pre_admission_preparation(preparation_tracker)
             await self._handle_user_retry(event, interrupt_revision, preparation_tracker=preparation_tracker)
+            if not event.accepted and self._turn_state.interrupt_revision != interrupt_revision:
+                event.admission_cancelled = True
         except asyncio.CancelledError:
             preparation = preparation_tracker.preparation
             pending_owns_preparation = self._turn_state.lease.pending_retry.preparation_trace is preparation

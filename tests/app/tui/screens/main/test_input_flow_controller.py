@@ -348,6 +348,7 @@ async def test_a_guided_retry_shows_its_note_under_the_id_it_publishes(text: str
     published: list[UserRetry] = []
 
     async def admit(event: UserRetry) -> None:
+        event.accepted = True
         published.append(event)
 
     await bus.subscribe(UserRetry, admit)
@@ -398,7 +399,7 @@ async def test_retry_reserves_before_worker_start_and_releases_after_admission(o
         published.append(event.text)
         entered.set()
         await release.wait()
-        state.submit.blocked = outcome == "rejected"
+        event.accepted = outcome == "accepted"
 
     await bus.subscribe(UserRetry, admit)
     controller.request_retry("first note")
@@ -542,6 +543,7 @@ def test_retry_distinguishes_admission_rejections_from_fast_run_errors(
     draft = ChatDraft(text, fields=((0, 5),)) if text else None
 
     async def _fail_retry(_event: UserRetry) -> None:
+        _event.accepted = error_code == "executor_error"
         event_type = Warning if error_code == "sub_agent_paused" else Error
         await bus.publish(event_type(code=error_code, message="retry failed"))
 
@@ -574,7 +576,6 @@ def test_retry_distinguishes_admission_rejections_from_fast_run_errors(
     else:
         assert order.index("hide_status_action") < order.index("status:Resuming")
         assert order.index("status:Resuming") < order.index(("error", "retry failed", ERROR_RETRY_ACTION))
-        assert state.submit.blocked is False
         assert input_bar.retry_mode is True
         if text:
             assert f"retry-note:{text}" in view.calls
@@ -633,7 +634,7 @@ async def test_model_picker_respects_an_inflight_submit() -> None:
     assert state.submit.text == "pending"
     state.submit.clear()
     result = await controller.pick_model("acme/review:model/fast")
-    assert result and result.applied
+    assert result and result.status == "switched"
     assert not state.submit.active
 
 
@@ -657,7 +658,6 @@ def test_a_failed_shortcut_switch_still_reports_the_model_left_out() -> None:
         return await controller._switch_session(PendingSwitch(agent="beta", model_profile="fast"))
 
     assert asyncio.run(_run()) is False
-    assert state.submit.blocked is False
     assert left_out == [True]
 
 
@@ -748,6 +748,7 @@ async def test_rejected_retry_keeps_mounted_action_until_next_retry_is_accepted(
             attempts += 1
             assert button.disabled and row.display
             assert input_bar.retry_pending
+            _event.accepted = attempts > 2
             if attempts <= 2:
                 event_type = Warning if rejection == "sub_agent_paused" else Error
                 await bus.publish(event_type(code=rejection, message="Cannot start yet"), raise_handler_errors=True)
@@ -899,7 +900,7 @@ def test_publish_interrupt_render_failure_releases_turn_without_absorb() -> None
     assert ("retry_mode", True, "Continue") not in view.calls
 
 
-def test_send_user_message_real_bus_rejection_sets_pending_blocked_before_render() -> None:
+def test_send_user_message_real_bus_rejection_prevents_render() -> None:
     bus = EventBus()
     running: list[bool] = []
     published: list[str] = []
@@ -907,7 +908,7 @@ def test_send_user_message_real_bus_rejection_sets_pending_blocked_before_render
 
     async def _reject_image_prompt(event: UserMessage) -> None:
         published.append(event.text)
-        state.submit.block()
+        await bus.publish(Error(code="vision_unsupported"))
 
     async def _run() -> None:
         await bus.subscribe(UserMessage, _reject_image_prompt)
@@ -917,7 +918,6 @@ def test_send_user_message_real_bus_rejection_sets_pending_blocked_before_render
 
     assert published == ["describe @shot.png"]
     assert state.submit.active is False
-    assert state.submit.blocked is False
     assert state.render_gate.active is False
     assert running == []
     assert "user:describe @shot.png" not in view.calls
@@ -1093,7 +1093,6 @@ def test_send_user_message_defers_fast_error_until_user_bubble_is_rendered() -> 
     error_index = order.index(("error", "failed:hello", ERROR_RETRY_ACTION))
     assert user_index < error_index
     assert view.user_contents == [["hello", _PREPARED_IMAGE]]
-    assert state.submit.blocked is False
     assert input_bar.retry_mode is True
 
 
@@ -1106,6 +1105,7 @@ async def test_queue_reserves_before_worker_and_promotes_after_admission_once(ac
     events: list[object] = []
 
     async def admit(event: UserMessage) -> None:
+        event.queued = True
         events.append(event)
         controller.steer_pending_injection()
         controller.steer_pending_injection()

@@ -16,7 +16,7 @@ from chrys.app.tui.screens.main.ports import InputSubmission
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState
 from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.events.types import UserInjectCancel, UserMessage
+from chrys.foundation.events.types import Error, UserInjectCancel, UserMessage
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.i18n.formatting import format_message
 
@@ -85,6 +85,8 @@ async def _collect(bus: EventBus, event_type: type) -> list[Any]:
     events: list[Any] = []
 
     async def _on_event(event: object) -> None:
+        if isinstance(event, UserMessage):
+            event.queued = True
         events.append(event)
 
     await bus.subscribe(event_type, _on_event)
@@ -183,7 +185,7 @@ async def test_blocked_injection_submit_clears_pending_tracking() -> None:
     controller = _make_controller(state, bus, view, workers)
 
     async def _block(_event: UserMessage) -> None:
-        state.submit.block()
+        await bus.publish(Error(code="hook_blocked"))
 
     await bus.subscribe(UserMessage, _block)
 

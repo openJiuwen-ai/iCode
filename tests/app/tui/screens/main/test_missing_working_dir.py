@@ -714,7 +714,6 @@ async def test_refused_submit_restores_the_draft_then_asks_for_a_folder(
     assert prompts == [(expected_reason, expected_text)]
     assert composer.value == expected_text
     assert composer.locked is False
-    assert state.submit.blocked is True
     # The refusal is the message's: no run started, and none ends.
     assert running == []
     assert debug == [("Error", "[working_dir_missing] Working directory no longer exists: /gone")]

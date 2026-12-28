@@ -44,7 +44,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.i18n import msg
 from chrys.foundation.text.slash import parse_slash_draft
-from chrys.sdk import TurnInputs
+from chrys.sdk import InputReceipt, TurnInputs
 from chrys.service.prompt_shortcuts.shell import shell_commands
 
 if TYPE_CHECKING:
@@ -207,15 +207,9 @@ class InputFlowController:
             else:
                 self._show_error_notice(event)
 
-    async def _publish_submit(self, event: UserMessage | UserRetry | SessionOnlySwitch) -> bool:
-        """Publish the submit in flight; return whether the backend refused it.
-
-        Input submission awaits the backend in order, so a refusal reaches
-        the frontend on this task before the publish returns.
-        """
+    async def _publish_submit(self, event: UserMessage | UserRetry | SessionOnlySwitch) -> InputReceipt:
         self._state.submit.publish_from_current_task()
-        await self._inputs.submit(event)
-        return self._state.submit.blocked
+        return await self._inputs.submit(event)
 
     async def send_user_message(self, text: str, draft: ChatDraft | None = None) -> None:
         """Publish and render a normal user message, a prompt shortcut's draft included.
@@ -236,34 +230,28 @@ class InputFlowController:
         if ref is not None and (ref.plugin_pin is not None or shell_commands(text)):
             submit.message_id = uuid4().hex[:12]
         event = UserMessage(text=text, injection_id=submit.message_id, prompt_shortcut=ref)
-        published = False
-        blocked = False
+        receipt = None
         try:
             switch = self._pending_switch(draft) if draft is not None else None
             if (switch is None or await self._switch_session(switch)) and not submit.withdrawn:
                 self._state.render_gate.begin()
-                published = True
-                blocked = await self._publish_submit(event)
+                receipt = await self._publish_submit(event)
         finally:
             self._clear_commands_status()
-            if not (published and event.started_turn):
-                # Refused, withdrawn, switched nowhere, or taken by a run still
-                # finishing: the draft is the user's again (once: a refusal's
-                # handler may have handed it back already).
+            if receipt is None or receipt.status != "started":
                 self._give_back_draft()
             self._state.submit.clear()
-        if published and (blocked or not event.started_turn):
-            # Neither refused nor a new turn: the run seen ending here was still
-            # finishing and took the message, or the backend dropped it. If that
-            # run used it, its outcome shows it in the transcript and clears the composer.
+        if receipt is None:
+            return
+        if receipt.status != "started":
+            # The ending run may have queued this text. Its delivery event owns the bubble.
             await self._finish_unrendered()
-        if not (published and event.started_turn):
             self._debug("UserMessage (no turn)", text[:60])
             return
-        await self._open_turn(event)
+        await self._open_turn(receipt, ref)
         self._debug("UserMessage", text[:60])
 
-    async def pick_model(self, profile_id: str) -> SessionOnlySwitch | None:
+    async def pick_model(self, profile_id: str) -> InputReceipt | None:
         """Share the submit claim with shortcut switches without taking a composer draft."""
         submit = self._state.submit
         if submit.active or self._state.pending_injection.active:
@@ -271,7 +259,7 @@ class InputFlowController:
         event = SessionOnlySwitch(model_profile=profile_id)
         submit.begin("")
         try:
-            return None if await self._publish_submit(event) else event
+            return await self._publish_submit(event)
         finally:
             submit.clear()
 
@@ -280,11 +268,10 @@ class InputFlowController:
         generation = self._services.session_generation()
         edit = self._state.runtime.pending_agent_edit
         event = SessionOnlySwitch(agent=switch.agent, model_profile=switch.model_profile)
-        if await self._publish_submit(event):
-            return False
-        if event.model_left_out:
+        receipt = await self._publish_submit(event)
+        if receipt.model_left_out:
             self._model_left_out()
-        if not event.applied or self._services.session_generation() != generation:
+        if receipt.status != "switched" or self._services.session_generation() != generation:
             return False
         if switch.agent:
             self._state.runtime.confirm_agent_edit(edit)
@@ -306,24 +293,19 @@ class InputFlowController:
             self._commands_status = False
             self._view.clear_status()
 
-    async def _open_turn(self, event: UserMessage) -> None:
-        """Show *event* as the opener of the turn its publish just started.
-
-        Called right after that publish returns, before the new run's task has
-        had a chance to run, with the render gate up: the run's first events
-        then find the turn live and wait for the bubble.
-        """
-        text = event.text
+    async def _open_turn(self, receipt: InputReceipt, shortcut: PromptShortcutRef | None) -> None:
+        """Mount the accepted opener before replaying deferred output."""
+        text = receipt.text
         history_text = text
-        shortcut = event.prompt_shortcut
         if shortcut is not None and shortcut.plugin_pin is not None:
             invocation = parse_slash_draft(shortcut.typed_text)
             route = shortcut.plugin_pin.component_ref.qualified_route
             history_text = f"/{route} {invocation.arguments}".rstrip() if invocation is not None else f"/{route}"
         # What the model receives (a prompt shortcut's command output included), as a
         # restored session shows it; the title and the input history keep what was typed.
-        shown = contents_text(event.prepared_contents) if event.prepared_contents is not None else text
-        self._state.run.started_at = event.timestamp
+        contents = list(receipt.contents) if receipt.contents is not None else None
+        shown = contents_text(contents) if contents is not None else text
+        self._state.run.started_at = receipt.timestamp
         self._view.set_terminal_title_for_user_message(history_text)
         self._set_agent_running(True)
         self._set_has_messages(True)
@@ -335,11 +317,7 @@ class InputFlowController:
 
         rendered = False
         try:
-            # Admission is sequential and the backend fills prepared_contents
-            # before returning so this previews exactly what the model receives.
-            await self._view.render_user_message(
-                shown or text, created_at=event.timestamp, contents=event.prepared_contents
-            )
+            await self._view.render_user_message(shown or text, created_at=receipt.timestamp, contents=contents)
             rendered = True
         finally:
             self._state.render_gate.finish(rendered=rendered)
@@ -392,14 +370,19 @@ class InputFlowController:
                     self._state.pending_injection.clear()
                     self._view.unlock_input_keep_if_locked()
                 return
-            event = UserMessage(text=text, injection_id=injection_id, prompt_shortcut=_shortcut_ref(submit.draft))
-            if await self._publish_submit(event):
-                self._state.pending_injection.clear()
+            shortcut = _shortcut_ref(submit.draft)
+            receipt = await self._publish_submit(
+                UserMessage(text=text, injection_id=injection_id, prompt_shortcut=shortcut)
+            )
+            if receipt.status in ("refused", "cancelled"):
+                if self._state.pending_injection.matches(injection_id):
+                    self._state.pending_injection.clear()
+                    self._view.unlock_input_keep_if_locked()
                 return
         finally:
             withdrawn = submit.withdrawn
             submit.clear()
-        if event.started_turn:
+        if receipt.status == "started":
             # The run ended before the backend admitted this message, so it
             # opened a new turn with it: show that turn as a new turn's Enter
             # would. A terminal event may have handed the composer back while
@@ -412,7 +395,7 @@ class InputFlowController:
             if owns_input:
                 self._view.unlock_input_keep_if_locked()
             self._state.render_gate.begin()
-            await self._open_turn(event)
+            await self._open_turn(receipt, shortcut)
             self._debug("UserMessage (inject → new turn)", text[:60])
             return
         self._debug("UserMessage (inject)", text[:60])
@@ -549,21 +532,21 @@ class InputFlowController:
         text = event.text
         try:
             try:
-                blocked = await self._publish_submit(event)
-                if blocked or event.accepted is False:
-                    if not blocked and text:
+                receipt = await self._publish_submit(event)
+                if receipt.status != "retry":
+                    if text:
                         self._give_back_draft()
                     await self._finish_unrendered()
                     return
                 self._state.run.pending_retry_note = (
-                    (event.client_message_id, self._state.submit.draft or ChatDraft(text))
-                    if event.client_message_id
+                    (receipt.client_message_id, self._state.submit.draft or ChatDraft(text))
+                    if receipt.client_message_id
                     else None
                 )
             finally:
                 self._state.submit.clear()
             self._view.hide_trailing_status_action()
-            self._state.run.started_at = event.timestamp
+            self._state.run.started_at = receipt.timestamp
             self._set_agent_running(True)
             await self._view.start_resume_status()
         except BaseException:
@@ -576,7 +559,7 @@ class InputFlowController:
             rendered = False
             try:
                 await self._view.render_user_retry_note(
-                    text, created_at=event.timestamp, client_message_id=event.client_message_id
+                    text, created_at=receipt.timestamp, client_message_id=receipt.client_message_id
                 )
                 rendered = True
             finally:

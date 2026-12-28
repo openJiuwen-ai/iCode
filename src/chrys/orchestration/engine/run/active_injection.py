@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
-from chrys.foundation.events.types import Error, UserInjectResult
+from chrys.foundation.events.types import Error, UserInject, UserInjectResult, UserMessage
 from chrys.orchestration.engine.run.prompt_content import PromptContentPreparer
 from chrys.orchestration.engine.run.runtime_skills import (
     CommittedSkillRefresh,
@@ -18,7 +18,7 @@ from chrys.orchestration.engine.run.runtime_skills import (
 )
 from chrys.orchestration.engine.run.turn_hooks import PromptSubmitGate
 from chrys.orchestration.engine.run.turn_state import ActiveInjectionTarget
-from chrys.service.trajectory.preparation import PreparationOutcome, PreparationTrace
+from chrys.service.trajectory.preparation import PreparationOutcome
 
 if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
@@ -41,23 +41,6 @@ class _Queued:
     injection: QueuedInjection
     pass_handle: PassHandle | None
     """The pass a steer aborts; None for a message that does not steer, or when no pass ran."""
-
-
-@dataclass(slots=True)
-class _PreparationOwnership:
-    """Track the synchronous handoff from admission to the middleware queue."""
-
-    trace: PreparationTrace | None
-    tracker: PreAdmissionPreparationTracker | None = None
-    handed_off: bool = False
-
-    def hand_off(self, turn_state: TurnRuntimeState) -> None:
-        """Transfer an open trace and remove its obsolete admission registration."""
-        self.handed_off = self.trace is not None
-        if self.tracker is not None:
-            self.tracker.preparation_handed_off = self.handed_off
-            if self.handed_off:
-                turn_state.lease.deregister_pre_admission_preparation(self.tracker.current)
 
 
 class ActiveTurnInjector:
@@ -88,72 +71,26 @@ class ActiveTurnInjector:
 
     async def inject(
         self,
-        text: str,
+        event: UserMessage | UserInject,
         *,
-        created_at: datetime | str | None,
         route: Literal["fsm_active", "executor_fallback"],
-        reject_images_without_target: bool,
-        injection_id: str | None = None,
-        preparation: PreparationTrace | None = None,
-        preparation_tracker: PreAdmissionPreparationTracker | None = None,
-        steer: bool = False,
-        from_local_shortcut: bool = False,
+        tracker: PreAdmissionPreparationTracker,
     ) -> bool:
-        """Inject *text* into the current run when the captured target remains valid.
-
-        The text waits for the run's next model call; with *steer*, the pass
-        still producing is aborted once the text is queued, so the next pass
-        delivers it at once (``UserMessage.steer``).
-
-        Return whether the preparation trace moved to the middleware queue.
-        Cancel marks observed (or missed) before that handoff are dropped by
-        the coordinator's in-flight watch when this handler exits.
-        """
-        ownership = _PreparationOwnership(preparation, tracker=preparation_tracker)
-        try:
-            return await self._inject(
-                text,
-                created_at=created_at,
-                route=route,
-                reject_images_without_target=reject_images_without_target,
-                injection_id=injection_id,
-                ownership=ownership,
-                steer=steer,
-                from_local_shortcut=from_local_shortcut,
-            )
-        except asyncio.CancelledError:
-            if preparation is not None and not ownership.handed_off:
-                preparation.finished_soon(outcome=PreparationOutcome.CANCELLED)
-            raise
-        except BaseException:
-            if preparation is not None and not ownership.handed_off:
-                preparation.finished_soon(outcome=PreparationOutcome.PREPARATION_FAILED)
-            raise
-
-    async def _inject(
-        self,
-        text: str,
-        *,
-        created_at: datetime | str | None,
-        route: Literal["fsm_active", "executor_fallback"],
-        reject_images_without_target: bool,
-        injection_id: str | None,
-        ownership: _PreparationOwnership,
-        steer: bool,
-        from_local_shortcut: bool,
-    ) -> bool:
-        preparation = ownership.trace
+        """Queue a message for the active turn. The coordinator owns cleanup until the queue takes over."""
+        text, injection_id = event.text, event.injection_id
+        preparation = tracker.preparation
         target = self.capture_target(route=route)
         if target is None:
-            if reject_images_without_target and await self._reject_injected_images(text):
+            if isinstance(event, UserMessage) and await self._reject_injected_images(text):
                 if preparation is not None:
                     await preparation.finished(outcome=PreparationOutcome.IMAGE_REJECTED)
                 return False
-            await self.publish_abandoned(target, text, created_at, injection_id=injection_id)
+            await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)
             if preparation is not None:
                 await preparation.finished(outcome=PreparationOutcome.ABANDONED_NO_TARGET)
             return False
 
+        from_local_shortcut = isinstance(event, UserMessage) and event.prompt_shortcut is not None
         if not from_local_shortcut and (error := self._skills.unavailable_route_error(text, refused_input="injection")):
             await self._bus.publish(error)
             if preparation is not None:
@@ -170,15 +107,7 @@ class ActiveTurnInjector:
         # question to the user) is over too.
         target.run_task.add_done_callback(_target_ended)
         try:
-            return await self._admit_checked(
-                target,
-                operation,
-                text,
-                created_at=created_at,
-                injection_id=injection_id,
-                ownership=ownership,
-                steer=steer,
-            )
+            return await self._admit_checked(target, operation, event, tracker)
         finally:
             target.run_task.remove_done_callback(_target_ended)
             self._turn_state.input_operations.discard(operation)
@@ -187,15 +116,12 @@ class ActiveTurnInjector:
         self,
         target: ActiveInjectionTarget,
         operation: HookOperation,
-        text: str,
-        *,
-        created_at: datetime | str | None,
-        injection_id: str | None,
-        ownership: _PreparationOwnership,
-        steer: bool,
+        event: UserMessage | UserInject,
+        tracker: PreAdmissionPreparationTracker,
     ) -> bool:
-        """Check *operation*'s text with the prompt hooks and inject it into *target* if it may still go."""
-        preparation = ownership.trace
+        """Check the prompt hooks before committing this input to the running turn."""
+        text, injection_id = event.text, event.injection_id
+        preparation = tracker.preparation
         decision = await self._gate.evaluate(
             operation,
             injected=True,
@@ -203,18 +129,18 @@ class ActiveTurnInjector:
             trajectory_context=preparation.context if preparation is not None else None,
         )
         if self._is_cancelled(injection_id):
-            await self.publish_abandoned(target, text, created_at, injection_id=injection_id)
+            await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)
             if preparation is not None:
                 await preparation.finished(outcome=PreparationOutcome.CANCELLED)
             return False
-        if await self.abandon_if_target_stale(target, text, created_at, injection_id=injection_id):
+        if await self.abandon_if_target_stale(target, text, event.timestamp, injection_id=injection_id):
             if preparation is not None:
                 await preparation.finished(outcome=PreparationOutcome.TARGET_STALE)
             return False
         if decision.invalidated:
             # Ended while its hooks checked it for a reason the checks above did not see
             # (the hook manager closed): it goes back like any message that missed its run.
-            await self.publish_abandoned(target, text, created_at, injection_id=injection_id)
+            await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)
             if preparation is not None:
                 await preparation.finished(outcome=PreparationOutcome.TARGET_STALE)
             return False
@@ -230,21 +156,11 @@ class ActiveTurnInjector:
             if preparation is not None:
                 await preparation.finished(outcome=PreparationOutcome.IMAGE_REJECTED)
             return False
-        result = await self._commit_side_effects(
-            target,
-            text,
-            decision,
-            operation=operation,
-            created_at=created_at,
-            publish_abandoned=True,
-            injection_id=injection_id,
-            ownership=ownership,
-            steer=steer,
-        )
+        result = await self._commit_side_effects(target, event, decision, operation=operation, tracker=tracker)
         if isinstance(result, _Queued):
-            if steer:
+            if event.steer:
                 await self._steer(target, result)
-            return ownership.handed_off
+            return True
         if preparation is not None:
             if self._is_cancelled(injection_id):
                 await preparation.finished(outcome=PreparationOutcome.CANCELLED)
@@ -403,27 +319,24 @@ class ActiveTurnInjector:
                 created_at=created_at,
                 injection_id=injection_id,
                 session_id=target.session_id if target is not None else self._session.session_id,
-            )
+            ),
+            isolate_handler_cancellation=True,
         )
 
     async def _commit_side_effects(
         self,
         target: ActiveInjectionTarget,
-        text: str,
+        event: UserMessage | UserInject,
         decision: HookDecision | None,
         *,
         operation: HookOperation,
-        created_at: datetime | str | None,
-        publish_abandoned: bool,
-        injection_id: str | None = None,
-        ownership: _PreparationOwnership,
-        steer: bool = False,
+        tracker: PreAdmissionPreparationTracker,
     ) -> _Queued | str:
         """Return the queued input or the preparation outcome that prevented admission."""
+        text, injection_id = event.text, event.injection_id
 
         async def _abandon(outcome: str = PreparationOutcome.TARGET_STALE) -> str:
-            if publish_abandoned:
-                await self.publish_abandoned(target, text, created_at, injection_id=injection_id)
+            await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)
             return outcome
 
         if not self.target_is_current(target) or self._is_cancelled(injection_id):
@@ -472,16 +385,22 @@ class ActiveTurnInjector:
             # injected message and a cancelled injection leaves none behind.
             injection = target.bindings.inject(
                 text,
-                created_at=created_at,
+                created_at=event.timestamp,
                 injection_id=injection_id,
                 reminders=(*reminders, skill_reference) if skill_reference else tuple(reminders),
-                preparation=ownership.trace,
+                preparation=tracker.preparation,
                 target_turn_id=target.trajectory_turn_id,
             )
+            # Once queued, only removal from the queue can win a withdrawal.
+            # Publish the receipt before any notification can suspend or fail.
+            event.queued = True
+            self._turn_state.finish_inflight_injection(injection_id)
+            if tracker.preparation is not None:
+                tracker.preparation_handed_off = True
+                self._turn_state.lease.deregister_pre_admission_preparation(tracker.current)
             # Bound in the same synchronous stretch: a steer aborts the pass
             # its message joined, never one that started after it.
-            queued = _Queued(injection, target.conversation.active_handle if steer else None)
-            ownership.hand_off(self._turn_state)
+            queued = _Queued(injection, target.conversation.active_handle if event.steer else None)
             target.bindings.approval.append_user_message(text)
             await self._publish_staged_runtime_skill_refresh(
                 committed,

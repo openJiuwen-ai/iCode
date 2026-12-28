@@ -302,6 +302,8 @@ class _Harness:
             self.published.append(event)
             if on_message is not None:
                 await on_message(event)
+            else:
+                event.queued = True
 
         async def record_interrupt(event: UserInterrupt) -> None:
             self.interrupts.append(event)

@@ -148,6 +148,7 @@ from chrys.orchestration.engine.run.attachments import (
 )
 from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
 from chrys.orchestration.workdir_migration import MIGRATION_NOTICE
+from chrys.sdk import is_input_refusal
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mutations.types import FileHashDiff, recovery_notices
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
@@ -164,28 +165,8 @@ _IMAGE_WARNING_CODES = {
     "image_attachment_retry_unsupported",
     "image_attachment_while_running",
 }
-_SUBMIT_BLOCKING_WARNING_CODES = _IMAGE_WARNING_CODES | {"sub_agent_paused"}
 _WORKING_DIR_MISSING_CODE = "working_dir_missing"
 _SHORTCUT_UNAVAILABLE_CODE = "prompt_shortcut_unavailable"
-_SUBMIT_BLOCKING_ERROR_CODES = _IMAGE_ERROR_CODES | {
-    "hook_blocked",
-    "not_ready",
-    "prompt_admission_conflict",
-    "plugin_build_stale",
-    "plugin_route_unavailable",
-    "retry_missing_user_anchor",
-    _WORKING_DIR_MISSING_CODE,
-    # A prompt shortcut's message: its commands failed, its shortcut is gone from this
-    # working folder, or a turn started meanwhile; or the switch it asked for named
-    # an agent or model that is gone.
-    "prompt_shortcut_command_failed",
-    _SHORTCUT_UNAVAILABLE_CODE,
-    "prompt_shortcut_busy",
-    "profile_not_found",
-    "model_profile_not_found",
-}
-_REBUILD_REFUSED_PREFIX = "runtime_mutation_"
-"""The engine's refusals of a rebuild it may not make now; inside a submit, only its switch makes one."""
 _STALE_RUN_FILTERED_ERROR_CODES = {"executor_error", "retry_missing_user_anchor"}
 
 
@@ -623,9 +604,6 @@ class BackendEventHandler:
 
     def defer_error(self, event: Error) -> None:
         self._state.render_gate.defer(event)
-
-    def block_pending_user_submit(self) -> None:
-        self._state.submit.block()
 
     def notify(
         self,
@@ -2152,9 +2130,8 @@ class BackendEventHandler:
 
     async def on_warning(self, event: Warning) -> None:
         s = self
-        submit_rejected = event.code in _SUBMIT_BLOCKING_WARNING_CODES and s.in_pending_submit_publish
+        submit_rejected = s.in_pending_submit_publish and is_input_refusal(event)
         if submit_rejected:
-            s.block_pending_user_submit()
             if event.code in _IMAGE_WARNING_CODES:
                 display = (
                     event.message if event.display_message is None else self._render_display(event.display_message)
@@ -2375,12 +2352,7 @@ class BackendEventHandler:
             s.push_screen(dialog)
             s.debug("Error", f"[{event.code}] {full_msg[:60]}")
             return
-        if s.in_pending_submit_publish and (
-            event.code in _SUBMIT_BLOCKING_ERROR_CODES or event.code.startswith(_REBUILD_REFUSED_PREFIX)
-        ):
-            # The backend refusing the submit in flight: the message, never a
-            # run (see ``SubmitKind``).
-            s.block_pending_user_submit()
+        if s.in_pending_submit_publish and is_input_refusal(event):
             if event.code in _IMAGE_ERROR_CODES:
                 self._show_image_rejection_dialog(event.code, display_full)
                 s.debug("ImageAttachmentBlocked", full_msg.splitlines()[0][:80])

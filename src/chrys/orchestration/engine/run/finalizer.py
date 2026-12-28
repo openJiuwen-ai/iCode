@@ -294,7 +294,8 @@ class TurnFinalizer:
                     created_at=injection.created_at,
                     injection_id=injection.injection_id,
                     session_id=self._session.session_id,
-                )
+                ),
+                isolate_handler_cancellation=True,
             )
 
     def _persist_history_metadata(

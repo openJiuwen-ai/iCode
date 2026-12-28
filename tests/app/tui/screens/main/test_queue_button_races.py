@@ -21,6 +21,7 @@ from chrys.foundation.events.types import (
     UserInterrupt,
     UserMessage,
 )
+from tests.app.tui.screens.main.test_queue_controls import _record_admissions
 from tests.support.pipeline_helpers import make_mock_settings_and_registry
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.waiting import wait_for
@@ -35,19 +36,14 @@ async def _app_with_recorded_controls(
     tmp_path: Path,
 ) -> tuple[ChrysApp, EventBus, list[UserMessage], list[QueueControl]]:
     bus = EventBus()
-    messages: list[UserMessage] = []
+    messages = await _record_admissions(bus)
     controls: list[QueueControl] = []
-
-    async def admit(event: UserMessage) -> None:
-        messages.append(event)
-        event.started_turn = event.injection_id is None
 
     async def control(event: QueueControl) -> None:
         controls.append(event)
         if isinstance(event, UserInjectSteer):
             event.accepted = True
 
-    await bus.subscribe(UserMessage, admit)
     await bus.subscribe(UserInjectSteer, control)
     await bus.subscribe(UserInjectCancel, control)
     await bus.subscribe(UserInterrupt, control)

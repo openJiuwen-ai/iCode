@@ -387,7 +387,6 @@ def test_image_attachment_error_from_backend_uses_modal_and_restores_prompt() ->
         ),
     )
 
-    assert handler._state.submit.blocked is True
     assert running == []
     assert input_bar.value == "describe @shot.png"
     assert input_bar.unlocked is True
@@ -441,7 +440,6 @@ def test_image_attachment_timeout_error_uses_modal_and_restores_prompt() -> None
 
     _refuse_during_submit(handler, handler.on_error(Error(code="image_attachment_error", message=message)))
 
-    assert handler._state.submit.blocked is True
     assert running == []
     assert input_bar.value == "describe @huge.png"
     assert input_bar.unlocked is True
@@ -500,7 +498,6 @@ def test_pending_turn_error_leaves_the_draft_for_the_sender_without_inline_retry
 
     _refuse_during_submit(handler, handler.on_error(Error(code="hook_blocked", message="Prompt denied")))
 
-    assert handler._state.submit.blocked is True
     assert running == []
     assert handler._state.submit.returned is False
     assert chat_errors == [("Prompt denied", None)]
@@ -533,7 +530,6 @@ async def test_a_hook_rejection_leaves_the_crash_recovered_turn_expanded() -> No
         state.submit.publish_from_current_task()
         await handler.on_error(Error(code="hook_blocked", message="Prompt denied"))
 
-        assert state.submit.blocked
         assert [prompt.text for prompt in panel.query(UserMessage)] == ["The recovered prompt"]
         notice = panel.query_one(ErrorMessage)
         assert notice._text == "Prompt denied" and not notice.query(".status-action-btn")
@@ -690,7 +686,6 @@ def test_directory_error_outside_submit_keeps_the_existing_retry_surface(
         )
     )
 
-    assert state.submit.blocked is False
     assert running == []
     assert chat_errors == []
     assert flashes == []
@@ -819,7 +814,6 @@ def test_prior_run_error_cannot_interrupt_newer_run(error_code: str, pending_sub
 
     assert state.run.agent_running is True
     assert state.submit.active is pending_submit
-    assert state.submit.blocked is False
 
 
 def test_backend_handler_defers_error_while_user_bubble_is_rendering() -> None:
@@ -842,7 +836,6 @@ def test_backend_handler_defers_error_while_user_bubble_is_rendering() -> None:
     asyncio.run(handler.on_error(event))
 
     assert state.run.agent_running is True
-    assert state.submit.blocked is False
     replayed: list[object] = []
 
     async def replay(deferred: object) -> None:
@@ -992,7 +985,6 @@ def test_image_attachment_warning_from_backend_uses_modal_and_restores_prompt() 
         ),
     )
 
-    assert handler._state.submit.blocked is True
     assert running == []
     assert input_bar.value == "continue with @shot.png"
     assert input_bar.unlocked is True
@@ -1050,7 +1042,6 @@ def test_submit_blocking_warning_returns_only_injection_and_retry_drafts(kind: S
         ),
     )
 
-    assert handler._state.submit.blocked is True
     if kind == "turn":
         assert state.submit.returned is False
         assert input_bar.value == ""

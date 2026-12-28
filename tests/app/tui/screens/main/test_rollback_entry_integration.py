@@ -374,6 +374,7 @@ async def test_main_screen_continue_hides_both_interrupted_actions(
     retries: list[UserRetry] = []
 
     async def resumed(event: UserRetry) -> None:
+        event.accepted = True
         retries.append(event)
 
     await bus.subscribe(UserRetry, resumed)
