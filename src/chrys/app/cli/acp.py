@@ -146,7 +146,9 @@ async def _serve_agent(server: ChrysAcpServer) -> None:
         # A partial frame cannot be retried. Wake the listener even if stdin is
         # still open so the normal connection and session cleanup runs.
         reader.set_exception(error)
-        writer.transport.abort()
+        # A broken pipe has already scheduled its connection_lost callback.
+        if not writer.is_closing():
+            writer.transport.abort()
 
     connection = AgentSideConnection(
         cast(acp_sdk.Agent, server),

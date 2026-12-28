@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 from contextlib import suppress
@@ -25,9 +26,8 @@ from tests.support.waiting import wait_for
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="Uses POSIX asyncio pipe transports")
 
 
-@pytest.mark.parametrize("output", ["blocked", "broken"])
-@pytest.mark.parametrize("stop", ["eof", "cancel"])
-async def test_shutdown_releases_approval_without_readable_output(monkeypatch, output: str, stop: str) -> None:
+@pytest.mark.parametrize("stop", ["eof", "cancel", "broken"])
+async def test_shutdown_releases_approval_without_readable_output(monkeypatch, caplog, stop: str) -> None:
     closed = asyncio.Event()
 
     class Session(_FakeSession):
@@ -100,27 +100,29 @@ async def test_shutdown_releases_approval_without_readable_output(monkeypatch, o
         assert isinstance(connection, AgentSideConnection)
         assert session.prompt_lock.locked()
         assert server._pending_permission_tasks
-        if output == "broken":
+        owned_tasks = list(connection._conn._tasks._tasks)
+        sender = connection._conn._sender
+        if stop == "broken":
             read_transport.close()
         reader.feed_data(b'{"jsonrpc":"2.0","id":2,"method":"_flood","params":{}}\n')
-        sender = connection._conn._sender
-        if output == "blocked":
+        if stop != "broken":
             await wait_for(
                 lambda: writer.transport.get_write_buffer_size() > 65536, description="stdout pipe is backpressured"
             )
             assert not sender._task.done()
-        else:
-            await wait_for(sender._task.done, description="sender failed on a broken pipe")
-            assert isinstance(sender._task.exception(), (BrokenPipeError, ConnectionResetError))
-        owned_tasks = list(connection._conn._tasks._tasks)
-        if stop == "eof":
-            reader.feed_eof()
-        else:
-            task.cancel()
-        # No output reads or transport aborts until shutdown has completed.
+            if stop == "eof":
+                reader.feed_eof()
+            else:
+                task.cancel()
+        # A broken stdout must release the session even with stdin still open.
         await wait_for(closed.is_set, description="session shut down after the transport closed")
         result = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=3)
-        assert result == [None]
+        if stop == "broken":
+            assert isinstance(result[0], ConnectionError)
+            assert not any(r.name == "asyncio" and r.levelno >= logging.ERROR for r in caplog.records)
+        else:
+            assert result == [None]
+        assert sender._task.done()
         assert not session.prompt_lock.locked()
         assert not server._pending_permission_tasks
         assert not server._pending_permission_cancels
