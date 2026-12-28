@@ -2919,6 +2919,10 @@
       ]
     },
     "chrys.orchestration.session_host": {
+      "ChrysSessionHost._cancel_startup": [
+        ["wrapper", "await finish_close(asyncio.gather(startup, return_exceptions=True))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["gather", "asyncio.gather(startup, return_exceptions=True)", "unresolved"]
+      ],
       "ChrysSessionHost._legacy_events": [
         ["async_context", "async with aclosing(self._turn_events(command))", "unresolved"],
         ["async_iteration", "async for item in events", "unresolved"]
@@ -2995,13 +2999,13 @@
         ["async_iteration", "async for event in events", "unresolved"]
       ],
       "ChrysSessionHost.shutdown": [
-        ["wrapper", "await finish_close(asyncio.gather(startup, return_exceptions=True))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
-        ["gather", "asyncio.gather(startup, return_exceptions=True)", "unresolved"],
+        ["wrapper", "await self._cancel_startup()", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._cancel_startup"],
         ["awaitable", "await self._engine.shutdown()", "unresolved"]
       ],
       "ChrysSessionHost.start": [
+        ["shield", "await asyncio.shield(self._startup_drain)", "unresolved"],
         ["shield", "await asyncio.shield(self._startup)", "unresolved"],
-        ["awaitable", "await self._startup", "unresolved"]
+        ["wrapper", "await self._cancel_startup()", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._cancel_startup"]
       ],
       "ChrysSessionHost.workflow_diagnostics": [
         ["thread_pool", "await asyncio.to_thread(read_run_output, run_dir(directory, result.run_id))", "unresolved"]

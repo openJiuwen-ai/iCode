@@ -1352,7 +1352,10 @@ async def test_sender_reuses_one_slot_and_restarts_the_stall_budget_on_progress(
         await supervisor.shutdown()
 
 
-async def test_rollback_previews_omit_files_already_back_at_their_original_state(workspace_case, tmp_path):
+@pytest.mark.parametrize("case", ["all", "none", "late_edit"])
+async def test_rollback_previews_omit_files_already_back_at_their_original_state(
+    workspace_case, tmp_path, monkeypatch, case
+):
     from chrys.service.mutations.types import MutationOp, MutationSource
 
     manager, session = await _active(workspace_case, tmp_path)
@@ -1376,12 +1379,25 @@ async def test_rollback_previews_omit_files_already_back_at_their_original_state
         local = await session.host.rollbacks.preview(1)
         remote = await server.ext_method("session/preview_rollback", args)
         assert list(local.paths) == remote["paths"] == [str(edited)]
-        result = await server.ext_method(
-            "session/commit_rollback", {**args, "previewId": remote["previewId"], "revertChanges": True}
-        )
+        commit = {**args, "previewId": remote["previewId"], "revertChanges": True}
+        if case == "none":
+            commit["selectedPaths"] = []
+        if case == "late_edit":
+            restore = tracker.rollback_turns
+
+            def external_edit(*args, **kwargs):
+                restored.write_bytes(b"external")
+                return restore(*args, **kwargs)
+
+            monkeypatch.setattr(tracker, "rollback_turns", external_edit)
+
+        result = await server.ext_method("session/commit_rollback", commit)
         assert result["committed"]
-        assert [row["path"] for row in result["result"]["restoreResults"]] == [str(edited)]
-        assert edited.read_bytes() == restored.read_bytes() == b"before"
+        assert result["untouchedPaths"] == {"all": [], "none": [str(edited)], "late_edit": [str(restored)]}[case]
+        expected_writes = [] if case == "none" else [str(edited)]
+        assert [row["path"] for row in result["result"]["restoreResults"]] == expected_writes
+        assert edited.read_bytes() == (b"after" if case == "none" else b"before")
+        assert restored.read_bytes() == (b"external" if case == "late_edit" else b"before")
         assert not removed.exists()
     finally:
         await manager.close(session.session_id)

@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 
     from chrys.service.mutations.coordination import MutationCoordinator
     from chrys.service.mutations.tracker import MutationTracker
-    from chrys.service.mutations.types import RollbackPlan, ShellEndpoint
+    from chrys.service.mutations.types import FileSnapshot, RollbackPlan, ShellEndpoint
 
 
 def plan_for_target(tracker: MutationTracker, target_turn: int) -> RollbackPlan | None:
@@ -71,6 +71,17 @@ class RollbackPreview:
             raise ValueError("The rollback preview belongs to a different session.")
 
 
+def _probe(tracker: MutationTracker, path: str, saved: FileSnapshot) -> tuple[ShellEndpoint, bool]:
+    from chrys.service.mutations.types import ShellEndpoint
+
+    live = tracker.store.probe(path)
+    # Large and binary outputs have no digest. The restore path can
+    # still verify their filesystem revision before replacing them.
+    revision = tracker.store.revision(path) if live.skip_reason is not None else ()
+    endpoint = ShellEndpoint(live.content_hash, live.is_symlink, live.skip_reason, revision)
+    return endpoint, endpoint.matches(saved) and (not saved.is_symlink or tracker.store.link_kind_matches(saved))
+
+
 @dataclass(frozen=True)
 class FileEvidence:
     """The eligible set, backup identities and bounded probes of the live endpoints."""
@@ -84,7 +95,7 @@ class FileEvidence:
 
     @classmethod
     def capture(cls, tracker: MutationTracker, plan: RollbackPlan | None) -> tuple[FileEvidence, RollbackPlan | None]:
-        from chrys.service.mutations.types import RollbackExclusionReason, ShellEndpoint, SnapshotSkipReason
+        from chrys.service.mutations.types import RollbackExclusionReason, SnapshotSkipReason
 
         if plan is None:
             return cls(), None
@@ -92,16 +103,12 @@ class FileEvidence:
         unavailable = {}
         matched = set()
         for path, saved in plan.entries:
-            live = tracker.store.probe(path)
-            # Large and binary outputs have no digest. The restore path can
-            # still verify their filesystem revision before replacing them.
-            revision = tracker.store.revision(path) if live.skip_reason is not None else ()
-            if live.skip_reason is SnapshotSkipReason.UNREADABLE or (live.skip_reason is not None and not revision):
+            endpoint, matches = _probe(tracker, path, saved)
+            if endpoint.skip is SnapshotSkipReason.UNREADABLE or (endpoint.skip is not None and not endpoint.revision):
                 unavailable[path] = RollbackExclusionReason.UNVERIFIED_CONTENT
             else:
-                endpoint = ShellEndpoint(live.content_hash, live.is_symlink, live.skip_reason, revision)
                 endpoints[path] = endpoint
-                if endpoint.matches(saved) and (not saved.is_symlink or tracker.store.link_kind_matches(saved)):
+                if matches:
                     matched.add(path)
         if unavailable:
             plan = plan.exclude_unavailable(unavailable).exclude_blocked_moves()
@@ -118,6 +125,12 @@ class FileEvidence:
             blocked=plan.blocked_by_missing_backup,
         )
         return evidence, plan
+
+    def matched_omissions(self, tracker: MutationTracker, plan: RollbackPlan) -> set[str]:
+        """Only suppress hidden no-ops that still match after the restore."""
+        visible = {row[0] for row in self.entries}
+        visible.update(path for path, _ in self.exclusions)
+        return {path for path, saved in plan.entries if path not in visible and _probe(tracker, path, saved)[1]}
 
     def guard_writes(self, plan: RollbackPlan) -> RollbackPlan:
         """Extend the existing final write checks to file-tool edits as well as shell edits."""

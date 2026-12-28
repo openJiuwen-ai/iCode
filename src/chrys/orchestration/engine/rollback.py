@@ -929,6 +929,9 @@ class RollbackController:
                                 result.warnings.extend(recovery_notices(result.restore_results))
                                 if selected.difference(row.path for row in result.restore_results):
                                     result.warnings.append(RollbackFileWarning.RESTORE_UNKNOWN)
+                                if evidence is not None and result.untouched_paths:
+                                    matched = evidence.matched_omissions(tracker, plan)
+                                    result.untouched_paths = [p for p in result.untouched_paths if p not in matched]
                         except Exception as exc:
                             transition_complete(transition_exception(exc, code="rollback_files_failed", session_id=sid))
                             logger.exception("Rollback file-restore failed (target_turn=%d)", target_turn)

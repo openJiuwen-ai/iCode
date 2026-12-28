@@ -111,6 +111,7 @@ from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_mana
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
 from chrys.service.profiles.file_scan import unreadable_notes
 from chrys.service.profiles.models.registry import ModelProfileRegistry
+from chrys.service.profiles.models.resolver import bind_saved_model_name
 from chrys.service.state.store import AmbiguousSessionIdError as AmbiguousSessionIdError
 from chrys.service.state.store import JsonFileStateStore, StartupSessionInUseError, StateStore
 from chrys.service.workflows.discovery import Discovery
@@ -416,6 +417,8 @@ class ChrysSessionHost:
         self._allow_user_interaction = allow_user_interaction
         self._started = False
         self._startup: asyncio.Task[None] | None = None
+        self._startup_waiters = 0
+        self._startup_drain: asyncio.Future[None] | None = None
         self._run_lock = asyncio.Lock()
         self._inputs = TurnInputs(self._bus)
         self._active_input: UserMessage | UserRetry | None = None
@@ -534,20 +537,49 @@ class ChrysSessionHost:
         ``iter_run_events()`` should let the first run drive startup so the
         event stream is already subscribed before load events are published.
         """
+        # A prompt arriving after abandoned prewarming must wait for cleanup,
+        # not inherit the cancellation of a build it never joined.
+        if self._startup_drain is not None:
+            await asyncio.shield(self._startup_drain)
         if self._started:
             return
-        if self._startup is not None:
-            await asyncio.shield(self._startup)
-            return
-        # Shutdown owns this build even if the first prompt's observer stops reading.
-        self._startup = asyncio.create_task(self._start())
+        if self._startup is None:
+            self._startup = asyncio.create_task(self._start())
+        # Explicit startup and the first prompt share the build. Neither owns
+        # the other's cancellation, but the last waiter drains an abandoned build.
+        self._startup_waiters += 1
         try:
-            await self._startup
+            await asyncio.shield(self._startup)
+        except asyncio.CancelledError:
+            if self._startup_waiters == 1 and not self._startup.done():
+                self._startup_drain = asyncio.get_running_loop().create_future()
+                try:
+                    await self._cancel_startup()
+                finally:
+                    if not self._startup_drain.done():
+                        self._startup_drain.set_result(None)
+                    self._startup_drain = None
+            raise
         finally:
-            self._startup = None
+            self._startup_waiters -= 1
+            if not self._startup_waiters:
+                self._startup = None
+
+    async def _cancel_startup(self) -> None:
+        startup = self._startup
+        if startup is None or startup.done():
+            return
+        if not startup.cancelling():
+            startup.cancel()
+        await finish_close(asyncio.gather(startup, return_exceptions=True))
 
     async def _start(self) -> None:
         self._load_registries_if_needed()
+        # Hosts share a registry but own their defaults independently.
+        handle = self._engine.settings_handle
+        loaded = bind_saved_model_name(self._model_registry, handle.base)
+        if loaded is not handle.base:
+            handle.install(loaded)
         if self._restore_session_id:
             await self.restore_session(self._restore_session_id)
             return
@@ -721,9 +753,7 @@ class ChrysSessionHost:
                 # Keep admission until interrupt and producer have settled,
                 # including when the caller cancels a second time.
                 if not admitted:
-                    # Shutdown may already be draining the build's async cleanup.
-                    if self._startup is None or not self._startup.cancelling():
-                        producer.cancel()
+                    producer.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await producer
                     return
@@ -1067,14 +1097,16 @@ class ChrysSessionHost:
         # Unblock its producer before the engine waits for that save.
         if self._active_input is not None:
             self._active_input.cancel_requested = True
-        if self._turn_stream is not None:
-            self._turn_stream.finish(discard=True)
+        if self._startup_drain is not None:
+            self._startup_drain.cancel()
         try:
-            startup = self._startup
-            if startup is not None and startup is not asyncio.current_task():
-                if not startup.cancelling():
-                    startup.cancel()
-                await finish_close(asyncio.gather(startup, return_exceptions=True))
+            if self._startup is asyncio.current_task():
+                # An inline load listener cannot join its own build. Unwind it
+                # after release, then let the producer close its stream.
+                raise asyncio.CancelledError
+            if self._turn_stream is not None:
+                self._turn_stream.finish(discard=True)
+            await self._cancel_startup()
         finally:
             await self._engine.shutdown()
             self._started = False

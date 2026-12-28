@@ -560,7 +560,10 @@ async def test_a_choice_set_back_to_what_it_was_still_reaches_a_session_that_set
     assert model_in_use(session) == C
 
 
-async def test_a_display_name_passed_to_another_model_leaves_the_session_on_the_one_it_meant(acp: Acp) -> None:
+@pytest.mark.parametrize("first_change", ["full", "reload", "option", "workspace"])
+async def test_a_display_name_passed_to_another_model_leaves_the_session_on_the_one_it_meant(
+    acp: Acp, first_change: str
+) -> None:
     one = await acp.open("one")
     save_model(mock_model(A, "Shared"))
     edit_key(acp.settings, MODEL_POINTER_KEY, "Shared")
@@ -571,8 +574,19 @@ async def test_a_display_name_passed_to_another_model_leaves_the_session_on_the_
     save_model(mock_model(A, "Renamed"))
     save_model(mock_model(C, "Shared"))
     await acp.full(one)
-    await acp.full(two)
+    if first_change == "full":
+        await acp.full(two)
+    elif first_change == "reload":
+        await acp.reload(two)
+    elif first_change == "option":
+        await acp.set_option(two, "rollback_snapshots_keep", "9")
+    else:
+        moved = acp.home / "moved"
+        moved.mkdir()
+        await acp.server.ext_method("session/set_workspace", {"sessionId": two.session_id, "primaryCwd": str(moved)})
     assert model_in_use(one) == model_in_use(two) == A
+    await acp.full(two)
+    assert model_in_use(two) == A
     await acp.full(one)
     assert model_in_use(one) == A
 
