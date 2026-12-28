@@ -1825,7 +1825,7 @@ class SessionRestored(Event):
     recovered_from_sidecar: bool = False
     # The session's own directories, which may include the primary cwd. Empty for workspaces.
     working_dirs: list[str] = field(default_factory=list)
-    # In-process TUI replay of the checkpoint the backend actually restored.
+    # In-process replay of the checkpoint the backend actually restored.
     replay: SessionReplay | None = field(default=None, repr=False, compare=False)
 
     workspace: Workspace | None = None  # Set only when the session belongs to a workspace.

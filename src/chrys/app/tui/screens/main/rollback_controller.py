@@ -17,7 +17,6 @@ from chrys.app.tui.screens.diff.rollback_modal import (
     RollbackChoice,
     RollbackLoadCancelled,
 )
-from chrys.app.tui.screens.main.engine_read_model import EngineReadModel, EngineSnapshotSource, RollbackReadState
 from chrys.app.tui.screens.main.state import MainScreenServices
 from chrys.app.tui.support.gc_freeze import GcReclaimReason, GcReclaimRequested
 from chrys.foundation.events.types import Error, RollbackResult, SessionTransitionResult, UserRollback, Warning
@@ -25,7 +24,8 @@ from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.platform import safe_getcwd
 from chrys.foundation.util.async_tasks import await_task_quiescence
-from chrys.service.mutations.types import RollbackPlan, rollback_file_result_messages
+from chrys.sdk import RollbackChanged, RollbackPicker, RollbackReadState, SessionRollbacks
+from chrys.service.mutations.types import rollback_file_result_messages
 
 if TYPE_CHECKING:
     from chrys.app.tui.i18n import LocaleController
@@ -181,15 +181,14 @@ class RollbackController:
             )
             return
 
-        engine_provider = self._services.engine_provider
-        engine = engine_provider() if engine_provider is not None else None
-        if engine is None:
+        read_model = self._services.rollback_picker()
+        if read_model is None:
             self._view.notify(_UNAVAILABLE.bind(), title=ROLLBACK_TITLE.bind(), severity="warning", timeout=3)
             return
 
         # Open the loading shell immediately. The modal owns attribution
         # refresh and preview construction after its first painted frame.
-        self._open_rollback_ui(engine, arg)
+        self._open_rollback_ui(read_model, arg)
 
     def rollback_from_message(
         self,
@@ -198,11 +197,9 @@ class RollbackController:
         on_complete: Callable[[], None],
     ) -> Awaitable[None]:
         """Capture one click before yielding, then choose its normal rollback path."""
-        provider = self._services.engine_provider
-        engine = provider() if provider is not None else None
+        read_model = self._services.rollback_picker()
         owner = self._request_owner()
         lifecycle_task = self._turn_lifecycle_task()
-        read_model = EngineReadModel(engine) if engine is not None else None
         revision = read_model.conversation_revision if read_model is not None else None
         target = target_turn if target_turn is not None else (read_model.current_turn_number - 1 if read_model else 0)
         already_pending = self._entry_pending is not None
@@ -228,7 +225,7 @@ class RollbackController:
                         _ALREADY_IN_PROGRESS.bind(), title=ROLLBACK_TITLE.bind(), severity="warning", timeout=3
                     )
                     return
-                if engine is None or read_model is None or revision is None:
+                if read_model is None or revision is None:
                     self._view.notify(_UNAVAILABLE.bind(), title=ROLLBACK_TITLE.bind(), severity="warning", timeout=3)
                     return
                 if self._is_agent_running():
@@ -238,28 +235,19 @@ class RollbackController:
                 if state is None or target not in state.available_turns:
                     self._view.notify(_UNAVAILABLE.bind(), title=ROLLBACK_TITLE.bind(), severity="warning", timeout=3)
                     return
-                projection = await self._acquire_picker_projection(
-                    read_model,
-                    owner,
-                    expected_revision=revision,
-                    expected_turn=state.current_turn,
-                    expected_build_generation=state.build_generation,
-                    expected_workspace_cwd=state.workspace_cwd,
+                if state.load_preview is None:
+                    raise RollbackLoadCancelled
+                # Older turns always use the picker. Let it paint before reading any files.
+                first_preview = await state.load_preview(target) if target == state.current_turn - 1 else None
+                plan = first_preview[1] if first_preview else None
+                needs_picker = plan is not None and (
+                    plan.blocked_by_missing_backup
+                    or plan.entries
+                    or plan.recovery_snapshots
+                    or plan.exclusions
+                    or plan.warnings
                 )
-                try:
-                    preview, plan = await read_model.project_files(target)
-                finally:
-                    read_model.finish_rollback_projection(projection)
-                plan = plan or RollbackPlan(entries=[])
-                # An empty blocked plan still needs the conversation-only option.
-                if (
-                    target == state.current_turn - 1
-                    and not plan.blocked_by_missing_backup
-                    and not plan.entries
-                    and not plan.recovery_snapshots
-                    and not plan.exclusions
-                    and not plan.warnings
-                ):
+                if first_preview is not None and not needs_picker:
                     command = _RollbackCommand(
                         target_turn=target_turn, relative_turns=1 if target_turn is None else None
                     )
@@ -273,7 +261,7 @@ class RollbackController:
                                 read_model,
                                 lifecycle_task,
                                 revision,
-                                preview_id=preview.preview_id,
+                                preview_id=read_model.preview_id,
                             )
                         finally:
                             _finish()
@@ -295,6 +283,15 @@ class RollbackController:
                         on_result=_confirmed,
                     )
                 else:
+                    load = state.load_preview
+
+                    async def load_preview(turn: int):
+                        nonlocal first_preview
+                        initial, first_preview = first_preview, None
+                        if initial is not None and turn == target:
+                            return initial
+                        return await load(turn)
+
                     self._open_picker(
                         read_model,
                         owner,
@@ -302,7 +299,7 @@ class RollbackController:
                         revision,
                         initial_selection=target,
                         on_complete=_finish,
-                        preloaded_state=state,
+                        preloaded_state=replace(state, load_preview=load_preview),
                     )
                 handed_off = True
             except RollbackLoadCancelled:
@@ -325,32 +322,29 @@ class RollbackController:
         self._target_refresh_sequence += 1
         sequence = self._target_refresh_sequence
         try:
-            provider = self._services.engine_provider
-            engine = provider() if provider is not None else None
-            if engine is None:
+            read_model = self._services.rollback_picker()
+            if read_model is None:
                 return
-            read_model = EngineReadModel(engine)
             owner = self._request_owner()
-            targets = await read_model.load_available_rollback_turns()
+            targets = await read_model.targets()
             if self._request_owner() == owner and self._target_refresh_sequence == sequence:
                 self._view.set_rollback_targets(set(targets))
         except Exception:
             logger.warning("Unable to refresh rollback targets", exc_info=True)
 
-    def _open_rollback_ui(self, engine: EngineSnapshotSource, arg: str) -> None:
+    def _open_rollback_ui(self, read_model: RollbackPicker, arg: str) -> None:
         """Push the modal before resolving session-sized rollback state."""
         command = self._parse_command(arg)
         if command is None:
             return
         request_owner = self._request_owner()
-        read_model = EngineReadModel(engine)
         captured_lifecycle_task = self._turn_lifecycle_task()
         expected_revision = read_model.conversation_revision
         if command.target_turn is not None or command.relative_turns is not None:
             target_turn = (
                 command.target_turn
                 if command.target_turn is not None
-                else EngineReadModel(engine).current_turn_number - (command.relative_turns or 0)
+                else read_model.current_turn_number - (command.relative_turns or 0)
             )
             self._view.open_rollback_progress_modal(
                 lambda: self._publish_direct_rollback(
@@ -368,7 +362,7 @@ class RollbackController:
 
     def _open_picker(
         self,
-        read_model: EngineReadModel,
+        read_model: RollbackPicker,
         request_owner: _RollbackRequestOwner,
         captured_lifecycle_task: asyncio.Task[None] | None,
         expected_revision: int,
@@ -379,22 +373,10 @@ class RollbackController:
     ) -> None:
         """Open the existing picker with the revision captured at the gesture."""
         cwd = self._workspace_cwd()
-        projected_current_turn: int | None = None
-        projected_conversation_revision: int | None = None
-        projected_build_generation: int | None = None
-        projected_workspace_cwd: str | None = None
-
-        preview_id: str | None = None
-
-        async def _load_plan(target_turn: int) -> RollbackPlan | None:
-            nonlocal preview_id
-            preview, plan = await read_model.project_files(target_turn)
-            preview_id = preview.preview_id
-            return plan
+        projected: RollbackReadState | None = None
 
         async def _load_state() -> RollbackReadState | None:
-            nonlocal projected_build_generation, projected_conversation_revision
-            nonlocal projected_current_turn, projected_workspace_cwd
+            nonlocal projected
             state = preloaded_state
             if state is None:
                 state = await self._load_picker_state(
@@ -410,37 +392,26 @@ class RollbackController:
                 expected_revision,
             ):
                 raise RollbackLoadCancelled
-            projected_current_turn = state.current_turn if state is not None else None
-            projected_conversation_revision = state.conversation_revision if state is not None else None
-            projected_build_generation = state.build_generation if state is not None else None
-            projected_workspace_cwd = state.workspace_cwd if state is not None else None
-            return replace(state, load_plan=_load_plan) if state is not None else None
+            projected = state
+            return state
 
         def _on_dismiss(choice: RollbackChoice | None) -> None:
             if choice is None:
                 on_complete()
                 return
-            if (
-                projected_current_turn is None
-                or projected_conversation_revision is None
-                or projected_build_generation is None
-                or projected_workspace_cwd is None
-            ):
+            if projected is None or not read_model.preview_id or not request_owner.session_id:
                 self._notify_picker_conversation_changed()
                 on_complete()
                 return
             target_turn, revert_changes, selected_paths = choice[:3]
-            event = UserRollback(
-                preview_id=preview_id,
-                target_turn=target_turn,
-                expected_current_turn=projected_current_turn,
-                expected_conversation_revision=projected_conversation_revision,
-                expected_build_generation=projected_build_generation,
-                expected_workspace_cwd=projected_workspace_cwd,
+            event = SessionRollbacks.confirmation(
+                request_owner.session_id,
+                read_model.preview_id,
+                target_turn,
                 revert_changes=revert_changes,
                 selected_paths=selected_paths,
                 recovery_only=choice[3] if len(choice) == 4 else (),
-                session_id=request_owner.session_id,
+                state=projected,
             )
 
             async def _publish_confirmed_rollback() -> None:
@@ -518,7 +489,7 @@ class RollbackController:
         command: _RollbackCommand,
         request_owner: _RollbackRequestOwner,
         target_turn: int,
-        read_model: EngineReadModel,
+        read_model: RollbackPicker,
         captured_lifecycle_task: asyncio.Task[None] | None,
         expected_revision: int,
         *,
@@ -553,7 +524,7 @@ class RollbackController:
         with claim:
             owner = self._request_owner()
             try:
-                await self._services.bus.publish(command)
+                await self._services.transitions.apply(command)
             finally:
                 result = command.result
                 if result is not None and (result.committed or owner == self._request_owner()):
@@ -579,7 +550,7 @@ class RollbackController:
 
     async def _wait_for_lifecycle(
         self,
-        read_model: EngineReadModel,
+        read_model: RollbackPicker,
         request_owner: _RollbackRequestOwner,
         task: asyncio.Task[None] | None,
         expected_revision: int,
@@ -600,7 +571,7 @@ class RollbackController:
 
     async def _load_picker_state(
         self,
-        read_model: EngineReadModel,
+        read_model: RollbackPicker,
         request_owner: _RollbackRequestOwner,
         captured_lifecycle_task: asyncio.Task[None] | None,
         expected_revision: int,
@@ -608,123 +579,42 @@ class RollbackController:
         """Project picker state only after the opening turn is durably quiescent."""
         if not await self._wait_for_lifecycle(read_model, request_owner, captured_lifecycle_task, expected_revision):
             raise RollbackLoadCancelled
-        projection_owner = await self._acquire_picker_projection(
-            read_model,
-            request_owner,
-            expected_revision=expected_revision,
-        )
-        release_deferred = False
-        try:
-            expected_turn = read_model.current_turn_number
-            expected_build_generation = read_model.build_generation
-            expected_workspace_cwd = read_model.workspace_cwd
-            projection_lifecycle_task = self._turn_lifecycle_task()
-            projection_task = asyncio.create_task(read_model.load_rollback_state())
-            try:
-                state = await asyncio.shield(projection_task)
-            except asyncio.CancelledError:
-                release_deferred = True
 
-                def _finish_background_projection(task: asyncio.Task[RollbackReadState | None]) -> None:
-                    try:
-                        task.result()
-                    except asyncio.CancelledError:
-                        pass
-                    except Exception:
-                        logger.debug("Cancelled rollback state projection failed", exc_info=True)
-                    finally:
-                        read_model.finish_rollback_projection(projection_owner)
-
-                projection_task.add_done_callback(_finish_background_projection)
-                raise
+        def check_current() -> None:
             if self._cancel_if_session_changed(request_owner) or self._cancel_if_agent_busy():
                 raise RollbackLoadCancelled
-            if (
-                read_model.current_turn_number != expected_turn
-                or read_model.conversation_revision != expected_revision
-                or self._turn_lifecycle_task() is not projection_lifecycle_task
-            ):
+            task = self._turn_lifecycle_task()
+            # Cleanup can clear the captured task after its final save.
+            if task is not None and not task.done():
                 self._notify_picker_conversation_changed()
                 raise RollbackLoadCancelled
-            if (
-                read_model.build_generation != expected_build_generation
-                or read_model.workspace_cwd != expected_workspace_cwd
-            ):
-                self._notify_picker_runtime_changed()
-                raise RollbackLoadCancelled
-            if state is None:
-                return None
-            projected_turn = state.current_turn
-            projected_revision = state.conversation_revision
-            projected_build_generation = state.build_generation
-            projected_workspace_cwd = state.workspace_cwd
 
-            async def _acquire_preview_projection() -> str:
-                return await self._acquire_picker_projection(
-                    read_model,
-                    request_owner,
-                    expected_turn=projected_turn,
-                    expected_revision=projected_revision,
-                    expected_build_generation=projected_build_generation,
-                    expected_workspace_cwd=projected_workspace_cwd,
-                )
-
-            return replace(
-                state,
-                projection_acquire=_acquire_preview_projection,
-                projection_release=read_model.finish_rollback_projection,
-            )
-        finally:
-            if not release_deferred:
-                read_model.finish_rollback_projection(projection_owner)
-
-    async def _acquire_picker_projection(
-        self,
-        read_model: EngineReadModel,
-        request_owner: _RollbackRequestOwner,
-        *,
-        expected_turn: int | None = None,
-        expected_revision: int | None = None,
-        expected_build_generation: int | None = None,
-        expected_workspace_cwd: str | None = None,
-    ) -> str:
-        """Fence prompt admission and accept only the picker owner's revision."""
-        if self._cancel_if_session_changed(request_owner) or self._cancel_if_agent_busy():
-            raise RollbackLoadCancelled
-        projection_owner = await read_model.begin_rollback_projection(
-            session_id=request_owner.session_id,
-            session_generation=request_owner.session_generation,
-        )
-        if projection_owner is None:
+        def changed(error: RollbackChanged) -> None:
             if not self._cancel_if_session_changed(request_owner):
-                self._notify_picker_conversation_changed()
-            raise RollbackLoadCancelled
+                if error.runtime:
+                    self._notify_picker_runtime_changed()
+                else:
+                    self._notify_picker_conversation_changed()
 
-        accepted = False
         try:
-            if self._cancel_if_session_changed(request_owner) or self._cancel_if_agent_busy():
-                raise RollbackLoadCancelled
-            lifecycle_task = self._turn_lifecycle_task()
-            if lifecycle_task is not None and not lifecycle_task.done():
-                self._notify_picker_conversation_changed()
-                raise RollbackLoadCancelled
-            if expected_turn is not None and read_model.current_turn_number != expected_turn:
-                self._notify_picker_conversation_changed()
-                raise RollbackLoadCancelled
-            if expected_revision is not None and read_model.conversation_revision != expected_revision:
-                self._notify_picker_conversation_changed()
-                raise RollbackLoadCancelled
-            if expected_build_generation is not None and read_model.build_generation != expected_build_generation:
-                self._notify_picker_runtime_changed()
-                raise RollbackLoadCancelled
-            if expected_workspace_cwd is not None and read_model.workspace_cwd != expected_workspace_cwd:
-                self._notify_picker_runtime_changed()
-                raise RollbackLoadCancelled
-            accepted = True
-            return projection_owner
-        finally:
-            if not accepted:
-                read_model.finish_rollback_projection(projection_owner)
+            state = await read_model.open(
+                request_owner.session_id, request_owner.session_generation, expected_revision, check_current
+            )
+        except RollbackChanged as error:
+            changed(error)
+            raise RollbackLoadCancelled from error
+        if state is None or state.load_preview is None:
+            return None
+        load = state.load_preview
+
+        async def preview(target: int):
+            try:
+                return await load(target)
+            except RollbackChanged as error:
+                changed(error)
+                raise RollbackLoadCancelled from error
+
+        return replace(state, load_preview=preview)
 
     def _notify_picker_conversation_changed(self) -> None:
         """Explain why an in-flight picker projection was discarded."""

@@ -15,27 +15,21 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from chrys.app.tui.screens.diff.screen import _build_period_entries, _build_session_entries
 from chrys.app.tui.screens.main.diff_controller import (
     DiffController,
-    LiveDiffOwner,
-    LiveDiffTracker,
     _lifecycle_task_completed_successfully,
 )
-from chrys.app.tui.screens.main.live_diff import LiveFileMutation
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState
 from chrys.app.tui.screens.main.view_adapter import MainScreenViewAdapter
 from chrys.app.tui.util.diff_comments import DiffComment, DiffDraft
-from chrys.app.tui.util.diff_entries import (
-    DiffFileEntry,
-    DiffFocus,
-    DiffLoadResult,
-    filter_diff_entry,
-)
+from chrys.app.tui.util.diff_entries import DiffFocus
 from chrys.foundation.auto_memory_paths import ReservedPathScan, auto_memory_global_dir, auto_memory_index_path
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import InvocationToolCallResult
 from chrys.foundation.models.mutation_scope import ChatTurnScope
+from chrys.service.mutations.diff import _build_period_entries, _build_session_entries
+from chrys.service.mutations.diff_entries import DiffFileEntry, DiffLoadResult, filter_diff_entry
+from chrys.service.mutations.live_diff import LiveDiffOwner, LiveDiffTracker, LiveFileMutation
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import (
@@ -232,7 +226,7 @@ def test_workflow_diff_opens_without_a_comment_draft() -> None:
 
 
 def test_show_diff_pushes_first_and_loads_persisted_entries_off_event_loop(monkeypatch) -> None:
-    import chrys.app.tui.screens.diff as diff_package
+    import chrys.service.mutations.diff as diff_package
 
     load_thread_ids: list[int] = []
     result = DiffLoadResult(all_entries=[_entry()], per_period_entries={1: [_entry()]}, total_periods=1)
@@ -268,7 +262,7 @@ def test_show_diff_pushes_first_and_loads_persisted_entries_off_event_loop(monke
 
 
 def test_deferred_diff_keeps_request_time_live_turn_when_agent_finishes(monkeypatch) -> None:
-    import chrys.app.tui.screens.diff as diff_package
+    import chrys.service.mutations.diff as diff_package
 
     load_started = threading.Event()
     release_load = threading.Event()
@@ -322,7 +316,7 @@ def test_deferred_diff_keeps_request_time_live_turn_when_agent_finishes(monkeypa
 
 
 def test_deferred_diff_does_not_duplicate_live_turn_already_persisted(monkeypatch) -> None:
-    import chrys.app.tui.screens.diff as diff_package
+    import chrys.service.mutations.diff as diff_package
 
     persisted_entry = _entry()
     persisted = DiffLoadResult(
@@ -367,7 +361,7 @@ def test_deferred_diff_does_not_duplicate_live_turn_already_persisted(monkeypatc
 
 @pytest.mark.asyncio
 async def test_equal_turn_count_waits_for_captured_lifecycle_then_reloads_final_persistence(monkeypatch) -> None:
-    import chrys.app.tui.screens.diff as diff_package
+    import chrys.service.mutations.diff as diff_package
 
     load_started = threading.Event()
     release_first_load = threading.Event()
@@ -454,7 +448,7 @@ def test_live_mutations_are_not_overlaid_across_session_or_rollback_boundaries(
     owner_session_id: str,
     owner_session_generation: int,
 ) -> None:
-    import chrys.app.tui.screens.diff as diff_package
+    import chrys.service.mutations.diff as diff_package
 
     new_entry = _entry(path="/repo/new.py", rel_path="new.py", after_text="new\n")
     persisted = DiffLoadResult(all_entries=[new_entry], per_period_entries={1: [new_entry]}, total_periods=1)
@@ -495,7 +489,7 @@ def test_live_mutations_are_not_overlaid_across_session_or_rollback_boundaries(
 
 @pytest.mark.asyncio
 async def test_completed_lifecycle_without_successful_save_keeps_live_snapshot(monkeypatch) -> None:
-    import chrys.app.tui.screens.diff as diff_package
+    import chrys.service.mutations.diff as diff_package
 
     checkpoint_entry = _entry(after_text="checkpoint\n")
     persisted = DiffLoadResult(
@@ -552,7 +546,7 @@ async def test_completed_lifecycle_without_successful_save_keeps_live_snapshot(m
 
 @pytest.mark.asyncio
 async def test_successful_save_remains_authoritative_when_after_hook_fails(monkeypatch) -> None:
-    import chrys.app.tui.screens.diff as diff_package
+    import chrys.service.mutations.diff as diff_package
 
     checkpoint_entry = _entry(after_text="checkpoint\n")
     final_entry = _entry(after_text="final\n")
@@ -684,7 +678,7 @@ def test_equal_turn_count_without_completed_persistence_overlays_captured_live_r
         session_generation=lambda: 1,
     )
 
-    loaded = controller._merge_live_diff(
+    loaded = controller._services.diffs.merge_live(
         persisted,
         "/repo",
         {
@@ -723,7 +717,7 @@ def test_equal_turn_count_prefers_disk_only_with_completed_persistence_boundary(
         session_generation=lambda: 1,
     )
 
-    loaded = controller._merge_live_diff(
+    loaded = controller._services.diffs.merge_live(
         persisted,
         "/repo",
         {
@@ -763,7 +757,7 @@ def test_equal_turn_count_overlays_fresher_live_rows_on_partial_persistence() ->
         session_generation=lambda: 1,
     )
 
-    loaded = controller._merge_live_diff(
+    loaded = controller._services.diffs.merge_live(
         persisted,
         "/repo",
         {
@@ -812,7 +806,7 @@ def test_live_overlay_preserves_persisted_only_row_metadata() -> None:
         session_generation=lambda: 1,
     )
 
-    loaded = controller._merge_live_diff(
+    loaded = controller._services.diffs.merge_live(
         persisted,
         "/repo",
         {
@@ -851,7 +845,7 @@ def test_known_new_live_turn_is_not_deduplicated_against_identical_prior_turn() 
         session_generation=lambda: 1,
     )
 
-    loaded = controller._merge_live_diff(
+    loaded = controller._services.diffs.merge_live(
         persisted,
         "/repo",
         {
@@ -887,7 +881,7 @@ def test_persistence_newer_than_captured_live_turn_remains_authoritative() -> No
         session_generation=lambda: 1,
     )
 
-    loaded = controller._merge_live_diff(
+    loaded = controller._services.diffs.merge_live(
         persisted,
         "/repo",
         {
@@ -930,7 +924,7 @@ def _show_diff_for_test_screen(
 
 
 def test_action_show_diff_opens_when_only_all_entries_survive(monkeypatch) -> None:
-    import chrys.app.tui.screens.diff as diff_pkg
+    import chrys.service.mutations.diff as diff_pkg
     from chrys.app.tui.screens.diff import DiffFileEntry, DiffLoadResult, DiffScreen
 
     seen_cwds: list[str] = []
@@ -1010,7 +1004,7 @@ def test_action_show_diff_keeps_live_metadata_only_change() -> None:
 
 
 def test_action_show_diff_drops_all_entry_when_live_change_restores_original_bytes(monkeypatch) -> None:
-    import chrys.app.tui.screens.diff as diff_pkg
+    import chrys.service.mutations.diff as diff_pkg
     from chrys.app.tui.screens.diff import DiffFileEntry, DiffLoadResult, DiffScreen
 
     persisted = DiffFileEntry(
@@ -1133,8 +1127,10 @@ async def test_already_saved_turn_reads_once_and_cached_refresh_stays_in_memory(
         turn_lifecycle_saved=lambda task: task is lifecycle,
     )
     disk = DiffLoadResult([_entry()], {1: [_entry()]}, 1)
-    read = create_autospec(controller._load_persisted_diff, return_value=disk)
-    monkeypatch.setattr(controller, "_load_persisted_diff", read)
+    from chrys.sdk import SessionDiff
+
+    read = create_autospec(SessionDiff.load, return_value=disk)
+    monkeypatch.setattr(SessionDiff, "load", read)
     assert (await controller.load_current()).merged == disk
     assert read.call_count == 1
     assert (await controller.load_current(persisted=disk)).merged == disk
@@ -1171,7 +1167,7 @@ def test_diff_controller_hides_memory_from_saved_and_live_rows_without_mutating_
         session_generation=lambda: 1,
     )
 
-    saved_only = controller._merge_live_diff(persisted, "/repo", {}, 2, True)
+    saved_only = controller._services.diffs.merge_live(persisted, "/repo", {}, 2, True)
     assert persisted.all_entries == [memory_entry, moved]
     assert persisted.per_period_entries == {1: [memory_entry], 2: [moved]}
     assert saved_only.per_period_entries.keys() == {2}
@@ -1183,7 +1179,9 @@ def test_diff_controller_hides_memory_from_saved_and_live_rows_without_mutating_
         memory: LiveFileMutation("before\n", "live\n", "modify", True),
         ordinary: LiveFileMutation("before\n", "live\n", "modify", True),
     }
-    loaded = controller._merge_live_diff(persisted, "/repo", live, 2, False, ChatTurnScope(77), session_id="session-1")
+    loaded = controller._services.diffs.merge_live(
+        persisted, "/repo", live, 2, False, ChatTurnScope(77), session_id="session-1"
+    )
     assert [entry.path for entry in loaded.all_entries] == [ordinary]
     assert [entry.path for entry in loaded.per_period_entries[2]] == [ordinary]
     overlaid = loaded.per_period_entries[2][0]
@@ -1191,7 +1189,7 @@ def test_diff_controller_hides_memory_from_saved_and_live_rows_without_mutating_
     assert overlaid.old_path is None
     assert overlaid.operation is MutationOp.MODIFY
 
-    memory_only = controller._merge_live_diff(
+    memory_only = controller._services.diffs.merge_live(
         DiffLoadResult([memory_entry], {1: [memory_entry]}, 1),
         "/repo",
         {memory: LiveFileMutation("before\n", "live\n", "modify", True)},

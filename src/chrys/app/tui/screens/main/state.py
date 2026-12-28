@@ -23,7 +23,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.platform import safe_getcwd
-from chrys.sdk import SessionEvents, SessionTransitions, TurnInputs
+from chrys.sdk import RollbackPicker, SessionDiff, SessionEvents, SessionHistory, SessionTransitions, TurnInputs
 from chrys.service.approval.policy import ApprovalMode
 
 logger = logging.getLogger(__name__)
@@ -83,6 +83,18 @@ class MainScreenServices:
     @cached_property
     def session_events(self) -> SessionEvents:
         return SessionEvents(self.bus)
+
+    def rollback_picker(self) -> RollbackPicker | None:
+        engine = self.engine_provider() if self.engine_provider is not None else None
+        return RollbackPicker(engine) if engine is not None else None
+
+    @property
+    def diffs(self) -> SessionDiff:
+        return SessionDiff(self.state_store, self.engine_provider() if self.engine_provider else None)
+
+    @property
+    def history(self) -> SessionHistory:
+        return SessionHistory(self.state_store)
 
     @cached_property
     def transitions(self) -> SessionTransitions:

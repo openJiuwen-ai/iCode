@@ -15,9 +15,8 @@ from textual.widgets import Tree
 import chrys.orchestration.engine.build.builder as builder_module
 import chrys.orchestration.sub_agents.tools as sub_agent_module
 from chrys.app.tui.screens.diff.rollback_modal import RollbackModal
-from chrys.app.tui.screens.diff.screen import DiffPeriodPane, DiffScreen, load_diff_entries_by_period
+from chrys.app.tui.screens.diff.screen import DiffPeriodPane, DiffScreen
 from chrys.app.tui.screens.main.diff_controller import sorted_preview_entries
-from chrys.app.tui.util.diff_entries import DiffFileEntry
 from chrys.app.tui.util.diff_labels import entry_display_key, entry_source_suffix, filter_and_dedupe_entries
 from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.app.tui.widgets.sidebar.diff_preview import DiffPreview
@@ -27,6 +26,8 @@ from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.llm.mock import MockChatClient, MockResponse
+from chrys.service.mutations.diff import load_diff_entries_by_period
+from chrys.service.mutations.diff_entries import DiffFileEntry
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import (
     AgentProfile,

@@ -63,6 +63,9 @@ class _RecordingBlobStore:
         self.blobs = blobs
         self.reads: list[str] = []
 
+    def blob_size(self, blob_hash: str) -> int:
+        return len(self.blobs.get(blob_hash, b""))
+
     def read_blob(self, blob_hash: str) -> bytes | None:
         self.reads.append(blob_hash)
         return self.blobs.get(blob_hash)

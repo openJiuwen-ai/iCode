@@ -60,6 +60,7 @@ from tests.app.acp._server_fakes import (
     _FakeHost,
     _FakeManager,
     _FakeMutationTracker,
+    _FakeSession,
 )
 
 
@@ -883,6 +884,21 @@ async def test_rollback_reports_the_turns_it_superseded() -> None:
 
 
 @pytest.mark.anyio
+async def test_session_mutations_does_not_follow_a_reopened_session(monkeypatch) -> None:
+    from chrys.sdk import SessionDiff
+
+    manager = _FakeManager(_FakeHost(event_bus=EventBus(), engine=_FakeEngine()))
+    server = ChrysAcpServer(manager, initial_vision=False)
+
+    async def reopen(_diff):
+        manager._session = _FakeSession()
+
+    monkeypatch.setattr(SessionDiff, "refresh", reopen)
+    with pytest.raises(RequestError):
+        await server.ext_method("session/mutations", {"sessionId": "s1"})
+
+
+@pytest.mark.anyio
 async def test_session_mutations_extension_without_tracker_returns_empty_summary() -> None:
     host = _FakeHost(event_bus=EventBus(), engine=_FakeEngine(mutation_tracker=None, current_turn_number=3))
     server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
@@ -896,6 +912,69 @@ async def test_session_mutations_extension_without_tracker_returns_empty_summary
         "turns": [],
         "files": [],
     }
+
+
+@pytest.mark.anyio
+async def test_session_diff_limits_reads_before_decoding_and_never_on_the_loop(monkeypatch):
+    import threading
+
+    from chrys.app.acp import server as server_module
+
+    owner = threading.current_thread()
+    reads = []
+
+    class Store(_FakeBlobStore):
+        def read_blob(self, blob_hash):
+            assert threading.current_thread() is not owner
+            reads.append(blob_hash)
+            return super().read_blob(blob_hash)
+
+    tracker = _FakeMutationTracker(
+        store=Store({"small": b"ok", "large": b"1234"}),
+        session_summary={f"/workspace/{name}": FileHashDiff(None, name) for name in ("large", "small")},
+    )
+    host = _FakeHost(event_bus=EventBus(), engine=_FakeEngine(mutation_tracker=tracker))
+    server = ChrysAcpServer(_FakeManager(host), initial_vision=False)
+    monkeypatch.setattr(server_module, "DEFAULT_STDIO_BUFFER_LIMIT_BYTES", 5)
+    with pytest.raises(RequestError):
+        await server.ext_method("session/diff", {"sessionId": "s1"})
+    assert not reads
+    await server.ext_method("session/diff", {"sessionId": "s1", "path": "/workspace/small"})
+    assert reads == ["small"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("restore_original", [True, False], ids=["net-zero", "backup-removed"])
+async def test_session_diff_sdk_and_acp_agree_on_turn_endpoints(tmp_path, restore_original):
+    from chrys.sdk import SessionDiff
+    from chrys.service.mutations.store import SnapshotStore
+    from chrys.service.mutations.tracker import MutationTracker
+
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    path = tmp_path / "note.txt"
+    path.write_bytes(b"original")
+    edit = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, "first")
+    assert edit is not None and edit.before_hash
+    path.write_bytes(b"edited")
+    tracker.record_after(edit)
+    if restore_original:
+        undo = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, "second")
+        assert undo is not None
+        path.write_bytes(b"original")
+        tracker.record_after(undo)
+    else:
+        tracker.store.remove_blobs({edit.before_hash})
+
+    engine = _FakeEngine(mutation_tracker=tracker)
+    server = ChrysAcpServer(_FakeManager(_FakeHost(event_bus=EventBus(), engine=engine)), initial_vision=False)
+    [local] = await SessionDiff(None, engine).entries(turn=1)
+    [remote] = (await server.ext_method("session/diff", {"sessionId": "s1", "turn": 1}))["entries"]
+    expected = "original" if restore_original else ""
+    assert local.bytes_changed == remote["bytesChanged"] == (not restore_original)
+    assert bool(local.content_omitted) == remote.get("contentUnavailable", False) == (not restore_original)
+    assert local.before_text == remote["beforeText"] == expected
+    assert local.after_text == remote["afterText"] == expected
 
 
 @pytest.mark.anyio

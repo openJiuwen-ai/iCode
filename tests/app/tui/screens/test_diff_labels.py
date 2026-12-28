@@ -18,10 +18,10 @@ from chrys.app.tui.screens.diff.screen import (
     DiffPeriodPane,
     _entry_content_subtitle,
 )
-from chrys.app.tui.util.diff_entries import DiffFileEntry
 from chrys.app.tui.util.diff_labels import entry_source_suffix
 from chrys.foundation.i18n import Localizer
 from chrys.foundation.i18n.formatting import format_message
+from chrys.service.mutations.diff_entries import DiffFileEntry
 from chrys.service.mutations.types import MutationOp
 from tests.support.tui_helpers import WidgetApp
 from tests.support.waiting import wait_for

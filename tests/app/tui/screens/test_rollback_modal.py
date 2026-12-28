@@ -21,7 +21,6 @@ from chrys.app.tui.screens.diff.rollback_modal import (
     RollbackLoadCancelled,
     RollbackModal,
     RollbackProgressModal,
-    _entries_for_target,
     exclusion_reason_label,
 )
 from chrys.app.tui.screens.diff.screen import (
@@ -40,6 +39,7 @@ from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.i18n.formatting import format_message
+from chrys.service.mutations.rollback_entries import _entries_for_target
 from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
@@ -155,11 +155,10 @@ def _mk_modal(tracker: MutationTracker, tmp_path: Path) -> RollbackModal:
     # empty).  The dialog's default selection is the latest target,
     # which is 1 here.
     return RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
         turn_prompts={},
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
 
 
@@ -180,18 +179,14 @@ async def test_rollback_deferred_state_keeps_first_painted_indicator_until_previ
         state_load_started.set()
         await release_state_load.wait()
         return SimpleNamespace(
-            tracker=tracker,
             available_turns=[0],
             current_turn=2,
             workspace_cwd=str(rebuilt_workspace),
             turn_prompts={},
-            projection_acquire=None,
-            projection_release=None,
-            load_plan=plan_loader(tracker, str(rebuilt_workspace)),
+            load_preview=plan_loader(tracker, str(rebuilt_workspace)),
         )
 
     modal = RollbackModal(
-        tracker=None,
         available_turns=[],
         cwd=str(tmp_path),
         load_state=load_state,
@@ -224,7 +219,6 @@ async def test_rollback_modal_closes_cleanly_when_deferred_projection_is_superse
         raise RollbackLoadCancelled
 
     modal = RollbackModal(
-        tracker=None,
         available_turns=[],
         cwd=str(tmp_path),
         load_state=load_state,
@@ -248,16 +242,16 @@ async def test_cancelled_preview_keeps_projection_fenced_until_worker_thread_qui
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import chrys.app.tui.screens.diff.rollback_modal as rollback_module
+    from chrys.service.mutations import rollback_entries as rollback_module
 
     tracker = _make_tracker_with_two_changes(tmp_path)
     projection_acquired = asyncio.Event()
     projection_released = asyncio.Event()
     build_started = threading.Event()
     release_build = threading.Event()
-    original_build = rollback_module._render_plan_entries
+    original_build = rollback_module.render_plan_entries
 
-    async def acquire_projection() -> str:
+    async def acquire_projection(**_) -> str:
         projection_acquired.set()
         return "preview-projection"
 
@@ -270,14 +264,20 @@ async def test_cancelled_preview_keeps_projection_fenced_until_worker_thread_qui
         assert release_build.wait(timeout=2)
         return original_build(tracker, target_turn, cwd, plan)
 
-    monkeypatch.setattr(rollback_module, "_render_plan_entries", blocking_build)
-    modal = RollbackModal(
-        tracker=tracker, available_turns=[0, 1], cwd=str(tmp_path), load_plan=plan_loader(tracker, str(tmp_path))
-    )
-    modal._projection_acquire = acquire_projection
-    modal._projection_release = release_projection
+    monkeypatch.setattr(rollback_module, "render_plan_entries", blocking_build)
+    modal = RollbackModal(available_turns=[0, 1], cwd=str(tmp_path), load_preview=plan_loader(tracker, str(tmp_path)))
+    from types import SimpleNamespace
 
-    async with running_task(modal._load_preview_state_guarded()) as operation:
+    from chrys.sdk import RollbackPicker
+
+    picker = RollbackPicker(
+        SimpleNamespace(
+            begin_rollback_projection=acquire_projection,
+            finish_rollback_projection=release_projection,
+        )
+    )
+
+    async with running_task(picker._project("s1", 1, modal._load_preview_state)) as operation:
         try:
             await wait_for_started(projection_acquired, operation, description="preview projection acquired")
             assert await asyncio.to_thread(build_started.wait, 1)
@@ -301,18 +301,14 @@ async def test_rollback_loading_height_matches_completed_empty_preview(tmp_path:
         state_load_started.set()
         await release_state_load.wait()
         return SimpleNamespace(
-            tracker=tracker,
             available_turns=[0, 1],
             current_turn=2,
             workspace_cwd=str(tmp_path),
             turn_prompts={},
-            projection_acquire=None,
-            projection_release=None,
-            load_plan=plan_loader(tracker, str(tmp_path)),
+            load_preview=plan_loader(tracker, str(tmp_path)),
         )
 
     modal = RollbackModal(
-        tracker=None,
         available_turns=[],
         cwd=str(tmp_path),
         load_state=load_state,
@@ -742,14 +738,14 @@ async def test_rollback_paints_loading_shell_before_building_content(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import chrys.app.tui.screens.diff.rollback_modal as rollback_module
+    from chrys.service.mutations import rollback_entries as rollback_module
 
     tracker = _make_tracker_with_two_changes(tmp_path)
     refresh_started = asyncio.Event()
     release_refresh = asyncio.Event()
     build_thread_ids: list[int] = []
     event_loop_thread_id = threading.get_ident()
-    original_build = rollback_module._render_plan_entries
+    original_build = rollback_module.render_plan_entries
 
     async def refresh_attribution() -> bool:
         refresh_started.set()
@@ -760,12 +756,11 @@ async def test_rollback_paints_loading_shell_before_building_content(
         build_thread_ids.append(threading.get_ident())
         return original_build(tracker, target_turn, cwd, plan)
 
-    monkeypatch.setattr(rollback_module, "_render_plan_entries", tracked_build)
+    monkeypatch.setattr(rollback_module, "render_plan_entries", tracked_build)
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
-        load_plan=plan_loader(tracker, str(tmp_path), refresh=refresh_attribution),
+        load_preview=plan_loader(tracker, str(tmp_path), refresh=refresh_attribution),
     )
     modal._selected_turn = 0
     host = _ModalHostApp(modal)
@@ -825,10 +820,9 @@ async def test_rollback_escape_cancels_loading_before_dismiss(tmp_path: Path) ->
         raise AssertionError("unreachable")
 
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
-        load_plan=plan_loader(tracker, str(tmp_path), refresh=refresh_attribution),
+        load_preview=plan_loader(tracker, str(tmp_path), refresh=refresh_attribution),
     )
     host = _ModalHostApp(modal)
 
@@ -862,10 +856,9 @@ async def test_rollback_load_error_survives_removed_loading_shell(
         return False
 
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
-        load_plan=plan_loader(tracker, str(tmp_path), refresh=refresh_attribution),
+        load_preview=plan_loader(tracker, str(tmp_path), refresh=refresh_attribution),
     )
     modal._selected_turn = 0
     host = _ModalHostApp(modal)
@@ -1233,11 +1226,10 @@ async def test_rollback_button_label_uses_target_directly(tmp_path: Path) -> Non
     """An engine target of 3 labels the first removed turn, 4."""
     tracker = _make_tracker_with_two_changes(tmp_path)
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 3],
         cwd=str(tmp_path),
         turn_prompts={},
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     modal._selected_turn = 3
 
@@ -1255,11 +1247,10 @@ async def test_rollback_button_names_file_restoration_on_welcome(tmp_path: Path)
     """The button describes the file action even when discarding all turns."""
     tracker = _make_tracker_with_two_changes(tmp_path)
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
         turn_prompts={},
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     modal._selected_turn = 0
 
@@ -1280,11 +1271,10 @@ def test_turn_picker_preview_keeps_longer_prompt_by_default(tmp_path: Path) -> N
     tracker = _make_tracker_with_two_changes(tmp_path)
     prompt = "x" * 120
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
         turn_prompts={2: prompt},
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
 
     labels_by_value = {value: label for label, value in modal._build_turn_options()}
@@ -1301,12 +1291,11 @@ async def test_turn_picker_wrapped_prompt_aligns_continuations_with_message(tmp_
         "masked content is used as the REST URI and should stay aligned"
     )
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
         turn_prompts={2: prompt},
         current_turn=2,
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
 
@@ -1335,11 +1324,10 @@ async def test_turn_picker_layout_with_gapped_available_turns(tmp_path: Path) ->
     """Gapped engine targets offer turns 4 and 1, without an informational row."""
     tracker = _make_tracker_with_two_changes(tmp_path)
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 3],
         cwd=str(tmp_path),
         turn_prompts={},
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     # The latest target keeps the default selection.
     host = _ModalHostApp(modal)
@@ -1362,11 +1350,10 @@ async def test_turn_picker_snaps_back_when_preview_refresh_in_flight(tmp_path: P
     ``_selected_turn``."""
     tracker = _make_tracker_with_two_changes(tmp_path)
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
         turn_prompts={},
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     async with host.run_test() as pilot:
@@ -1403,11 +1390,10 @@ async def test_empty_turn_collapses_modal_height(tmp_path: Path) -> None:
     #   target_turn=0 ("session start") → full turn-1 changeset.
     # That gives us an empty turn and a non-empty turn to toggle.
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
         initial_selection=1,
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     async with host.run_test() as pilot:
@@ -1442,11 +1428,10 @@ async def test_zero_line_rollback_preview_stays_selectable(tmp_path: Path, make_
     tracker = make_tracker(tmp_path)
     changed_path = str(tmp_path / "Power.yaml")
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0],
         cwd=str(tmp_path),
         turn_prompts={},
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
 
     host = _ModalHostApp(modal)
@@ -1474,11 +1459,10 @@ async def test_turn_picker_full_chain_without_gaps(tmp_path: Path) -> None:
     """Every retained target labels its first removed turn, including target 0."""
     tracker = _make_tracker_with_two_changes(tmp_path)
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1, 2, 3, 4],
         cwd=str(tmp_path),
         turn_prompts={},
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     async with host.run_test() as pilot:
@@ -1771,11 +1755,10 @@ async def test_plan_augment_drops_peer_excluded_entries_and_notes_them(tmp_path:
         )
 
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
         turn_prompts={},
-        load_plan=plan_loader(tracker, str(tmp_path), augment=_augment),
+        load_preview=plan_loader(tracker, str(tmp_path), augment=_augment),
     )
     modal._selected_turn = 0  # revert everything from turn 1
 
@@ -1820,11 +1803,10 @@ async def test_plan_warnings_surface_in_modal_before_confirm(tmp_path: Path) -> 
         )
 
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
         turn_prompts={},
-        load_plan=plan_loader(tracker, str(tmp_path), augment=_augment),
+        load_preview=plan_loader(tracker, str(tmp_path), augment=_augment),
     )
     modal._selected_turn = 0
 
@@ -1866,11 +1848,10 @@ async def test_missing_backup_preview_explicitly_discards_only_conversation(tmp_
     for blob in (tmp_path / "mutations").iterdir():
         blob.unlink()
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
         initial_selection=0,
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     async with host.run_test() as pilot:
@@ -1891,11 +1872,10 @@ async def test_failed_preview_clears_previous_missing_backup_label(
     tracker = _make_tracker_with_two_changes(tmp_path)
     tracker.store.remove_all()
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
         initial_selection=0,
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
 
@@ -1923,12 +1903,11 @@ async def test_backup_removed_consequences_and_cancel_remain_visible(
     tracker = _make_tracker_with_two_changes(tmp_path)
     tracker.store.remove_all()
     modal = RollbackModal(
-        tracker,
         [0, 1],
         str(tmp_path),
         initial_selection=0,
         locale_controller=LocaleController(Settings(locale=locale)),
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     async with host.run_test(size=size) as pilot:

@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from chrys.app.tui.screens.diff.screen import load_diff_entries_by_period
 from chrys.app.tui.screens.main.diff_controller import sorted_preview_entries
 from chrys.app.tui.util.diff_labels import (
     entry_display_key,
@@ -17,6 +16,7 @@ from chrys.app.tui.util.diff_labels import (
     entry_source_suffix,
     filter_and_dedupe_entries,
 )
+from chrys.service.mutations.diff import load_diff_entries_by_period
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource

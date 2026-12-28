@@ -19,9 +19,10 @@ from textual.geometry import Region
 from textual.widgets import Static, TabbedContent
 
 from chrys.app.tui.screens.diff.screen import DiffPeriodPane, DiffScreen
-from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffFocus
+from chrys.app.tui.util.diff_entries import DiffFocus
 from chrys.app.tui.widgets.sidebar.diff_preview import DiffPreview, SidebarChatPanel, preview_rows
 from chrys.app.tui.widgets.sidebar.toc import ConversationToc
+from chrys.service.mutations.diff_entries import DiffFileEntry
 from chrys.service.mutations.types import MutationOp
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_helpers import click_when_settled, resize_when_settled, show_sidebar_tab

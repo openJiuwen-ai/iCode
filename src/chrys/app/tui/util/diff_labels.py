@@ -4,16 +4,16 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
-from dataclasses import replace
 
 from rich.text import Text
 
-from chrys.app.tui.util.diff_entries import DiffFileEntry, entry_has_visible_change
-from chrys.app.tui.util.mutation_sources import merge_mutation_source as _merge_source
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
+from chrys.service.mutations.diff_entries import DiffFileEntry
+from chrys.service.mutations.diff_entries import entry_display_key as entry_display_key
+from chrys.service.mutations.diff_entries import filter_and_dedupe_entries as filter_and_dedupe_entries
+from chrys.service.mutations.diff_entries import is_within_cwd as is_within_cwd
 from chrys.service.mutations.types import MutationOp, MutationSource
 
 _NO_BACKUP = msg("tui.diff.no_backup", fallback=" (no backup)")
@@ -51,42 +51,6 @@ def entry_source_suffix(entry: DiffFileEntry) -> list[tuple[str, str]]:
 def entry_badge_text(entry: DiffFileEntry) -> Text:
     """Provenance markers separated by one cell on every file-change surface."""
     return Text(" ").join(Text(marker, style=style) for marker, style in entry_source_suffix(entry))
-
-
-def is_within_cwd(rel_path: str) -> bool:
-    """Check if a relative path stays within the CWD (doesn't escape with ..)."""
-    return not rel_path.startswith("..") and not os.path.isabs(rel_path)
-
-
-def entry_display_key(entry: DiffFileEntry) -> str:
-    """Key matching where an entry renders in the change-list tree."""
-    display_path = entry.rel_path if is_within_cwd(entry.rel_path) else entry.path
-    return os.path.normpath(display_path)
-
-
-def filter_and_dedupe_entries(entries: list[DiffFileEntry]) -> list[DiffFileEntry]:
-    """Collapse duplicate tree rows and drop entries with no visible change."""
-    latest_by_key: dict[str, DiffFileEntry] = {}
-    key_order: list[str] = []
-    for entry in entries:
-        key = entry_display_key(entry)
-        if key not in latest_by_key:
-            key_order.append(key)
-            latest_by_key[key] = entry
-            continue
-        # Builders should already aggregate by file. If an older session
-        # or live source still hands us duplicates, the later entry reflects
-        # the newest net state for that tree row.  Badges are sticky
-        # across the collapse (any contested/inferred row marks the key).
-        prev = latest_by_key[key]
-        latest_by_key[key] = replace(
-            entry,
-            source=_merge_source(prev.source, entry.source),
-            contested=prev.contested or entry.contested,
-            inferred=prev.inferred or entry.inferred,
-            last_changed_at=max(prev.last_changed_at, entry.last_changed_at),
-        )
-    return [latest_by_key[key] for key in key_order if entry_has_visible_change(latest_by_key[key])]
 
 
 def entry_label_parts(

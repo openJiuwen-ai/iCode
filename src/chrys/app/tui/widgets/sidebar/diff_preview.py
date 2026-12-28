@@ -16,7 +16,7 @@ from textual.widget import Widget
 from textual.widgets import Static
 
 from chrys.app.tui.i18n import render_str
-from chrys.app.tui.util.diff_entries import MAX_PREVIEW_FILES, DiffFileEntry
+from chrys.app.tui.util.diff_entries import MAX_PREVIEW_FILES
 from chrys.app.tui.util.diff_labels import entry_display_key, entry_label_parts
 from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.paths import middle_cut_path
@@ -24,6 +24,7 @@ from chrys.app.tui.util.visibility import LayoutRefreshWaiter, is_widget_shown, 
 from chrys.app.tui.widgets.sidebar.toc import ConversationToc
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
+from chrys.service.mutations.diff_entries import DiffFileEntry
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult

@@ -812,6 +812,49 @@ async def test_extension_rollback_to_turn_sends_plan_update_after_replay(monkeyp
 
 
 @pytest.mark.anyio
+async def test_overlapping_reloads_keep_retry_targets_of_latest_replay(monkeypatch) -> None:
+    manager = _FakeLoadManager(reused_existing=True)
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(_FakeClient())
+    first_started, second_started = asyncio.Event(), asyncio.Event()
+    finish_second = asyncio.Event()
+
+    async def replay(*args, **kwargs):
+        if not first_started.is_set():
+            first_started.set()
+            await second_started.wait()
+            return {"seg": ("first",)}
+        second_started.set()
+        await finish_second.wait()
+        return {"seg": ("second",)}
+
+    monkeypatch.setattr(server_module, "replay_session_history", replay)
+    async with running_task(server.load_session(session_id="s1", cwd="/workspace")) as first:
+        await wait_for_started(first_started, first, description="first history replay")
+        async with running_task(server.load_session(session_id="s1", cwd="/workspace")) as second:
+            await wait_for_started(second_started, second, description="second history replay")
+            await first
+            finish_second.set()
+            await second
+    assert manager.session.answer_message_ids == {"seg": ("second",)}
+
+
+@pytest.mark.anyio
+async def test_reload_does_not_replace_retry_targets_of_a_new_turn(monkeypatch) -> None:
+    manager = _FakeLoadManager(reused_existing=True)
+    server = ChrysAcpServer(manager, initial_vision=False)  # type: ignore[arg-type]
+    server.on_connect(_FakeClient())
+
+    async def replay(*args, **kwargs):
+        manager.session.answer_message_ids = {"new": ("live-answer",)}
+        return {"old": ("replayed-answer",)}
+
+    monkeypatch.setattr(server_module, "replay_session_history", replay)
+    await server.load_session(cwd="/workspace", session_id="s1")
+    assert manager.session.answer_message_ids == {"new": ("live-answer",)}
+
+
+@pytest.mark.anyio
 async def test_load_session_keeps_the_replayed_answer_a_bare_retry_withdraws(monkeypatch) -> None:
     manager = _FakeLoadManager(reused_existing=True)
     manager.session.answer_message_ids = {"before": ("before-the-reload",)}

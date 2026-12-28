@@ -1808,8 +1808,8 @@
         ["awaitable", "await self._bus.publish(Warning(code='service_session_incompatible', message=format_message(service_warning), display_message=service_warning, session_id=event.session_id))", "unresolved"],
         ["awaitable", "await self._bus.publish(Warning(code='sub_agents_reload_discarded', message=f'{len(paused_records)} paused sub-agent(s) from a previous session were discarded: {tool_names}', display_message=_RESTORE_SUB_AGENTS_DISCARDED.bind(discarded=len(paused_records), names=DisplaySequence(tuple(discarded_tools))), session_id=event.session_id))", "unresolved"],
         ["awaitable", "await self._writer.save_current_session(raise_on_error=bool(paused_records))", "unresolved"],
-        ["awaitable", "await store.load_session_for_replay(event.session_id)", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(SessionReplay.from_saved_state, checkpoint.saved_state, meta)", "unresolved"],
+        ["awaitable", "await store.load_session_for_replay(event.session_id, include_state=interactive)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(SessionReplay.from_saved_state, checkpoint.saved_state, meta, include_state=interactive)", "unresolved"],
         ["wrapper", "await record_workspace_use(self.workspaces.registry, session_workspace)", "unresolved", "chrys.orchestration.engine.workspaces.record_workspace_use"],
         ["awaitable", "await self._bus.publish(SessionRestored(workspace=session_workspace, session_id=event.session_id, agent_profile=profile_name, display_name=profile.display_name if profile else '', initial_agent_profile=meta.agent_profile_history[0] if meta is not None and meta.agent_profile_history else profile.display_name if profile else profile_name, message_count=meta.message_count if meta else 0, cwd_warning=cwd_warning, primary_cwd=target_cwd, recovered_from_sidecar=recovered_from_sidecar, replay=replay, working_dirs=[working_dir.path for working_dir in session_workdirs(self._session.workspace)]))", "unresolved"],
         ["wrapper", "await self._fire_session_restored_hook(restored_session_id=event.session_id, profile_name=profile_name)", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._fire_session_restored_hook"],
@@ -2924,6 +2924,31 @@
         ["wrapper", "await finish_close(asyncio.create_task(adapter.disconnect_all()))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ]
     },
+    "chrys.orchestration.rollback_picker": {
+      "RollbackPicker._project": [
+        ["awaitable", "await self._engine.begin_rollback_projection(session_id=session_id, session_generation=generation)", "unresolved"],
+        ["shield", "await asyncio.shield(task)", "unresolved"]
+      ],
+      "RollbackPicker._project.run": [
+        ["awaitable", "await read()", "unresolved"]
+      ],
+      "RollbackPicker.open": [
+        ["wrapper", "await self._project(session_id, generation, candidates)", "unresolved", "chrys.orchestration.rollback_picker.RollbackPicker._project"]
+      ],
+      "RollbackPicker.open.candidates": [
+        ["thread_pool", "await asyncio.to_thread(self._state)", "unresolved"]
+      ],
+      "RollbackPicker.open.load_preview": [
+        ["wrapper", "await self._project(session_id, generation, read)", "unresolved", "chrys.orchestration.rollback_picker.RollbackPicker._project"]
+      ],
+      "RollbackPicker.open.load_preview.read": [
+        ["awaitable", "await engine.rollback.project_files(target)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(render_plan_entries, tracker, target, state.workspace_cwd, plan)", "unresolved"]
+      ],
+      "RollbackPicker.targets": [
+        ["thread_pool", "await asyncio.to_thread(self._engine.available_rollback_turns)", "unresolved"]
+      ]
+    },
     "chrys.orchestration.session_hooks": {
       "SessionHookFactory.__call__": [
         ["awaitable", "await self._bus.publish(Warning(code='hooks_config_invalid', message=f'Global hooks config could not be loaded: {detail}.  Global hooks disabled.', display_message=_CONSTRUCTION_GLOBAL_HOOKS_INVALID.bind(detail=DisplayBlock(detail)), session_id=session_id, request_id=request_id))", "unresolved"],
@@ -2973,6 +2998,9 @@
       "ChrysSessionHost.cancel_workflow": [
         ["awaitable", "await self._bus.publish(WorkflowCancelRequest(run_id=run_id, session_id=self.workflow_session_id or None))", "unresolved"]
       ],
+      "ChrysSessionHost.history": [
+        ["awaitable", "await self._state_store.load_session_transcript(self.session_id, prefer_recovery=self._engine.recovered_from_sidecar, include_folds=True)", "unresolved"]
+      ],
       "ChrysSessionHost.iter_workflow_events": [
         ["sync_primitive", "async with self._run_lock", "unresolved"],
         ["async_context", "async with self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES)", "unresolved"],
@@ -2998,7 +3026,7 @@
       "ChrysSessionHost.restore_session": [
         ["wrapper", "await self._resolve_restore_session_id(session_id)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._resolve_restore_session_id"],
         ["awaitable", "await self._local.prepare_restore()", "unresolved"],
-        ["awaitable", "await SessionTransitions(self._bus).apply(request)", "unresolved"]
+        ["awaitable", "await self.transitions.apply(request)", "unresolved"]
       ],
       "ChrysSessionHost.run_until_final": [
         ["awaitable", "await _run()", "unresolved"],
@@ -4246,7 +4274,7 @@
         ["awaitable", "await self._bus.publish(response)", "unresolved"]
       ],
       "SessionRollbacks.commit": [
-        ["awaitable", "await self._bus.publish(command)", "unresolved"]
+        ["awaitable", "await SessionTransitions(self._bus).apply(command)", "unresolved"]
       ],
       "SessionRollbacks.preview": [
         ["awaitable", "await self._preview(target_turn)", "unresolved"]
@@ -6119,6 +6147,15 @@
         ["wrapper", "await run_spill_finalizer(finalize)", "unresolved", "chrys.service.tools.spill.run_spill_finalizer"]
       ]
     },
+    "chrys.service.mutations.diff": {
+      "SessionDiff.entries": [
+        ["wrapper", "await self.refresh()", "unresolved", "chrys.service.mutations.diff.SessionDiff.refresh"],
+        ["thread_pool", "await asyncio.to_thread(_read_entries, tracker.store, rows, max_bytes)", "unresolved"]
+      ],
+      "SessionDiff.refresh": [
+        ["awaitable", "await self._engine.refresh_mutation_attribution()", "unresolved"]
+      ]
+    },
     "chrys.service.mutations.git_state": {
       "_run_git_nul_stream": [
         ["subprocess", "proc.wait()", "unresolved"],
@@ -6677,6 +6714,16 @@
         ["wrapper", "await finish_close(worker)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ]
     },
+    "chrys.service.state.replay": {
+      "SessionHistory.location": [
+        ["awaitable", "await self._store.load_session_meta(session_id, prefer_recovery=True)", "unresolved"],
+        ["wrapper", "await run_abandonable('icode-workspace-folders', RestoreLocation.check, saved_cwd, workspace)", "unresolved", "chrys.foundation.util.abandonable.run_abandonable"]
+      ],
+      "SessionHistory.replay": [
+        ["awaitable", "await self._store.load_session_for_replay(event.session_id, prefer_recovery=event.recovered_from_sidecar)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(self._project, event.session_id, loaded)", "unresolved"]
+      ]
+    },
     "chrys.service.state.store": {
       "JsonFileStateStore.delete_session": [
         ["thread_pool", "await asyncio.to_thread(self._delete_session_sync, session_id, allow_active=allow_active)", "unresolved"]
@@ -6703,7 +6750,7 @@
         ["thread_pool", "await asyncio.to_thread(self._load_session_sync, session_id, prefer_recovery=prefer_recovery, owns_active_lock=owns_active_lock)", "unresolved"]
       ],
       "JsonFileStateStore.load_session_for_replay": [
-        ["thread_pool", "await asyncio.to_thread(self._load_session_for_replay_sync, session_id, prefer_recovery=prefer_recovery)", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(self._load_session_for_replay_sync, session_id, prefer_recovery=prefer_recovery, include_state=include_state)", "unresolved"]
       ],
       "JsonFileStateStore.load_session_meta": [
         ["thread_pool", "await asyncio.to_thread(self._load_session_meta_sync, session_id, prefer_recovery=prefer_recovery, strict=strict)", "unresolved"]

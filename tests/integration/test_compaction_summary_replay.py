@@ -750,6 +750,12 @@ async def test_a_plain_string_fold_summary_is_read_by_every_surface(tmp_path) ->
     loaded = await store.load_session_for_replay("s1")
     assert loaded is not None
     assert loaded.transcript.folds[0].summary == "hello"
+    lightweight = await store.load_session_for_replay("s1", include_state=False)
+    assert lightweight is not None
+    assert lightweight.state == {}
+    assert lightweight.transcript.messages == loaded.transcript.messages
+    assert [fold.summary for fold in lightweight.transcript.folds] == ["hello"]
+    assert lightweight.transcript.folds[0].raw_block == loaded.transcript.folds[0].raw_block
 
     client = _ReplayClient()
     await _load_acp(store, client)

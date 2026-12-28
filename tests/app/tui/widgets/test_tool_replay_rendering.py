@@ -13,7 +13,6 @@ from textual.widget import Widget
 
 from chrys.app.tui.widgets.chat import panel as chat_panel_module
 from chrys.app.tui.widgets.chat import replay_mount as replay_mount_module
-from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotRef
 from chrys.app.tui.widgets.chat.messages import (
     AgentMessage,
     UserMessage,
@@ -40,6 +39,7 @@ from chrys.foundation.tool_result_metadata import (
     TOOL_INTERRUPTED_METADATA_KEY,
 )
 from chrys.foundation.trajectory_timing import TRAJECTORY_TIMING_KEY
+from chrys.service.mutations.file_snapshot import FileSnapshotRef
 from chrys.service.mutations.store import SnapshotStore
 from tests.support.async_tasks import running_task, wait_for_completion, wait_for_started
 from tests.support.tui_helpers import (

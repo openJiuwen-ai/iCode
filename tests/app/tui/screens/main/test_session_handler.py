@@ -17,12 +17,10 @@ from textual.widgets import Static
 from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.screens.main.session_handlers import RestoreRequest
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, RunState
-from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotRef, file_snapshot_inline_char_limit
 from chrys.app.tui.widgets.chat.messages import ErrorMessage, UserMessage
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
-from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     Error,
     ProfileSwitched,
@@ -39,7 +37,9 @@ from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.util.session_ids import session_short_id
 from chrys.kernel import Message
 from chrys.orchestration.engine.build import builder
+from chrys.sdk import SessionHistory
 from chrys.service.llm.clients import create_client
+from chrys.service.mutations.file_snapshot import FileSnapshotRef, file_snapshot_inline_char_limit
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource
@@ -768,9 +768,8 @@ def test_load_file_edit_snapshots_uses_loaded_state_not_primary_session_file(tmp
             "contents": [{"type": "function_call", "name": "edit_file", "call_id": "fw-call"}],
         }
     ]
-    screen = SimpleNamespace(is_mounted=True, _services=MainScreenServices(bus=EventBus(), state_store=store))
 
-    snapshots = make_session_handler(screen).load_file_edit_snapshots("sid", messages, recovered_state)
+    snapshots = SessionHistory(store).file_snapshots("sid", messages, recovered_state)
 
     assert snapshots == {"fw-call": [("before", "after")]}
 
@@ -793,9 +792,8 @@ def test_load_file_edit_snapshots_skips_marker_carried_file_calls(tmp_path: Path
             "contents": [{"type": "function_call", "name": "edit_file", "call_id": "fw-call"}],
         },
     ]
-    screen = SimpleNamespace(is_mounted=True, _services=MainScreenServices(bus=EventBus(), state_store=store))
 
-    snapshots = make_session_handler(screen).load_file_edit_snapshots("sid", messages, recovered_state)
+    snapshots = SessionHistory(store).file_snapshots("sid", messages, recovered_state)
 
     assert snapshots == {"fw-call": [("before", "after")]}
 
@@ -811,13 +809,15 @@ def test_load_file_edit_snapshots_externalizes_large_snapshot(tmp_path: Path) ->
             "contents": [{"type": "function_call", "name": "edit_file", "call_id": "fw-call"}],
         }
     ]
-    screen = SimpleNamespace(is_mounted=True, _services=MainScreenServices(bus=EventBus(), state_store=store))
 
-    snapshots = make_session_handler(screen).load_file_edit_snapshots("sid", messages, recovered_state)
+    snapshots = SessionHistory(store).file_snapshots("sid", messages, recovered_state)
 
     payload = snapshots["fw-call"][0]
     assert isinstance(payload, FileSnapshotRef)
     assert payload.resolve() == ("before", large_after)
+    [hashes] = tracker.get_turn_file_summary(1).values()
+    metadata = {"file_snapshot": ("before", large_after), "file_mutation_hashes": hashes}
+    assert SessionHistory(store).live_file_snapshot("sid", metadata) == payload
 
 
 def test_load_file_edit_snapshots_truthy_unhashable_id_discards_all_buckets(tmp_path: Path) -> None:
@@ -836,9 +836,8 @@ def test_load_file_edit_snapshots_truthy_unhashable_id_discards_all_buckets(tmp_
             ],
         }
     ]
-    screen = SimpleNamespace(is_mounted=True, _services=MainScreenServices(bus=EventBus(), state_store=store))
 
-    snapshots = make_session_handler(screen).load_file_edit_snapshots("sid", messages, recovered_state)
+    snapshots = SessionHistory(store).file_snapshots("sid", messages, recovered_state)
 
     assert snapshots == {}
 
@@ -858,8 +857,7 @@ def test_load_file_edit_snapshots_falsy_unhashable_id_skipped_buckets_kept(tmp_p
             ],
         }
     ]
-    screen = SimpleNamespace(is_mounted=True, _services=MainScreenServices(bus=EventBus(), state_store=store))
 
-    snapshots = make_session_handler(screen).load_file_edit_snapshots("sid", messages, recovered_state)
+    snapshots = SessionHistory(store).file_snapshots("sid", messages, recovered_state)
 
     assert snapshots == {"fw-call": [("before", "after")]}

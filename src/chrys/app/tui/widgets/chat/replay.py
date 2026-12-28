@@ -78,9 +78,9 @@ from chrys.service.text_blocks import join_text_blocks, reconstruct_text_blocks,
 if TYPE_CHECKING:
     from textual.widget import Widget
 
-    from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotKey
     from chrys.foundation.models.invocations import ContentChannel
     from chrys.service.context.providers.history import CompressedBlock
+    from chrys.service.mutations.file_snapshot import FileSnapshotKey
     from chrys.service.state.folds import FoldItem
 
 _REPLAY_ONLY_CONTENT_KEYS = {

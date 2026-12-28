@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from chrys.app.tui.util.mutation_sources import merge_mutation_source
+from chrys.service.mutations.diff_entries import merge_mutation_source
 from chrys.service.mutations.types import MutationSource
 
 

@@ -368,7 +368,7 @@ def test_read_shell_snapshots_marks_survivor_contested_on_mixed_path(tracker: Mu
 
 def test_turn_entries_ignore_foreign_metadata(tracker: MutationTracker, tmp_path: Path) -> None:
     """A peer's op/old_path/source must not leak onto our folded row."""
-    from chrys.app.tui.screens.diff.screen import _build_period_entries
+    from chrys.service.mutations.diff import _build_period_entries
 
     f = tmp_path / "shared.txt"
     _write(f, "base")
@@ -395,7 +395,7 @@ def test_turn_entries_ignore_foreign_metadata(tracker: MutationTracker, tmp_path
 
 
 def test_session_entries_ignore_foreign_move_metadata(tracker: MutationTracker, tmp_path: Path) -> None:
-    from chrys.app.tui.screens.diff.screen import _build_session_entries
+    from chrys.service.mutations.diff import _build_session_entries
 
     f = tmp_path / "shared.txt"
     other = tmp_path / "elsewhere.txt"

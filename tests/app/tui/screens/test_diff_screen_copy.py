@@ -12,8 +12,8 @@ from textual.selection import Selection
 
 from chrys.app.tui.clipboard import wait_for_clipboard
 from chrys.app.tui.screens.diff.screen import DiffScreen
-from chrys.app.tui.util.diff_entries import DiffFileEntry
 from chrys.app.tui.widgets.diff_view.code import CodeColumn
+from chrys.service.mutations.diff_entries import DiffFileEntry
 from chrys.service.mutations.types import MutationOp
 
 

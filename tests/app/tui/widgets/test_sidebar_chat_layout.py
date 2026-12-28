@@ -16,11 +16,11 @@ from textual.widgets import Static, Tree
 from chrys.app.tui import i18n as tui_i18n
 from chrys.app.tui.i18n import LocaleController
 from chrys.app.tui.theme import CHRYS_ANSI_THEME, CHRYS_THEME
-from chrys.app.tui.util.diff_entries import DiffFileEntry
 from chrys.app.tui.widgets.sidebar.diff_preview import DiffPreview, SidebarChatPanel
 from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
 from chrys.app.tui.widgets.sidebar.toc import ConversationToc, TocItem
 from chrys.foundation.config.settings import Settings
+from chrys.service.mutations.diff_entries import DiffFileEntry
 from chrys.service.mutations.types import MutationOp
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_helpers import (

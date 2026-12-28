@@ -19,8 +19,8 @@ from textual.widgets._select import SelectCurrent, SelectOverlay
 from chrys.app.tui.i18n import LocaleController
 from chrys.app.tui.screens.diff.rollback_modal import RollbackModal
 from chrys.app.tui.screens.diff.screen import CheckableTree, DiffPeriodPane
-from chrys.app.tui.util.diff_entries import DiffFileEntry
 from chrys.foundation.config.settings import Settings
+from chrys.service.mutations.diff_entries import DiffFileEntry
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource
@@ -56,14 +56,13 @@ async def test_dialog_turn_axis_notes_column_titles_and_actions(
     controller = LocaleController(Settings(locale=locale))
     tracker = _tracker(tmp_path, file_turn)
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 16, 17, 18, 19],
         current_turn=20,
         initial_selection=target,
         cwd=str(tmp_path),
         turn_prompts={turn: f"Question {turn}" for turn in [1, 17, 18, 19, 20]},
         locale_controller=controller,
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     host.locale_controller = controller
@@ -147,25 +146,21 @@ async def test_pruned_picker_has_only_retained_turns_and_keyboard_can_choose(
 
     async def load_state() -> SimpleNamespace:
         return SimpleNamespace(
-            tracker=tracker,
             available_turns=[16, 17, 18, 19],
             current_turn=20,
             workspace_cwd=str(tmp_path),
             turn_prompts={17: "Earlier", 18: "Next"},
-            projection_acquire=None,
-            projection_release=None,
-            load_plan=plan_loader(tracker, str(tmp_path)),
+            load_preview=plan_loader(tracker, str(tmp_path)),
         )
 
     modal = RollbackModal(
-        tracker=None if deferred else tracker,
         available_turns=[] if deferred else [16, 17, 18, 19],
         current_turn=20,
         cwd=str(tmp_path),
         turn_prompts={17: "Earlier", 18: "Next"},
         load_state=load_state if deferred else None,
         locale_controller=controller,
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     host.locale_controller = controller
@@ -195,14 +190,13 @@ async def test_range_note_too_long_for_its_line_shows_only_the_discarded_turns(t
     controller = LocaleController(Settings(locale=locale))
     tracker = _tracker(tmp_path, 17)
     modal = RollbackModal(
-        tracker=tracker,
         available_turns=[0, 16, 17, 18, 19],
         current_turn=20,
         initial_selection=16,
         cwd=str(tmp_path),
         turn_prompts={},
         locale_controller=controller,
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     host.locale_controller = controller

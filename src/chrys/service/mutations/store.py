@@ -1102,6 +1102,13 @@ class SnapshotStore:
         except OSError:
             return False, None
 
+    def blob_size(self, content_hash: str) -> int:
+        """Input bytes for a pending read. Unavailable blobs are reported by read_blob."""
+        try:
+            return (self._dir / content_hash).stat().st_size
+        except OSError:
+            return 0
+
     def read_blob(self, content_hash: str) -> bytes | None:
         """Read blob content by its SHA-256 hash.
 

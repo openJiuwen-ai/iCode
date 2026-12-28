@@ -6,14 +6,10 @@ from __future__ import annotations
 
 import pytest
 
-from chrys.app import workspace_commands
-from chrys.app.workspace_commands import (
-    WorkspaceCommand,
-    WorkspaceCommandReply,
-    manage_workspace,
-    parse_workspace_command,
-)
+from chrys.app.workspace_commands import parse_workspace_command
 from chrys.foundation.i18n.formatting import format_message
+from chrys.service.workspaces import commands as workspace_commands
+from chrys.service.workspaces.commands import WorkspaceCommand, WorkspaceCommandReply, manage_workspace
 from chrys.service.workspaces.registry import WorkspaceRegistry
 from tests.support.workspace_engine import workspace_case as workspace_case
 

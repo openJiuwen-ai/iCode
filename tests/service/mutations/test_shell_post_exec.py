@@ -16,10 +16,10 @@ from pathlib import Path
 
 import pytest
 
-from chrys.app.tui.screens.diff.rollback_modal import _entries_for_target
 from chrys.foundation.platform import get_platform
 from chrys.service.mutations.detector import ShellMutationDetector
 from chrys.service.mutations.pipeline import _record_shell_observations, _ShellObservation
+from chrys.service.mutations.rollback_entries import _entries_for_target
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationLog, MutationOp, MutationSource

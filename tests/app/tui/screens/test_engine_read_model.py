@@ -8,7 +8,7 @@ import asyncio
 import threading
 from types import SimpleNamespace
 
-from chrys.app.tui.screens.main.engine_read_model import EngineReadModel
+from chrys.sdk import RollbackPicker
 
 
 def test_engine_read_model_loads_rollback_state_off_event_loop() -> None:
@@ -30,7 +30,12 @@ def test_engine_read_model_loads_rollback_state_off_event_loop() -> None:
         turn_prompt_previews=dict,
     )
 
-    state = asyncio.run(EngineReadModel(engine).load_rollback_state())
+    async def begin(**_):
+        return "token"
+
+    engine.begin_rollback_projection = begin
+    engine.finish_rollback_projection = lambda owner: None
+    state = asyncio.run(RollbackPicker(engine).open("session", 1, 7, lambda: None))
 
     assert state is not None
     assert len(state_threads) == 1
@@ -46,7 +51,7 @@ def test_engine_read_model_returns_no_rollback_state_without_tracker() -> None:
         turn_prompt_previews=lambda: {1: "first"},
     )
 
-    assert EngineReadModel(engine).rollback_state() is None
+    assert RollbackPicker(engine)._state() is None
 
 
 def test_engine_read_model_returns_no_rollback_state_without_available_turns() -> None:
@@ -58,7 +63,7 @@ def test_engine_read_model_returns_no_rollback_state_without_available_turns() -
         turn_prompt_previews=lambda: {1: "first"},
     )
 
-    assert EngineReadModel(engine).rollback_state() is None
+    assert RollbackPicker(engine)._state() is None
 
 
 def test_engine_read_model_builds_rollback_state() -> None:
@@ -74,17 +79,17 @@ def test_engine_read_model_builds_rollback_state() -> None:
         turn_prompt_previews=lambda: {1: "first", 2: "second"},
     )
 
-    state = EngineReadModel(engine).rollback_state()
+    state = RollbackPicker(engine)._state()
 
     assert state is not None
-    assert state.tracker is tracker
+    assert not hasattr(state, "tracker")
     assert state.available_turns == [1, 2]
     assert state.current_turn == 3
     assert state.conversation_revision == 7
     assert state.build_generation == 11
     assert state.workspace_cwd == "/repo/workspace"
     assert state.turn_prompts == {1: "first", 2: "second"}
-    assert state.load_plan is None
+    assert state.load_preview is None
 
 
 def test_backend_peer_check_uses_the_workspace_for_scope_and_fallback() -> None:

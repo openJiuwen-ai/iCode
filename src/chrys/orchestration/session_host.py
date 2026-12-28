@@ -99,7 +99,15 @@ from chrys.orchestration.local_session import LocalSession
 from chrys.orchestration.workflows.catalog import WorkflowCatalog
 from chrys.orchestration.workflows.preview import PreparedWorkflow
 from chrys.orchestration.workflows.runner import WorkflowRunResult
-from chrys.sdk import ApprovalModes, SessionRollbacks, SessionSettings, SessionTransitions, SessionTurns, TurnInputs
+from chrys.sdk import (
+    ApprovalModes,
+    SessionDiff,
+    SessionRollbacks,
+    SessionSettings,
+    SessionTransitions,
+    SessionTurns,
+    TurnInputs,
+)
 from chrys.sdk import Cancelled as Cancelled
 from chrys.sdk import EndTurn as EndTurn
 from chrys.sdk import Errored as Errored
@@ -113,7 +121,7 @@ from chrys.service.profiles.file_scan import unreadable_notes
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import bind_saved_model_name
 from chrys.service.state.store import AmbiguousSessionIdError as AmbiguousSessionIdError
-from chrys.service.state.store import JsonFileStateStore, StartupSessionInUseError, StateStore
+from chrys.service.state.store import JsonFileStateStore, SessionTranscript, StartupSessionInUseError, StateStore
 from chrys.service.workflows.discovery import Discovery
 from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED
@@ -453,6 +461,22 @@ class ChrysSessionHost:
         return SessionSettings(self._bus, session_id=lambda: self.session_id)
 
     @property
+    def transitions(self) -> SessionTransitions:
+        return SessionTransitions(self._bus)
+
+    @property
+    def diffs(self) -> SessionDiff:
+        return SessionDiff(self._state_store, self._engine)
+
+    async def history(self) -> SessionTranscript | None:
+        """Read the current session's persisted transcript, including compressed segments."""
+        if not self.session_id:
+            return None
+        return await self._state_store.load_session_transcript(
+            self.session_id, prefer_recovery=self._engine.recovered_from_sidecar, include_folds=True
+        )
+
+    @property
     def rollbacks(self) -> SessionRollbacks:
         # The producer can finish while the reader is still rendering the final reply.
         return SessionRollbacks(
@@ -639,7 +663,7 @@ class ChrysSessionHost:
         )
 
         try:
-            result = await SessionTransitions(self._bus).apply(request)
+            result = await self.transitions.apply(request)
         finally:
             if request.result is None or request.result.runtime_session_id is None:
                 self._started = False

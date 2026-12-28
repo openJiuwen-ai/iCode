@@ -18,6 +18,7 @@ from chrys.app.tui.widgets.diff_view.inline import InlineUnifiedDiffLines
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.tool_result_metadata import TOOL_FAILED_METADATA_KEY, TOOL_RESULT_METADATA_KEY
 from chrys.kernel import Message
+from chrys.sdk import SessionHistory
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource
@@ -83,7 +84,9 @@ async def test_rejected_then_approved_snapshots_survive_restore_without_a_reject
     await store.save_session("sid", state)
     loaded = await store.load_session("sid")
     screen = SimpleNamespace(_services=MainScreenServices(bus=EventBus(), state_store=store))
-    snapshots = await asyncio.to_thread(make_session_handler(screen).load_file_edit_snapshots, "sid", messages, loaded)
+    snapshots = await asyncio.to_thread(
+        SessionHistory(make_session_handler(screen).state_store).file_snapshots, "sid", messages, loaded
+    )
     if reuse_call_id:
         assert snapshots == {"reused": [("before\n", "before\n"), ("before\n", "after\n")]}
     else:

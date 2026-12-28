@@ -22,10 +22,10 @@ from chrys.app.tui.screens.main.diff_controller import (
     sorted_preview_entries,
 )
 from chrys.app.tui.theme import TuiVariableDefaultsMixin
-from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffLoadResult
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
 from chrys.app.tui.widgets.sidebar.diff_preview import DiffPreview, SidebarChatPanel
 from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
+from chrys.service.mutations.diff_entries import DiffFileEntry, DiffLoadResult
 from chrys.service.mutations.types import MutationOp
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_helpers import hide_sidebar_tab_before_layout

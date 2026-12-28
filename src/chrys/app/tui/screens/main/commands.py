@@ -27,17 +27,12 @@ from chrys.app.tui.widgets.chrome.commands import (
     is_slash_command_candidate,
 )
 from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft, expand_draft
-from chrys.app.workspace_commands import (
-    WORKSPACE,
-    WORKSPACE_ACTIONS,
-    WORKSPACE_DESCRIPTION,
-    WorkspaceCommand,
-    parse_workspace_command,
-)
+from chrys.app.workspace_commands import WORKSPACE, WORKSPACE_ACTIONS, WORKSPACE_DESCRIPTION, parse_workspace_command
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.text.slash import parse_slash_draft
+from chrys.service.workspaces.commands import WorkspaceCommand
 
 
 def prepare_workspace_dispatch(argument: str, draft: ChatDraft | None) -> PreparedSlashCommand | None:

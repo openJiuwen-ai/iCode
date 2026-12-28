@@ -539,7 +539,7 @@ async def test_acp_set_workspace_and_cold_load_preserve_configuration_hints(work
 
 @pytest.mark.parametrize("entry", ["set_workspace", "slash"])
 async def test_workspace_install_failure_still_synchronizes_runtime(workspace_case, tmp_path, monkeypatch, entry):
-    from chrys.app.workspace_commands import WorkspaceCommand
+    from chrys.service.workspaces.commands import WorkspaceCommand
 
     manager, session = await _active(workspace_case, tmp_path)
     destination = tmp_path / "destination"

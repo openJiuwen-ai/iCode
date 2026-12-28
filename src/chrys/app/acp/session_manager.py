@@ -37,14 +37,7 @@ from chrys.app.workspace_commands import (
     ACP_MOVED_TO_UNSPECIFIED,
     ACP_MOVED_WITH_HISTORY,
     ACP_OPEN_PRIMARY_IN_EDITOR,
-    ADD_REFERENCE_FOLDERS_HINT,
-    WORKSPACE_CREATED,
     WORKSPACE_UPDATE_FAILED,
-    WorkspaceCommand,
-    WorkspaceCommandReply,
-    find_workspace_by_name,
-    manage_workspace,
-    workspace_change,
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.context import EvalContext
@@ -73,6 +66,7 @@ from chrys.foundation.events.types import (
     ModelProfileSwitched,
     ProfileSwitched,
     RollbackResult,
+    SessionRestored,
     SessionTransitionResult,
     SetModelProfile,
     SettingsReload,
@@ -82,7 +76,6 @@ from chrys.foundation.events.types import (
     UserRollback,
     Warning,
     WorkspaceChange,
-    WorkspaceOperation,
     WorkspaceUpdated,
 )
 from chrys.foundation.i18n import DisplayPath
@@ -112,10 +105,12 @@ from chrys.sdk import (
     ApprovalMode,
     ApprovalModeResult,
     ApprovalModes,
+    EventSubscription,
     RollbackPreview,
     SessionEvents,
     SessionRollbacks,
     SessionSettings,
+    SessionTransitions,
     SettingsChange,
 )
 from chrys.service.mcp.adapter import MCPAdapter
@@ -145,6 +140,7 @@ from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_
 from chrys.service.profiles.models.serializer import delete_profile as delete_model_profile
 from chrys.service.profiles.models.serializer import save_profile as save_model_profile
 from chrys.service.profiles.reload import ProfileReload
+from chrys.service.state.replay import RestoreLocation
 from chrys.service.state.store import (
     ChatSessionMeta,
     JsonFileStateStore,
@@ -154,6 +150,16 @@ from chrys.service.state.store import (
 )
 from chrys.service.tools.names import chrys_reserved_tool_names
 from chrys.service.trajectory.state import TurnRecord
+from chrys.service.workspaces.commands import (
+    ADD_REFERENCE_FOLDERS_HINT,
+    WORKSPACE_CREATED,
+    WorkspaceCommand,
+    WorkspaceCommandReply,
+    align_membership,
+    find_workspace_by_name,
+    manage_workspace,
+    workspace_change,
+)
 from chrys.service.workspaces.paths import (
     NAMED_PRIMARY_MISSING,
     MissingWorkspacePrimary,
@@ -586,6 +592,7 @@ class ManagedLoadResult:
     session: ManagedSession
     reused_existing: bool
     recovered_from_sidecar: bool = False
+    transcript: SessionTranscript | None = None
 
 
 class AcpSessionManager:
@@ -1224,8 +1231,20 @@ class AcpSessionManager:
                     warnings.append(registry_unreadable_warning(canonical_id, snapshot.error))
                 raise AcpSessionError(str(exc)) from exc
             host.engine.pin_ask_user_timeout()
+            transcript = None
+
+            async def restored(event: SessionRestored) -> None:
+                nonlocal transcript
+                if event.session_id == canonical_id and event.replay is not None:
+                    transcript = event.replay.transcript
+
             try:
-                await self._start_host(host, warnings)
+                observer = SessionEvents(host.event_bus)
+                try:
+                    await observer.observe(EventSubscription(SessionRestored, restored))
+                    await self._start_host(host, warnings)
+                finally:
+                    await observer.close()
                 if host.session_id != canonical_id or host.engine.current.loaded is None:
                     raise AcpSessionError("Session history was restored, but no live runtime is available.")
             except BaseException as exc:
@@ -1249,6 +1268,7 @@ class AcpSessionManager:
                 session=managed,
                 reused_existing=False,
                 recovered_from_sidecar=host.engine.recovered_from_sidecar,
+                transcript=transcript,
             )
 
     def _saved_session_lock(self, session_id: str) -> asyncio.Lock:
@@ -1569,7 +1589,7 @@ class AcpSessionManager:
                     reserved = False
                     cancelled = None
                     try:
-                        await session.host.event_bus.publish(command)
+                        await SessionTransitions(session.host.event_bus).apply(command)
                     except asyncio.CancelledError as exc:
                         cancelled = exc
                     result = command.result
@@ -1967,7 +1987,7 @@ class AcpSessionManager:
 
         await bus.subscribe(Warning, receive)
         try:
-            await bus.publish(command)
+            await SessionTransitions(bus).apply(command)
         finally:
             await bus.unsubscribe(Warning, receive)
         result = command.result
@@ -2330,15 +2350,16 @@ class AcpSessionManager:
     ) -> Workspace | None:
         snapshot = store_workspace_snapshot(self._state_store) if snapshot is None else snapshot
         workspace = snapshot.session_workspace(meta.session_id)
-        saved_cwd = _catalog_cwd(meta.primary_cwd, workspace)
+        location = RestoreLocation.check(meta.primary_cwd, workspace)
+        saved_cwd = location.path
         if not saved_cwd:
             msg = (
                 f"Session '{session_short_id(meta.session_id)}' has no saved cwd metadata and cannot be loaded "
                 "over ACP."
             )
             raise AcpSessionError(msg)
-        resolved = resolve_workspace_directory(saved_cwd) if workspace is not None else saved_cwd
-        if resolved is None or not os.path.isdir(resolved):
+        resolved = location.resolved
+        if resolved is None:
             if workspace is not None:
                 raise AcpSessionError(str(MissingWorkspacePrimary(saved_cwd, workspace_name=workspace.name)))
             msg = (
@@ -2719,14 +2740,9 @@ def select_workspace_for_acp(
     snapshot = registry.snapshot()
     if snapshot.error is not None:
         return WorkspaceCommandReply((snapshot.error.display_message,), error=True)
-    saved_id = snapshot.workspace_id_for_session(session_id)
     if is_unspecified_workspace_name(name):
         change = (
-            workspace_change(None, session_id)
-            if current is not None
-            else WorkspaceChange(workspace_operation=WorkspaceOperation.ALIGN_MEMBERSHIP, session_id=session_id)
-            if saved_id is not None
-            else None
+            workspace_change(None, session_id) if current is not None else align_membership(snapshot, session_id, None)
         )
         return WorkspaceCommandReply((ACP_MOVED_TO_UNSPECIFIED.bind(),), change)
     try:
@@ -2734,13 +2750,7 @@ def select_workspace_for_acp(
     except WorkspaceRegistryError as error:
         return WorkspaceCommandReply((error.display_message,), error=True)
     if current is not None and current.id == target.id:
-        change = (
-            WorkspaceChange(
-                workspace_operation=WorkspaceOperation.ALIGN_MEMBERSHIP, workspace_id=current.id, session_id=session_id
-            )
-            if saved_id != target.id
-            else None
-        )
+        change = align_membership(snapshot, session_id, current.id)
         return WorkspaceCommandReply(
             (ACP_ALREADY_IN_WORKSPACE.bind(name=target.name),), change, observed_workspace=target
         )

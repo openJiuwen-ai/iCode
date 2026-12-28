@@ -562,9 +562,9 @@ async def test_diff_screen_footer_uses_controller_and_localizes_without_main_tra
     from textual.widgets._footer import FooterKey
 
     from chrys.app.tui.screens.diff.screen import DiffScreen
-    from chrys.app.tui.util.diff_entries import DiffFileEntry
     from chrys.app.tui.widgets.chat.panel import ChatPanel
     from chrys.app.tui.widgets.chrome.footer import ChrysFooter
+    from chrys.service.mutations.diff_entries import DiffFileEntry
     from chrys.service.mutations.types import MutationOp
 
     entry = DiffFileEntry(
@@ -646,8 +646,8 @@ async def test_diff_screen_resume_syncs_footer_bindings(
     from textual import events
 
     from chrys.app.tui.screens.diff.screen import DiffScreen
-    from chrys.app.tui.util.diff_entries import DiffFileEntry
     from chrys.app.tui.widgets.chrome.footer import ChrysFooter
+    from chrys.service.mutations.diff_entries import DiffFileEntry
     from chrys.service.mutations.types import MutationOp
 
     entry = DiffFileEntry(

@@ -388,6 +388,29 @@ async def test_rollback_preview_and_commit_match_local_sdk_over_real_stdio(
                 assert (receipt.error.code if receipt.error else None) == wire["errorCode"]
                 assert host.engine.current_turn_number == 1
             assert sum(m == "chrys/rollback_result" for m, _ in client.ext_notifications) == 1
+            await agent.close_session(session_id=sid)
+            await agent.load_session(cwd=str(workspace), session_id=sid)
+            history = await extensions.history(str(workspace))
+            local_history = await host.history()
+            assert local_history is not None
+            assert (
+                [turn.turn_number for turn in local_history.turns]
+                == [row["turnNumber"] for row in history["turns"]]
+                == [1]
+            )
+            assert [item["role"] for item in local_history.messages] == [
+                row["message"]["role"] for row in history["messages"]
+            ]
+            from chrys.sdk import WorkspaceChange
+
+            new_cwd = workspace / "subdir"
+            new_cwd.mkdir()
+            changed = await host.transitions.apply(
+                WorkspaceChange(session_id=host.session_id, primary_cwd=str(new_cwd))
+            )
+            wire_change = await extensions.set_workspace(str(new_cwd))
+            assert changed is not None and changed.workspace_update is not None and changed.error is None
+            assert Path(changed.workspace_update.primary_cwd) == Path(wire_change["primaryCwd"]) == new_cwd.resolve()
             assert len(model.main_requests) == 2
             await agent.close_session(session_id=sid)
     finally:
@@ -443,6 +466,13 @@ async def test_local_and_stdio_restore_only_the_confirmed_file_once(
                 assert isinstance(await host.turns.prompt(prompt), EndTurn)
                 assert (await agent.prompt(prompt=[text_block(prompt)], session_id=sid)).stop_reason == "end_turn"
             assert here.read_bytes() == there.read_bytes() == b"nested permission bridge"
+            local_entries = await host.diffs.entries(path=str(here), turn=2)
+            remote_entries = (await remote.diff(path=str(there), turn=2))["entries"]
+            assert len(local_entries) == len(remote_entries) == 1
+            local_entry, remote_entry = local_entries[0], remote_entries[0]
+            assert local_entry.after_text == remote_entry["afterText"] == "nested permission bridge"
+            assert local_entry.operation.value == remote_entry["operation"] == "create"
+            assert local_entry.after_hash == remote_entry["afterHash"]
             local_view = await host.rollbacks.preview(1)
             remote_view = await remote.preview_rollback(1)
             assert local_view.paths == (str(here),)

@@ -28,9 +28,7 @@ from textual.widgets import Button, Static, Tab, TabbedContent, Tabs, Tree
 
 from chrys.app.tui.i18n import LocaleController
 from chrys.app.tui.screens.main.commands import SlashCommandActions
-from chrys.app.tui.screens.main.diff_controller import LiveDiffTracker
 from chrys.app.tui.screens.main.event_handlers import BackendEventCallbacks, BackendEventHandler
-from chrys.app.tui.screens.main.live_diff import LiveFileMutation
 from chrys.app.tui.screens.main.session_handlers import SessionCallbacks, SessionHandler
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState
 from chrys.app.tui.screens.main.suggestions import SuggestionCallbacks, SuggestionHandler
@@ -59,6 +57,7 @@ from chrys.foundation.events.types import ApprovalResponse
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.i18n.formatting import format_message
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.mutations.live_diff import LiveDiffTracker, LiveFileMutation
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.waiting import wait_for
 

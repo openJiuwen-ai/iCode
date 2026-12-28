@@ -46,7 +46,6 @@ from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.widgets import PromptDraft
 from chrys.app.tui.widgets.btw import BtwPanel
 from chrys.app.tui.widgets.chat.delegations import SubAgentLink
-from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotKey, FileSnapshotPayload
 from chrys.app.tui.widgets.chat.messages import ERROR_RETRY_ACTION
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.session_json import SessionJsonPanel
@@ -83,6 +82,7 @@ from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.text.draft_references import DraftReferences
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.mutations.file_snapshot import FileSnapshotKey, FileSnapshotPayload
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
 from chrys.service.trajectory.session import trajectory_events_path
 
@@ -92,11 +92,9 @@ if TYPE_CHECKING:
     from chrys.app.tui.app import ChrysApp
     from chrys.app.tui.i18n import LocaleController
     from chrys.app.tui.screens.diff import RollbackProgressModal
-    from chrys.app.tui.screens.diff.rollback_modal import RollbackModalState
-    from chrys.app.tui.screens.main.engine_read_model import RollbackReadState
     from chrys.app.tui.screens.main.screen import MainScreen
     from chrys.app.tui.screens.main.state import MainScreenState
-    from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffFocus, DiffLoadResult
+    from chrys.app.tui.util.diff_entries import DiffFocus
     from chrys.app.tui.widgets.chrome.commands import ManPageSpec
     from chrys.foundation.events.types import CompactionSample
     from chrys.foundation.i18n import MessageRef
@@ -105,7 +103,9 @@ if TYPE_CHECKING:
     from chrys.foundation.models.invocations import ContentChannel
     from chrys.foundation.models.session_surface import SessionSurface
     from chrys.foundation.models.todos import TodoItem
+    from chrys.sdk import RollbackReadState
     from chrys.service.approval.judge import JudgeVerdict
+    from chrys.service.mutations.diff_entries import DiffFileEntry, DiffLoadResult
     from chrys.service.state.folds import FoldItem
     from chrys.service.state.store import StateStore
 
@@ -858,13 +858,10 @@ class MainScreenViewAdapter:
     ) -> None:
         from chrys.app.tui.screens.diff import RollbackModal
 
-        # RollbackReadState explicitly provides every RollbackModalState member.
-        modal_load_state = cast("Callable[[], Awaitable[RollbackModalState | None]]", load_state)
         modal = RollbackModal(
-            tracker=None,
             available_turns=[],
             cwd=cwd,
-            load_state=modal_load_state,
+            load_state=load_state,
             locale_controller=self._locale_controller,
             initial_selection=initial_selection,
         )

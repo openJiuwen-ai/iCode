@@ -15,12 +15,12 @@ from textual.widgets import TabbedContent, TabPane
 
 from chrys.app.tui.screens.diff.comment_bar import DiffCommentBar, DiffCommentInput
 from chrys.app.tui.screens.diff.screen import DiffPeriodPane, DiffScreen
-from chrys.app.tui.util.diff_entries import DiffFileEntry
 from chrys.app.tui.widgets.chat.quote_popup import QuoteSelectionPopup
 from chrys.app.tui.widgets.chrome.input_bar import InputBar, _ChatTextArea
 from chrys.app.tui.widgets.diff_view import CodeColumn, DiffView
 from chrys.app.tui.widgets.diff_view.gutter import GutterColumn
 from chrys.app.tui.widgets.diff_view.rows import RowKind, Side
+from chrys.service.mutations.diff_entries import DiffFileEntry
 from chrys.service.mutations.types import MutationOp
 from tests.app.tui.screens._rollback_preview import plan_loader
 from tests.support.diff_quote_text import diff_quote_text
@@ -516,7 +516,7 @@ async def test_rollback_diff_has_no_comment_capability(tmp_path) -> None:
 
     tracker = await asyncio.to_thread(_make_tracker_with_two_changes, tmp_path)
     modal = RollbackModal(
-        tracker, [0, 1], cwd=str(tmp_path), initial_selection=0, load_plan=plan_loader(tracker, str(tmp_path))
+        [0, 1], cwd=str(tmp_path), initial_selection=0, load_preview=plan_loader(tracker, str(tmp_path))
     )
     app = _Host()
     async with app.run_test(size=(100, 30)) as pilot:
@@ -1214,7 +1214,7 @@ async def test_empty_session_diff_notifies_and_closes_even_with_repository_chang
 ) -> None:
     import asyncio
 
-    from chrys.app.tui.util.diff_entries import DiffLoadResult
+    from chrys.service.mutations.diff_entries import DiffLoadResult
 
     if repository:
         await asyncio.to_thread(git_repo_factory, tmp_path)

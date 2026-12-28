@@ -60,7 +60,7 @@ _EXCHANGE_WALKER_ALLOWLIST = {
     (Path("src/chrys/service/session/history.py"), "SessionHistoryManager.persist_batch_ids"),
     # Pairs file-tool calls positionally with edit-snapshot refs over
     # serialized dicts; fail-soft zip truncation is deliberate.
-    (Path("src/chrys/app/tui/screens/main/session_handlers.py"), "SessionHandler.load_file_edit_snapshots"),
+    (Path("src/chrys/service/state/replay.py"), "SessionHistory.file_snapshots"),
     # Deliberately NARROW legacy-sidecar dedup policy over batch-tagged
     # tool-call messages; justified with a preservation pin, not migrated.
     (Path("src/chrys/app/tui/widgets/chat/replay.py"), "_legacy_duplicate_intermediate_sidecars"),

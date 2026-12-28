@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from chrys.app.tui.i18n import render_str
@@ -66,26 +66,19 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.i18n import DisplayPath, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
-from chrys.foundation.models.history_markers import HistoryMarkerKind
-from chrys.foundation.models.todos import parse_todo_items
 from chrys.foundation.models.workspace import Workspace, WorkspaceConfirmation
 from chrys.foundation.platform import safe_getcwd
-from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.session_ids import session_short_id
-from chrys.orchestration.engine.workspaces import validate_workspace_primary
-from chrys.service.session.persistence import has_real_messages
 from chrys.service.state.store import store_workspace_snapshot
-from chrys.service.workspaces.paths import MissingWorkspacePrimary
 from chrys.service.workspaces.registry import RegistrySnapshot
 
 if TYPE_CHECKING:
     from chrys.app.tui.i18n import LocaleController
     from chrys.app.tui.screens.dialogs.fork_session import ForkSessionDialog
     from chrys.app.tui.screens.main.ports import StartWorker
-    from chrys.app.tui.widgets.chat.file_snapshot import FileSnapshotKey, FileSnapshotPayload
     from chrys.foundation.events.bus import EventBus
-    from chrys.service.state.store import SessionMeta, SessionTranscript, StateStore
+    from chrys.service.state.store import SessionMeta, StateStore
 
 
 logger = logging.getLogger(__name__)
@@ -715,27 +708,18 @@ class SessionHandler:
 
         saved = None
         if workspace_id is None and not primary_cwd:
-            saved = await self._saved_cwd(session_id, snapshot, saved_cwd)
+            saved = await self._services.history.location(session_id, snapshot, saved_cwd)
             if not is_current():
                 return decline()
         opened_cwd = ""
         if saved is not None:
-            path, saved_workspace_id = saved
-            try:
-                if saved_workspace_id is not None:
-                    saved_workspace = snapshot.workspace(saved_workspace_id)
-                    opened_cwd = await run_abandonable(
-                        "icode-workspace-folders",
-                        validate_workspace_primary,
-                        path,
-                        workspace_name=saved_workspace.name if saved_workspace is not None else None,
-                    )
-                elif not await run_abandonable("icode-workspace-folders", os.path.isdir, path):
-                    raise MissingWorkspacePrimary(path)
-            except MissingWorkspacePrimary:
-                if not is_current():
-                    return decline()
-                return await self._choose_restore_directory(session_id, *saved, attempt=attempt, snapshot=snapshot)
+            if saved.resolved is None:
+                workspace_id = saved.workspace.id if saved.workspace is not None else None
+                return await self._choose_restore_directory(
+                    session_id, saved.path, workspace_id, attempt=attempt, snapshot=snapshot
+                )
+            if saved.workspace is not None:
+                opened_cwd = saved.resolved
 
         if not is_current():
             return decline()
@@ -965,110 +949,12 @@ class SessionHandler:
             workspace_snapshot=snapshot,
         )
 
-    async def _saved_cwd(
-        self, session_id: str, snapshot: RegistrySnapshot, saved_cwd: str | None
-    ) -> tuple[str, str | None] | None:
-        """The effective folder of *session_id* and whether membership supplies it.
-
-        Startup passes the folder it already read without the session lock;
-        otherwise this reads it, preferring the crash-recovery copy as restore
-        does. Read failures are left for the restore itself to report.
-        """
-        if saved_cwd is None:
-            store = self.state_store
-            if store is None:
-                return None
-            try:
-                meta = await store.load_session_meta(session_id, prefer_recovery=True)
-            except Exception:
-                return None
-            if meta is None:
-                return None
-            session_id, saved_cwd = meta.session_id, meta.primary_cwd
-        workspace = snapshot.session_workspace(session_id)
-        effective = workspace.primary_cwd if workspace is not None else saved_cwd
-        return (effective, workspace.id if workspace is not None else None) if effective else None
-
     async def _restore_workflow_session(self, selection: WorkflowSessionPick, attempt: _RestoreAttempt) -> None:
         self._claim_restore_ui(attempt)
         try:
             await self._view.restore_workflow_session(selection.session_id)
         finally:
             self._release_restore_ui(attempt)
-
-    def load_file_edit_snapshots(
-        self,
-        session_id: str,
-        messages: list[dict],
-        state: dict[str, Any] | None,
-    ) -> dict[FileSnapshotKey, list[FileSnapshotPayload]]:
-        """Pair file diffs by operation identity, retaining positional replay for legacy records."""
-        s = self
-        if s.state_store is None:
-            return {}
-        try:
-            from chrys.app.tui.widgets.chat.file_snapshot import snapshot_payload_from_hashes
-            from chrys.service.mutations.store import SnapshotStore
-            from chrys.service.mutations.tracker import MutationTracker
-
-            mutations_data = state.get("chrys_mutations") if state is not None else None
-            if not mutations_data:
-                return {}
-
-            # Route through the store so the folder derivation matches
-            # wherever the session was actually saved (handles short/long
-            # ids and alternate store roots, e.g. in tests).
-            session_dir = s.state_store.session_dir(session_id)
-            store = SnapshotStore(session_dir)
-            tracker = MutationTracker.deserialize(mutations_data, store)
-            edit_snapshot_refs = tracker.get_file_edit_snapshot_refs()
-            if not edit_snapshot_refs:
-                return {}
-
-            _file_tools = {"edit_file", "write_file"}
-            fw_calls: list[tuple[str, str | None]] = []
-            for message_item in messages:
-                if message_item.get("role") != "assistant":
-                    continue
-                additional = message_item.get("additional_properties")
-                if isinstance(additional, dict) and HistoryMarkerKind.KEY in additional:
-                    # Marker payloads are chrome that replay never renders;
-                    # the tracker records snapshots only for executed calls,
-                    # so a marker-carried call must not shift the zip.
-                    continue
-                for c in message_item.get("contents", []):
-                    if isinstance(c, dict) and c.get("type") == "function_call":
-                        name = c.get("name", "")
-                        cid = c.get("call_id", "")
-                        if name in _file_tools and cid:
-                            extra = c.get("additional_properties")
-                            operation_id = extra.get(OPERATION_ID_KEY) if isinstance(extra, dict) else None
-                            fw_calls.append((cid, operation_id if isinstance(operation_id, str) else None))
-
-            # Positional pairing: fw_calls[i] ↔ edit_snapshots[i].  Bucket
-            # into per-call_id lists so duplicate call_ids each keep their
-            # own snapshot.  ``zip(..., strict=False)`` silently truncates if
-            # the lists disagree in length — preserves existing fail-soft
-            # semantics when history and tracker data are out of sync.
-            buckets: dict[FileSnapshotKey, list[FileSnapshotPayload]] = {}
-            for snap_ref in edit_snapshot_refs:
-                if snap_ref.tool_operation_id:
-                    buckets.setdefault(("operation", snap_ref.tool_operation_id), []).append(
-                        snapshot_payload_from_hashes(store.mutations_dir, snap_ref.before, snap_ref.after)
-                    )
-            for (cid, call_operation_id), snap_ref in zip(fw_calls, edit_snapshot_refs, strict=False):
-                if snap_ref.tool_operation_id:
-                    continue
-                # Tool calls carried operation ids before mutations did, and
-                # replay looks a stamped call up by its operation: an unstamped
-                # record follows the call it pairs with.
-                key: FileSnapshotKey = ("operation", call_operation_id) if call_operation_id else cid
-                buckets.setdefault(key, []).append(
-                    snapshot_payload_from_hashes(store.mutations_dir, snap_ref.before, snap_ref.after)
-                )
-            return buckets
-        except Exception:
-            return {}
 
     # -------------------------------------------------------------- #
     # EventBus callbacks
@@ -1112,37 +998,29 @@ class SessionHandler:
         ui.reset_session_title_state()
         self._callbacks.refresh_workspace()
 
-        loaded_state: dict[str, Any] | None = None
-        transcript: SessionTranscript | None = None
         with contextlib.suppress(Exception):
             ui.clear_compressed_blocks()
-        loaded = event.replay
-        if loaded is not None or s.state_store is not None:
-            try:
-                if loaded is None and s.state_store is not None:
-                    loaded = await s.state_store.load_session_for_replay(
-                        event.session_id, prefer_recovery=event.recovered_from_sidecar
+        loaded = None
+        try:
+            loaded = await self._services.history.replay(event)
+            if loaded is not None:
+                restored_has_messages = loaded.has_messages
+                if loaded.meta is not None:
+                    ui.set_session_title_state(
+                        custom=loaded.meta.custom_title,
+                        generated=loaded.meta.generated_title,
+                        fallback=loaded.meta.title,
                     )
-                if loaded is not None:
-                    loaded_state, transcript = loaded.state, loaded.transcript
-                    if loaded.meta is not None:
-                        ui.set_session_title_state(
-                            custom=loaded.meta.custom_title,
-                            generated=loaded.meta.generated_title,
-                            fallback=loaded.meta.title,
+                for block in loaded.blocks:
+                    if block.compressed_context_id:
+                        ui.add_compressed_block(
+                            block.compressed_context_id,
+                            block.summary_text,
+                            len(block.messages),
+                            block.turn_range,
                         )
-                    restored_has_messages = has_real_messages(loaded_state)
-                    for block in loaded_state.get("compressed_msgs", []):
-                        ctx_id = block.compressed_context_id
-                        if ctx_id:
-                            ui.add_compressed_block(
-                                ctx_id,
-                                block.summary_text,
-                                len(block.messages),
-                                block.turn_range,
-                            )
-            except Exception:
-                logger.debug("Session restore: failed to load replay for %s", event.session_id, exc_info=True)
+        except Exception:
+            logger.debug("Session restore: failed to load replay for %s", event.session_id, exc_info=True)
         s.set_has_messages(restored_has_messages)
         if loaded is not None and loaded.meta is not None:
             # The sidebar row update must not cut the replay below short.
@@ -1151,43 +1029,28 @@ class SessionHandler:
             except Exception:
                 logger.warning("Session restore: failed to update the workspace page row", exc_info=True)
 
-        # Reseed the Tasks panel from the restored state (covers session
-        # switch AND rollback-to-N) via the shared tolerant decoder — an
-        # ad-hoc parse could crash the sidebar on malformed/legacy state.
-        ui.set_todo_state(parse_todo_items(loaded_state.get("chrys_todos") if loaded_state else None))
-
-        messages = transcript.messages if transcript is not None else []
-        folds = transcript.folds if transcript is not None else []
-        if folds or messages:
-            file_snapshots = self.load_file_edit_snapshots(event.session_id, messages, loaded_state)
+        ui.set_todo_state(loaded.todos if loaded is not None else ())
+        if loaded is not None and (loaded.transcript.folds or loaded.transcript.messages):
             rollback_targets: set[int] = set()
             try:
-                provider = self._services.engine_provider
-                engine = provider() if provider is not None else None
-                if engine is not None:
-                    rollback_targets = set(await asyncio.to_thread(engine.available_rollback_turns))
+                picker = self._services.rollback_picker()
+                if picker is not None:
+                    rollback_targets = set(await picker.targets())
             except Exception:
                 logger.warning("Unable to load restored rollback targets", exc_info=True)
 
             await ui.replay_history(
-                messages,
+                loaded.transcript.messages,
                 initial_profile=event.initial_agent_profile or display,
-                file_snapshots=file_snapshots or None,
-                folds=folds,
+                file_snapshots=loaded.snapshots or None,
+                folds=loaded.transcript.folds,
                 recovered_from_sidecar=event.recovered_from_sidecar,
                 rollback_targets=rollback_targets,
             )
             s.update_toc()
 
-            # Check if the session ended with an error/interrupt — enable retry.
-            for m in reversed(messages):
-                ct = m.get("additional_properties", {}).get(HistoryMarkerKind.KEY)
-                if ct == HistoryMarkerKind.TURN:
-                    continue
-                if ct == HistoryMarkerKind.INTERRUPTED:
-                    source = m.get("additional_properties", {}).get("_interrupted_by", "user")
-                    ui.set_input_retry(INPUT_RETRY.bind() if source == "error" else INPUT_CONTINUE.bind())
-                break
+            if loaded.retry:
+                ui.set_input_retry(INPUT_RETRY.bind() if loaded.retry == "retry" else INPUT_CONTINUE.bind())
 
         # Restored workspace roots are backend-confirmed — record them in the
         # MRU as a detached background task (never inline in the handler).

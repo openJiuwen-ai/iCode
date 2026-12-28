@@ -3423,13 +3423,17 @@ class SessionLifecycle:
             artifact_service.archive_unconsumed_restored_paused_records(paused_records)
 
         replay = None
-        if self._session.surface == SessionSurface.TUI:
+        interactive = self._session.surface == SessionSurface.TUI
+        cold_load = self._session.surface == SessionSurface.ACP and event.workspace_snapshot is not None
+        if interactive or cold_load:
             # A linked source may change owners while the agent is being built.
             # Only a successful local repair supersedes the checkpoint we accepted.
             if saved and (store := self._persistence.state_store) is not None:
-                replay = await store.load_session_for_replay(event.session_id)
+                replay = await store.load_session_for_replay(event.session_id, include_state=interactive)
             if replay is None:
-                replay = await asyncio.to_thread(SessionReplay.from_saved_state, checkpoint.saved_state, meta)
+                replay = await asyncio.to_thread(
+                    SessionReplay.from_saved_state, checkpoint.saved_state, meta, include_state=interactive
+                )
 
         target_cwd = workspace_plan.workspace.primary_cwd
         session_workspace = self._session.session_workspace

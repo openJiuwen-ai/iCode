@@ -9,11 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from chrys.app.tui.screens.diff import load_diff_entries_by_period
 from chrys.foundation.events.types import ApprovalRequest, UserInterrupt, UserMessage
 from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.models.workspace import Workspace
 from chrys.service.llm.mock import MockResponse
+from chrys.service.mutations.diff import load_diff_entries_by_period
 from chrys.service.tools.builtins.filesystem import FilesystemTools
 from tests.support.pipeline_helpers import wait_for_event, wait_for_idle
 from tests.support.waiting import ENGINE_TURN_TIMEOUT

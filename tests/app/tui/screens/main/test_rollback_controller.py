@@ -53,6 +53,9 @@ class _RollbackProjectionFenceMixin:
     build_generation = 1
     workspace_primary_cwd = "/repo/workspace"
 
+    async def project_files(self, target_turn):
+        return SimpleNamespace(preview_id="preview"), None
+
     @property
     def rollback(self):
         return self
@@ -174,9 +177,8 @@ def test_show_rollback_uses_workspace_cwd(monkeypatch) -> None:
         mutation_coordinator = _Coordinator("old")
 
         async def project_files(self, target_turn):
-            return SimpleNamespace(preview_id="preview"), self.mutation_coordinator.augment_rollback_plan(
-                self.mutation_tracker, object()
-            )
+            assert self.mutation_coordinator.marker == "rebuilt"
+            return SimpleNamespace(preview_id="preview"), None
 
         current_turn_number = 3
         conversation_revision = 7
@@ -232,8 +234,8 @@ def test_show_rollback_uses_workspace_cwd(monkeypatch) -> None:
     assert state_reads == ["targets", "prompts"]
     assert state.build_generation == 2
     assert state.workspace_cwd == "/repo/rebuilt-workspace"
-    assert state.load_plan is not None
-    assert asyncio.run(state.load_plan(2)) == "rebuilt"
+    assert state.load_preview is not None
+    assert asyncio.run(state.load_preview(2)) == ([], None)
 
 
 @pytest.mark.parametrize(
@@ -443,6 +445,7 @@ async def test_rollback_publication_reports_command_failure_once(
     if use_picker:
         state = await state_loaders[0]()  # type: ignore[operator]
         assert state is not None
+        await state.load_preview(2)
         callbacks[0]((2, False, None))  # type: ignore[operator]
 
     progress = pushed[-1]
@@ -508,7 +511,9 @@ async def test_rollback_asks_before_stopping_the_background_tasks_of_later_turns
 
     controller.show_rollback("" if use_picker else "2")
     if use_picker:
-        assert await state_loaders[0]() is not None  # type: ignore[operator]
+        state = await state_loaders[0]()  # type: ignore[operator]
+        assert state is not None
+        await state.load_preview(1)
         callbacks[0]((1, False, None))  # type: ignore[operator]
 
     progress = pushed[-1]
@@ -805,9 +810,9 @@ async def test_rollback_picker_preview_rejects_runtime_rebuild_drift(
     else:
         engine.workspace_primary_cwd = "/repo/rebuilt-workspace"
 
-    assert state.projection_acquire is not None
+    assert state.load_preview is not None
     with pytest.raises(RollbackLoadCancelled):
-        await state.projection_acquire()
+        await state.load_preview(2)
 
     assert engine.rollback_projection_fenced is False
     assert notifications == ["Discard picker cancelled because the workspace or runtime changed."]
@@ -890,6 +895,7 @@ def test_rollback_confirmation_binds_picker_projection_before_default_file_rever
     assert len(modal_callbacks) == 1
     state = asyncio.run(state_loaders[0]())  # type: ignore[operator]
     assert state is not None
+    asyncio.run(state.load_preview(2))
     if advanced:
         conversation_revision[0] = 8
     modal_callbacks[0]((2, True, ["/repo/workspace/a.py"], ("/repo/workspace/b.py",)))  # type: ignore[operator]
@@ -978,6 +984,7 @@ async def test_rollback_picker_confirmation_rechecks_owner_after_projection(
     lifecycle_release.set()
     state = await state_loaders[0]()  # type: ignore[operator]
     assert state is not None
+    await state.load_preview(2)
     modal_callbacks[0]((2, False, None))  # type: ignore[operator]
     progress = pushed[1]
     assert isinstance(progress, RollbackProgressModal)
@@ -1322,8 +1329,8 @@ def test_show_rollback_defers_attribution_refresh_to_modal(monkeypatch) -> None:
     assert len(state_loaders) == 1
     state = asyncio.run(state_loaders[0]())
     assert state is not None
-    assert state.load_plan is not None
-    asyncio.run(state.load_plan(2))
+    assert state.load_preview is not None
+    asyncio.run(state.load_preview(2))
     assert refreshed == [2]
 
 

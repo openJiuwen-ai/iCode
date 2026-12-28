@@ -49,12 +49,11 @@ async def test_recovery_without_in_place_targets(
     tracker = _make_tracker_with_two_changes(tmp_path)
     tracker.protect_unbacked_moves(lambda path: True)
     modal = RollbackModal(
-        tracker,
         [0, 1],
         str(tmp_path),
         initial_selection=0,
         locale_controller=LocaleController(Settings(locale=locale)),
-        load_plan=plan_loader(tracker, str(tmp_path)),
+        load_preview=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     zh = locale == "zh-Hans"

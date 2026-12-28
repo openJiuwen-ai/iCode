@@ -15,12 +15,12 @@ import pytest
 from textual.app import App, ComposeResult
 from textual.worker import Worker, WorkerCancelled
 
-from chrys.app.tui.screens.main.diff_controller import LiveDiffTracker
 from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState
 from chrys.app.tui.screens.main.tool_action_bridge import ToolActionBridge
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.ask_user import AskUserAnswer
+from chrys.service.mutations.live_diff import LiveDiffTracker
 from tests.support.tui_helpers import make_live_mutation
 from tests.support.waiting import wait_for
 

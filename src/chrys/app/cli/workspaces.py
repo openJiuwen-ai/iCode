@@ -20,19 +20,19 @@ from chrys.app.cli.launch_cwd import (
     resolve_workspace_selector,
 )
 from chrys.app.parsing import SanitizingArgumentParser, default_to_list
-from chrys.app.workspace_commands import (
-    WORKSPACE_ACTIONS,
-    WORKSPACE_CREATED,
-    WORKSPACE_DELETED,
-    WorkspaceCommandReply,
-    prepare_definition_edit,
-)
+from chrys.app.workspace_commands import WORKSPACE_ACTIONS
 from chrys.foundation.branding import APP_COMMAND
 from chrys.foundation.config.warnings import trust_conflict_warning
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.orchestration.startup import bootstrap_runtime
+from chrys.service.workspaces.commands import (
+    WORKSPACE_CREATED,
+    WORKSPACE_DELETED,
+    WorkspaceCommandReply,
+    prepare_definition_edit,
+)
 from chrys.service.workspaces.paths import resolve_workspace_directory
 from chrys.service.workspaces.registry import WorkspaceRegistry, WorkspaceRegistryError
 

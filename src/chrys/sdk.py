@@ -48,10 +48,14 @@ from chrys.foundation.events.types import (
     UserRetry,
     UserRollback,
     Warning,
+    WorkspaceChange,
 )
 from chrys.foundation.models.workspace_operations import WorkspaceOperation
+from chrys.orchestration.rollback_picker import RollbackChanged, RollbackPicker, RollbackReadState
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.mutations.diff import SessionDiff
 from chrys.service.mutations.rollback_preview import RollbackPreview
+from chrys.service.state.replay import SessionHistory
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -73,8 +77,13 @@ __all__ = [
     "InputReceipt",
     "Refused",
     "RetryUnavailable",
+    "RollbackChanged",
+    "RollbackPicker",
     "RollbackPreview",
+    "RollbackReadState",
+    "SessionDiff",
     "SessionEvents",
+    "SessionHistory",
     "SessionRollbacks",
     "SessionSettings",
     "SessionTransitions",
@@ -87,6 +96,7 @@ __all__ = [
     "TurnObserver",
     "TurnOutcome",
     "WorkflowSummary",
+    "WorkspaceChange",
     "is_input_refusal",
     "list_workflows",
 ]
@@ -410,12 +420,14 @@ class SessionTurns:
 
 
 class SessionTransitions:
-    """Start fresh, clear or restore using the engine's single transition transaction."""
+    """Apply a single session or workspace transition and preserve its commit receipt."""
 
     def __init__(self, bus: EventBus) -> None:
         self._bus = bus
 
-    async def apply(self, command: SessionNew | SessionClear | SessionRestore) -> SessionTransitionResult | None:
+    async def apply(
+        self, command: SessionNew | SessionClear | SessionRestore | WorkspaceChange | UserRollback
+    ) -> SessionTransitionResult | None:
         """Leave the receipt on the request too if cancellation crosses the commit point."""
         if (
             isinstance(command, SessionRestore)
@@ -453,7 +465,14 @@ class SessionRollbacks:
 
     @staticmethod
     def confirmation(
-        session_id: str, preview_id: str, target_turn: int, *, revert_changes: bool, selected_paths: list[str] | None
+        session_id: str,
+        preview_id: str,
+        target_turn: int,
+        *,
+        revert_changes: bool,
+        selected_paths: list[str] | None,
+        recovery_only: tuple[str, ...] = (),
+        state: RollbackReadState | None = None,
     ) -> UserRollback:
         if not isinstance(preview_id, str) or not preview_id:
             raise ValueError("A rollback preview is required.")
@@ -463,6 +482,11 @@ class SessionRollbacks:
             target_turn=target_turn,
             revert_changes=revert_changes,
             selected_paths=None if selected_paths is None else list(selected_paths),
+            recovery_only=recovery_only,
+            expected_current_turn=state.current_turn if state is not None else None,
+            expected_conversation_revision=state.conversation_revision if state is not None else None,
+            expected_build_generation=state.build_generation if state is not None else None,
+            expected_workspace_cwd=state.workspace_cwd if state is not None else None,
         )
 
     async def commit(
@@ -478,7 +502,7 @@ class SessionRollbacks:
             revert_changes=revert_changes,
             selected_paths=selected_paths,
         )
-        await self._bus.publish(command)
+        await SessionTransitions(self._bus).apply(command)
         if command.result is None:
             raise RuntimeError("Rollback returned no result.")
         return command.result
