@@ -129,7 +129,7 @@ def profile_to_dict(profile: AgentProfile) -> dict[str, Any]:
 # ── Public API ───────────────────────────────────────────────────────
 
 
-def _user_profiles_dir() -> Path:
+def user_profiles_dir() -> Path:
     """Return the user agent profiles directory."""
     from chrys.foundation.platform import get_platform
 
@@ -151,7 +151,7 @@ def stored_profile_name(name: str) -> str | None:
     ownership is unknown, including when the file disappears during loading.
     """
     _require_filename_safe_name(name)
-    target = _user_profiles_dir() / f"{name}.yaml"
+    target = user_profiles_dir() / f"{name}.yaml"
     try:
         # Only an absent directory entry is safe to treat as no owner.
         # Directories, broken symlinks and read failures must fail closed.
@@ -268,7 +268,7 @@ def save_profile(
         ValueError: If ``profile.name`` is not filename-safe.
     """
     _require_filename_safe_name(profile.name)
-    out_dir = target_dir if target_dir is not None else _user_profiles_dir()
+    out_dir = target_dir if target_dir is not None else user_profiles_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{profile.name}.yaml"
     text = _prepared_yaml if _prepared_yaml is not None else profile_yaml(profile, builtin_override=builtin_override)
@@ -291,7 +291,7 @@ def delete_profile(name: str) -> bool:
         ValueError: If ``name`` is not filename-safe.
     """
     _require_filename_safe_name(name)
-    path = _user_profiles_dir() / f"{name}.yaml"
+    path = user_profiles_dir() / f"{name}.yaml"
     with profile_directory_lock(path.parent):
         if path.is_file():
             path.unlink()

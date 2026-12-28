@@ -1037,11 +1037,11 @@ class AgentProfileRegistry:
         template.extensions = list(current.extensions)
         return template
 
-    def profiles_referencing(self, name: str) -> list[AgentProfile]:
-        """Return other profiles whose sub-agent references a removal would change."""
+    def profiles_referencing(self, name: str, *, include_managed: bool = False) -> list[AgentProfile]:
+        """Show managed parents in deletion previews but never rewrite them."""
         return [
             profile
-            for profile in self._profiles.values()
+            for profile in self.list_profiles(include_sub_agent_only=True, include_managed=include_managed)
             if profile.name != name and any(ref.profile == name for ref in profile.sub_agents.agents)
         ]
 

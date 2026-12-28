@@ -8,11 +8,9 @@ import asyncio
 import contextlib
 import logging
 import os
-import tempfile
 import uuid
 from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable, Sequence
-from copy import deepcopy
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from pathlib import Path
 from typing import Any, Final, TypeGuard, TypeVar, cast
@@ -77,7 +75,6 @@ from chrys.foundation.models.workspace import (
     same_directory,
 )
 from chrys.foundation.platform.files import surrogate_safe_text
-from chrys.foundation.text.yaml_io import dump_yaml
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import finish_close
 from chrys.foundation.util.session_ids import SESSION_SHORT_ID_LEN, session_short_id
@@ -102,19 +99,16 @@ from chrys.sdk import (
     SessionSettings,
     SessionTransitions,
     SettingsChange,
+    UserAgentProfileError,
+    UserAgentProfiles,
 )
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mutations.types import RestoreOutcome, exclusion_reason_label
-from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
-from chrys.service.profiles.agents.loader import AgentProfileLoadError, is_filename_safe_profile_name
-from chrys.service.profiles.agents.loader import load_profile_from_yaml as load_agent_profile_from_yaml
+from chrys.service.profiles.agents.loader import is_filename_safe_profile_name, parse_mcp_server
 from chrys.service.profiles.agents.loader import read_profile_dir as read_agent_profile_dir
 from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_selector
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
-from chrys.service.profiles.agents.serializer import delete_profile as delete_agent_profile
-from chrys.service.profiles.agents.serializer import profile_directory_lock
 from chrys.service.profiles.agents.serializer import profile_to_dict as agent_profile_to_dict
-from chrys.service.profiles.agents.serializer import stored_profile_name as stored_agent_profile_name
 from chrys.service.profiles.diagnostics import (
     ProfileMissFacts,
     profile_miss_facts,
@@ -669,42 +663,26 @@ class AcpSessionManager:
         # the dates and sets the parser made; the reply must be plain JSON.
         return to_json_object(_redact_agent_profile_secrets(data))
 
-    @staticmethod
-    def _stored_agent_profile_name(name: str) -> str | None:
-        """Read disk ownership without trusting the process's cached registry."""
-        try:
-            return stored_agent_profile_name(name)
-        except AgentProfileLoadError as err:
-            msg = f"Cannot verify ownership of agent profile file for {name!r}; refusing to modify it. {err}"
-            raise AcpSessionError(msg) from err
-
-    @staticmethod
-    def _require_agent_profile_file_owner(name: str, stored_name: str | None) -> None:
-        """Reject mutations through a filename that currently belongs to another profile."""
-        if stored_name is not None and stored_name != name:
-            msg = f"Agent profile file for {name!r} belongs to {stored_name!r}; refusing to modify it."
-            raise AcpSessionError(msg)
-
     def write_agent_profile(self, data: dict[str, object]) -> dict[str, object]:
-        """Validate and persist an agent profile.
+        """Interpret masked fields from a prior read without exposing them in the reply."""
 
-        Masked MCP and ACP values (``"***"``) coming back from a prior read
-        are restored from the stored profile so a round-trip never destroys
-        real secrets.
-        """
         if not data.get("name"):
-            msg = "Agent profile name is required."
-            raise AcpSessionError(msg)
+            raise AcpSessionError("Agent profile name is required.")
         self.load_registries()
-        with profile_directory_lock(_agent_profile_directory()):
-            return self._write_agent_profile_locked(data)
+        name = _safe_profile_file_stem(data["name"], field_name="agent profile name")
+        try:
+            saved = UserAgentProfiles(self._agent_registry).write(
+                {**data, "name": name}, restore_masked=self._restore_agent_masks
+            )
+        except UserAgentProfileError as exc:
+            raise AcpSessionError(str(exc)) from exc
+        return {
+            "profile": _agent_profile_info(saved.profile, builtin=self._agent_registry.is_builtin(name)),
+            "path": str(saved.path),
+            **({"ignored_fields": list(saved.ignored_fields)} if saved.ignored_fields else {}),
+        }
 
-    def _write_agent_profile_locked(self, data: dict[str, object]) -> dict[str, object]:
-        profile_data = dict(data)
-        profile_data["name"] = _safe_profile_file_stem(profile_data["name"], field_name="agent profile name")
-        name = str(profile_data["name"])
-        self._require_agent_profile_file_owner(name, self._stored_agent_profile_name(name))
-        profile_data.setdefault("id", uuid.uuid4().hex[:12])
+    def _restore_agent_masks(self, profile_data: dict[str, object]) -> None:
         existing = self._agent_registry.get(str(profile_data["name"]))
         ambiguous_identity = False
         if existing is None:
@@ -734,107 +712,26 @@ class AcpSessionManager:
             acp_restoration = _restore_masked_acp_secrets(profile_data, existing)
         _reject_unresolved_masked_mcp_secrets(profile_data, restoration=mcp_restoration)
         _reject_unresolved_masked_acp_secrets(profile_data, restoration=acp_restoration)
-        profile = _agent_profile_from_data(profile_data)
-        profile.name = _safe_profile_file_stem(profile.name, field_name="agent profile name")
-        ignored_fields: list[str] = []
-        if template := self._agent_registry.get_builtin_template(profile.name):
-            if "instructions" in profile_data and profile.instructions != template.instructions:
-                ignored_fields.append("instructions")
-            compaction = profile_data.get("compaction")
-            if (
-                isinstance(compaction, dict)
-                and "last_words_template" in compaction
-                and profile.compaction.last_words_template != template.compaction.last_words_template
-            ):
-                ignored_fields.append("compaction.last_words_template")
-        self._agent_registry.enforce_builtin_prompts(profile)
-        path = self._agent_registry.save(profile, user_dir=_agent_profile_directory())
-        self._agent_registry.register(profile)
-        return {
-            "profile": _agent_profile_info(profile, builtin=self._agent_registry.is_builtin(profile.name)),
-            "path": str(path),
-            **({"ignored_fields": ignored_fields} if ignored_fields else {}),
-        }
 
     def delete_agent_profile(self, name: str) -> dict[str, object]:
-        """Delete a user agent profile from disk and registry."""
-        self.load_registries()
-        with profile_directory_lock(_agent_profile_directory()):
-            return self._delete_agent_profile_locked(name)
 
-    def _delete_agent_profile_locked(self, name: str) -> dict[str, object]:
+        self.load_registries()
         name = _safe_profile_file_stem(name, field_name="agent profile name")
-        if self._agent_registry.is_builtin(name):
-            msg = f"Built-in agent profiles cannot be deleted; reset {name!r} instead."
-            raise AcpSessionError(msg)
-        if self._agent_registry.get(name) is None and (
-            builtin_name := self._agent_registry.resolve_builtin_filename(name)
-        ):
-            # No registered profile owns this spelling, but its filename may
-            # address a built-in's shadow on a case-insensitive filesystem.
-            msg = f"Built-in agent profiles cannot be deleted; reset {builtin_name!r} instead."
-            raise AcpSessionError(msg)
-        stored_name = self._stored_agent_profile_name(name)
-        self._require_agent_profile_file_owner(name, stored_name)
-        if stored_name is None:
-            return {"name": name, "deleted": False}
-        if self._agent_registry.get(name) is not None:
-            # Removal also saves changed user parents. Check the entire write
-            # set before deleting the child or changing any registry entries.
-            for parent in self._agent_registry.profiles_referencing(name):
-                if not self._agent_registry.is_builtin(parent.name):
-                    parent_owner = self._stored_agent_profile_name(parent.name)
-                    if parent_owner is None:
-                        # Do not recreate stale parents: multiple absent paths
-                        # can alias each other once cascade starts saving them.
-                        msg = (
-                            f"Parent agent profile file for {parent.name!r} is missing; "
-                            "refusing to recreate it during deletion."
-                        )
-                        raise AcpSessionError(msg)
-                    self._require_agent_profile_file_owner(parent.name, parent_owner)
         try:
-            AgentProfileEdits(self._agent_registry, directory=_agent_profile_directory()).delete(name, cascade=True)
-        except ProfileEditConflict as exc:
-            raise AcpSessionError(
-                f"Cannot verify ownership of agent profile file for {exc.name!r}. Reload and retry."
-            ) from exc
-        return {"name": name, "deleted": True}
+            deleted = UserAgentProfiles(self._agent_registry).delete(name)
+        except UserAgentProfileError as exc:
+            raise AcpSessionError(str(exc)) from exc
+        return {"name": name, "deleted": deleted}
 
     def reset_agent_profile(self, name: str) -> dict[str, object]:
-        """Reset a built-in agent while retaining Skills, MCP, Memory, and Extensions settings."""
-        self.load_registries()
-        with profile_directory_lock(_agent_profile_directory()):
-            return self._reset_agent_profile_locked(name)
 
-    def _reset_agent_profile_locked(self, name: str) -> dict[str, object]:
+        self.load_registries()
         name = _safe_profile_file_stem(name, field_name="agent profile name")
-        current = self._agent_registry.get(name)
-        template = self._agent_registry.get_builtin_template(name)
-        if current is None or template is None:
-            msg = f"Built-in agent profile not found: {name}"
-            raise AcpSessionError(msg)
-        stored_name = self._stored_agent_profile_name(name)
-        if stored_name == name:
-            self._agent_registry.migrate_builtin_prompts(_agent_profile_directory())
-        reset = self._agent_registry.build_builtin_reset(name, preserve_from=current)
-        if _agent_profile_reset_comparison_dict(reset) == _agent_profile_reset_comparison_dict(template):
-            changed = reset != current
-            # Only the actual owner may remove the file. A known twin is
-            # preserved; unreadable ownership already raised before this point.
-            if stored_name == name:
-                changed = delete_agent_profile(name) or changed
-        else:
-            changed = reset != current
-            if changed:
-                self._require_agent_profile_file_owner(name, stored_name)
-                self._agent_registry.save(reset, user_dir=_agent_profile_directory())
-        if changed:
-            self._agent_registry.register(reset)
-        return {
-            "profile": _agent_profile_info(reset, builtin=True),
-            "changed": changed,
-        }
+        try:
+            reset, changed = UserAgentProfiles(self._agent_registry).reset(name)
+        except UserAgentProfileError as exc:
+            raise AcpSessionError(str(exc)) from exc
+        return {"profile": _agent_profile_info(reset, builtin=True), "changed": changed}
 
     def list_model_profiles(self, *, selectable_only: bool = False) -> list[dict[str, object]]:
         """Return available model profile summaries."""
@@ -2447,20 +2344,6 @@ def _workspace_from_dirs(
     return Workspace(primary_cwd=primary_cwd, working_dirs=dirs)
 
 
-def _agent_profile_directory() -> Path:
-    from chrys.foundation.platform import get_platform
-
-    return get_platform().config_dir / "agents"
-
-
-def _agent_profile_from_data(data: dict[str, object]) -> AgentProfile:
-    with tempfile.TemporaryDirectory(prefix="chrys-agent-profile-") as temp_dir:
-        stem = _safe_profile_file_stem(data.get("name", "profile"), field_name="agent profile name")
-        path = Path(temp_dir) / f"{stem}.yaml"
-        path.write_text(dump_yaml(data), encoding="utf-8")
-        return load_agent_profile_from_yaml(path)
-
-
 def _mcp_config_from_data(data: dict[str, object]) -> MCPServerConfig:
     payload = dict(data)
     if "name" not in payload:
@@ -2476,17 +2359,7 @@ def _mcp_config_from_data(data: dict[str, object]) -> MCPServerConfig:
     # ACP client-supplied headers must stay literal; profile-owned YAML is the
     # only MCP path that resolves {{ENV_VAR}} templates.
     payload["resolve_header_templates"] = False
-    agent = _agent_profile_from_data(
-        {
-            "name": "MCP Test",
-            "id": "mcp-test",
-            "tools": {"mcp": [payload]},
-        }
-    )
-    if not agent.tools.mcp:
-        msg = "MCP server config is invalid."
-        raise AcpSessionError(msg)
-    return agent.tools.mcp[0]
+    return parse_mcp_server(payload)
 
 
 def _config_display_value(stored: object) -> str:
@@ -2716,19 +2589,6 @@ def _agent_profile_info(profile: AgentProfile, *, builtin: bool) -> dict[str, ob
         "subAgentOnly": profile.sub_agent_only,
         "builtin": builtin,
     }
-
-
-def _agent_profile_reset_comparison_dict(profile: AgentProfile) -> dict[str, Any]:
-    """Serialize after normalizing the order-insensitive Skills extension list."""
-    normalized = deepcopy(profile)
-    normalized.skills.script_extensions = sorted(normalized.skills.script_extensions)
-    data = agent_profile_to_dict(normalized)
-    data.pop("instructions", None)
-    if isinstance(compaction := data.get("compaction"), dict):
-        compaction.pop("last_words_template", None)
-        if not compaction:
-            data.pop("compaction")
-    return data
 
 
 _MASK = "***"

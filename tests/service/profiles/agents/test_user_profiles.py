@@ -1,0 +1,58 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""User-profile operations without an ACP session or TUI editor."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from chrys.service.profiles.agents.loader import load_profile_from_yaml
+from chrys.service.profiles.agents.registry import AgentProfileRegistry
+from chrys.service.profiles.agents.serializer import profile_to_dict
+from chrys.service.profiles.agents.user_profiles import UserAgentProfiles
+from tests.support.platform_fakes import platform_with_config_dir
+
+
+@pytest.fixture
+def registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AgentProfileRegistry:
+    platform = platform_with_config_dir(tmp_path)
+    monkeypatch.setattr("chrys.foundation.platform.get_platform", lambda: platform)
+    registry = AgentProfileRegistry()
+    registry.load_all()
+    return registry
+
+
+def test_write_under_a_new_name_preserves_the_source_and_its_references(registry: AgentProfileRegistry) -> None:
+    profiles = UserAgentProfiles(registry)
+    original = profiles.write({"name": "Research", "instructions": "Search"})
+    parent = profiles.write({"name": "Lead", "sub_agents": {"agents": [{"profile": "Research"}]}})
+    copy = profiles.write({**profile_to_dict(original.profile), "name": "Second", "instructions": "Review"})
+
+    assert copy.profile.id == original.profile.id
+    assert load_profile_from_yaml(original.path).instructions == "Search"
+    assert load_profile_from_yaml(copy.path).instructions == "Review"
+    assert load_profile_from_yaml(parent.path).sub_agents.agents[0].profile == "Research"
+
+    assert profiles.delete("Research")
+    assert not original.path.exists()
+    assert not load_profile_from_yaml(parent.path).sub_agents.agents
+    assert registry.get("Second") == copy.profile
+
+
+def test_builtin_override_and_reset_preserve_integrations(registry: AgentProfileRegistry) -> None:
+    profiles = UserAgentProfiles(registry)
+    template = registry.get_builtin_template("Code")
+    assert template is not None
+    edit = profile_to_dict(template)
+    edit.update(instructions="Custom", model={"profile_id": "other"}, skills={"paths": ["private"]})
+    saved = profiles.write(edit)
+
+    assert saved.ignored_fields == ("instructions",)
+    assert saved.profile.instructions == template.instructions
+    assert saved.profile.model.profile_id == "other"
+    reset, changed = profiles.reset("Code")
+    assert changed
+    assert reset.model == template.model
+    assert load_profile_from_yaml(saved.path).skills.paths == ["private"]

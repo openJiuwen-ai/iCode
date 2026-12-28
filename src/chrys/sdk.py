@@ -57,6 +57,8 @@ from chrys.orchestration.settings_edits import SettingsEdits
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mutations.diff import SessionDiff
 from chrys.service.mutations.rollback_preview import RollbackPreview
+from chrys.service.profiles.agents.edits import AgentProfileEdits
+from chrys.service.profiles.agents.user_profiles import UserAgentProfileError, UserAgentProfiles
 from chrys.service.profiles.models.edits import ModelProfileEdits, refresh_edited_models
 from chrys.service.state.replay import SessionHistory
 
@@ -68,6 +70,7 @@ if TYPE_CHECKING:
     from chrys.service.workflows.discovery import SkippedSource
 
 __all__ = [
+    "AgentProfileEdits",
     "AgentProfileSwitch",
     "ApprovalDefaultWrite",
     "ApprovalMode",
@@ -102,6 +105,8 @@ __all__ = [
     "TurnInputs",
     "TurnObserver",
     "TurnOutcome",
+    "UserAgentProfileError",
+    "UserAgentProfiles",
     "WorkflowSummary",
     "WorkspaceChange",
     "is_input_refusal",

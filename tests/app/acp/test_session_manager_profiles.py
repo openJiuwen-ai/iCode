@@ -16,6 +16,7 @@ from chrys.app.acp.errors import INVALID_PARAMS_CODE
 from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionError, AcpSessionManager, ManagedSession
 from chrys.foundation.events.bus import EventBus
+from chrys.service.profiles.agents import serializer
 from chrys.service.profiles.agents.loader import load_profile_from_yaml
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import (
@@ -470,6 +471,9 @@ def test_write_agent_profile_rename_restores_masked_secrets_via_stable_id(
 
     manager.write_agent_profile(data)
 
+    # Restoring the write must not put a secret back into the caller's masked payload.
+    assert data["acp"]["args"] == ["***", "***", "***"]
+    assert data["acp"]["env"]["API_KEY"] == "***"
     renamed = agent_registry.get("RenamedAcp")
     assert renamed is not None
     assert renamed.acp is not None
@@ -746,10 +750,8 @@ def test_reset_agent_profile_preserves_distinct_registered_twin(
         current.instructions = "in-memory customization"
     manager = _acp_manager(registry)
     # Neither a missing shadow nor a file belonging to the twin may be unlinked.
-    delete = create_autospec(
-        session_manager_module.delete_agent_profile, side_effect=session_manager_module.delete_agent_profile
-    )
-    monkeypatch.setattr(session_manager_module, "delete_agent_profile", delete)
+    delete = create_autospec(serializer.delete_profile, side_effect=serializer.delete_profile)
+    monkeypatch.setattr(serializer, "delete_profile", delete)
 
     result = manager.reset_agent_profile("Code")
 
