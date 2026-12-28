@@ -8,8 +8,9 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, create_autospec
 
 import pytest
 from acp import RequestError
@@ -19,6 +20,7 @@ from acp.helpers import text_block
 from chrys.app.acp.bridge import AcpEventBridge
 from chrys.app.acp.content import ContentBlock, ConvertedPrompt
 from chrys.app.acp.server import ChrysAcpServer
+from chrys.app.acp.session_manager import AcpSessionManager, ManagedSession
 from chrys.foundation.config.settings_store import load_settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
@@ -31,6 +33,7 @@ from chrys.foundation.events.types import (
     InvocationToolCallResult,
     InvocationToolCallStart,
     QuestionToUser,
+    WorkflowNodeAskUser,
 )
 from chrys.foundation.models.ask_user import AskUserQuestion
 from chrys.foundation.models.invocations import InvocationOrigin
@@ -1437,3 +1440,53 @@ async def test_cancel_during_resume_tool_card_update_exits_turn_immediately(
         host.outcome = EndTurn()
         next_response = await asyncio.wait_for(server.prompt([text_block("turn 2")], session_id="s1"), timeout=1.0)
         assert next_response.stop_reason == "end_turn"
+
+
+@pytest.mark.anyio
+async def test_workflow_stop_discards_a_question_queued_behind_progress(tmp_path: Path) -> None:
+    from tests.orchestration.workflows._hosting import confirm, make_host, make_workdir, write_workflow
+    from tests.support.event_capture import capture_event_sequence
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
+    from tests.support.workflow_workers import python_workflow
+
+    release = asyncio.Event()
+
+    class SlowClient(_FakeClient):
+        async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
+            await super().ext_notification(method, params)
+            if params.get("state") == "running":
+                await release.wait()
+
+    project = make_workdir(tmp_path)
+    source = python_workflow("async def ask(value, ctx):\n    return await ctx.ask('Colour?')\n", "ask")
+    write_workflow(project, "question", source)
+    host = make_host(tmp_path, project=project, allow_user_interaction=True)
+    session = ManagedSession("chat", str(project), host)
+    manager = create_autospec(AcpSessionManager, instance=True)
+    manager.get.return_value = session
+    server = ChrysAcpServer(manager, initial_vision=False)
+    client = SlowClient()
+    server.on_connect(client)
+    try:
+        await confirm(host, "question")
+        await server._watch_nested_wait_cancellations(session)
+        params = {"sessionId": "chat", "workflowId": "question"}
+        async with (
+            capture_event_sequence(host.event_bus, WorkflowNodeAskUser, AskUserTimedOut) as events,
+            running_task(server.ext_method("workflows/run", params)) as task,
+        ):
+            await wait_for(
+                lambda: bool(events) or task.done(), timeout=ENGINE_TURN_TIMEOUT, description="workflow question queued"
+            )
+            assert not task.done()
+            stop = {"sessionId": "chat", "runId": host.engine.workflows.active_run_id}
+            assert await server.ext_method("workflows/cancel", stop) == {"cancelled": True}
+            release.set()
+            assert (await task)["outcome"] == "cancelled"
+            assert not client.input_requests
+            question, withdrawn = events
+            assert isinstance(question, WorkflowNodeAskUser) and isinstance(withdrawn, AskUserTimedOut)
+            assert question.request_id == withdrawn.request_id
+    finally:
+        release.set()
+        await session.shutdown()

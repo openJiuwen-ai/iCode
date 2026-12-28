@@ -357,6 +357,31 @@ async def test_the_default_agent_and_approval_mode_are_reported_as_what_this_ser
     assert session.host.engine.approval_mode is ApprovalMode.BYPASS
 
 
+async def test_workflow_uses_the_reloaded_default_even_after_a_chat_model_switch(acp: Acp) -> None:
+    from tests.orchestration.workflows._hosting import confirm, write_workflow
+    from tests.support.event_capture import capture_event_sequence
+
+    session = await acp.open("work")
+    edit_key(acp.settings, MODEL_POINTER_KEY, B)
+    await acp.full(session)
+    await acp.server.set_session_model(model_id=C, session_id=session.session_id)
+    write_workflow(
+        Path(session.cwd),
+        "review",
+        b"from chrys.workflows import WorkflowBuilder\nwf = WorkflowBuilder('review')\n"
+        b"node = wf.agent('reviewer', profile='Probe')\nwf.start(node)\nwf.output(node)\nworkflow = wf.build()\n",
+    )
+    await confirm(session.host, "review")
+    acp.model.scripted = [MockResponse(text="done")]
+    async with capture_event_sequence(session.host.event_bus, ev.WorkflowRunStarted) as starts:
+        result = await acp.server.ext_method("workflows/run", {"sessionId": session.session_id, "workflowId": "review"})
+    assert result["outcome"] == "completed"
+    [started] = starts
+    assert isinstance(started, ev.WorkflowRunStarted)
+    assert started.resolved_nodes[0]["model_profile_id"] == B
+    assert model_in_use(session) == C
+
+
 async def test_the_model_a_full_reload_selects_stays_with_that_session_through_every_later_reload(
     acp: Acp,
 ) -> None:

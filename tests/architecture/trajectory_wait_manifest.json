@@ -2995,9 +2995,6 @@
       "ChrysSessionHost.cancel_current_turn": [
         ["awaitable", "await self._inputs.cancel(self.session_id)", "unresolved"]
       ],
-      "ChrysSessionHost.cancel_workflow": [
-        ["awaitable", "await self._bus.publish(WorkflowCancelRequest(run_id=run_id, session_id=self.workflow_session_id or None))", "unresolved"]
-      ],
       "ChrysSessionHost.history": [
         ["awaitable", "await self._state_store.load_session_transcript(self.session_id, prefer_recovery=self._engine.recovered_from_sidecar, include_folds=True)", "unresolved"]
       ],
@@ -3638,6 +3635,7 @@
         ["wrapper", "await self._reply(WorkflowRunAccepted(request_id=event.request_id, run_id=execution.run_id, selection=active.owner.selection))", "unresolved", "chrys.orchestration.workflows.coordinator.WorkflowCoordinator._reply"],
         ["awaitable", "await runner.run(event.input_text, startup=(attach_session, start_hooks), record_end=end_hooks)", "workflow-blocking"],
         ["awaitable", "await journal.store.close()", "unresolved"],
+        ["awaitable", "await self._hooks.release(active.owner.require_session_id())", "unresolved"],
         ["awaitable", "await active.owner.close()", "unresolved"],
         ["awaitable", "await self._hooks.close()", "unresolved"]
       ],
@@ -4041,7 +4039,8 @@
       ],
       "WorkflowRunner.on_ask": [
         ["wrapper", "await self._record(self._journal.node_ask(ref, request_id, questions))", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._record"],
-        ["future", "await pending.future", "unresolved"]
+        ["future", "await pending.future", "unresolved"],
+        ["wrapper", "await finish_close(asyncio.create_task(self._resources.bus.publish(withdrawn)))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "WorkflowRunner.on_emit": [
         ["wrapper", "await self._write_emit(ref, ordinal, text)", "workflow-blocking", "chrys.orchestration.workflows.runner.WorkflowRunner._write_emit"],
@@ -4129,7 +4128,7 @@
     },
     "chrys.orchestration.workflows.settings": {
       "load_workflow_settings": [
-        ["thread_pool", "await asyncio.to_thread(load_settings, workdir=workdir, eval_context=EvalContext(frontend_default_max_transient_retries=startup.settings.frontend_default_max_transient_retries), **pins)", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(load_settings, workdir=workdir, session_default_model=handle.base.session_default_model, eval_context=EvalContext(frontend_default_max_transient_retries=startup.settings.frontend_default_max_transient_retries), **pins)", "unresolved"]
       ],
       "preview_bindings": [
         ["wrapper", "await load_workflow_settings(Path(workspace.primary_cwd), startup=startup, handle=settings_handle)", "unresolved", "chrys.orchestration.workflows.settings.load_workflow_settings"],

@@ -60,3 +60,13 @@ Append any of these options after `acp`:
   - Switching a session's approval mode or model in the client does not modify local iCode config; using iCode's extension requests to edit settings, agents, or model profiles writes to local config.
   - When you save a default model by its unique local display name, iCode saves the model ID. Existing settings files can still use names. The session keeps the same model across reloads and workspace changes, even if another profile takes its name.
   - If the client supports full reload, you can pick up edited settings, agent/model profiles, memory, skills, hooks, and MCP connections for the current session without restarting the server (TUI-only themes and shortcuts are unaffected). A model chosen for the session (or set via `CHRYS_MODEL_PROFILE`) is kept unless its profile was removed, in which case iCode falls back to the default; on reload failure, the session continues with its previous configuration.
+
+## Run a workflow
+
+Clients can discover `workflows/list`, `workflows/run` and `workflows/cancel` through the iCode extensions. Choose a workflow in the session workspace and send its `workflowId`, the chat `sessionId`, optional text `input` and an optional `timeout` in seconds. Only built-in workflows and definitions already confirmed on the host can run. The client cannot grant trust.
+
+The workflow uses the session’s workspace and approval policy. Changing the model for this chat alone does not override the workflow’s model settings.
+
+A workflow occupies the session until it finishes. The `chrys/workflow_event` notifications carry the chat `sessionId`, a separate `workflowSessionId` for history and a `runId`. Pass the chat ID and run ID to `workflows/cancel` to stop that run. Approvals and questions use the usual client prompts. After automatic retries are exhausted, the call returns a failure instead of waiting for manual retry. The final response includes outputs and diagnostics. Its `session_id` identifies the workflow history.
+
+Clients can match approvals to parallel agent nodes by `invocationId`. When a node question expires or the run stops, close the question whose `requestId` matches the `input_withdrawn` workflow event.

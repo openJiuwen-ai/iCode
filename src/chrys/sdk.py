@@ -48,6 +48,7 @@ from chrys.foundation.events.types import (
     UserRetry,
     UserRollback,
     Warning,
+    WorkflowNodeAnswer,
     WorkspaceChange,
 )
 from chrys.foundation.models.workspace_operations import WorkspaceOperation
@@ -133,6 +134,7 @@ type SessionResponse = (
     ApprovalResponse
     | ApprovalAutoFulfillBlocked
     | AskUserResponse
+    | WorkflowNodeAnswer
     | HookConfirmationResponse
     | InvocationRetryRequested
     | InvocationAbortRequested

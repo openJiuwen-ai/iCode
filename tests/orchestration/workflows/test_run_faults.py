@@ -816,8 +816,9 @@ async def test_a_shutdown_behind_a_queued_request_answers_it_and_frees_the_lease
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+@pytest.mark.parametrize("session_stop", [False, True], ids=["workflow", "session"])
 async def test_a_cancel_during_admission_rejects_without_waiting_for_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_stop: bool
 ) -> None:
     patch_runtime(monkeypatch, [MockChatClient(responses=[])])
     workers = _track_workers(monkeypatch)
@@ -849,8 +850,11 @@ async def test_a_cancel_during_admission_rejects_without_waiting_for_admission(
             )
             run_id = host.engine.workflows.active_run_id
             assert run_id is not None
-            await host.cancel_workflow()
-            await host.cancel_workflow()  # repeated cancellation must not interrupt cleanup or the reply
+            if session_stop:
+                await host.cancel_current_turn()
+            else:
+                await host.cancel_workflow()
+                await host.cancel_workflow()  # repeated cancellation must not interrupt cleanup or the reply
             await wait_for(
                 lambda: host.engine.workflows.active_run_id is None,
                 description="cancelled admission released its lease",

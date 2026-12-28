@@ -473,6 +473,42 @@ The CLI command `icode trajectory export --session <id> --format turns --out tur
 
 A provider client's automatic resend within a model call adds an entry to `modelCalls[].attempts[]` and increases `requestAttemptCount`. It does not add a `retries[]` entry or increase `retryCount`. The attempt's `requestAttemptId` identifies one model HTTP request; it is distinct from a JSON-RPC `id`, a tool call ID, `tool_operation_id`, or `_chrys_operation_id`.
 
+### Running workflows
+
+Use `workflows/list` to pick a definition in the active workspace. The server
+runs built-ins and previously confirmed definitions only. Confirm changes to
+source and plugin bindings on the host. A remote request cannot grant trust.
+
+- `workflows/run` takes the chat `sessionId`, `workflowId`, optional text `input`
+  and optional `timeout` in seconds (zero means no run deadline). It reserves
+  the chat session like a prompt. A competing prompt or run is refused.
+  The run uses the session workspace and approval policy. Chat-only model
+  overrides do not apply to workflows.
+- `chrys/workflow_event` carries `sessionId`, `workflowSessionId` and `runId`.
+  The first event has `kind: "accepted"`. Progress events (`node`, `loop` and
+  `notice`) have `seq`, `activationId` and `attempt`. Sequence numbers can have
+  gaps because the server sends only selected events. Match an agent node's
+  `invocationId`, when present, to the permission card, even for parallel runs
+  of the same agent.
+- `workflows/cancel` takes the **chat** `sessionId` and the accepted `runId`.
+  It returns `{cancelled}`. A stale ID cannot stop a later run. To stop before
+  acceptance, use standard `session/cancel`.
+- Use `chrys/request_input` for node questions. Dismissing a pending Python
+  node question cancels that run. If a question from any node expires or the run
+  stops, a workflow event with `kind: "input_withdrawn"` identifies its
+  `requestId`. Close only that pending question and return `{"cancelled": true}`
+  to its callback. A retry has a new request ID. Agent node approvals use independent
+  permission cards with `workflowSessionId` and `invocationId` in `_meta.chrys`.
+  A card settles when the decision is made, independently of tool execution.
+
+Admission failures are RPC errors. After acceptance, the terminal response
+uses the CLI JSON fields `session_id` (workflow history), `run_id`, `outcome`,
+`reason`, `node_id`, `error`, `duration`, `diagnostics` and `outputs` in declaration
+order. Automatic retries still apply. There is no manual retry wait. Each run
+ends its own workflow session while the chat remains available. For large
+outputs, set the Python SDK's subprocess reader limit as described below for
+model catalogs.
+
 ### Sub-agent control
 
 | Method | Params | Effect |
@@ -786,9 +822,9 @@ read `failed` as a tool failure: only the input questions' transport would
 change, to an extension request like `chrys/request_input`, keeping the id,
 `kind: other`, title and content as they are.
 
-Questions are routed by session: a session's questions reach the client only
-for that ACP session. ACP exposes no workflow runs, so the questions a workflow
-node asks (under the workflow's own session) are shown only by the TUI.
+Questions reach only the client serving the session. During a workflow, the
+initiating ACP session also handles hook questions from its active workflow
+session. The server routes answers back to the original workflow session.
 
 When a `user_prompt_submit` hook refuses the input a request brings (it blocks
 it, the user rejects its question, the question times out, or no one can be
@@ -922,6 +958,7 @@ ACP sub-agent's.
 
 One-way `ext_notification` pushes, bridged from `EventBus`:
 
+- Workflow progress uses `chrys/workflow_event` as described under [Running workflows](#running-workflows).
 - Runtime / session: `chrys/runtime_update`, `chrys/session_restored`,
   `chrys/usage_update`, `chrys/profile_switched`, `chrys/workspace_updated`,
   `chrys/approval_reviewed`, `chrys/sandbox_denied`. `chrys/approval_reviewed`

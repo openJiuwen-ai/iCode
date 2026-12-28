@@ -468,6 +468,7 @@ def test_run_passes_the_request_through_and_prints_outputs(
         "input_text": "hello",
         "timeout": 2.5,
         "include_node_activity": True,
+        "standalone": False,
     }
 
 

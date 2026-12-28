@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from unittest.mock import create_autospec
 
@@ -11,11 +12,11 @@ import pytest
 
 import chrys.orchestration.workflows.coordinator as coordinator_module
 from chrys.foundation.config.settings import Settings
-from chrys.foundation.events.types import Warning
+from chrys.foundation.events.types import Event, Warning, WorkflowRunAccepted
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.orchestration.session_hooks import SessionHookFactory
-from chrys.orchestration.session_host import WorkflowRunRejectedError
+from chrys.orchestration.session_host import ChrysSessionHost, WorkflowRunRejectedError
 from chrys.orchestration.workflows.preview import WorkflowPreviewError
 from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.manager import HookManager
@@ -30,6 +31,8 @@ from tests.orchestration.workflows._hosting import (
     run,
     write_workflow,
 )
+from tests.support.async_tasks import running_task
+from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
 from tests.support.workflow_workers import python_workflow
 
 SOURCE = python_workflow("def check(text):\n    return text\n", "check")
@@ -72,12 +75,7 @@ async def test_shadowed_source_is_rejected_before_environment_or_module_executio
         await host.shutdown()
 
 
-async def test_session_hooks_outlive_runs_and_history_browsing_is_passive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    patch_runtime(monkeypatch, [MockChatClient(responses=[])])
-    project = make_workdir(tmp_path)
-    write_workflow(project, "review", SOURCE)
+def _record_session_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     calls = []
     original_fire = HookManager.fire
 
@@ -90,6 +88,37 @@ async def test_session_hooks_outlive_runs_and_history_browsing_is_passive(
 
     monkeypatch.setattr(HookManager, "fire", create_autospec(original_fire, side_effect=fire))
     monkeypatch.setattr(SessionHookFactory, "__call__", create_autospec(SessionHookFactory.__call__, side_effect=build))
+    return calls
+
+
+async def test_standalone_run_ends_its_own_hook_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_runtime(monkeypatch, [MockChatClient(responses=[])])
+    project = make_workdir(tmp_path)
+    write_workflow(project, "review", SOURCE)
+    calls = _record_session_hooks(tmp_path, monkeypatch)
+    host = make_host(tmp_path, project=project)
+    try:
+        await confirm(host, "review")
+        for _ in range(2):
+            result, _events = await run(host, "review", standalone=True, new_session=True)
+            assert [event for event, payload in calls if payload["session_id"] == result.session_id] == [
+                HookEvent.SESSION_START,
+                HookEvent.WORKFLOW_RUN_START,
+                HookEvent.WORKFLOW_RUN_END,
+                HookEvent.SESSION_END,
+            ]
+    finally:
+        await host.shutdown()
+    assert len(calls) == 8
+
+
+async def test_session_hooks_outlive_runs_and_history_browsing_is_passive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    patch_runtime(monkeypatch, [MockChatClient(responses=[])])
+    project = make_workdir(tmp_path)
+    write_workflow(project, "review", SOURCE)
+    calls = _record_session_hooks(tmp_path, monkeypatch)
     host = make_host(tmp_path, project=project)
     try:
         await confirm(host, "review")
@@ -124,24 +153,64 @@ async def test_session_hooks_outlive_runs_and_history_browsing_is_passive(
     assert all(payload["session_id"] == session_id for _, payload in calls)
 
 
+def _host_with_invalid_hooks(tmp_path: Path, source: bytes) -> ChrysSessionHost:
+    project = make_workdir(tmp_path)
+    write_workflow(project, "review", source)
+    hooks = project / ".chrys" / "hooks"
+    hooks.mkdir()
+    (hooks / "hooks.yaml").write_text("hooks: [invalid")
+    return make_host(
+        tmp_path, project=project, settings=Settings(model_profile="mock-profile", workdir_hooks_enabled=True)
+    )
+
+
+async def test_shutdown_while_rendering_an_admission_warning(tmp_path: Path) -> None:
+    source = python_workflow(
+        "import asyncio\nasync def emit(value, ctx):\n    for i in range(90):\n        ctx.emit(str(i))\n"
+        "    await asyncio.Event().wait()\n",
+        "emit",
+    )
+    host = _host_with_invalid_hooks(tmp_path, source)
+    paused, release = asyncio.Event(), asyncio.Event()
+
+    async def render(event: Event) -> None:
+        if isinstance(event, Warning):
+            paused.set()
+            await release.wait()
+
+    try:
+        await confirm(host, "review")
+        request = host.run_workflow_until_final(host.workflow_target("review"), on_event=render)
+        async with running_task(request) as caller:
+            await wait_for(
+                lambda: caller.done() or (paused.is_set() and host.event_bus._streams[0]._queue.full()),
+                timeout=ENGINE_TURN_TIMEOUT,
+                description="workflow output fills the paused reader",
+            )
+            assert not caller.done()
+            async with running_task(host.shutdown()) as close:
+                await wait_for(close.done, description="shutdown without resuming the reader")
+                await close
+            release.set()
+            assert (await caller).outcome.value == "cancelled"
+    finally:
+        release.set()
+        await host.shutdown()
+
+
 async def test_admission_warning_is_delivered_before_acceptance_with_request_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     patch_runtime(monkeypatch, [MockChatClient(responses=[])])
-    project = make_workdir(tmp_path)
-    write_workflow(project, "review", SOURCE)
-    hooks = project / ".chrys" / "hooks"
-    hooks.mkdir()
-    (hooks / "hooks.yaml").write_text("hooks: [invalid")
-    host = make_host(
-        tmp_path, project=project, settings=Settings(model_profile="mock-profile", workdir_hooks_enabled=True)
-    )
+    host = _host_with_invalid_hooks(tmp_path, SOURCE)
     try:
         await confirm(host, "review")
         result, events = await run(host, "review")
         assert result.outcome.value == "completed"
         warning = next(event for event in events if isinstance(event, Warning))
-        assert warning.code == "workdir_hooks_config_invalid" and warning.request_id
+        accepted = next(event for event in events if isinstance(event, WorkflowRunAccepted))
+        assert events.index(warning) < events.index(accepted)
+        assert warning.code == "workdir_hooks_config_invalid" and warning.request_id == accepted.request_id
         assert warning.session_id == host.workflow_session_id
     finally:
         await host.shutdown()

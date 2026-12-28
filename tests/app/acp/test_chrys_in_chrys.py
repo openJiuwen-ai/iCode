@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 import yaml
 from acp import PROTOCOL_VERSION, RequestError, schema, text_block
+from acp.core import DEFAULT_STDIO_BUFFER_LIMIT_BYTES
 from acp.stdio import spawn_agent_process
 from textual.app import App, ComposeResult
 
@@ -311,13 +312,241 @@ async def _remote_session(client: _FakeClient, home: Path, workspace: Path):
             "USERPROFILE": str(home),
             "APPDATA": str(home / "appdata"),
         },
-        transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
+        transport_kwargs={"stderr": asyncio.subprocess.DEVNULL, "limit": DEFAULT_STDIO_BUFFER_LIMIT_BYTES},
     ) as (agent, _):
         hello = await agent.initialize(
             protocol_version=PROTOCOL_VERSION,
             client_capabilities=schema.ClientCapabilities(field_meta={"chrys": {"modeResult": True}}),
         )
         yield agent, hello
+
+
+def _workflow_workspace(
+    tmp_path: Path, name: str, *, base_url: str = "http://127.0.0.1:1/v1"
+) -> tuple[Path, Path, Path, Path]:
+    home, workspace = tmp_path / "child", tmp_path / "workspace"
+    config = home / "appdata" / "chrys" if sys.platform == "win32" else home / ".chrys"
+    _write_nested_profiles(config, base_url=base_url)
+    source = workspace / ".chrys" / "workflows" / f"{name}.py"
+    source.parent.mkdir(parents=True)
+    return home, workspace, config, source
+
+
+@pytest.mark.asyncio
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_workflow_run_matches_sdk_over_real_stdio(tmp_path: Path) -> None:
+    from chrys.orchestration.workflows.catalog import WorkflowCatalog
+    from chrys.sdk import workflow_result_payload
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+    from tests.support.workflow_workers import python_workflow
+
+    home, workspace, config, source = _workflow_workspace(tmp_path, "demo")
+    source.write_bytes(
+        python_workflow(
+            """import asyncio
+async def echo(value, ctx):
+    if value.text == 'ask':
+        return await ctx.ask('Colour?')
+    if value.text == 'wait':
+        await asyncio.sleep(3600)
+    if value.text == 'fail':
+        raise ValueError('expected failure')
+    return value.text.upper() * 14000
+""",
+            "echo",
+        )
+    )
+    host = ChrysSessionHost(
+        profile_name="RemoteSmoke",
+        cwd=str(workspace),
+        settings=Settings(model_profile="nested-mock"),
+        state_store=JsonFileStateStore(tmp_path / "local-sessions"),
+    )
+    client = _FakeClient()
+
+    def progress():
+        return [data for method, data in client.ext_notifications if method == "chrys/workflow_event"]
+
+    try:
+        async with _remote_session(client, home, workspace) as (agent, hello):
+            sid = (await agent.new_session(cwd=str(workspace))).session_id
+            remote = SessionExtensions(agent, hello, sid)
+            with pytest.raises(RequestError) as refused:
+                await remote.run_workflow("demo")
+            assert refused.value.data["code"] == "not_confirmed"
+            with pytest.raises(RequestError):
+                await agent.ext_method("workflows/run", {"sessionId": sid, "workflowId": "demo", "trust": True})
+            assert not progress()
+
+            prepared = await host.preview_workflow(host.workflow_target("demo"), trust=True)
+            host.confirm_workflow(prepared)
+            # The remote host has its own confirmation ledger.
+            WorkflowCatalog(config_dir=config, workdir=workspace).confirm(prepared.preview)
+            result = await host.run_workflow_until_final(prepared, input_text="hello")
+            local = workflow_result_payload(result, await host.workflow_diagnostics(result), duration=0)
+            reply = await remote.run_workflow("demo", input_text="hello")
+            assert reply["session_id"] != sid
+            assert reply["outputs"][0]["text"] == "HELLO" * 14000  # Exceeds the default 64 KiB pipe reader.
+            for key in ("outputs", "diagnostics", "outcome", "reason", "error"):
+                assert reply[key] == local[key]
+            assert progress()[0]["kind"] == "accepted"
+            assert all(
+                item["sessionId"] == sid
+                and item["workflowSessionId"] == reply["session_id"]
+                and item["runId"] == reply["run_id"]
+                for item in progress()
+            )
+            assert any(item.get("state") == "running" for item in progress())
+            answered = await remote.run_workflow("demo", input_text="ask")
+            assert answered["outputs"][0]["text"] == "ok"
+            assert (await remote.run_workflow("demo", input_text="fail"))["outcome"] == "node_failed"
+
+            client.ext_notifications.clear()
+            running = asyncio.create_task(remote.run_workflow("demo", input_text="wait"))
+            await wait_for(
+                lambda: progress() or running.done(), timeout=ENGINE_TURN_TIMEOUT, description="workflow accepted"
+            )
+            assert not await remote.cancel_workflow(reply["run_id"])
+            with pytest.raises(RequestError):
+                await remote.run_workflow("demo")
+            assert await remote.cancel_workflow(progress()[0]["runId"])
+            assert (await running)["outcome"] == "cancelled"
+            assert not client.updates or all(
+                row.update.session_update != "agent_message_chunk" for row in client.updates
+            )
+            other = workspace / "other"
+            other.mkdir()
+            await remote.set_workspace(str(other))
+            assert "demo" not in {row.id for row in (await remote.list_workflows())[0]}
+            await agent.close_session(session_id=sid)
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["", "permission", "question"], ids=["approve", "cancel", "question"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_workflow_permission_settles_over_real_stdio(tmp_path: Path, stop: str) -> None:
+    from chrys.orchestration.workflows.catalog import WorkflowCatalog
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+
+    path = tmp_path / "workspace" / "new.txt"
+    model = _ScriptedOpenAiServer(write_path=path)
+    release = asyncio.Event()
+
+    async def pending(_session_id, _tool_call):
+        await release.wait()
+        return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
+
+    async def pending_question(_method, _params):
+        await release.wait()
+        return {"cancelled": True}
+
+    await model.start()
+    try:
+        home, workspace, config, source = _workflow_workspace(tmp_path, "check", base_url=model.base_url)
+        atomic_write_owner_only_text(
+            source,
+            "from chrys.workflows import WorkflowBuilder\nwf = WorkflowBuilder('check')\n"
+            "node = wf.agent('review', profile='RemoteSmoke')\nwf.start(node)\nwf.output(node)\nworkflow = wf.build()\n",
+        )
+        catalog = WorkflowCatalog(config_dir=config, workdir=workspace)
+        catalog.confirm(await catalog.preview("check", trust=True))
+        client = _FakeClient(
+            permission_responder=pending if stop == "permission" else None,
+            input_responder=pending_question if stop == "question" else None,
+        )
+        async with _remote_session(client, home, workspace) as (agent, hello):
+            sid = (await agent.new_session(cwd=str(workspace))).session_id
+            await agent.set_session_mode(mode_id="manual", session_id=sid)
+            remote = SessionExtensions(agent, hello, sid)
+            running = asyncio.create_task(remote.run_workflow("check", input_text="hi"))
+            if stop:
+                requests = client.input_requests if stop == "question" else client.permission_requests
+                await wait_for(
+                    lambda: requests or running.done(),
+                    timeout=ENGINE_TURN_TIMEOUT,
+                    description=f"node {stop}",
+                )
+                await agent.cancel(session_id=sid)
+            result = await asyncio.wait_for(running, ENGINE_TURN_TIMEOUT)
+            assert result["outcome"] == ("cancelled" if stop else "completed")
+            assert path.exists() == (stop != "permission")
+            [request] = client.permission_requests
+            card = request.tool_call
+            assert [
+                entry.update.status
+                for entry in client.updates
+                if entry.update.session_update == "tool_call_update" and entry.update.tool_call_id == card.tool_call_id
+            ] == ["failed" if stop == "permission" else "completed"]
+            assert card.field_meta["chrys"]["workflowSessionId"] == result["session_id"]
+            [node] = [
+                payload
+                for method, payload in client.ext_notifications
+                if method == "chrys/workflow_event" and payload.get("state") == "running"
+            ]
+            assert node["invocationId"] == card.field_meta["chrys"]["invocationId"]
+            assert card.tool_call_id != card.field_meta["chrys"]["originalCallId"]
+            if stop == "question":
+                [withdrawn] = [
+                    data
+                    for name, data in client.ext_notifications
+                    if name == "chrys/workflow_event" and data["kind"] == "input_withdrawn"
+                ]
+                assert withdrawn["requestId"] == client.input_requests[0][1]["requestId"]
+                assert withdrawn["runId"] == result["run_id"]
+            await agent.close_session(session_id=sid)
+    finally:
+        release.set()
+        await model.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["cancel", "close", "dismiss"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_workflow_input_releases_the_session_on_stop(tmp_path: Path, stop: str) -> None:
+    from chrys.orchestration.workflows.catalog import WorkflowCatalog
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+    from tests.support.workflow_workers import python_workflow
+
+    home, workspace, config, source = _workflow_workspace(tmp_path, "question")
+    source.write_bytes(python_workflow("async def ask(value, ctx):\n    return await ctx.ask('Colour?')\n", "ask"))
+    catalog = WorkflowCatalog(config_dir=config, workdir=workspace)
+    catalog.confirm(await catalog.preview("question", trust=True))
+    client = _FakeClient()
+    release = asyncio.Event()
+
+    async def answer(method, params):
+        if stop != "dismiss":
+            await release.wait()
+        return {"cancelled": True}
+
+    client.input_responder = answer
+    async with _remote_session(client, home, workspace) as (agent, hello):
+        sid = (await agent.new_session(cwd=str(workspace))).session_id
+        remote = SessionExtensions(agent, hello, sid)
+        running = asyncio.create_task(remote.run_workflow("question"))
+        try:
+            await wait_for(
+                lambda: client.input_requests or running.done(), timeout=ENGINE_TURN_TIMEOUT, description="question"
+            )
+            if stop == "close":
+                await asyncio.wait_for(agent.close_session(session_id=sid), ENGINE_TURN_TIMEOUT)
+            elif stop == "cancel":
+                await agent.cancel(session_id=sid)
+            reply = await asyncio.wait_for(running, ENGINE_TURN_TIMEOUT)
+            assert reply["outcome"] == "cancelled"
+            withdrawn = [
+                payload["requestId"]
+                for method, payload in client.ext_notifications
+                if method == "chrys/workflow_event" and payload["kind"] == "input_withdrawn"
+            ]
+            assert withdrawn == ([] if stop == "dismiss" else [client.input_requests[0][1]["requestId"]])
+            if stop != "close":
+                assert "question" in {item.id for item in (await remote.list_workflows())[0]}
+                await agent.close_session(session_id=sid)
+        finally:
+            release.set()
 
 
 @pytest.mark.asyncio

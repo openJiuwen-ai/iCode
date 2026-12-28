@@ -165,7 +165,7 @@ report = wf.python("report", describe, timeout=None)
 
 保存后在 TUI 中重新打开该工作流、确认信任并启动，输入 `apple, banana, pear`。弹出问答窗口时输入 `Shopping List`，最终输出为 `Shopping List: 3 items: apple, banana, pear`。
 
-`ctx.ask()` 是异步方法，需要配合 `async def` 和 `await` 使用。包含用户问答的工作流只能在 TUI 中运行，不支持无人值守的命令行运行。
+`ctx.ask()` 是异步方法，需要配合 `async def` 和 `await` 使用。可在 TUI 或支持 `chrys/request_input` 的 [ACP 客户端](icode-acp.md#运行工作流)中回答问题。无人值守的命令行运行不支持问答。
 
 `ctx.ask()` 还可以传入 `Question` 对象以提供单选或多选选项，或在同一个窗口中一次提出多个问题。在文件顶部补充导入 `Question`，再次替换 `describe()`：
 

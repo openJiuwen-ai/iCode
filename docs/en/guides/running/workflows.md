@@ -165,7 +165,7 @@ report = wf.python("report", describe, timeout=None)
 
 Save, reopen the workflow in the TUI, confirm trust, and run with `apple, banana, pear`. Enter `Shopping List` when prompted to get `Shopping List: 3 items: apple, banana, pear`.
 
-Because `ctx.ask()` is asynchronous, define the node with `async def` and call it with `await`. Workflows that ask user questions must run in the TUI and are not supported in unattended CLI runs.
+Because `ctx.ask()` is asynchronous, define the node with `async def` and call it with `await`. Use the TUI or an [ACP client](icode-acp.md#run-a-workflow) that supports `chrys/request_input` to answer questions. Unattended CLI runs cannot answer them.
 
 You can also pass `Question` objects to offer single- or multi-select options, or ask multiple questions in one dialog. Add `Question` to the imports at the top of the file and replace `describe()` again:
 

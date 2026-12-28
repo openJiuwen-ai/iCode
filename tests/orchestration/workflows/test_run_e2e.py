@@ -561,6 +561,8 @@ async def test_an_interactive_ask_round_trips_through_the_bus(tmp_path: Path, mo
             if isinstance(event, WorkflowNodeAnswered):
                 answered.append(event)
             if isinstance(event, WorkflowNodeAskUser):
+                if asks:
+                    await host.event_bus.publish(replace(_answer(run_id, asks[-1], ()), cancelled=True))
                 asks.append(event)
 
                 # A stray answer for another activation, and answers that do not fit the question (two
