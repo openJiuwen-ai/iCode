@@ -20,7 +20,8 @@ from rich.console import Console
 
 from chrys.app.cli.display import stdout_console
 from chrys.app.cli.profiles import _AgentRow, _ModelRow, _print_agents, _print_models
-from chrys.app.cli.workflow import _print_workflows, _WorkflowRow
+from chrys.app.cli.workflow import _print_workflows
+from chrys.sdk import WorkflowSummary
 
 MODEL = _ModelRow(
     profile=SimpleNamespace(
@@ -49,9 +50,9 @@ AGENT = _AgentRow(
     model="model-one",
 )
 
-WORKFLOW = _WorkflowRow(
-    workflow_id="demo-workflow",
-    source_kind="builtin",
+WORKFLOW = WorkflowSummary(
+    id="demo-workflow",
+    source="builtin",
     layout="file",
     path="demo-workflow.py",
     title="Demo Workflow",
