@@ -340,10 +340,8 @@ class SessionSettings:
             # Bound hosts share registries and a process default. The unbound
             # TUI applies its own registry edits and manages the default itself.
             if binding is not None:
-                if command.manual:
-                    command.session_scoped_model = True
-                else:
-                    command.refresh_profiles = True
+                command.bound_profiles = True
+                command.session_scoped_model = True
         if isinstance(command, AgentProfileSwitch):
             expected = ProfileSwitched
         elif isinstance(command, SetModelProfile):

@@ -57,10 +57,10 @@
         ["awaitable", "await handler(event)", "unresolved"],
         ["awaitable", "await stream._deliver(event)", "unresolved"]
       ],
-      "_EventStream.__anext__": [
+      "EventStream.__anext__": [
         ["queue", "await self._queue.get()", "unresolved"]
       ],
-      "_EventStream._deliver": [
+      "EventStream._deliver": [
         ["queue", "await self._queue.put(event)", "unresolved"]
       ]
     },
@@ -2310,7 +2310,7 @@
         ["wrapper", "await self._acquire_rebuild_permit_or_publish_error(token, manual=event.manual)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._acquire_rebuild_permit_or_publish_error"],
         ["wrapper", "async with async_profile_directory_lock(agents.user_directory)", "unresolved", "chrys.service.profiles.agents.serializer.async_profile_directory_lock"],
         ["thread_pool", "await asyncio.to_thread(load_settings, workdir=self._session_workdir(), eval_context=self._reload_eval_context(), **pins)", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(profiles.scan)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(profiles.scan, bound_only=event.bound_profiles)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(load_settings, workdir=self._session_workdir(), eval_context=self._reload_eval_context(), **unpinned)", "unresolved"],
         ["wrapper", "await self._reload_agent_profile(candidate.settings, profiles, report)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._reload_agent_profile"],
         ["awaitable", "await self._bus.publish(dataclasses.replace(warning, session_id=self._session.session_id))", "unresolved"],

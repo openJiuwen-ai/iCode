@@ -53,7 +53,7 @@ async def _active(workspace_case, tmp_path):
     await ask(engine, "second")
     manager = _manager(str(tmp_path), workspace_case.store)
     host = _Host(engine)
-    session = ManagedSession(session_id=engine.session_id, cwd=str(tmp_path), host=host)
+    session = ManagedSession(session_id=engine.session_id, initial_cwd=str(tmp_path), host=host)
     manager._sessions[session.session_id] = session
     return manager, session
 
@@ -1307,3 +1307,46 @@ async def test_cancelled_reverse_request_releases_its_correlation(monkeypatch, p
     finally:
         release.set()
         await connection.close()
+
+
+async def test_sender_reuses_one_slot_and_restarts_the_stall_budget_on_progress(monkeypatch):
+    from acp.task.supervisor import TaskSupervisor
+
+    from chrys.app.acp import transport
+
+    frames = []
+    first, second = asyncio.Event(), asyncio.Event()
+
+    class Writer:
+        def is_closing(self):
+            return False
+
+        def write(self, data):
+            frames.append(data)
+
+        async def drain(self):
+            await (first if len(frames) == 1 else second).wait()
+
+    monkeypatch.setattr(transport, "_MAX_SENDERS", 2)
+    supervisor = TaskSupervisor(source="test")
+    sender = transport.AbortableMessageSender(Writer(), supervisor)
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            for index in range(3):
+                tasks.create_task(sender.send({"n": index}), eager_start=True)
+            try:
+                await wait_for(lambda: len(frames) == 1, description="first frame in flight")
+                assert len(sender._pending) == 2 and sender._waiting == 1
+                deadline = sender._deadline
+                first.set()
+                await wait_for(lambda: sender._waiting == 0, description="the third frame reuses the first slot")
+                assert len(frames) == 2 and len(sender._pending) == 2
+                assert deadline.cancelled() and sender._deadline is not None
+            finally:
+                first.set()
+                second.set()
+        assert frames == [b'{"n":0}\n', b'{"n":1}\n', b'{"n":2}\n']
+        assert sender._deadline is None
+    finally:
+        await sender.close()
+        await supervisor.shutdown()

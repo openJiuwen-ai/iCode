@@ -384,7 +384,7 @@ async def test_load_session_returns_existing_active_session(tmp_path, monkeypatc
     existing_host = _CloseHost("project-session")
     existing = ManagedSession(  # type: ignore[arg-type]
         session_id="project-session",
-        cwd=str(project),
+        initial_cwd=str(project),
         host=existing_host,
     )
     manager._sessions["project-session"] = existing  # type: ignore[assignment]
@@ -417,7 +417,7 @@ async def test_load_session_checks_active_sessions_before_persisted_list(tmp_pat
     existing_host.engine.recovered_from_sidecar = True
     existing = ManagedSession(  # type: ignore[arg-type]
         session_id="project-session",
-        cwd=str(project),
+        initial_cwd=str(project),
         host=existing_host,
     )
     manager._sessions["project-session"] = existing  # type: ignore[assignment]
@@ -480,7 +480,7 @@ async def test_session_history_uses_active_recovery_source(tmp_path) -> None:
     existing_host.engine.recovered_from_sidecar = True
     manager._sessions["project-session"] = ManagedSession(  # type: ignore[assignment]
         session_id="project-session",
-        cwd=str(project),
+        initial_cwd=str(project),
         host=existing_host,
     )
 
@@ -598,7 +598,7 @@ async def test_delete_session_rejects_an_ambiguous_short_id_before_touching_acti
     host = _CloseHost(active_id)
     managed = ManagedSession(  # type: ignore[arg-type]
         session_id=active_id,
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=host,
     )
     manager._sessions[active_id] = managed
@@ -630,7 +630,7 @@ async def test_delete_session_marks_an_active_target_closing_but_not_on_rejectio
     host = _CloseHost("saved-session")
     managed = ManagedSession(  # type: ignore[arg-type]
         session_id="saved-session",
-        cwd=str(project),
+        initial_cwd=str(project),
         host=host,
     )
     manager._sessions["saved-session"] = managed
@@ -671,7 +671,7 @@ async def test_load_session_rejects_a_closing_session_instead_of_reusing_or_relo
     manager = _manager(str(project), store)
     existing = ManagedSession(  # type: ignore[arg-type]
         session_id="project-session",
-        cwd=str(project),
+        initial_cwd=str(project),
         host=_CloseHost("project-session"),
     )
     manager._sessions["project-session"] = existing  # type: ignore[assignment]
@@ -708,7 +708,7 @@ async def test_close_waits_for_session_prompt_lock(tmp_path) -> None:
     host = _CloseHost()
     managed = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(project),
+        initial_cwd=str(project),
         host=host,
     )
     manager._sessions["s1"] = managed
@@ -743,7 +743,7 @@ async def test_delete_session_removes_saved_session_and_shuts_down_active_host(t
     host = _CloseHost("project-session")
     manager._sessions["project-session"] = ManagedSession(  # type: ignore[assignment]
         session_id="project-session",
-        cwd=str(project),
+        initial_cwd=str(project),
         host=host,
     )
 
@@ -980,7 +980,7 @@ async def test_load_session_rejects_additional_directories_for_active_session(tm
     manager = _manager(str(project), store)
     manager._sessions["project-session"] = ManagedSession(  # type: ignore[assignment]
         session_id="project-session",
-        cwd=str(project),
+        initial_cwd=str(project),
         host=_CloseHost("project-session"),
     )
 

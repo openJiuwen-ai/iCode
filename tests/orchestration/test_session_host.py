@@ -262,12 +262,15 @@ async def test_session_host_cancel_between_turns_does_not_cancel_next_turn(
 
 
 @pytest.mark.asyncio
-async def test_sdk_reload_does_not_import_local_profiles_into_injected_registries(monkeypatch, tmp_path) -> None:
-    from chrys.sdk import SettingsReload
+@pytest.mark.parametrize("manual", [False, True])
+async def test_sdk_reload_does_not_import_local_profiles_into_injected_registries(
+    monkeypatch, tmp_path, manual
+) -> None:
+    from chrys.sdk import SetModelProfile, SettingsReload
     from chrys.service.profiles.models.serializer import save_profile
 
     client = MockChatClient()
-    _patch_runtime(monkeypatch, [client, client], [])
+    _patch_runtime(monkeypatch, [client, client, client], [])
     settings, models = _make_settings_and_models()
     agents = _make_agent_registry(_make_profile())
     save_profile(ModelProfile(id="mock-profile", name="Other", provider="mock", model_id="other"))
@@ -280,7 +283,9 @@ async def test_sdk_reload_does_not_import_local_profiles_into_injected_registrie
     )
     try:
         await host.start()
-        assert (await host.session_settings.apply(SettingsReload())).applied
+        assert (await host.session_settings.apply(SetModelProfile(profile_id="mock-profile"))).applied
+        assert (await host.session_settings.apply(SettingsReload(manual=manual))).applied
+        assert host.engine.current.manifest.active_profile.model_id == "mock"
         assert models.get("mock-profile").model_id == "mock"
         assert agents.user_directory is models.user_directory is None
     finally:
@@ -1314,4 +1319,50 @@ async def test_sdk_owns_one_result_and_drains_or_interrupts_a_backlogged_turn(
         assert not host.engine.is_running
         assert isinstance(await host.turns.prompt("next"), EndTurn)
     finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_releases_a_backlogged_turn_before_its_view_closes(monkeypatch, tmp_path) -> None:
+    from chrys.sdk import Cancelled
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
+
+    client = MockChatClient(responses=[MockResponse(text="x" * 600, chunk_size=1, chunk_delay=0)])
+    _patch_runtime(monkeypatch, [client], [])
+    settings, models = _make_settings_and_models()
+    models.get("mock-profile").stream = True
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    paused, release = asyncio.Event(), asyncio.Event()
+
+    async def render(event: Event) -> None:
+        if isinstance(event, TurnStarted):
+            paused.set()
+            await release.wait()
+
+    await host.start()
+    prompt = asyncio.create_task(host.turns.prompt("hello", on_event=render))
+    try:
+        await wait_for(
+            lambda: prompt.done() or (paused.is_set() and host.event_bus._streams[0]._queue.full()),
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="rendering paused with a full stream",
+        )
+        assert not prompt.done()
+        close = asyncio.create_task(host.shutdown())
+        try:
+            await wait_for(close.done, description="shutdown without a consumer")
+        finally:
+            release.set()
+            await close
+        assert isinstance(await prompt, Cancelled)
+        assert not host.engine.is_turn_lifecycle_active
+    finally:
+        release.set()
+        await asyncio.gather(prompt, return_exceptions=True)
         await host.shutdown()

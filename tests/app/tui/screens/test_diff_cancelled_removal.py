@@ -29,6 +29,7 @@ from chrys.app.tui.widgets.diff_view import DiffView
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource
+from tests.app.tui.screens._rollback_preview import plan_loader
 from tests.support.tui_helpers import BusyWidget, assert_app_handles_messages, interrupt_removal
 from tests.support.waiting import wait_for
 
@@ -63,17 +64,16 @@ def _tracker(tmp_path: Path) -> MutationTracker:
 
 
 def _rollback_state(tmp_path: Path) -> SimpleNamespace:
+    tracker = _tracker(tmp_path)
     return SimpleNamespace(
-        tracker=_tracker(tmp_path),
+        tracker=tracker,
         available_turns=[0, 1],
         current_turn=2,
         workspace_cwd=str(tmp_path),
         turn_prompts={},
-        plan_augment=None,
-        attribution_refresh=None,
         projection_acquire=None,
         projection_release=None,
-        load_plan=None,
+        load_plan=plan_loader(tracker, str(tmp_path)),
     )
 
 
@@ -120,11 +120,12 @@ async def test_closing_the_rollback_modal_while_its_preview_slot_is_cleared(tmp_
         await release_refresh.wait()
         return False
 
+    tracker = _tracker(tmp_path)
     modal = RollbackModal(
-        tracker=_tracker(tmp_path),
+        tracker=tracker,
         available_turns=[0, 1],
         cwd=str(tmp_path),
-        attribution_refresh=refresh_attribution,
+        load_plan=plan_loader(tracker, str(tmp_path), refresh=refresh_attribution),
     )
     app = _HostApp(modal)
     async with app.run_test() as pilot:

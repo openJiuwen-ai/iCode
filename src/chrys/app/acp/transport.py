@@ -80,6 +80,7 @@ class AbortableMessageSender(MessageSender):
         self._waiting = 0
         self._pending: set[asyncio.Future[None]] = set()
         self._pending_bytes = 0
+        self._deadline: asyncio.TimerHandle | None = None
         self._on_failure = on_failure
         self._failed = False
         super().__init__(writer, supervisor)
@@ -89,7 +90,7 @@ class AbortableMessageSender(MessageSender):
             # A handler finishing during SDK shutdown can still submit its RPC reply.
             return
         # Preserve send order while a burst drains. No waiting sender holds
-        # a second encoded frame. Each in-flight frame has its own deadline.
+        # a second encoded frame. Only a stalled writer times out.
         # Allow one more burst to wait without growing an unbounded task queue.
         if self._waiting >= _MAX_SENDERS:
             self._fail("Too many pending ACP writes")
@@ -126,12 +127,14 @@ class AbortableMessageSender(MessageSender):
                 self._fail("ACP output closed")
             if self._failed:
                 raise ConnectionError("ACP output disconnected")
-            data = None
-            if len(self._pending) < _MAX_SENDERS:
-                data = _encode_frame(payload, DEFAULT_STDIO_BUFFER_LIMIT_BYTES - self._pending_bytes)
+            if len(self._pending) >= _MAX_SENDERS:
+                await asyncio.wait(self._pending, return_when=asyncio.FIRST_COMPLETED)
+                continue
+            data = _encode_frame(payload, DEFAULT_STDIO_BUFFER_LIMIT_BYTES - self._pending_bytes)
             if data is not None:
                 break
             if self._pending:
+                # Retry a large payload once with the full byte budget, not after every frame.
                 await asyncio.wait(self._pending)
                 continue
 
@@ -152,16 +155,13 @@ class AbortableMessageSender(MessageSender):
         self._pending.add(sent)
         self._pending_bytes += size
 
-        def expired() -> None:
-            if not sent.done():
-                self._fail("ACP output stalled")
-
-        deadline = loop.call_later(_WRITE_TIMEOUT, expired)
+        if len(self._pending) == 1:
+            self._watch_writer()
 
         def release(done: asyncio.Future[None]) -> None:
-            deadline.cancel()
             self._pending.discard(done)
             self._pending_bytes -= size
+            self._watch_writer()
             if not done.cancelled():
                 done.exception()  # The submitting task may have been cancelled.
 
@@ -169,6 +169,14 @@ class AbortableMessageSender(MessageSender):
         pending = _PendingSend(data, sent)
         self._queue.put_nowait(pending)
         return pending
+
+    def _watch_writer(self) -> None:
+        """Measure time without progress, not time spent queued behind other writes."""
+        if self._deadline is not None:
+            self._deadline.cancel()
+            self._deadline = None
+        if self._pending and not self._failed and not self._closed:
+            self._deadline = asyncio.get_running_loop().call_later(_WRITE_TIMEOUT, self._fail, "ACP output stalled")
 
     async def close(self) -> None:
         if self._closed:

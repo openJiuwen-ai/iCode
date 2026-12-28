@@ -135,6 +135,7 @@ class _FakeMutationTracker:
 
 @dataclass
 class _FakeEngine:
+    workspace = None
     agent_profile: AgentProfile = field(default_factory=lambda: AgentProfile(name="Code"))
     runtime_details: AgentRuntimeDetails = field(default_factory=AgentRuntimeDetails)
     mutation_tracker: _FakeMutationTracker | None = None
@@ -253,7 +254,7 @@ class _FakeHost:
 
 @dataclass
 class _FakeSession(ManagedSession):
-    cwd: str = ""
+    initial_cwd: str = ""
     host: _FakeHost = field(default_factory=lambda: _FakeHost(event_bus=EventBus()))
     session_id: str = "s1"
     prompt_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -310,7 +311,7 @@ class _FakeStateStore:
 
 @dataclass
 class _LoadedSession(ManagedSession):
-    cwd: str = ""
+    initial_cwd: str = ""
     session_id: str
     host: _FakeHost = field(default_factory=lambda: _FakeHost(event_bus=EventBus()))
     prompt_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -488,7 +489,7 @@ class _FakeManager:
     def reset_agent_profile(self, name: str) -> dict[str, object]:
         return {"profile": {"name": name, "builtin": True}, "changed": True}
 
-    def list_model_profiles(self) -> list[dict[str, object]]:
+    def list_model_profiles(self, *, selectable_only: bool = False) -> list[dict[str, object]]:
         return [{"id": "m1", "name": "Model", "modelId": "gpt"}]
 
     def read_model_profile(self, profile_id: str) -> dict[str, object]:
@@ -619,7 +620,7 @@ class _FakeLoadManager:
         _ = session_id
         return None
 
-    def list_model_profiles(self) -> list[dict[str, object]]:
+    def list_model_profiles(self, *, selectable_only: bool = False) -> list[dict[str, object]]:
         return [{"id": "m1", "name": "Model", "modelId": "gpt"}]
 
     async def close(self, session_id: str, *, expected: _LoadedSession | None = None) -> None:

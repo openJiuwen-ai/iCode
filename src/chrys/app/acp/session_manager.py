@@ -139,7 +139,7 @@ from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
 from chrys.service.profiles.models.loader import load_profile_from_yaml as load_model_profile_from_yaml
 from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
-from chrys.service.profiles.models.schema import ModelProfile
+from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 from chrys.service.profiles.models.serializer import delete_profile as delete_model_profile
 from chrys.service.profiles.models.serializer import save_profile as save_model_profile
 from chrys.service.state.store import (
@@ -443,7 +443,7 @@ class ManagedSession:
     """One active Chrys session exposed over ACP."""
 
     session_id: str
-    cwd: str
+    initial_cwd: str
     host: ChrysSessionHost
     # Per-session auto-title generator; the bridge forwards its
     # ``SessionTitleUpdated`` events as ACP ``session_info_update``.
@@ -481,6 +481,12 @@ class ManagedSession:
     # drops a segment from history to ask for it again tells the client to
     # drop its messages.
     answer_message_ids: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    @property
+    def cwd(self) -> str:
+        """Follow the installed workspace, including a restore or a local SDK rollback."""
+        workspace = self.host.engine.workspace
+        return workspace.primary_cwd if workspace is not None and workspace.primary_cwd else self.initial_cwd
 
     @property
     def profile_name(self) -> str:
@@ -824,10 +830,14 @@ class AcpSessionManager:
             "changed": changed,
         }
 
-    def list_model_profiles(self) -> list[dict[str, object]]:
+    def list_model_profiles(self, *, selectable_only: bool = False) -> list[dict[str, object]]:
         """Return available model profile summaries."""
         self.load_registries()
-        return [_model_profile_info(profile) for profile in self._model_registry.list_profiles()]
+        return [
+            _model_profile_info(profile)
+            for profile in self._model_registry.list_profiles()
+            if not selectable_only or is_model_profile_selectable(profile)
+        ]
 
     def get_model_profile(self, profile_id: str) -> ModelProfile:
         """Look up the saved profile used by ACP reads and credential restoration."""
@@ -1126,7 +1136,7 @@ class AcpSessionManager:
                 raise AcpSessionError(msg)
             managed = ManagedSession(
                 session_id=session_id,
-                cwd=resolved_cwd,
+                initial_cwd=resolved_cwd,
                 host=host,
                 title_updater=title_updater,
             )
@@ -1211,7 +1221,7 @@ class AcpSessionManager:
                 warnings.extend(settings_warning_events(host.engine.loaded_settings))
             managed = ManagedSession(
                 session_id=canonical_id,
-                cwd=resolved_cwd,
+                initial_cwd=resolved_cwd,
                 host=host,
                 title_updater=title_updater,
             )
@@ -1905,7 +1915,6 @@ class AcpSessionManager:
                 except asyncio.CancelledError as exc:
                     cancelled = exc
                     result = command.result
-                self._sync_workspace_cwd(session)
                 if result is not None and result.workspace_update is not None and synchronize is not None:
                     updated = result.workspace_update
 
@@ -1924,14 +1933,6 @@ class AcpSessionManager:
                 return result.workspace_update
             finally:
                 session.workspace_stop = None
-                self._sync_workspace_cwd(session)
-
-    @staticmethod
-    def _sync_workspace_cwd(session: ManagedSession) -> None:
-        """Read the committed cwd, including when post-install work was cancelled."""
-        workspace = session.host.engine.workspace
-        if workspace is not None:
-            session.cwd = workspace.primary_cwd
 
     async def _set_workspace_locked(
         self, session: ManagedSession, command: WorkspaceChange, warnings: list[Warning] | None
@@ -2075,7 +2076,6 @@ class AcpSessionManager:
             updated = outcome.workspace_update if outcome is not None else None
             return WorkspaceCommandReply(saved, error=True, diagnostic=error.error), updated
         finally:
-            self._sync_workspace_cwd(session)
             for warning in warnings[warning_start:]:
                 session.remember_workspace_receipt(receipt_workspace, warning)
         if (
@@ -2159,7 +2159,7 @@ class AcpSessionManager:
             if canonical_id in self._delete_claims:
                 raise AcpSessionError(f"ACP session is already being deleted: {canonical_id}")
             session = self._sessions.get(canonical_id)
-            active_cwd = _active_cwd(session) if session is not None else None
+            active_cwd = session.cwd if session is not None else None
             installed = _installed_workspace(session) if session is not None else None
             build_generation = session.host.engine.build_generation if session is not None else None
             if session is not None:
@@ -2169,7 +2169,7 @@ class AcpSessionManager:
             if self._sessions.get(canonical_id) is not session or (
                 session is not None
                 and (
-                    _active_cwd(session) != active_cwd
+                    session.cwd != active_cwd
                     or _installed_workspace(session) != installed
                     or session.host.engine.build_generation != build_generation
                 )
@@ -2340,7 +2340,7 @@ class AcpSessionManager:
 
     async def _validate_active_cwd(self, session: ManagedSession, requested_cwd: str) -> Workspace | None:
         workspace = _installed_workspace(session)
-        session_cwd = _active_cwd(session)
+        session_cwd = session.cwd
         build_generation = session.host.engine.build_generation
         cwd = _catalog_cwd(session_cwd, workspace)
         matches = await run_abandonable(
@@ -2348,7 +2348,7 @@ class AcpSessionManager:
         )
         if (
             self._sessions.get(session.session_id) is not session
-            or _active_cwd(session) != session_cwd
+            or session.cwd != session_cwd
             or _installed_workspace(session) != workspace
             or session.host.engine.build_generation != build_generation
         ):
@@ -2803,11 +2803,6 @@ async def _unless_stopped[T](stop: asyncio.Event, work: Coroutine[Any, Any, T], 
 def _installed_workspace(session: ManagedSession) -> Workspace | None:
     workspace = session.host.engine.workspace
     return workspace if workspace is not None and workspace.id else None
-
-
-def _active_cwd(session: ManagedSession) -> str:
-    workspace = session.host.engine.workspace
-    return workspace.primary_cwd if workspace is not None and workspace.primary_cwd else session.cwd
 
 
 def _english_error_with_hint(error: Error | Warning, *, fallback: str) -> str:

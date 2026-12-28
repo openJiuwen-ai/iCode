@@ -26,6 +26,7 @@ from chrys.foundation.i18n.formatting import format_message
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
+from tests.app.tui.screens._rollback_preview import plan_loader
 from tests.support.rollback_spec import ask
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.waiting import wait_for
@@ -540,6 +541,7 @@ async def test_deferred_picker_keeps_clicked_turn_selected_after_loading(tmp_pat
     async def load() -> RollbackReadState:
         return RollbackReadState(
             tracker=tracker,
+            load_plan=plan_loader(tracker, str(tmp_path)),
             available_turns=[0, 1, 2, 3],
             current_turn=4,
             conversation_revision=7,
@@ -621,6 +623,7 @@ async def test_pruned_picker_omits_session_start_and_preselects_latest_retained_
         tracker.start_turn(turn)
     state = RollbackReadState(
         tracker=tracker,
+        load_plan=plan_loader(tracker, str(tmp_path)),
         available_turns=[2, 3, 4, 5, 6],
         current_turn=7,
         conversation_revision=7,
@@ -639,6 +642,7 @@ async def test_pruned_picker_omits_session_start_and_preselects_latest_retained_
         current_turn=7,
         load_state=load if deferred else None,
         initial_selection=initial,
+        load_plan=plan_loader(tracker, str(tmp_path)),
     )
     async with _PickerHost(modal).run_test() as pilot:
         await wait_for(lambda: modal._content_ready, pilot=pilot, description="pruned rollback picker ready")
@@ -692,3 +696,42 @@ async def test_picker_confirmation_goes_back_to_the_projecting_engine(workspace_
         assert "Reopen the picker" in view.notices[-1]
     else:
         assert view.draft == "second"
+
+
+async def test_picker_refreshes_peer_claims_before_the_first_preview(workspace_case, tmp_path, monkeypatch):
+    from chrys.app.tui.screens.diff.rollback_modal import DiffPeriodPane
+    from chrys.service.mutations.types import MutationProvenance
+    from tests.app.tui.screens.test_rollback_modal import _ModalHostApp, _wait_for_content_ready
+
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "first")
+    tracker = engine.mutation_tracker
+    tracker.start_turn(1)
+    peer, local = tmp_path / "peer.txt", tmp_path / "local.txt"
+    for path in (peer, local):
+        path.write_bytes(b"before")
+        edit = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, path.name)
+        path.write_bytes(b"after")
+        tracker.record_after(edit)
+
+    view = _EntryView()
+    controller = _controller(engine, view, engine.event_bus)
+    controller.show_rollback("")
+    initial, load, _ = view.pickers[0]
+
+    def reclassify(tracker, *, force, fallback_root):
+        def demote(log):
+            for turn in log.turns:
+                for mutation in turn.mutations:
+                    if mutation.path == str(peer):
+                        mutation.provenance = MutationProvenance.FOREIGN
+            return True
+
+        return tracker.with_locked_log(demote)
+
+    monkeypatch.setattr(engine.mutation_coordinator, "reclassify", reclassify)
+    modal = RollbackModal(None, [], str(tmp_path), load_state=load, initial_selection=initial)
+    async with _ModalHostApp(modal).run_test() as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        pane = modal.query_one(DiffPeriodPane)
+        assert [entry.path for entry in pane._entries] == [str(local)]

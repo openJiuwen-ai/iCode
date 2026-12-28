@@ -47,7 +47,7 @@ class EventBus:
 
     def __init__(self) -> None:
         self._handlers: dict[type[Event], list[Callable[..., Awaitable[None]]]] = defaultdict(list)
-        self._streams: list[_EventStream] = []
+        self._streams: list[EventStream] = []
 
     async def publish(
         self, event: Event, *, raise_handler_errors: bool = False, isolate_handler_cancellation: bool = False
@@ -91,7 +91,7 @@ class EventBus:
         """A bounded reader cannot await an operation that drains its own producer."""
         return any(stream._queue.is_reader() for stream in self._streams)
 
-    def stream(self, *event_types: type[Event], capacity: int = 0) -> _EventStream:
+    def stream(self, *event_types: type[Event], capacity: int = 0) -> EventStream:
         """Create an async iterator that yields events of the given types.
 
         Usage::
@@ -99,7 +99,7 @@ class EventBus:
             async for event in bus.stream(InvocationMessage, InvocationToolCallStart):
                 ...
         """
-        return _EventStream(self, event_types, capacity)
+        return EventStream(self, event_types, capacity)
 
 
 _inline_readers: ContextVar[set[asyncio.Task[object]] | None] = ContextVar("inline_readers", default=None)
@@ -136,7 +136,7 @@ class _StreamQueue(asyncio.Queue[Event]):
         return super().full() and not self.is_reader()
 
 
-class _EventStream:
+class EventStream:
     """A scoped stream. finish() unblocks writers and lets the reader drain the tail."""
 
     def __init__(self, bus: EventBus, event_types: tuple[type[Event], ...], capacity: int) -> None:
@@ -161,7 +161,7 @@ class _EventStream:
                 _STREAM_QUEUE_HIGH_WATER,
             )
 
-    async def __aenter__(self) -> _EventStream:
+    async def __aenter__(self) -> EventStream:
         self._bus._streams.append(self)
         return self
 
@@ -169,9 +169,14 @@ class _EventStream:
         self._bus._streams.remove(self)
         self.finish()
 
-    def finish(self) -> None:
+    @property
+    def reader(self) -> asyncio.Task[object] | None:
+        return self._queue.reader
+
+    def finish(self, *, discard: bool = False) -> None:
+        """Release publishers. Only a closing host discards undeliverable updates."""
         self._queue.reader = None
-        self._queue.shutdown()
+        self._queue.shutdown(immediate=discard)
 
     def __aiter__(self) -> AsyncIterator[Event]:
         return self

@@ -807,7 +807,7 @@ class RuntimeControls:
         old_loaded = self._settings_handle.base
         try:
             try:
-                if event.refresh_profiles and not event.manual:
+                if event.bound_profiles and not event.manual:
                     # An embedded host may supply only in-memory profiles.
                     agents, models = self._agent_registry, self._model_registry
                     if agents is not None and agents.user_directory is not None:
@@ -853,7 +853,7 @@ class RuntimeControls:
                 if event.manual:
                     candidate = dataclasses.replace(candidate, confirmed_overrides=confirmed)
                     profiles = ProfileReload(self._agent_registry, self._model_registry)
-                    await asyncio.to_thread(profiles.scan)
+                    await asyncio.to_thread(profiles.scan, bound_only=event.bound_profiles)
                     profiles.check_versions()
                     report.extend(profiles.report)
                     own_model = self._settings_handle.session_model

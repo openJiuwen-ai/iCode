@@ -1149,3 +1149,46 @@ async def test_rollback_waits_for_the_last_prompt_event_to_be_consumed(acp: Acp)
             hold.release()
     assert prompt.result().kind == "end_turn"
     assert (await host.rollbacks.preview(1)).target_turn == 1
+
+
+@pytest.mark.parametrize("route", ["sdk", "preview", "legacy"])
+async def test_rollback_restores_the_workspace_for_subsequent_commands(acp: Acp, route: str) -> None:
+    session = await acp.open("original")
+    sid = session.session_id
+    original = session.cwd
+    for text in ("one", "two"):
+        await acp.server.prompt([text_block(text)], session_id=sid)
+    moved = acp.home / "moved"
+    moved.mkdir()
+    await acp.server.ext_method("session/set_workspace", {"sessionId": sid, "primaryCwd": str(moved)})
+    assert session.cwd == str(moved.resolve())
+    args = {"sessionId": sid, "targetTurn": 1}
+    if route == "sdk":
+        rollbacks = session.host.rollbacks
+        assert (await rollbacks.commit(await rollbacks.preview(1))).committed
+    elif route == "preview":
+        preview = await acp.server.ext_method("session/preview_rollback", args)
+        receipt = await acp.server.ext_method("session/commit_rollback", {**args, "previewId": preview["previewId"]})
+        assert receipt["synchronized"]
+    else:
+        await acp.server.ext_method("session/rollback", args)
+    assert session.host.engine.workspace_primary_cwd == original
+    assert session.cwd == original
+    assert session.host.workflow_catalog.workdir == Path(original)
+    await acp.server.prompt([text_block("/workspace new TestWorkspace")], session_id=sid)
+    created = next(
+        w for w in acp.manager.state_store.workspace_registry.snapshot().workspaces if w.name == "TestWorkspace"
+    )
+    assert created.primary_cwd == original
+
+
+async def test_incomplete_models_are_editable_but_not_offered_for_selection(acp: Acp) -> None:
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    save_model(ModelProfile(id="draft", name="Profile 1"))
+    session = await acp.open("one")
+    await acp.reload(session)
+    profiles = await acp.server.ext_method("profiles/models/list", {})
+    assert "draft" in {row["id"] for row in profiles["models"]}
+    available = acp.server._session_model_state(session.session_id).available_models
+    assert {item.model_id for item in available} == {A, B, C}

@@ -2140,7 +2140,7 @@ class ChrysAcpServer:
                     name=str(profile.get("name") or profile["id"]),
                     description=_model_info_description(profile),
                 )
-                for profile in self._manager.list_model_profiles()
+                for profile in self._manager.list_model_profiles(selectable_only=True)
             ],
             currentModelId=current,
         )

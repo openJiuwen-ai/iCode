@@ -1,0 +1,21 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Supply standalone picker tests with the same backend plan as a live session."""
+
+import asyncio
+
+from chrys.app.tui.screens.diff.rollback_modal import _render_plan_entries
+from chrys.service.mutations.rollback_preview import preview_plan
+
+
+def plan_loader(tracker, cwd, *, refresh=None, augment=None):
+    async def load(target):
+        if refresh is not None:
+            await refresh()
+        return await asyncio.to_thread(preview_plan, tracker, target, cwd, augment)
+
+    return load
+
+
+def build_preview_state(tracker, target, cwd):
+    return _render_plan_entries(tracker, target, cwd, preview_plan(tracker, target, cwd, None))

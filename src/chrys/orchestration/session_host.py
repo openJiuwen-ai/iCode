@@ -14,7 +14,7 @@ from pathlib import Path
 
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings
-from chrys.foundation.events.bus import EventBus, stream_control
+from chrys.foundation.events.bus import EventBus, EventStream, stream_control
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentLoadFinished,
@@ -418,7 +418,7 @@ class ChrysSessionHost:
         self._run_lock = asyncio.Lock()
         self._inputs = TurnInputs(self._bus)
         self._active_input: UserMessage | UserRetry | None = None
-        self._turn_reader: asyncio.Task[object] | None = None
+        self._turn_stream: EventStream | None = None
         self._last_turn_outcome: TurnOutcome | None = None
         self._engine = assemble_agent_engine(
             self._bus,
@@ -666,7 +666,7 @@ class ChrysSessionHost:
         """Interrupt the active turn without waiting for the admission lock."""
         if self._active_input is not None:
             self._active_input.cancel_requested = True
-        with stream_control(self._turn_reader):
+        with stream_control(self._turn_stream.reader if self._turn_stream else None):
             await self._inputs.cancel(self.session_id)
 
     async def _turn_events(self, command: UserMessage | UserRetry) -> AsyncGenerator[Event | TurnOutcome]:
@@ -710,11 +710,12 @@ class ChrysSessionHost:
                         await producer
                     return
                 try:
-                    await self.cancel_current_turn()
+                    if not self._engine.session.shutting_down:
+                        await self.cancel_current_turn()
                 finally:
                     await producer
 
-            self._turn_reader = asyncio.current_task()
+            self._turn_stream = stream
             try:
                 async for event in stream:
                     if not self._event_belongs_to_session(event, self.session_id, self._restore_session_id):
@@ -729,10 +730,10 @@ class ChrysSessionHost:
                         question = event
                         if not self._allow_user_interaction:
                             await self.cancel_current_turn()
-                    with stream_control(asyncio.current_task()):
+                    with stream_control(stream.reader):
                         yield event
             finally:
-                self._turn_reader = None
+                self._turn_stream = None
                 self._active_input = None
                 stream.finish()
                 if not producer.done():
@@ -1044,6 +1045,12 @@ class ChrysSessionHost:
 
     async def shutdown(self) -> None:
         """Shutdown the owned engine and release session resources."""
+        # A closing view may have stopped reading before the final save.
+        # Unblock its producer before the engine waits for that save.
+        if self._active_input is not None:
+            self._active_input.cancel_requested = True
+        if self._turn_stream is not None:
+            self._turn_stream.finish(discard=True)
         await self._engine.shutdown()
         self._started = False
 

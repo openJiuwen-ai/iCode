@@ -24,6 +24,7 @@ from chrys.foundation.config.settings import Settings
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource
+from tests.app.tui.screens._rollback_preview import plan_loader
 from tests.app.tui.screens.test_rollback_modal import _ModalHostApp
 from tests.support.tui_helpers import resize_when_settled, rich_plain
 from tests.support.waiting import wait_for
@@ -53,14 +54,16 @@ async def test_dialog_turn_axis_notes_column_titles_and_actions(
     file_turn: int,
 ) -> None:
     controller = LocaleController(Settings(locale=locale))
+    tracker = _tracker(tmp_path, file_turn)
     modal = RollbackModal(
-        tracker=_tracker(tmp_path, file_turn),
+        tracker=tracker,
         available_turns=[0, 16, 17, 18, 19],
         current_turn=20,
         initial_selection=target,
         cwd=str(tmp_path),
         turn_prompts={turn: f"Question {turn}" for turn in [1, 17, 18, 19, 20]},
         locale_controller=controller,
+        load_plan=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     host.locale_controller = controller
@@ -149,11 +152,9 @@ async def test_pruned_picker_has_only_retained_turns_and_keyboard_can_choose(
             current_turn=20,
             workspace_cwd=str(tmp_path),
             turn_prompts={17: "Earlier", 18: "Next"},
-            plan_augment=None,
-            attribution_refresh=None,
             projection_acquire=None,
             projection_release=None,
-            load_plan=None,
+            load_plan=plan_loader(tracker, str(tmp_path)),
         )
 
     modal = RollbackModal(
@@ -164,6 +165,7 @@ async def test_pruned_picker_has_only_retained_turns_and_keyboard_can_choose(
         turn_prompts={17: "Earlier", 18: "Next"},
         load_state=load_state if deferred else None,
         locale_controller=controller,
+        load_plan=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     host.locale_controller = controller
@@ -191,14 +193,16 @@ async def test_pruned_picker_has_only_retained_turns_and_keyboard_can_choose(
 @pytest.mark.parametrize("locale", ["en", "zh-Hans"])
 async def test_range_note_too_long_for_its_line_shows_only_the_discarded_turns(tmp_path: Path, locale: str) -> None:
     controller = LocaleController(Settings(locale=locale))
+    tracker = _tracker(tmp_path, 17)
     modal = RollbackModal(
-        tracker=_tracker(tmp_path, 17),
+        tracker=tracker,
         available_turns=[0, 16, 17, 18, 19],
         current_turn=20,
         initial_selection=16,
         cwd=str(tmp_path),
         turn_prompts={},
         locale_controller=controller,
+        load_plan=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     host.locale_controller = controller

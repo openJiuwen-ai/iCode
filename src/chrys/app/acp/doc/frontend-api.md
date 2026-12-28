@@ -55,6 +55,7 @@ too large for one frame returns JSON-RPC error `-32603` with its request ID
 when the error fits. Check session state before retrying a mutating request.
 A broken pipe, a stalled asynchronous write (30 seconds), excess waiting
 callers or an update that cannot fit in one frame closes the connection.
+Each completed write resets the stall timer for the remaining frames.
 
 ### Capability discovery
 
@@ -169,6 +170,7 @@ workspace and the directory stays the same, it keeps the workspace and skips
 the soft restart. For an Unspecified session, the agent soft-restarts on every
 call. The returned `primaryCwd` uses the installed path spelling.
 The returned `workingDirs` lists the session's installed reference folders.
+If rollback restores an earlier working directory, subsequent workspace commands use that directory.
 Stop, close and delete can abandon the initial directory precheck without waiting
 for it to finish. A cancelled precheck cannot later change the workspace.
 If installation succeeded but later cleanup failed, the installed workspace
@@ -494,7 +496,7 @@ until the invocation settles.
 | `profiles/agents/write` | `profile` | Persist user settings. Built-in system and compaction prompts remain package-owned; create a custom agent with a new name and ID to change them. If explicitly submitted prompts differ from the built-in values, the response includes `ignored_fields` (using `instructions` and/or `compaction.last_words_template`); other settings are still saved. Unchanged or omitted prompt fields produce no warning. Masked `"***"` MCP secrets are restored from the stored profile. |
 | `profiles/agents/delete` | `name` | Delete a user agent profile. Built-in profiles are rejected; clients should migrate the previous "delete shadow to restore built-in" behavior to `profiles/agents/reset`. |
 | `profiles/agents/reset` | `name` | Reset a built-in profile while retaining Skills, MCP, Memory, and Extensions settings. System and compaction prompts remain package-owned and are excluded from reset comparisons. Returns `changed: false` when no shadow or resettable changes exist. |
-| `profiles/models/list` | — | Summaries of locally saved model profiles, with secrets omitted. |
+| `profiles/models/list` | — | Summaries of locally saved model profiles, with secrets omitted. Includes incomplete profiles for editing. Use `availableModels` for session selection. |
 | `profiles/models/read` | `id` | Full model profile. **`api_key` masked as `"***"`.** |
 | `profiles/models/write` | `profile` | Persist. `api_key` of `""`/`"***"` preserves the stored key. Omitting `stream` or sending `null` streams for a new profile and keeps the stored value on an update; `false` (or another false spelling such as `0` or `""`) turns streaming off. |
 | `profiles/models/delete` | `id` | Delete a model profile. |
