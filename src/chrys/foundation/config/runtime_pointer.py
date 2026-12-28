@@ -113,6 +113,8 @@ class SessionDefaultModel:
     value: str
     origin: SettingOrigin
     revision: int
+    selector: str = ""
+    """The display name that resolved to this ID, when the choice was a name."""
 
 
 def model_selection_revision() -> int:

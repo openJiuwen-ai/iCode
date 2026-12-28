@@ -561,17 +561,28 @@ async def test_a_choice_set_back_to_what_it_was_still_reaches_a_session_that_set
 
 
 async def test_a_display_name_passed_to_another_model_leaves_the_session_on_the_one_it_meant(acp: Acp) -> None:
-    session = await acp.open("one")
+    one = await acp.open("one")
     save_model(mock_model(A, "Shared"))
     edit_key(acp.settings, MODEL_POINTER_KEY, "Shared")
-    await acp.full(session)
-    assert model_in_use(session) == A
+    await acp.full(one)
+    two = await acp.open("two")  # Starts on the name, with no previous full reload.
+    assert model_in_use(one) == model_in_use(two) == A
 
     save_model(mock_model(A, "Renamed"))
     save_model(mock_model(C, "Shared"))
-    await acp.full(session)
+    await acp.full(one)
+    await acp.full(two)
+    assert model_in_use(one) == model_in_use(two) == A
+    await acp.full(one)
+    assert model_in_use(one) == A
 
-    assert model_in_use(session) == A
+    # Ordinary reload reads the file but does not adopt the new choice until a full reload.
+    edit_key(acp.settings, MODEL_POINTER_KEY, B)
+    await acp.reload(one)
+    assert model_in_use(one) == A
+    await acp.full(one)
+    assert model_in_use(one) == B
+    assert model_in_use(two) == A
 
 
 async def test_a_model_the_user_chose_whose_file_is_gone_gives_way_on_a_full_reload(acp: Acp) -> None:

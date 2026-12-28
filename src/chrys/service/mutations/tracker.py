@@ -2623,17 +2623,7 @@ class MutationTracker:
             if not row.ok
         }
         projected = plan.exclude_unavailable(blocked).exclude_blocked_moves()
-        if matched:
-            # Keep a matching source only if a pending restore still
-            # depends on it, possibly through hidden intermediate names.
-            pending = list(projected.paths - matched)
-            while pending:
-                for source in projected.move_sources.get(pending.pop(), ()):
-                    if source in matched:
-                        matched.remove(source)
-                        pending.append(source)
-            projected = replace(projected, entries=[row for row in projected.entries if row[0] not in matched])
-        return projected
+        return projected.without_matched(matched) if matched else projected
 
     def projected_restores(
         self, plan: RollbackPlan, only_paths: set[str] | None, blob_contents: dict[str, bytes]

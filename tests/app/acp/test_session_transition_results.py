@@ -1350,3 +1350,38 @@ async def test_sender_reuses_one_slot_and_restarts_the_stall_budget_on_progress(
     finally:
         await sender.close()
         await supervisor.shutdown()
+
+
+async def test_rollback_previews_omit_files_already_back_at_their_original_state(workspace_case, tmp_path):
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    manager, session = await _active(workspace_case, tmp_path)
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(_FakeClient())
+    try:
+        tracker = session.host.engine.mutation_tracker
+        tracker.start_turn(2)
+        edited, restored, removed = (tmp_path / name for name in ("edited", "restored", "removed"))
+        for path in (edited, restored, removed):
+            if path != removed:
+                path.write_bytes(b"before")
+            op = MutationOp.CREATE if path == removed else MutationOp.MODIFY
+            mutation = tracker.record(str(path), op, MutationSource.EDIT_FILE, path.name)
+            path.write_bytes(b"after")
+            tracker.record_after(mutation)
+        restored.write_bytes(b"before")
+        removed.unlink()
+
+        args = {"sessionId": session.session_id, "targetTurn": 1}
+        local = await session.host.rollbacks.preview(1)
+        remote = await server.ext_method("session/preview_rollback", args)
+        assert list(local.paths) == remote["paths"] == [str(edited)]
+        result = await server.ext_method(
+            "session/commit_rollback", {**args, "previewId": remote["previewId"], "revertChanges": True}
+        )
+        assert result["committed"]
+        assert [row["path"] for row in result["result"]["restoreResults"]] == [str(edited)]
+        assert edited.read_bytes() == restored.read_bytes() == b"before"
+        assert not removed.exists()
+    finally:
+        await manager.close(session.session_id)

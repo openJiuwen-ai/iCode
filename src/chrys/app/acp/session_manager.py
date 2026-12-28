@@ -1510,33 +1510,27 @@ class AcpSessionManager:
         )
         result, sync_error = await self._execute_rollback(session, command, synchronize)
         rollback = result.rollback
-        if result.error is not None:
-            detail = _english_error_with_hint(result.error, fallback="Rollback failed.")
-            if rollback is not None:
-                files = _rollback_file_details(rollback)
-                if files:
-                    detail += "\n\n" + files
-                if rollback.reached_target:
-                    detail = f"Rolled back to turn {rollback.target_turn}, but {detail}"
-            if sync_error is not None:
-                sync_detail = (
-                    f"{type(sync_error).__name__}: {sync_error}" if str(sync_error) else type(sync_error).__name__
-                )
-                detail += f"\n\nFailed to synchronize rollback state: {sync_detail}"
-                raise RuntimeError(detail) from sync_error
-            raise AcpSessionError(detail)
-        if rollback is None or not rollback.reached_target:
-            raise AcpSessionError("Rollback did not reach the requested turn.")
+        if result.error is None:
+            if rollback is None or not rollback.reached_target:
+                raise AcpSessionError("Rollback did not reach the requested turn.")
+            if sync_error is None:
+                return rollback
+
+        detail = _english_error_with_hint(result.error, fallback="Rollback failed.") if result.error else ""
         if sync_error is not None:
-            sync_detail = f"{type(sync_error).__name__}: {sync_error}" if str(sync_error) else type(sync_error).__name__
-            detail = (
-                f"Rolled back to turn {rollback.target_turn}, but failed to synchronize rollback state: {sync_detail}"
-            )
+            cause = type(sync_error).__name__
+            if message := str(sync_error):
+                cause += f": {message}"
+            detail += ("\n\nFailed" if detail else "failed") + f" to synchronize rollback state: {cause}"
+        if rollback is not None:
+            if rollback.reached_target:
+                detail = f"Rolled back to turn {rollback.target_turn}, but {detail}"
             # The rollback_result notification itself may have failed.
             if files := _rollback_file_details(rollback):
                 detail += "\n\n" + files
+        if sync_error is not None:
             raise RuntimeError(detail) from sync_error
-        return rollback
+        raise AcpSessionError(detail)
 
     async def _execute_rollback(
         self,

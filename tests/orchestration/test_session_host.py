@@ -1366,3 +1366,61 @@ async def test_shutdown_releases_a_backlogged_turn_before_its_view_closes(monkey
         release.set()
         await asyncio.gather(prompt, return_exceptions=True)
         await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["explicit", "streaming", "paused"])
+async def test_shutdown_stops_first_load_before_releasing_the_engine(monkeypatch, tmp_path, entry) -> None:
+    from chrys.sdk import Cancelled
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+
+    _patch_runtime(monkeypatch, [MockChatClient()], [])
+    settings, models = _make_settings_and_models()
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    loading, rendering, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    stopped = asyncio.Event()
+    create = builder_module.create_client
+
+    async def slow_create(*args, **kwargs):
+        loading.set()
+        try:
+            await release.wait()
+            return await create(*args, **kwargs)
+        finally:
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            stopped.set()
+
+    async def render(event: Event) -> None:
+        if isinstance(event, AgentLoadStarted):
+            rendering.set()
+            if entry == "paused":
+                await release.wait()
+
+    monkeypatch.setattr(builder_module, "create_client", slow_create)
+    try:
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks:
+            run = tasks.create_task(
+                host.start() if entry == "explicit" else host.turns.prompt("first", on_event=render)
+            )
+            await loading.wait()
+            if entry != "explicit":
+                await rendering.wait()
+            await host.shutdown()
+            assert stopped.is_set()
+            release.set()
+        if entry == "explicit":
+            assert run.cancelled()
+        else:
+            assert isinstance(run.result(), Cancelled)
+        assert host.engine.current.loaded is None
+        assert not host._started
+    finally:
+        release.set()
+        await host.shutdown()

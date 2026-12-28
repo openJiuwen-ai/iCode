@@ -415,6 +415,7 @@ class ChrysSessionHost:
         self._mcp_overlay = list(mcp_overlay or [])
         self._allow_user_interaction = allow_user_interaction
         self._started = False
+        self._startup: asyncio.Task[None] | None = None
         self._run_lock = asyncio.Lock()
         self._inputs = TurnInputs(self._bus)
         self._active_input: UserMessage | UserRetry | None = None
@@ -535,6 +536,17 @@ class ChrysSessionHost:
         """
         if self._started:
             return
+        if self._startup is not None:
+            await asyncio.shield(self._startup)
+            return
+        # Shutdown owns this build even if the first prompt's observer stops reading.
+        self._startup = asyncio.create_task(self._start())
+        try:
+            await self._startup
+        finally:
+            self._startup = None
+
+    async def _start(self) -> None:
         self._load_registries_if_needed()
         if self._restore_session_id:
             await self.restore_session(self._restore_session_id)
@@ -684,8 +696,12 @@ class ChrysSessionHost:
             async def produce() -> None:
                 nonlocal admitted
                 try:
-                    if not self._started:
-                        await self.start()
+                    if not self._started and not request.cancel_requested:
+                        try:
+                            await self.start()
+                        except asyncio.CancelledError:
+                            if not request.cancel_requested:
+                                raise
                     if request.cancel_requested:
                         return
                     admitted = True
@@ -705,7 +721,9 @@ class ChrysSessionHost:
                 # Keep admission until interrupt and producer have settled,
                 # including when the caller cancels a second time.
                 if not admitted:
-                    producer.cancel()
+                    # Shutdown may already be draining the build's async cleanup.
+                    if self._startup is None or not self._startup.cancelling():
+                        producer.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await producer
                     return
@@ -1051,8 +1069,15 @@ class ChrysSessionHost:
             self._active_input.cancel_requested = True
         if self._turn_stream is not None:
             self._turn_stream.finish(discard=True)
-        await self._engine.shutdown()
-        self._started = False
+        try:
+            startup = self._startup
+            if startup is not None and startup is not asyncio.current_task():
+                if not startup.cancelling():
+                    startup.cancel()
+                await finish_close(asyncio.gather(startup, return_exceptions=True))
+        finally:
+            await self._engine.shutdown()
+            self._started = False
 
     def _load_registries_if_needed(self) -> None:
         if not self._agent_registry.list_names():

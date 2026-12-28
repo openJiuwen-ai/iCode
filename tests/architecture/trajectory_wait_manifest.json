@@ -2926,6 +2926,12 @@
       "ChrysSessionHost._resolve_restore_session_id": [
         ["awaitable", "await self._state_store.resolve_startup_session(raw)", "unresolved"]
       ],
+      "ChrysSessionHost._start": [
+        ["wrapper", "await self.restore_session(self._restore_session_id)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.restore_session"],
+        ["thread_pool", "await asyncio.to_thread(discover_profiles, workspace.primary_cwd if workspace else Path.cwd(), self._agent_registry, self._model_registry)", "unresolved"],
+        ["awaitable", "await self._engine.reset_after_failed_startup_restore(reload_settings=False)", "unresolved"],
+        ["awaitable", "await self._engine.start(profile, workspace_id=self._workspace_id, workspace=self._launch_workspace(), workspace_snapshot=self._workspace_snapshot)", "unresolved"]
+      ],
       "ChrysSessionHost._turn_events": [
         ["sync_primitive", "async with self._run_lock", "unresolved"],
         ["async_context", "async with self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY)", "unresolved"],
@@ -2989,13 +2995,13 @@
         ["async_iteration", "async for event in events", "unresolved"]
       ],
       "ChrysSessionHost.shutdown": [
+        ["wrapper", "await finish_close(asyncio.gather(startup, return_exceptions=True))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["gather", "asyncio.gather(startup, return_exceptions=True)", "unresolved"],
         ["awaitable", "await self._engine.shutdown()", "unresolved"]
       ],
       "ChrysSessionHost.start": [
-        ["wrapper", "await self.restore_session(self._restore_session_id)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.restore_session"],
-        ["thread_pool", "await asyncio.to_thread(discover_profiles, workspace.primary_cwd if workspace else Path.cwd(), self._agent_registry, self._model_registry)", "unresolved"],
-        ["awaitable", "await self._engine.reset_after_failed_startup_restore(reload_settings=False)", "unresolved"],
-        ["awaitable", "await self._engine.start(profile, workspace_id=self._workspace_id, workspace=self._launch_workspace(), workspace_snapshot=self._workspace_snapshot)", "unresolved"]
+        ["shield", "await asyncio.shield(self._startup)", "unresolved"],
+        ["awaitable", "await self._startup", "unresolved"]
       ],
       "ChrysSessionHost.workflow_diagnostics": [
         ["thread_pool", "await asyncio.to_thread(read_run_output, run_dir(directory, result.run_id))", "unresolved"]

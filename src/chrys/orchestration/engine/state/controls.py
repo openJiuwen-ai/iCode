@@ -1194,24 +1194,37 @@ class RuntimeControls:
         old = self._settings_handle.base
         previous = old.settings.model_profile
         key = "model.profile.active"
+        edit = candidate.model_edit
         if candidate.session_scoped_model and requested == previous:
             # Decided afresh every time, but only a different answer is an edit to judge.
             candidate = dataclasses.replace(candidate, model_edit=None)
-        old_model = resolve_selectable_profile(self._model_registry, previous)
+
+        # A display name can move between models. Prefer the ID this session
+        # installed, since another session may already have refreshed the registry.
         selected = resolve_selectable_profile(profiles.models, requested)
-        # A saved selector may be a display name. Renaming or reusing that
-        # name must keep the same model when the user hasn't changed selection.
-        if not candidate.model_edit and requested == previous and old_model and profiles.models:
-            same_id = profiles.models.get(old_model.id)
-            if same_id is not None and is_model_profile_selectable(same_id) and same_id is not selected:
+        settled = candidate.session_default_model
+        old_id = ""
+        if requested and settled and settled.selector == requested and edit and settled.origin == edit.origin:
+            old_id = settled.value
+        elif previous and not candidate.model_edit and requested == previous:
+            active = self._current.manifest.runtime_details.model
+            if active.profile_id and active.selection_source == "active" and not self._settings_handle.session_model:
+                old_id = active.profile_id
+            elif old_model := resolve_selectable_profile(self._model_registry, previous):
+                old_id = old_model.id
+        same_id = profiles.models.get(old_id) if old_id and profiles.models else None
+        choice = selected if candidate.session_scoped_model and edit else None
+        if same_id and is_model_profile_selectable(same_id) and same_id is not selected:
+            choice = same_id
+        if choice and choice.id != requested:
+            if not candidate.session_scoped_model:
                 revision = candidate.manual_model_revision
                 if revision is None:
                     raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=requested))
-                return dataclasses.replace(
-                    candidate,
-                    model_edit=ModelFileChange(candidate.file_model, same_id.id, candidate.source_for(key), revision),
-                    settings=dataclasses.replace(candidate.settings, model_profile=same_id.id),
-                ), False
+                edit = ModelFileChange(candidate.file_model, choice.id, candidate.source_for(key), revision)
+            return dataclasses.replace(
+                candidate, model_edit=edit, settings=dataclasses.replace(candidate.settings, model_profile=choice.id)
+            ), False
         # A source-pinned default may be masked by the current agent. Keep it
         # until the user chooses again, even if its source is no longer installed.
         if not requested or selected is not None or (not candidate.model_edit and is_managed_model_id(requested)):

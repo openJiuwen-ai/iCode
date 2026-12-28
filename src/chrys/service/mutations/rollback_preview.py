@@ -90,7 +90,8 @@ class FileEvidence:
             return cls(), None
         endpoints = {}
         unavailable = {}
-        for path, _ in plan.entries:
+        matched = set()
+        for path, saved in plan.entries:
             live = tracker.store.probe(path)
             # Large and binary outputs have no digest. The restore path can
             # still verify their filesystem revision before replacing them.
@@ -98,9 +99,14 @@ class FileEvidence:
             if live.skip_reason is SnapshotSkipReason.UNREADABLE or (live.skip_reason is not None and not revision):
                 unavailable[path] = RollbackExclusionReason.UNVERIFIED_CONTENT
             else:
-                endpoints[path] = ShellEndpoint(live.content_hash, live.is_symlink, live.skip_reason, revision)
+                endpoint = ShellEndpoint(live.content_hash, live.is_symlink, live.skip_reason, revision)
+                endpoints[path] = endpoint
+                if endpoint.matches(saved) and (not saved.is_symlink or tracker.store.link_kind_matches(saved)):
+                    matched.add(path)
         if unavailable:
             plan = plan.exclude_unavailable(unavailable).exclude_blocked_moves()
+        if matched:
+            plan = plan.without_matched(matched)
         evidence = cls(
             entries=tuple(
                 (path, saved.content_hash, saved.is_symlink, endpoints[path]) for path, saved in plan.entries

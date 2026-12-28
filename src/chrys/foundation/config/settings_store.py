@@ -462,7 +462,14 @@ class SettingsHandle:
             settled = (
                 base.session_default_model
                 if origin.layer is Source.SESSION
-                else SessionDefaultModel(base.settings.model_profile, origin, model_selection_revision())
+                else SessionDefaultModel(
+                    base.settings.model_profile,
+                    origin,
+                    model_selection_revision(),
+                    selector=base.model_edit.value
+                    if base.model_edit and base.model_edit.value != base.settings.model_profile
+                    else "",
+                )
             )
             prepared = replace(
                 prepared,
