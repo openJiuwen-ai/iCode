@@ -57,6 +57,7 @@ from chrys.orchestration.settings_edits import SettingsEdits
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mutations.diff import SessionDiff
 from chrys.service.mutations.rollback_preview import RollbackPreview
+from chrys.service.profiles.models.edits import ModelProfileEdits, refresh_edited_models
 from chrys.service.state.replay import SessionHistory
 
 if TYPE_CHECKING:
@@ -77,6 +78,7 @@ __all__ = [
     "Errored",
     "EventSubscription",
     "InputReceipt",
+    "ModelProfileEdits",
     "Refused",
     "RetryUnavailable",
     "RollbackChanged",
@@ -104,6 +106,7 @@ __all__ = [
     "WorkspaceChange",
     "is_input_refusal",
     "list_workflows",
+    "refresh_edited_models",
 ]
 
 

@@ -578,7 +578,7 @@ def test_write_model_profile_clears_emptied_fields_but_keeps_api_key(monkeypatch
         saved["profile"] = profile
         return "/tmp/fake.yaml"
 
-    monkeypatch.setattr(session_manager_module, "save_model_profile", _fake_save)
+    monkeypatch.setattr("chrys.service.profiles.models.serializer.save_profile", _fake_save)
 
     manager.write_model_profile({"id": "model", "name": "Mock", "base_url": "", "api_key": "***"})
 
@@ -594,7 +594,7 @@ def _capture_model_profile_saves(monkeypatch: pytest.MonkeyPatch) -> list[ModelP
         saved.append(profile)
         return "/tmp/fake.yaml"
 
-    monkeypatch.setattr(session_manager_module, "save_model_profile", _fake_save)
+    monkeypatch.setattr("chrys.service.profiles.models.serializer.save_profile", _fake_save)
     return saved
 
 

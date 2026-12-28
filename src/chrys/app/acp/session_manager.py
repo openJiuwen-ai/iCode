@@ -94,6 +94,7 @@ from chrys.sdk import (
     ApprovalModeResult,
     ApprovalModes,
     EventSubscription,
+    ModelProfileEdits,
     RollbackPreview,
     SessionDefaults,
     SessionEvents,
@@ -121,13 +122,11 @@ from chrys.service.profiles.diagnostics import (
     selectable_model_labels,
 )
 from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
-from chrys.service.profiles.models.loader import load_profile_from_yaml as load_model_profile_from_yaml
+from chrys.service.profiles.models.loader import parse_model_mapping
 from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import is_managed_model_route, stable_model_selector
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
-from chrys.service.profiles.models.serializer import delete_profile as delete_model_profile
-from chrys.service.profiles.models.serializer import save_profile as save_model_profile
 from chrys.service.profiles.reload import ProfileReload
 from chrys.service.state.replay import RestoreLocation
 from chrys.service.state.store import (
@@ -858,7 +857,7 @@ class AcpSessionManager:
         return profile
 
     def read_model_profile(self, profile_id: str) -> dict[str, object]:
-        """Return one model profile as JSON-like data without secrets."""
+        """Return the legacy local editor payload with its API key masked."""
         data = jsonable_dataclass(self.get_model_profile(profile_id))
         data["api_key"] = "***" if data.get("api_key") else ""
         # NOTE: only api_key is masked. ``http_headers`` and ``chat_options`` are
@@ -902,33 +901,18 @@ class AcpSessionManager:
                 )
                 raise AcpSessionError(msg)
             profile_data.setdefault("id", uuid.uuid4().hex[:12])
-        profile_data["id"] = _safe_profile_file_stem(profile_data["id"], field_name="model profile id")
-        profile = _model_profile_from_data(profile_data)
-        profile.id = _safe_profile_file_stem(profile.id, field_name="model profile id")
-        path = save_model_profile(profile)
-        self._model_registry.register(profile)
+        profile_id = _safe_profile_file_stem(profile_data["id"], field_name="model profile id")
+        profile_data["id"] = profile_id
+        profile = parse_model_mapping(profile_data, Path(f"{profile_id}.yaml"))
+        path = ModelProfileEdits(self._model_registry).save(profile)
         return {"profile": _model_profile_info(profile), "path": str(path)}
 
     def delete_model_profile(self, profile_id: str) -> dict[str, object]:
         """Delete a model profile from disk and registry."""
         self.load_registries()
         profile_id = _safe_profile_file_stem(profile_id, field_name="model profile id")
-        source_paths = self._model_registry.source_paths(profile_id)
-        deleted = False
-        # The same id may be registered from several files (an edit-save writes the
-        # canonical ``<id>.yaml`` next to the ``.yml`` it was loaded from). Remove
-        # every one of them, or a reload will resurrect the profile from the file
-        # that was left behind.  ``delete_model_profile`` validates ownership.
-        for path in source_paths:
-            if delete_model_profile(profile_id, path=path):
-                deleted = True
-        if not source_paths:
-            deleted = delete_model_profile(profile_id)
-        # Always drop the in-memory entry.  The file may already be gone (deleted
-        # externally), and leaving a stale entry keeps the profile selectable
-        # until the next process restart.
-        self._model_registry.remove(profile_id)
-        return {"id": profile_id, "deleted": deleted}
+        result = ModelProfileEdits(self._model_registry).delete(profile_id)
+        return {"id": profile_id, "deleted": result.deleted}
 
     def set_config_option(self, key: str, value: object) -> dict[str, object]:
         """Translate the legacy empty-string removal convention at the wire boundary."""
@@ -2475,14 +2459,6 @@ def _agent_profile_from_data(data: dict[str, object]) -> AgentProfile:
         path = Path(temp_dir) / f"{stem}.yaml"
         path.write_text(dump_yaml(data), encoding="utf-8")
         return load_agent_profile_from_yaml(path)
-
-
-def _model_profile_from_data(data: dict[str, object]) -> ModelProfile:
-    with tempfile.TemporaryDirectory(prefix="chrys-model-profile-") as temp_dir:
-        stem = _safe_profile_file_stem(data.get("id", "model"), field_name="model profile id")
-        path = Path(temp_dir) / f"{stem}.yaml"
-        path.write_text(dump_yaml(data), encoding="utf-8")
-        return load_model_profile_from_yaml(path)
 
 
 def _mcp_config_from_data(data: dict[str, object]) -> MCPServerConfig:

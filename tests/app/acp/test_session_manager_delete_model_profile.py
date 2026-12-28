@@ -8,10 +8,10 @@ from pathlib import Path
 
 import pytest
 
-from chrys.app.acp import session_manager as session_manager_module
 from chrys.app.acp.session_manager import AcpSessionManager
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AgentProfile
+from chrys.service.profiles.models import env_bridge, serializer
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 from tests.app.acp._session_manager_fakes import _profile_manager
@@ -33,7 +33,7 @@ def test_delete_model_profile_drops_entry_even_when_file_already_gone(
     """A missing file must still drop the stale in-memory entry."""
     manager, model_registry = _manager_with_model()
     assert model_registry.get("model") is not None
-    monkeypatch.setattr(session_manager_module, "delete_model_profile", lambda _profile_id, **_kwargs: False)
+    monkeypatch.setattr(serializer, "delete_profile", lambda _profile_id, **_kwargs: False)
 
     result = manager.delete_model_profile("model")
 
@@ -44,7 +44,7 @@ def test_delete_model_profile_drops_entry_even_when_file_already_gone(
 def test_delete_model_profile_drops_entry_and_reports_success(monkeypatch: pytest.MonkeyPatch) -> None:
     """A successful delete removes both the file (stubbed) and the in-memory entry."""
     manager, model_registry = _manager_with_model()
-    monkeypatch.setattr(session_manager_module, "delete_model_profile", lambda _profile_id, **_kwargs: True)
+    monkeypatch.setattr(serializer, "delete_profile", lambda _profile_id, **_kwargs: True)
 
     result = manager.delete_model_profile("model")
 
@@ -113,6 +113,8 @@ def test_delete_model_profile_after_edit_save_removes_all_sources(
 
     # Edit-save persists the canonical ``<id>.yaml`` and records a second source,
     # mirroring the "load .yml → edit save" flow that produced two files.
+    monkeypatch.setenv("CHRYS_MODEL_PROFILE", "model")
+    env_bridge.set_global_default_profile_id("other")
     manager.write_model_profile({"id": "model", "name": "Mock"})
     assert yml_path.exists()
     assert yaml_path.exists()
@@ -124,6 +126,10 @@ def test_delete_model_profile_after_edit_save_removes_all_sources(
     assert not yml_path.exists()
     assert not yaml_path.exists()
     assert model_registry.get("model") is None
+
+    # Plain file edits through ACP do not adopt a default or switch a running process.
+    assert env_bridge.get_active_profile_id() == "model"
+    assert env_bridge.get_global_default_profile_id() == "other"
 
     # A fresh reload must not resurrect the profile from either file.
     reloaded = ModelProfileRegistry()

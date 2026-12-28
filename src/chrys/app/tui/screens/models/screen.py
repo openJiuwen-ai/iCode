@@ -39,14 +39,11 @@ from chrys.app.tui.widgets import Checkbox, ConfigAddButton, Select
 from chrys.app.tui.widgets import EnhancedInput as Input
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.errors import ConfigError
-from chrys.foundation.config.runtime_pointer import set_model_pointer
-from chrys.foundation.config.spec import SettingOrigin, Source
 from chrys.foundation.errors import classify_error
 from chrys.foundation.errors.display import describe_error
 from chrys.foundation.errors.formatting import clean_error_message
 from chrys.foundation.i18n import DisplayBlock, MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_block
-from chrys.foundation.text.reading_order import reading_order
 from chrys.foundation.util.chrys_headers import RequestRole, is_chrys_managed_header_name
 from chrys.foundation.util.env_templates import blank_commands
 from chrys.foundation.util.header_charset import (
@@ -56,6 +53,7 @@ from chrys.foundation.util.header_charset import (
     model_id_charset_error,
 )
 from chrys.kernel import Message
+from chrys.sdk import ModelProfileEdits
 from chrys.service.context.compaction.budgets import MIN_DERIVABLE_CONTEXT_TOKENS
 from chrys.service.llm.clients import effective_model_base_url, scoped_client
 from chrys.service.llm.model_list import (
@@ -813,6 +811,7 @@ class ModelConfigScreen(BaseDialog[str]):
         read_only: bool = False,
     ) -> None:
         self._registry = registry
+        self._edits = ModelProfileEdits(registry)
         self._global_default_profile_id = global_default_profile_id
         self._read_only = read_only
         self._selected_profile_id: str = ""
@@ -1070,9 +1069,7 @@ class ModelConfigScreen(BaseDialog[str]):
 
     def _listed_profiles(self) -> list[ModelProfile]:
         """The registry's profiles in the order the sidebar lists them: as a person reads their names."""
-        return sorted(
-            self._registry.list_profiles(include_managed=False), key=lambda profile: reading_order(profile.name)
-        )
+        return self._edits.editable_profiles()
 
     def _populate_sidebar(self) -> None:
         ol = self.query_one("#mc-list", OptionList)
@@ -1919,7 +1916,6 @@ class ModelConfigScreen(BaseDialog[str]):
         if self._read_only:
             return
         from chrys.service.profiles.models.schema import ModelProfile
-        from chrys.service.profiles.models.serializer import save_profile
 
         # Case-insensitive collision check: "Profile 1" / "profile 1" are
         # treated as duplicates to match the uniqueness rule used elsewhere.
@@ -1933,8 +1929,7 @@ class ModelConfigScreen(BaseDialog[str]):
 
         profile_id = self._next_profile_id()
         profile = ModelProfile(id=profile_id, name=name)
-        await asyncio.to_thread(save_profile, profile)
-        self._registry.register(profile)
+        await asyncio.to_thread(self._edits.save, profile)
 
         self._populate_sidebar()
         ol = self.query_one("#mc-list", OptionList)
@@ -2001,13 +1996,10 @@ class ModelConfigScreen(BaseDialog[str]):
         if source is None:
             return
 
-        from chrys.service.profiles.models.serializer import save_profile
-
         duplicate = copy.deepcopy(source)
         duplicate.id = self._next_profile_id()
         duplicate.name = self._next_clone_name(source.name)
-        await asyncio.to_thread(save_profile, duplicate)
-        self._registry.register(duplicate)
+        await asyncio.to_thread(self._edits.save, duplicate)
 
         self._populate_sidebar()
         ol = self.query_one("#mc-list", OptionList)
@@ -2055,49 +2047,18 @@ class ModelConfigScreen(BaseDialog[str]):
         self.app.push_screen(dialog, callback=_on_confirmed)
 
     async def _do_delete(self, profile_id: str) -> None:
-        """Actually delete the profile after confirmation.
-
-        Deleting the global default promotes, in the user settings document,
-        the first remaining profile as the sidebar lists them. Deleting the process pointer's profile also
-        resynchronizes the pointer to a selectable profile — the file
-        default when it resolves, else the first selectable one. Any
-        deletion requests a backend reload, which drops whatever the session
-        used that is gone. If no profiles remain, a fresh editable profile
-        is created before either pointer is reconciled.
-        """
+        """Keep a blank profile available when deleting the last editable one."""
         if self._read_only:
             return
-        from chrys.service.profiles.models.env_bridge import get_active_profile_id, get_global_default_profile_id
-        from chrys.service.profiles.models.resolver import resolve_profile_selector, resolve_selectable_profile
-        from chrys.service.profiles.models.schema import is_model_profile_selectable
-        from chrys.service.profiles.models.serializer import delete_profile
+        from chrys.service.profiles.models.schema import ModelProfile
 
-        was_global_default = profile_id == self._global_default_profile_id
-        # The process pointer may hold a profile NAME (id-or-unique-name
-        # selection is supported); resolve it against the still-complete
-        # registry before deleting, or a name pointer at the deleted profile
-        # would silently keep the dead executor running.
-        active_profile = resolve_profile_selector(self._registry, get_active_profile_id())
-        was_runtime_effective = active_profile is not None and active_profile.id == profile_id
-
-        # Resolve ALL source paths for this profile id before calling
-        # delete_profile. The same id may be registered from multiple files
-        # (e.g. work.yaml and work.yml, or different spellings). Only warn
-        # when NONE of the registered paths actually exist on disk.
-        matched_paths = self._registry.source_paths(profile_id)
-        disk_present = any(path.is_file() for path in matched_paths)
-        deleted = False
-        # Remove every recorded file, not just the first — an edit-save writes the
-        # canonical ``<id>.yaml`` alongside the ``.yml`` it was loaded from, and a
-        # reload would resurrect the profile from whichever file is left behind.
-        for path in matched_paths:
-            if await asyncio.to_thread(delete_profile, profile_id, path=path):
-                deleted = True
-        if not matched_paths:
-            deleted = await asyncio.to_thread(delete_profile, profile_id)
-        self._registry.remove(profile_id)
-        if not deleted and not disk_present:
-            # The file was truly absent on disk — the registry row was stale.
+        seed = ModelProfile(id=self._next_profile_id(), name="Profile 1") if len(self._listed_profiles()) == 1 else None
+        result = await asyncio.to_thread(
+            self._edits.delete_edit, profile_id, self._global_default_profile_id, seed=seed
+        )
+        self._requires_runtime_reload = True
+        self._global_default_profile_id = result.default_id
+        if result.missing:
             self.notify(
                 self._render_toast(_MODEL_PROFILE_FILE_MISSING.bind()),
                 title=self._render_toast(_MODEL_SETTINGS_TITLE.bind()),
@@ -2106,74 +2067,20 @@ class ModelConfigScreen(BaseDialog[str]):
                 markup=False,
             )
 
-        profiles = self._listed_profiles()
-        seeded_default = not profiles
-        if seeded_default:
-            await self._create_new_profile()
-            profiles = self._listed_profiles()
-
-        if was_global_default:
-            # Prefer a selectable replacement — the listed order can put a
-            # hollow auto-seeded profile first, and promoting it would point
-            # both pointers at an unusable model while real ones exist.
-            new_global_default = next(
-                (candidate for candidate in profiles if is_model_profile_selectable(candidate)),
-                profiles[0],
+        if (exc := result.default_error) is not None:
+            self.notify(
+                self._render_toast(exc.display) if isinstance(exc, ConfigError) else str(exc),
+                title=self._render_toast(_SAVE_ERROR_TITLE.bind()),
+                severity="error",
+                markup=False,
             )
-            try:
-                await self._persist_active_profile(new_global_default)
-            except (OSError, ValueError) as exc:
-                self.notify(
-                    self._render_toast(exc.display) if isinstance(exc, ConfigError) else str(exc),
-                    title=self._render_toast(_SAVE_ERROR_TITLE.bind()),
-                    severity="error",
-                    markup=False,
-                )
-            else:
-                self._global_default_profile_id = new_global_default.id
-
-        if was_runtime_effective:
-            # The file default may itself be dangling or hollow (deleting a
-            # non-default profile never repairs the file pointer); adopting
-            # it verbatim would strand the session on the placeholder while
-            # a selectable profile exists. Resolve it first and fall back
-            # the same way global-default promotion does.
-            global_default_profile_id = await asyncio.to_thread(get_global_default_profile_id)
-            replacement = resolve_selectable_profile(self._registry, global_default_profile_id)
-            if replacement is None:
-                replacement = next(
-                    (candidate for candidate in profiles if is_model_profile_selectable(candidate)),
-                    None,
-                )
-            if replacement is not None:
-                set_model_pointer(replacement.id, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))
-            else:
-                set_model_pointer(None, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))
-        # Whichever of the session's models it was — the pointer's, the session's own, an
-        # agent's — the reload finds out; telling them apart here would be a second definition.
-        self._requires_runtime_reload = True
-
-        if seeded_default:
-            return
-
         self._populate_sidebar()
-        first = profiles[0].id
+        first = self._listed_profiles()[0].id
         ol = self.query_one("#mc-list", OptionList)
         with contextlib.suppress(OptionDoesNotExist):
             ol.highlighted = ol.get_option_index(first)
         self._load_profile(first)
-
-    async def _persist_active_profile(self, profile: ModelProfile | None) -> None:
-        """Write the global default profile pointer to the user settings document only.
-
-        ``None`` removes ``model.profile.active`` so resolvers fall back to
-        the built-in default profile.
-        """
-        if self._read_only:
-            return
-        from chrys.service.profiles.models.env_bridge import set_global_default_profile_id
-
-        await asyncio.to_thread(set_global_default_profile_id, profile.id if profile is not None else "")
+        self._update_delete_button()
 
     @on(Button.Pressed, "#mc-save")
     async def _on_save(self, _event: Button.Pressed) -> None:
@@ -2443,40 +2350,15 @@ class ModelConfigScreen(BaseDialog[str]):
         )
 
     async def _save_only(self) -> ModelProfile | None:
-        """Persist the form to YAML + registry and return the saved profile.
-
-        If the edited profile is the global default — or no usable global
-        default exists yet, in which case the first successful save claims
-        the pointer — also refresh that durable document pointer. A
-        stored default that no longer resolves to a selectable profile
-        (deleted or hollowed out behind our back) counts as absent. The
-        runtime-effective process pointer is deliberately left unchanged.
-        """
+        """A committed profile still requires a reload if its default write failed."""
         if self._read_only:
             return None
-        from chrys.service.profiles.models.env_bridge import get_active_profile_id
-        from chrys.service.profiles.models.resolver import resolve_profile_selector, resolve_selectable_profile
-        from chrys.service.profiles.models.serializer import save_profile
-
         profile = self._build_profile_from_form()
-        # The process pointer may reference this profile by NAME; capture
-        # that against the pre-save registry, because a rename would strand
-        # such a pointer and modal close would then misread the runtime as
-        # inactive and adopt the global default — silently switching models.
-        process_selector = get_active_profile_id()
-        process_target = resolve_profile_selector(self._registry, process_selector)
-        process_points_here = process_target is not None and process_target.id == profile.id
-        await asyncio.to_thread(save_profile, profile)
-        self._registry.register(profile)
-        if process_points_here and resolve_profile_selector(self._registry, process_selector) is None:
-            set_model_pointer(profile.id, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))
+        result = await asyncio.to_thread(self._edits.save_edit, profile, self._global_default_profile_id)
         self._saved_anything = True
-        if (
-            self._selected_profile_id == self._global_default_profile_id
-            or resolve_selectable_profile(self._registry, self._global_default_profile_id) is None
-        ):
-            await self._persist_active_profile(profile)
-            self._global_default_profile_id = profile.id
+        self._global_default_profile_id = result.default_id
+        if result.default_error is not None:
+            raise result.default_error
         # Refresh sidebar so a renamed profile's label reflects the new name.
         self._populate_sidebar()
         ol = self.query_one("#mc-list", OptionList)
