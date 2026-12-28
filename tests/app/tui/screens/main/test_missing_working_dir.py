@@ -302,15 +302,17 @@ async def test_missing_folder_choice_expires_when_the_active_session_changes(tmp
     assert h.changes == []
 
 
-async def test_subtitle_directory_picker_cannot_change_a_newer_session(tmp_path: Path) -> None:
+@pytest.mark.parametrize("session_changed", [False, True])
+async def test_subtitle_directory_picker_only_changes_its_own_session(tmp_path: Path, session_changed: bool) -> None:
     _missing, parent, replacement = _layout(tmp_path)
     h = await _harness(parent)
     h.controller.open_working_dir_picker()
     (picker,) = h.view.pushed
-    h.engine.session_generation += 1
+    if session_changed:
+        h.engine.session_generation += 1
     picker.answer(str(replacement))
-    assert h.started == []
-    assert h.changes == []
+    await h.run_started()
+    assert [change.primary_cwd for change in h.changes] == ([] if session_changed else [str(replacement)])
 
 
 async def test_a_second_prompt_while_one_is_open_does_not_stack(tmp_path: Path) -> None:
