@@ -44,6 +44,7 @@ from chrys.foundation.events.types import (
     UserMessage,
 )
 from chrys.foundation.models.ask_user import AskUserAnswer
+from chrys.foundation.platform.files import atomic_write_owner_only_text
 from chrys.orchestration.engine.engine import AgentEngine
 from chrys.orchestration.session_host import ChrysSessionHost
 from chrys.sdk import Cancelled, EndTurn, SetModelProfile, list_workflows
@@ -362,7 +363,7 @@ async def test_rollback_preview_and_commit_match_local_sdk_over_real_stdio(
             marker = workspace / "unexpected"
             source = workspace / ".chrys" / "workflows" / "workshop.py"
             source.parent.mkdir(parents=True, exist_ok=True)
-            source.write_text(f"open({str(marker)!r}, 'w').close()", encoding="utf-8")
+            atomic_write_owner_only_text(source, f"open({str(marker)!r}, 'w').close()")
             local_rows, _ = await asyncio.to_thread(list_workflows, host.workflow_catalog)
             remote_rows, _ = await extensions.list_workflows()
             local_row = next(row for row in local_rows if row.id == "workshop")

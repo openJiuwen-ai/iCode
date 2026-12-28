@@ -24,6 +24,7 @@ from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.kernel import Content
 from chrys.orchestration.engine.run.retry import RetryCoordinator
 from chrys.orchestration.engine.run.runner import TurnRunner
+from chrys.orchestration.engine.run.turn_state import TurnRuntimeState
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.mutations.workspace_changes import WorkspaceChangeTracker
 from chrys.service.state.store import JsonFileStateStore
@@ -219,6 +220,7 @@ async def test_retry_preparation_handoff_is_scoped_per_call_and_guarded_on_cance
 
     class _FakePrep:
         def __init__(self) -> None:
+            self.operation_id = "retry"
             self.finished_outcomes: list[str] = []
             self.finished_soon_outcomes: list[str] = []
             self.finished_state = False
@@ -234,21 +236,8 @@ async def test_retry_preparation_handoff_is_scoped_per_call_and_guarded_on_cance
             self.finished_soon_outcomes.append(outcome)
             self.finished_state = True
 
-    class _FakeLease:
-        def __init__(self) -> None:
-            self.pending_retry = SimpleNamespace(preparation_trace=None)
-
-        async def refuse_while_workflow_active(self, _bus: object, _session_id: object) -> bool:
-            return False
-
-        def register_pre_admission_preparation(self, _entry: object) -> None:
-            return None
-
-        def deregister_pre_admission_preparation(self, _entry: object) -> None:
-            return None
-
     coordinator = RetryCoordinator.__new__(RetryCoordinator)
-    coordinator._turn_state = SimpleNamespace(lease=_FakeLease())
+    coordinator._turn_state = TurnRuntimeState()
     coordinator._bus = object()
     coordinator._session = SimpleNamespace(session_id="sess-1")
 
@@ -257,7 +246,7 @@ async def test_retry_preparation_handoff_is_scoped_per_call_and_guarded_on_cance
     monkeypatch.setattr(coordinator, "_open_pre_turn_preparation", lambda: next(prep_iter))
 
     # 1) First retry hands off its preparation and returns normally.
-    async def _handoff_ok(_event: UserRetry, *, preparation_tracker: object) -> None:
+    async def _handoff_ok(_event: UserRetry, _interrupt_revision: int, *, preparation_tracker: object) -> None:
         preparation_tracker.preparation_handed_off = True
 
     monkeypatch.setattr(coordinator, "_handle_user_retry", _handoff_ok)
@@ -266,7 +255,7 @@ async def test_retry_preparation_handoff_is_scoped_per_call_and_guarded_on_cance
     assert preps[0].finished_soon_outcomes == []
 
     # 2) Second retry returns without handing off: its unfinished preparation must still be finalized.
-    async def _no_handoff(_event: UserRetry, *, preparation_tracker: object) -> None:
+    async def _no_handoff(_event: UserRetry, _interrupt_revision: int, *, preparation_tracker: object) -> None:
         _ = preparation_tracker
 
     monkeypatch.setattr(coordinator, "_handle_user_retry", _no_handoff)
@@ -274,7 +263,9 @@ async def test_retry_preparation_handoff_is_scoped_per_call_and_guarded_on_cance
     assert preps[1].finished_outcomes == [PreparationOutcome.PREPARATION_FAILED]
 
     # 3) Third retry is cancelled AFTER handoff: must not mark the handed-off preparation as CANCELLED.
-    async def _cancel_after_handoff(_event: UserRetry, *, preparation_tracker: object) -> None:
+    async def _cancel_after_handoff(
+        _event: UserRetry, _interrupt_revision: int, *, preparation_tracker: object
+    ) -> None:
         preparation_tracker.preparation_handed_off = True
         raise asyncio.CancelledError
 

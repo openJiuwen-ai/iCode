@@ -3,6 +3,7 @@
 """Supply standalone picker tests with the same backend plan as a live session."""
 
 import asyncio
+from types import SimpleNamespace
 
 from chrys.app.tui.screens.diff.rollback_modal import _render_plan_entries
 from chrys.service.mutations.rollback_preview import preview_plan
@@ -19,3 +20,7 @@ def plan_loader(tracker, cwd, *, refresh=None, augment=None):
 
 def build_preview_state(tracker, target, cwd):
     return _render_plan_entries(tracker, target, cwd, preview_plan(tracker, target, cwd, None))
+
+
+def project_files(tracker, target, cwd):
+    return SimpleNamespace(preview_id="latest-preview"), preview_plan(tracker, target, cwd, None)

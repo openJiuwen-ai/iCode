@@ -26,7 +26,7 @@ from chrys.foundation.i18n.formatting import format_message
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
-from tests.app.tui.screens._rollback_preview import plan_loader
+from tests.app.tui.screens._rollback_preview import plan_loader, project_files
 from tests.support.rollback_spec import ask
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.waiting import wait_for
@@ -52,13 +52,8 @@ class _EntryEngine:
         return self
 
     async def project_files(self, target_turn):
-        from types import SimpleNamespace
-
-        from chrys.service.mutations.rollback_preview import preview_plan
-
         assert self.fenced
-        plan = preview_plan(self.mutation_tracker, target_turn, self.workspace_primary_cwd, None)
-        return SimpleNamespace(preview_id="latest-preview"), plan
+        return project_files(self.mutation_tracker, target_turn, self.workspace_primary_cwd)
 
     def available_rollback_turns(self) -> list[int]:
         self.target_threads.append(threading.get_ident())
