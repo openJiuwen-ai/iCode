@@ -1837,6 +1837,7 @@ class MutationTracker:
         observed_parents: dict[str, ParentChain] = {}
         changed_parents: set[str] = set()
         changed: set[str] = set()
+        unsettled: set[str] = set()
         foreign_touched: set[str] = set()
         contested: set[str] = set()
         blob_cache: dict[str, bool] = {}
@@ -1854,6 +1855,8 @@ class MutationTracker:
                         continue
                     if not m.proves_no_change:
                         changed.add(path)
+                        if not m.settled and m.source in (MutationSource.EDIT_FILE, MutationSource.WRITE_FILE):
+                            unsettled.add(path)
                         # The command may itself exchange directories. Across
                         # separate operations the same spelling alone cannot
                         # transfer an earlier backup to a different parent.
@@ -2192,6 +2195,7 @@ class MutationTracker:
         # content-availability mechanics.
         entries: list[tuple[str, FileSnapshot]] = []
         exclusions: list[tuple[str, RollbackExclusionReason]] = []
+        sources = {source for names in dependencies.values() for source in names}
         for path, snap in earliest.items():
             if path not in changed:
                 continue
@@ -2222,6 +2226,17 @@ class MutationTracker:
                 exclusions.append((path, RollbackExclusionReason.BACKUP_REMOVED))
             elif path in poisoned:
                 exclusions.append((path, RollbackExclusionReason.MOVE_POISONED))
+            elif (
+                path not in unsettled
+                and path not in endpoints
+                and path not in dependencies
+                and path not in sources
+                and (last := previous.get(path)) is not None
+                and last.matches(snap)
+            ):
+                # Settled file edits cancelled one another. A later user edit
+                # is outside this rollback, even when restoring all files.
+                continue
             else:
                 entries.append((path, snap))
         # Replacing one name cannot undo an in-place edit through an
@@ -2265,7 +2280,6 @@ class MutationTracker:
             )
         # A file-tool source already restored by the user has no visible diff.
         # It can witness a copy without granting permission to write the source.
-        sources = {source for names in dependencies.values() for source in names}
         matched_sources = frozenset(
             path
             for path, snap in entries

@@ -1352,6 +1352,37 @@ async def test_sender_reuses_one_slot_and_restarts_the_stall_budget_on_progress(
         await supervisor.shutdown()
 
 
+async def test_rollback_skips_a_user_edit_after_the_agent_undid_its_own_changes(workspace_case, tmp_path):
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    manager, session = await _active(workspace_case, tmp_path)
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(_FakeClient())
+    try:
+        tracker = session.host.engine.mutation_tracker
+        tracker.start_turn(2)
+        path = tmp_path / "notes.txt"
+        path.write_bytes(b"before")
+        for name, value in (("edit", b"changed"), ("undo", b"before")):
+            edit = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, name)
+            path.write_bytes(value)
+            tracker.record_after(edit, settled=True)
+        path.write_bytes(b"user draft")
+
+        args = {"sessionId": session.session_id, "targetTurn": 1}
+        local = await session.host.rollbacks.preview(1)
+        remote = await server.ext_method("session/preview_rollback", args)
+        assert list(local.paths) == remote["paths"] == []
+        assert not tracker.get_rollback_plan_for_turns({2}).entries
+        result = await server.ext_method(
+            "session/commit_rollback", {**args, "previewId": remote["previewId"], "revertChanges": True}
+        )
+        assert result["committed"] and not result["result"]["restoreResults"]
+        assert path.read_bytes() == b"user draft"
+    finally:
+        await manager.close(session.session_id)
+
+
 @pytest.mark.parametrize("case", ["all", "none", "late_edit"])
 async def test_rollback_previews_omit_files_already_back_at_their_original_state(
     workspace_case, tmp_path, monkeypatch, case

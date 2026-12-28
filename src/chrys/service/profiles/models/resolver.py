@@ -124,23 +124,31 @@ def resolve_selectable_profile(registry: ModelProfileRegistry | None, selector: 
     return profile
 
 
+def stable_model_selector(registry: ModelProfileRegistry | None, selector: str) -> str:
+    """Resolve local display names to IDs. Plugin routes depend on the workspace."""
+    if not selector or is_managed_model_route(selector):
+        return selector
+    profile = resolve_selectable_profile(registry, selector)
+    return profile.id if profile is not None else selector
+
+
 def bind_saved_model_name(registry: ModelProfileRegistry | None, loaded: LoadedSettings) -> LoadedSettings:
     """Keep the saved default's identity before another session refreshes the shared registry."""
     name = loaded.settings.model_profile
-    if not name or name != loaded.file_model or is_managed_model_route(name):
+    if not name or name != loaded.file_model:
         return loaded
     origin = loaded.source_for(MODEL_POINTER_KEY)
     if origin.layer is not Source.USER:
         return loaded
-    profile = resolve_selectable_profile(registry, name)
-    if profile is None or profile.id == name:
+    model_id = stable_model_selector(registry, name)
+    if model_id == name:
         return loaded
     settled = loaded.session_default_model
     revision = settled.revision if settled else model_selection_revision()
     return replace(
         loaded,
-        settings=replace(loaded.settings, model_profile=profile.id),
-        session_default_model=SessionDefaultModel(profile.id, origin, revision, selector=name),
+        settings=replace(loaded.settings, model_profile=model_id),
+        session_default_model=SessionDefaultModel(model_id, origin, revision, selector=name),
     )
 
 

@@ -139,6 +139,7 @@ from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
 from chrys.service.profiles.models.loader import load_profile_from_yaml as load_model_profile_from_yaml
 from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
+from chrys.service.profiles.models.resolver import stable_model_selector
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 from chrys.service.profiles.models.serializer import delete_profile as delete_model_profile
 from chrys.service.profiles.models.serializer import save_profile as save_model_profile
@@ -1847,13 +1848,12 @@ class AcpSessionManager:
         """
         session = self.get(session_id)
         async with self._mutating_session(session):
+            choosing_model = _config_option(key).env_alias == MODEL_POINTER_ENV
+            if choosing_model and isinstance(value, str):
+                value = stable_model_selector(self._model_registry, value)
             # Let the settings write finish even if the caller cancels while it takes the file lock.
             result = await finish_close(asyncio.create_task(asyncio.to_thread(self.set_config_option, key, value)))
-            await self._reload_settings_locked(
-                session,
-                warnings=warnings,
-                follow_process_model=_config_option(key).env_alias == MODEL_POINTER_ENV,
-            )
+            await self._reload_settings_locked(session, warnings=warnings, follow_process_model=choosing_model)
         await asyncio.to_thread(self._refresh_default_settings)
         return result
 

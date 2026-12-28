@@ -79,7 +79,7 @@ Notation:
 >
 > If an empty file appears while a shell command or Skill script runs, iCode may leave it in place when it cannot confirm which process created it.
 >
-> For files changed by `write_file` or `edit_file`, the picker compares the current file with the saved version when a preview is available. A checked file can lose later edits when restored. Uncheck it to keep your changes. If a selected file cannot be restored, check the recovery folder for its saved version.
+> If iCode edits a file and then puts it back exactly as it was, rollback leaves your later edits alone. For other files changed by `write_file` or `edit_file`, the picker compares the current file with the saved version when a preview is available. A checked file can lose later edits when restored. Uncheck it to keep your changes. If a selected file cannot be restored, check the recovery folder for its saved version.
 >
 > If you edit a file between commands or turns, check the recovery folder for that version too. When undoing a shell command or a file-tool write restores your edit, rolling back an older file-tool write may leave the edited file in place. If a command replaces a file with a link or writes through a link, including a copied one, look for the previous version in the recovery folder.
 >

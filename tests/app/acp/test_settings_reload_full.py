@@ -691,6 +691,24 @@ async def test_setting_the_default_model_option_is_followed_by_a_session_that_ha
     assert model_in_use(session) == C
 
 
+@pytest.mark.parametrize("reuse_name", [False, True])
+async def test_saving_a_named_default_keeps_the_model_after_rename(acp: Acp, reuse_name: bool) -> None:
+    session = await acp.open("one")
+    await acp.server.ext_method("profiles/models/write", {"profile": {"id": B, "name": "Project model"}})
+    saved = await acp.set_option(session, "model_profile", "Project model")
+    assert model_in_use(session) == B
+
+    await acp.server.ext_method("profiles/models/write", {"profile": {"id": B, "name": "Renamed"}})
+    if reuse_name:
+        await acp.server.ext_method("profiles/models/write", {"profile": {"id": C, "name": "Project model"}})
+    await acp.set_option(session, "rollback_snapshots_keep", "9")
+
+    assert model_in_use(session) == B
+    assert model_in_use(await acp.open("two")) == B
+    assert saved["value"] == get_model_pointer()[0] == B
+    assert session.host.engine.settings_handle.base.file_model == B
+
+
 async def test_a_new_session_keeps_a_process_wide_choice_and_a_pointer_it_cannot_check(acp: Acp) -> None:
     set_model_pointer(C, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))
     edit_key(acp.settings, MODEL_POINTER_KEY, B)
