@@ -82,7 +82,6 @@ from chrys.service.profiles.agents.registry import (
     is_managed_agent_selector,
     resolve_launch_profile,
 )
-from chrys.service.profiles.agents.serializer import async_profile_directory_lock
 from chrys.service.profiles.models.resolver import (
     active_model_profile_fields,
     is_managed_model_id,
@@ -809,13 +808,10 @@ class RuntimeControls:
         try:
             try:
                 if event.bound_profiles and not event.manual:
-                    # An embedded host may supply only in-memory profiles.
-                    agents, models = self._agent_registry, self._model_registry
-                    if agents is not None and agents.user_directory is not None:
-                        async with async_profile_directory_lock(agents.user_directory):
-                            agents.reload_user_profiles_locked()
-                    if models is not None and models.user_directory is not None:
-                        models.load_all(models.user_directory)
+                    bound = ProfileReload(self._agent_registry, self._model_registry)
+                    await asyncio.to_thread(bound.prepare_bound_refresh)
+                    bound.check_versions()
+                    bound.install()
                 session = (
                     self._settings_handle.session_values
                     if event.manual

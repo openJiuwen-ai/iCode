@@ -72,6 +72,8 @@ class ModelProfileEdits:
         targets = [target] if saving or not sources else sources
         for path in targets:
             owner = stored_profile(path)
+            if owner is not None and not sources and self._registry.get(profile_id) is not None:
+                raise ValueError(f"Model profile {profile_id!r} has no registered source for {path.name!r}.")
             if owner is not None and owner.id != profile_id:
                 raise ValueError(f"Model profile file {path.name!r} belongs to {owner.id!r}. Reload and retry.")
         return targets

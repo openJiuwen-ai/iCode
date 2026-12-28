@@ -463,6 +463,11 @@ class AgentProfileRegistry:
             profiles = [p for p in profiles if not p.sub_agent_only]
         return profiles
 
+    def register_template(self, profile: AgentProfile) -> None:
+        """Install a packaged definition without claiming a user override file."""
+        self.register(profile)
+        self.sources = {path: name for path, name in self.sources.items() if name != profile.name}
+
     def load_builtins(self) -> int:
         """Load all built-in agent profile definitions from service/profiles/agents/builtins/*.yaml.
 
@@ -499,9 +504,7 @@ class AgentProfileRegistry:
                         path.name,
                     )
                 self._builtin_profiles[profile.name] = deepcopy(profile)
-                self.register(profile)
-                if self._user_dir is not None:
-                    self.sources.pop(self._user_dir / f"{profile.name}.yaml", None)
+                self.register_template(profile)
                 loaded += 1
             except AgentProfileLoadError as e:
                 logger.warning("Failed to load builtin agent profile %s: %s", path.name, e)

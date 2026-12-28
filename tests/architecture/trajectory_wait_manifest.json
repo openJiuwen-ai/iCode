@@ -2305,7 +2305,7 @@
       "RuntimeControls.on_settings_reload": [
         ["wrapper", "await self._reject_stale_settings(event)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._reject_stale_settings"],
         ["wrapper", "await self._acquire_rebuild_permit_or_publish_error(token, manual=event.manual)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._acquire_rebuild_permit_or_publish_error"],
-        ["wrapper", "async with async_profile_directory_lock(agents.user_directory)", "unresolved", "chrys.service.profiles.agents.serializer.async_profile_directory_lock"],
+        ["thread_pool", "await asyncio.to_thread(bound.prepare_bound_refresh)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(load_settings, workdir=self._session_workdir(), eval_context=self._reload_eval_context(), **pins)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(profiles.scan, bound_only=event.bound_profiles)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(load_settings, workdir=self._session_workdir(), eval_context=self._reload_eval_context(), **unpinned)", "unresolved"],

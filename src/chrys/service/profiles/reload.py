@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -78,6 +79,13 @@ class ProfileReload:
         ):
             raise ConfigError(_STALE.bind())
 
+    def prepare_bound_refresh(self) -> None:
+        """Ordinary settings changes refresh the host's files before rebuilding."""
+        directory = self.agents.user_directory if self.agents is not None else None
+        with profile_directory_lock(directory) if directory is not None else nullcontext():
+            self.scan(bound_only=True)
+            self._normalize()
+
     def scan(self, *, read_only: bool = False, bound_only: bool = False) -> None:
         """An embedded session must not import unrelated profiles from the host defaults."""
         kept: list[str] = []
@@ -105,8 +113,9 @@ class ProfileReload:
                     # Keep only the saved identity. The bound directory takes precedence.
                     self.models.register(model, source=path)
             self.models.register_sources(sources)
-        if self.agents is not None and (not bound_only or self.agents.user_directory is not None):
-            scan = scan_agents(self.agents.directory)
+        if self.agents is not None:
+            directory = self.agents.user_directory if bound_only else self.agents.directory
+            scan = scan_agents(directory, tracked_paths=self._old_agents)
             self._agent_files = scan
             if scan.directory_error is not None:
                 raise ConfigError(_DIRECTORY_FAILED.bind(path=DisplayPath(self.agents.directory)))
@@ -115,7 +124,15 @@ class ProfileReload:
                 or self.agents.get("Plan") is not None
                 or any(p.name == "Plan" for _, p in scan.loaded)
             )
+            local_names = {p.name for path, p in scan.loaded if path.parent == directory}
             for path, agent in scan.loaded:
+                if path.parent != directory:
+                    # Only follow files saved by this host. Never migrate them
+                    # into the bound directory or shadow its own definitions.
+                    old = self._old_agents[path]
+                    if old is not None and agent.name == old.name and agent.name not in local_names:
+                        self.agents.register(agent, source=path, fingerprint=scan.fingerprints[path])
+                    continue
                 # Read-only scans can recover a built-in ID but cannot persist a new custom one.
                 needs_id = not agent.id and (not read_only or agent.name in BUILTIN_PROFILE_NAMES)
                 if needs_id:
@@ -154,15 +171,15 @@ class ProfileReload:
             self.report.append(_CHANGED.bind())
 
     def normalize(self) -> None:
-        if self.agents is None or self._agent_files is None:
+        if self._agent_files is None or self._agent_files.directory is None:
             self._normalize()
             return
         try:
-            with profile_directory_lock(self.agents.directory):
+            with profile_directory_lock(self._agent_files.directory):
                 self._normalize()
         except OSError as exc:
             raise ConfigError(
-                _NORMALIZE_FAILED.bind(path=DisplayPath(self.agents.directory), reason=str(exc)),
+                _NORMALIZE_FAILED.bind(path=DisplayPath(self._agent_files.directory), reason=str(exc)),
                 hint=self.changes_hint(),
             ) from exc
 
@@ -174,12 +191,14 @@ class ProfileReload:
                 raise ConfigError(_STALE.bind())
         if self.agents is None or self._agent_files is None:
             return
-        directory = self.agents.directory
-        current_agents = scan_agents(directory)
+        directory = self._agent_files.directory
+        current_agents = scan_agents(directory, tracked_paths=self._old_agents)
         if current_agents.directory_error or current_agents.fingerprints != self._agent_files.fingerprints:
             raise ConfigError(_STALE.bind())
-        originals = self._agent_files.loaded
-        expected = self._agent_files.fingerprints.copy()
+        if directory is None:
+            return
+        originals = [(p, a) for p, a in self._agent_files.loaded if p.parent == directory]
+        expected = {p: digest for p, digest in self._agent_files.fingerprints.items() if p.parent == directory}
 
         def failure(path: Path, reason: str = "", *, conflict: bool = False) -> ConfigError:
             source = DisplayPath(path)

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -105,3 +106,44 @@ def test_user_only_registry_cannot_delete_a_builtin_override(registry: AgentProf
         UserAgentProfiles(partial).delete("Code")
     assert load_profile_from_yaml(saved.path).skills.paths == ["work"]
     assert load_profile_from_yaml(parent.path).sub_agents.agents[0].profile == "Code"
+
+
+def test_reset_keeps_integrations_written_by_another_editor(registry: AgentProfileRegistry) -> None:
+    first = UserAgentProfiles(registry)
+    second = UserAgentProfiles(AgentProfileRegistry())
+    saved = second.write({"name": "Code", "description": "Changed", "skills": {"paths": ["private"]}})
+
+    reset, changed = first.reset("Code")
+
+    assert changed and reset.skills.paths == ["private"]
+    assert reset.description != "Changed"
+    assert load_profile_from_yaml(saved.path).skills.paths == ["private"]
+    assert not first.reset("Code")[1]
+
+
+def test_reset_to_template_allows_the_next_batch_edit(registry: AgentProfileRegistry) -> None:
+    profiles = UserAgentProfiles(registry)
+    original = registry.get_builtin_template("Code")
+    assert original is not None
+    saved = profiles.write(profile_to_dict(replace(original, description="First")))
+    reset, changed = profiles.reset("Code")
+    assert changed and not saved.path.exists()
+
+    AgentProfileEdits(registry).save([("Code", replace(reset, description="Second"))])
+    assert load_profile_from_yaml(saved.path).description == "Second"
+
+
+def test_first_write_keeps_the_id_of_an_injected_agent() -> None:
+    registry = AgentProfileRegistry()
+    registry.register(AgentProfile(name="Research", id="injected"))
+    saved = UserAgentProfiles(registry).write({"name": "Research", "instructions": "Review"})
+    assert saved.profile.id == "injected"
+
+
+def test_recreating_a_renamed_agent_does_not_reuse_its_id(registry: AgentProfileRegistry) -> None:
+    profiles = UserAgentProfiles(registry)
+    original = profiles.write({"name": "Research"}).profile
+    other = AgentProfileRegistry()
+    other.load_all()
+    AgentProfileEdits(other).save([("Research", replace(original, name="Search"))])
+    assert profiles.write({"name": "Research"}).profile.id != original.id

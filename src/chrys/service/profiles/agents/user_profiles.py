@@ -88,6 +88,8 @@ class UserAgentProfiles:
                 raise UserAgentProfileError(f"Load the built-in template before editing {name!r}.")
             if not profile.id:
                 previous = stored or registry.get_builtin_template(name)
+                if previous is None and name not in registry.sources.values():
+                    previous = registry.get_native_profile(name, "")
                 profile.id = previous.id if previous and previous.id else uuid.uuid4().hex[:12]
             # Reparse the exact text being published, as in batch edits. This
             # includes list instructions joined before YAML trims line endings.
@@ -96,7 +98,7 @@ class UserAgentProfiles:
             if builtin:
                 registry.migrate_builtin_prompts(directory)
             path = serializer.save_profile(saved, target_dir=directory, _prepared_yaml=text)
-            registry.register(saved, source=path if registry.user_directory is not None else None)
+            registry.register(saved, source=path)
             # Registration enforces built-in prompts. Only report an explicit attempt to change them.
             ignored = []
             if builtin and "instructions" in fields and saved.instructions != profile.instructions:
@@ -155,19 +157,23 @@ class UserAgentProfiles:
             if current is None or template is None:
                 raise UserAgentProfileError(f"Built-in agent profile not found: {name}")
             owner = _stored_profile(name)
-            owns_override = owner is not None and owner.name == name
-            if owns_override:
+            override = owner if owner is not None and owner.name == name else None
+            if override is not None:
                 registry.migrate_builtin_prompts(directory)
-            reset = registry.build_builtin_reset(name, preserve_from=current)
-            source = None
+            # Preserve integrations from the locked file, including changes
+            # made after this editor opened.
+            reset = registry.build_builtin_reset(name, preserve_from=override)
+            settings = _override_settings(reset)
             changed = reset != current
-            if _override_settings(reset) == _override_settings(template):
+            if settings == _override_settings(template):
                 # The alias may be owned by a distinct, case-variant user profile.
-                if owns_override:
+                if override is not None:
                     changed = serializer.delete_profile(name) or changed
-            elif changed:
+                if changed:
+                    registry.register_template(reset)
+            elif changed or (override is not None and settings != _override_settings(override)):
                 _require_owner(name, owner)
                 source = serializer.save_profile(reset, target_dir=directory, builtin_override=True)
-            if changed:
                 registry.register(reset, source=source)
+                changed = True
             return reset, changed

@@ -216,3 +216,38 @@ async def test_embedded_reload_rechecks_only_the_user_models_saved_by_this_edito
     with pytest.raises(ValueError, match="belongs to"):
         editor.delete("a")
     assert path.exists()
+
+
+def test_injected_registry_resolves_names_from_its_saved_files_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(MODEL_POINTER_ENV, "")
+    freeze_process_env()
+    defaults = SessionDefaults(load_settings())
+    live = ModelProfileRegistry()
+    live.register(ModelProfile(id="host", name="Injected", model_id="host"))
+    editor = ModelProfileEdits(live)
+    editor.save(ModelProfile(id="a", name="Production", model_id="model-a"))
+    editor.save(ModelProfile(id="b", name="Testing", model_id="model-b"))
+    other = ModelProfileEdits(ModelProfileRegistry())
+    other.save(ModelProfile(id="a", name="Development", model_id="model-a"))
+    other.save(ModelProfile(id="b", name="Production", model_id="model-b"))
+    other.save(ModelProfile(id="c", name="Production", model_id="unrelated"))
+
+    assert defaults.write(MODEL_POINTER_KEY, "Production", models=live) == "b"
+    assert live.get("c") is None
+
+
+def test_injected_model_cannot_claim_a_user_file_with_the_same_id() -> None:
+    user = ModelProfileEdits(ModelProfileRegistry())
+    path = user.save(ModelProfile(id="local", name="User", model_id="user"))
+    original = path.read_bytes()
+    registry = ModelProfileRegistry()
+    injected = ModelProfile(id="local", name="Host", model_id="host")
+    registry.register(injected)
+    edits = ModelProfileEdits(registry)
+
+    with pytest.raises(ValueError):
+        edits.save(injected)
+    with pytest.raises(ValueError):
+        edits.delete("local")
+    assert registry.get("local") == injected
+    assert path.read_bytes() == original

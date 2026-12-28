@@ -297,6 +297,47 @@ async def test_sdk_reload_does_not_import_local_profiles_into_injected_registrie
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_bound_reload_follows_saved_files_without_importing_the_user_directory(
+    monkeypatch, tmp_path, manual
+) -> None:
+    from chrys.sdk import ModelProfileEdits, SettingsReload, UserAgentProfiles
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
+
+    _patch_runtime(monkeypatch, [MockChatClient(), MockChatClient()], [])
+    settings, models = _make_settings_and_models()
+    profile = _make_profile()
+    profile.model.profile_id = "mock-profile"
+    agents = _make_agent_registry(profile)
+    agents.load_user_profiles(tmp_path / "embedded-agents")
+    models.load_all(tmp_path / "embedded-models")
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=agents,
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    try:
+        await host.start()
+        saved = UserAgentProfiles(agents).write({"name": "Research", "instructions": "Search"})
+        ModelProfileEdits(models).save(ModelProfile(id="saved", name="Old", model_id="old"))
+        other = UserAgentProfiles(AgentProfileRegistry())
+        latest = other.write({"name": "Research", "instructions": "Review"})
+        other.write({"name": "Unrelated"})
+        updated = ModelProfile(id="saved", name="New", model_id="new")
+        ModelProfileEdits(ModelProfileRegistry()).save(updated)
+
+        assert (await host.session_settings.apply(SettingsReload(manual=manual))).applied
+        assert agents.get("Research") == latest.profile
+        assert agents.get("Unrelated") is None
+        assert saved.path.exists() and not (agents.directory / "Research.yaml").exists()
+        assert models.get("saved") == updated
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True])
 async def test_sdk_input_is_owned_before_the_first_listener(monkeypatch, tmp_path, cancel: bool) -> None:
     from chrys.sdk import Cancelled, EndTurn

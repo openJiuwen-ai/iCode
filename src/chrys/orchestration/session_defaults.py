@@ -63,25 +63,28 @@ class SessionDefaults:
         self, key: str, value: object | None, *, models: ModelProfileRegistry | None = None
     ) -> Callable[[], object]:
         """Capture the live registry on its owning loop before handing disk I/O to a worker."""
-        profiles = None
-        if key == MODEL_POINTER_KEY and isinstance(value, str) and value and not is_managed_model_route(value):
-            if (
-                models is None
-                or models.uninitialized
-                or (models.user_directory is not None and models.get(value) is None)
-            ):
-                # The owner of a display name may have changed in another editor.
-                profiles = ProfileReload(None, models or ModelProfileRegistry())
-            else:
-                value = stable_model_selector(models, value)
+        if (
+            key != MODEL_POINTER_KEY
+            or not isinstance(value, str)
+            or not value
+            or is_managed_model_route(value)
+            or (models is not None and models.get(value) is not None)
+        ):
+            return partial(self._commit, key, value)
 
-        return partial(self._commit, key, value, profiles)
+        # Re-resolve display names on the worker. An injected registry may own
+        # individual saved files without owning the whole user directory.
+        bound_only = models is not None and not models.uninitialized
+        profiles = ProfileReload(None, models or ModelProfileRegistry())
 
-    def _commit(self, key: str, value: object | None, profiles: ProfileReload | None) -> object:
-        if profiles is not None:
-            profiles.scan(read_only=True)
+        def save_named_model() -> object:
+            profiles.scan(read_only=True, bound_only=bound_only)
             profiles.check_versions()
-            value = stable_model_selector(profiles.models, str(value))
+            return self._commit(key, stable_model_selector(profiles.models, value))
+
+        return save_named_model
+
+    def _commit(self, key: str, value: object | None) -> object:
         with self._lock:
             result = persist({key: value}) if value is not None else persist({}, remove=(key,))
             result.require_saved()
