@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from chrys.app.tui.screens.main.subscriptions import MainScreenSubscriptions
+from chrys.app.tui.screens.main.subscriptions import main_screen_handlers
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     InvocationContextPressure,
@@ -17,6 +17,7 @@ from chrys.foundation.events.types import (
     Warning,
 )
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.sdk import SessionEvents
 
 
 class _Handlers:
@@ -39,8 +40,8 @@ async def test_subscribe_all_registers_each_handler_once() -> None:
     bus = EventBus()
     events = _Handlers()
     sessions = _Handlers()
-    subscriptions = MainScreenSubscriptions(
-        bus=bus,
+    observer = SessionEvents(bus)
+    subscriptions = main_screen_handlers(
         events=events,  # type: ignore[arg-type]
         sessions=sessions,  # type: ignore[arg-type]
         execution_handler=_rollback_handler,
@@ -48,11 +49,11 @@ async def test_subscribe_all_registers_each_handler_once() -> None:
         prompt_commands_ended_handler=_rollback_handler,
     )
 
-    await subscriptions.subscribe_all()
-    await subscriptions.subscribe_all()
+    await observer.observe(*subscriptions)
+    await observer.observe(*subscriptions)
 
-    assert len(subscriptions.subscriptions) == len({sub.event_type for sub in subscriptions.subscriptions})
-    assert {sub.event_type for sub in subscriptions.subscriptions} >= {
+    assert len(subscriptions) == len({sub.event_type for sub in subscriptions})
+    assert {sub.event_type for sub in subscriptions} >= {
         SessionReady,
         SettingsReloaded,
         Warning,
@@ -63,16 +64,16 @@ async def test_subscribe_all_registers_each_handler_once() -> None:
         InvocationToolCallStatusUpdated,
         InvocationToolCallProgress,
     }
-    for subscription in subscriptions.subscriptions:
-        assert bus._handlers[subscription.event_type].count(subscription.handler) == 1
+    for subscription in subscriptions:
+        assert len(bus._handlers[subscription.event_type]) == 1
 
 
 async def test_unsubscribe_all_is_idempotent_and_remount_does_not_duplicate_handlers() -> None:
     bus = EventBus()
     events = _Handlers()
     sessions = _Handlers()
-    subscriptions = MainScreenSubscriptions(
-        bus=bus,
+    observer = SessionEvents(bus)
+    subscriptions = main_screen_handlers(
         events=events,  # type: ignore[arg-type]
         sessions=sessions,  # type: ignore[arg-type]
         execution_handler=_rollback_handler,
@@ -80,11 +81,11 @@ async def test_unsubscribe_all_is_idempotent_and_remount_does_not_duplicate_hand
         prompt_commands_ended_handler=_rollback_handler,
     )
 
-    await subscriptions.subscribe_all()
-    await subscriptions.unsubscribe_all()
-    await subscriptions.unsubscribe_all()
-    await subscriptions.subscribe_all()
-    await subscriptions.subscribe_all()
+    await observer.observe(*subscriptions)
+    await observer.close()
+    await observer.close()
+    await observer.observe(*subscriptions)
+    await observer.observe(*subscriptions)
 
     await bus.publish(Warning(message="heads up"))
     await bus.publish(
@@ -98,9 +99,9 @@ async def test_unsubscribe_all_is_idempotent_and_remount_does_not_duplicate_hand
     assert events.calls.count("on_session_ready") == 1
     assert events.calls.count("on_todo_list_updated") == 1
 
-    await subscriptions.unsubscribe_all()
-    for subscription in subscriptions.subscriptions:
-        assert subscription.handler not in bus._handlers.get(subscription.event_type, [])
+    await observer.close()
+    for subscription in subscriptions:
+        assert not bus._handlers.get(subscription.event_type)
 
 
 async def test_tui_routes_child_prose_activity_and_control() -> None:
@@ -114,8 +115,8 @@ async def test_tui_routes_child_prose_activity_and_control() -> None:
 
     bus = EventBus()
     events = _Handlers()
-    subscriptions = MainScreenSubscriptions(
-        bus=bus,
+    observer = SessionEvents(bus)
+    subscriptions = main_screen_handlers(
         events=events,  # type: ignore[arg-type]
         sessions=_Handlers(),  # type: ignore[arg-type]
         execution_handler=_rollback_handler,
@@ -129,9 +130,9 @@ async def test_tui_routes_child_prose_activity_and_control() -> None:
         InvocationProgress: "on_sub_agent_progress",
         InvocationPaused: "on_sub_agent_paused",
     }
-    await subscriptions.subscribe_all()
+    await observer.observe(*subscriptions)
     try:
-        registered = {item.event_type: item.handler for item in subscriptions.subscriptions}
+        registered = {item.event_type: item.handler for item in subscriptions}
         assert routes.keys() <= registered.keys()
         for event_type, handler_name in routes.items():
             # Dispatch the original event object; only subscription routing is under test.
@@ -140,4 +141,4 @@ async def test_tui_routes_child_prose_activity_and_control() -> None:
             assert events.calls[-1] == handler_name
         assert events.calls == list(routes.values())
     finally:
-        await subscriptions.unsubscribe_all()
+        await observer.close()

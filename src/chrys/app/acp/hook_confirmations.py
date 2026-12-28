@@ -48,11 +48,11 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.models.hook_confirmations import HookArgumentChange, HookConfirmationAnswer
 from chrys.foundation.util.once_close import OnceClose, finish_close
+from chrys.sdk import EventSubscription, SessionEvents
 
 if TYPE_CHECKING:
     from acp.interfaces import Client
 
-    from chrys.foundation.events.bus import EventBus
 
 logger = logging.getLogger(__name__)
 
@@ -230,9 +230,9 @@ class _Question:
 class AcpSessionHookConfirmations:
     """One ACP session's hook confirmations: claims its questions, asks the client, settles the cards."""
 
-    def __init__(self, session_id: str, bus: EventBus, client: Callable[[], Client]) -> None:
+    def __init__(self, session_id: str, events: SessionEvents, client: Callable[[], Client]) -> None:
         self._session_id = session_id
-        self._bus = bus
+        self._events = events
         self._client = client
         self.aliases: dict[str, str] = {}
         self._questions: dict[str, _Question] = {}
@@ -241,10 +241,12 @@ class AcpSessionHookConfirmations:
 
     async def subscribe(self) -> None:
         # A child may ask before the turn stream consumes its start. Record its alias directly.
-        await self._bus.subscribe(InvocationStarted, self._on_start)
-        await self._bus.subscribe(InvocationSettled, self._on_settlement)
-        await self._bus.subscribe(HookConfirmationRequest, self._on_request)
-        await self._bus.subscribe(HookConfirmationWithdrawn, self._on_withdrawn)
+        await self._events.observe(
+            EventSubscription(InvocationStarted, self._on_start),
+            EventSubscription(InvocationSettled, self._on_settlement),
+            EventSubscription(HookConfirmationRequest, self._on_request),
+            EventSubscription(HookConfirmationWithdrawn, self._on_withdrawn),
+        )
 
     async def close(self) -> None:
         """Take no more; end every question's task; answer, as unavailable, every one the backend still waits on.
@@ -257,10 +259,7 @@ class AcpSessionHookConfirmations:
 
     async def _close(self) -> None:
         self._closed = True
-        await self._bus.unsubscribe(InvocationStarted, self._on_start)
-        await self._bus.unsubscribe(InvocationSettled, self._on_settlement)
-        await self._bus.unsubscribe(HookConfirmationRequest, self._on_request)
-        await self._bus.unsubscribe(HookConfirmationWithdrawn, self._on_withdrawn)
+        await self._events.close()
         questions = list(self._questions.values())
         tasks = [question.task for question in questions if question.task is not None]
         for task in tasks:
@@ -328,7 +327,7 @@ class AcpSessionHookConfirmations:
     async def _answer(self, question: _Question, answer: HookConfirmationAnswer) -> None:
         question.answered = True
         with contextlib.suppress(Exception):
-            await self._bus.publish(
+            await self._events.respond(
                 HookConfirmationResponse(
                     session_id=self._session_id, request_id=question.event.request_id, answer=answer
                 )

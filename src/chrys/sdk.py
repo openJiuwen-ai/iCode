@@ -10,17 +10,26 @@ from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from types import MethodType
 from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentProfileSwitch,
+    ApprovalAutoFulfillBlocked,
     ApprovalDefaultWrite,
     ApprovalModeResult,
+    ApprovalResponse,
+    AskUserResponse,
+    BackgroundTaskStop,
     Error,
     Event,
+    HookConfirmationResponse,
+    InvocationAbortRequested,
+    InvocationRetryRequested,
     ModelProfileSwitched,
     ProfileSwitched,
+    RetryWaitSkip,
     SessionClear,
     SessionNew,
     SessionOnlySwitch,
@@ -30,6 +39,8 @@ from chrys.foundation.events.types import (
     SetModelProfile,
     SettingsReload,
     SettingsReloaded,
+    ShellToBackground,
+    SleepSkip,
     UserInjectCancel,
     UserInjectSteer,
     UserInterrupt,
@@ -58,10 +69,12 @@ __all__ = [
     "Cancelled",
     "EndTurn",
     "Errored",
+    "EventSubscription",
     "InputReceipt",
     "Refused",
     "RetryUnavailable",
     "RollbackPreview",
+    "SessionEvents",
     "SessionRollbacks",
     "SessionSettings",
     "SessionTransitions",
@@ -77,6 +90,63 @@ __all__ = [
     "is_input_refusal",
     "list_workflows",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class EventSubscription[E: Event]:
+    """A notification type paired with its ordered handler."""
+
+    event_type: type[E]
+    handler: Callable[[E], Awaitable[None]] = field(hash=False)
+
+
+type SessionResponse = (
+    ApprovalResponse
+    | ApprovalAutoFulfillBlocked
+    | AskUserResponse
+    | HookConfirmationResponse
+    | InvocationRetryRequested
+    | InvocationAbortRequested
+    | RetryWaitSkip
+    | ShellToBackground
+    | SleepSkip
+    | BackgroundTaskStop
+)
+
+
+class SessionEvents:
+    """A single consumer's session lifetime, independent of any one prompt stream."""
+
+    def __init__(self, bus: EventBus) -> None:
+        self._bus = bus
+        self._subscriptions: dict[tuple[type[Event], MethodType | int], Callable[[Event], Awaitable[None]]] = {}
+
+    async def observe(self, *subscriptions: EventSubscription[Any]) -> None:
+        """Await each handler inline so a result cannot overtake mounting its tool card."""
+        for entry in subscriptions:
+            # Re-reading a bound method creates a new object. Other callables can be
+            # value-equal while belonging to different consumers.
+            handler = entry.handler
+            key = (entry.event_type, handler if isinstance(handler, MethodType) else id(handler))
+            if key in self._subscriptions:
+                continue
+
+            # Give each registration its own identity for EventBus.unsubscribe.
+            def deliver(event: Event, subscription: EventSubscription[Any] = entry) -> Awaitable[None]:
+                return subscription.handler(event)
+
+            await self._bus.subscribe(entry.event_type, deliver)
+            self._subscriptions[key] = deliver
+
+    async def respond(self, response: SessionResponse) -> None:
+        """Send a decision directly, even while the view is rendering another event."""
+        await self._bus.publish(response)
+
+    async def close(self) -> None:
+        """Detach only this consumer, leaving other views and the session running."""
+        while self._subscriptions:
+            (event_type, _), deliver = self._subscriptions.popitem()
+            await self._bus.unsubscribe(event_type, deliver)
 
 
 class ApprovalModes:
@@ -170,6 +240,7 @@ _SUBMIT_BLOCKING_ERROR_CODES = {
     "plugin_route_unavailable",
     "retry_missing_user_anchor",
     "working_dir_missing",
+    "workflow_active",
     # A prompt shortcut's message: its commands failed, its shortcut is gone from this
     # working folder, or a turn started meanwhile; or the switch it asked for named
     # an agent or model that is gone.
@@ -193,6 +264,7 @@ def is_input_refusal(event: Error | Warning) -> bool:
     return event.code in _SUBMIT_BLOCKING_ERROR_CODES or event.code.startswith("runtime_mutation_")
 
 
+type InputRefusal = Error | Warning | AgentLoadFailed
 type InputStatus = Literal["started", "queued", "retry", "switched", "refused", "cancelled"]
 
 
@@ -207,7 +279,7 @@ class InputReceipt:
     client_message_id: str | None = None
     injection_id: str | None = None
     contents: tuple[Any, ...] | None = None
-    refusal: Error | Warning | None = None
+    refusal: InputRefusal | None = None
     model_left_out: bool = False
 
 
@@ -225,30 +297,31 @@ class TurnInputs:
     async def submit(self, command: UserMessage | UserRetry | SessionOnlySwitch) -> InputReceipt:
         owner = asyncio.current_task()
         request = object()
-        refusal: Error | Warning | None = None
+        refusal: InputRefusal | None = None
 
-        async def capture(event: Error | Warning) -> None:
+        async def capture(event: InputRefusal) -> None:
             nonlocal refusal
             if _receipt_owner.get() is not request or asyncio.current_task() is not owner or refusal is not None:
                 return
-            if is_input_refusal(event):
+            if isinstance(event, AgentLoadFailed) or is_input_refusal(event):
                 refusal = event
 
-        await self._bus.subscribe(Error, capture)
-        await self._bus.subscribe(Warning, capture)
+        admission = SessionEvents(self._bus)
         try:
+            await admission.observe(EventSubscription(Error, capture), EventSubscription(Warning, capture))
+            if isinstance(command, SessionOnlySwitch):
+                await admission.observe(EventSubscription(AgentLoadFailed, capture))
             with _receipt_owner.set(request):
                 await self._bus.publish(command, isolate_handler_cancellation=True)
         finally:
-            await self._bus.unsubscribe(Warning, capture)
-            await self._bus.unsubscribe(Error, capture)
+            await admission.close()
 
         if isinstance(command, SessionOnlySwitch):
             return InputReceipt(
                 "switched" if command.applied else "refused",
                 command.event_id,
                 command.timestamp,
-                refusal=refusal,
+                refusal=None if command.applied else refusal,
                 model_left_out=command.model_left_out,
             )
         status: InputStatus = "cancelled" if command.cancel_requested or command.admission_cancelled else "refused"

@@ -117,6 +117,7 @@ from chrys.orchestration.engine.workspaces import workspace_error_display
 from chrys.orchestration.local_session import LocalSession, build_interactive_engine, load_local_profiles
 from chrys.orchestration.startup import catalog_load_warning
 from chrys.orchestration.workdir_migration import MIGRATION_NOTICE
+from chrys.sdk import SessionEvents
 from chrys.service.profiles.agents.registry import (
     AgentProfileRegistry,
     is_managed_agent_selector,
@@ -392,7 +393,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         # OSC 7501 reporting lives and dies with the app: subscribed before
         # any screen mounts (so the first turn event is never missed) and
         # torn down first on unmount.
-        self._program_status_reporter = ProgramStatusReporter(event_bus, app_provider=lambda: self)
+        self._program_status_reporter = ProgramStatusReporter(SessionEvents(event_bus), app_provider=lambda: self)
         # Projected from the loaded settings: bootstrap folds any legacy
         # ``notifications.yaml`` into the settings document before those
         # settings are loaded, so this view never reads the retired file.

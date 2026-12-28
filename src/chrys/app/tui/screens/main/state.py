@@ -23,7 +23,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.platform import safe_getcwd
-from chrys.sdk import SessionTransitions, TurnInputs
+from chrys.sdk import SessionEvents, SessionTransitions, TurnInputs
 from chrys.service.approval.policy import ApprovalMode
 
 logger = logging.getLogger(__name__)
@@ -79,6 +79,10 @@ class MainScreenServices:
     apply_saved_model_on_restore: bool = True
     engine_provider: Callable[[], AgentEngine] | None = None
     workspace_mru_max_entries: int = DEFAULT_WORKSPACE_MRU_MAX_ENTRIES
+
+    @cached_property
+    def session_events(self) -> SessionEvents:
+        return SessionEvents(self.bus)
 
     @cached_property
     def transitions(self) -> SessionTransitions:

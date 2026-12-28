@@ -124,13 +124,17 @@ async def test_session_title_watcher_forwards_post_turn_updates() -> None:
     server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
     server.on_connect(client)
 
-    await server._watch_session_titles(_FakeSession(host=host))  # type: ignore[arg-type]
+    session = _FakeSession(host=host)
+    await server._watch_session_titles(session)
 
     await host.event_bus.publish(
         SessionTitleUpdated(session_id="s1", title="Login bug fix", custom=False, display_title="Login bug fix")
     )
     # Cross-session events on the same bus are not this session's updates.
     await host.event_bus.publish(SessionTitleUpdated(session_id="s2", title="Other", display_title="Other"))
+
+    await session.shutdown()
+    await host.event_bus.publish(SessionTitleUpdated(session_id="s1", title="Late", display_title="Late"))
 
     info_updates = [n for n in client.updates if isinstance(n.update, acp_schema.SessionInfoUpdate)]
     assert len(info_updates) == 1

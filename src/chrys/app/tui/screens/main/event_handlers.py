@@ -808,12 +808,12 @@ class BackendEventHandler:
         self._view.notify_event(event)
 
     async def _publish_auto_fulfill_blocked(self, event: ApprovalReviewed) -> None:
-        await self._services.bus.publish(
+        await self._services.session_events.respond(
             ApprovalAutoFulfillBlocked(request_id=event.request_id, session_id=event.session_id)
         )
 
     async def _publish_no_preview(self, event: ApprovalRequest) -> None:
-        await self._services.bus.publish(
+        await self._services.session_events.respond(
             ApprovalResponse(request_id=event.request_id, session_id=event.session_id, approved=False, no_preview=True)
         )
 

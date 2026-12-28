@@ -113,6 +113,7 @@ from chrys.sdk import (
     ApprovalModeResult,
     ApprovalModes,
     RollbackPreview,
+    SessionEvents,
     SessionRollbacks,
     SessionSettings,
     SettingsChange,
@@ -484,6 +485,19 @@ class ManagedSession:
     # drop its messages.
     answer_message_ids: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
+    _events: SessionEvents | None = field(default=None, init=False, repr=False)
+
+    def new_observer(self) -> SessionEvents:
+        """Hook confirmations can close independently of the connection's title and mode updates."""
+        return SessionEvents(self.host.event_bus)
+
+    @property
+    def events(self) -> SessionEvents:
+        """Own the ACP connection's observers until the final title update."""
+        if self._events is None:
+            self._events = self.new_observer()
+        return self._events
+
     @property
     def cwd(self) -> str:
         """Follow the installed workspace, including a restore or a local SDK rollback."""
@@ -560,6 +574,8 @@ class ManagedSession:
                 if self.title_updater is not None:
                     await self.title_updater.shutdown()
             finally:
+                if self._events is not None:
+                    await self._events.close()
                 await self.close_hook_confirmations()
 
 
@@ -1593,7 +1609,7 @@ class AcpSessionManager:
     async def retry_sub_agent(self, session_id: str, invocation_id: str, pause_event_id: str = "") -> None:
         """Request retry for a paused sub-agent invocation."""
         session = self.get(session_id)
-        await session.host.event_bus.publish(
+        await session.events.respond(
             InvocationRetryRequested(
                 invocation_id=invocation_id, session_id=session.host.session_id, pause_event_id=pause_event_id
             )
@@ -1602,7 +1618,7 @@ class AcpSessionManager:
     async def abort_sub_agent(self, session_id: str, invocation_id: str, pause_event_id: str = "") -> None:
         """Request abort for a paused sub-agent invocation."""
         session = self.get(session_id)
-        await session.host.event_bus.publish(
+        await session.events.respond(
             InvocationAbortRequested(
                 invocation_id=invocation_id, session_id=session.host.session_id, pause_event_id=pause_event_id
             )
@@ -1614,7 +1630,7 @@ class AcpSessionManager:
             msg = "call_id is required."
             raise AcpSessionError(msg)
         session = self.get(session_id)
-        await session.host.event_bus.publish(SleepSkip(call_id=call_id))
+        await session.events.respond(SleepSkip(call_id=call_id))
 
     async def set_approval_mode(self, session_id: str, mode: str) -> ApprovalModeResult:
         """Keep admission and retirement under the same guard as other mutations."""

@@ -60,6 +60,7 @@ from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
 from chrys.orchestration.engine.session_lifecycle import SESSION_RESTART_FAILED
 from chrys.orchestration.engine.state.lifecycle_permits import RebuildPermitDenied
+from chrys.sdk import TurnInputs
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import ModelConfig
@@ -284,7 +285,9 @@ async def test_a_model_the_target_agent_overrides_is_left_out_of_the_switch(
     started = await _start(agent_engine, monkeypatch, tmp_path, agents=(*_AGENTS, bound))
     engine = started.engine
 
-    switch = await _switch(engine, agent="Bound", model=OTHER_MODEL)
+    switch = SessionOnlySwitch(agent="Bound", model_profile=OTHER_MODEL)
+    receipt = await TurnInputs(engine.event_bus).submit(switch)
+    assert receipt.status == "switched" and receipt.model_left_out and receipt.refusal is None
 
     # The agent's own model runs; the model asked for is not kept to surface on a later agent, and that is said.
     assert switch.applied is True
@@ -337,10 +340,13 @@ async def test_a_switch_whose_build_fails_changes_neither_the_agent_nor_the_mode
     await engine.event_bus.subscribe(AgentLoadFailed, lambda e: collect_events(failures, e))
 
     started.clients.fail_builds = 1
-    switch = await _switch(engine, agent="QA", model=OTHER_MODEL, strict=False)
+    switch = SessionOnlySwitch(agent="QA", model_profile=OTHER_MODEL)
+    receipt = await TurnInputs(engine.event_bus).submit(switch)
 
     assert failures, "the switch's build was expected to fail"
     assert switch.applied is False
+    assert receipt.status == "refused"
+    assert receipt.refusal is failures[0]
     _assert_defaults(engine)
     # Nothing half-applied is left for the next rebuild to pick up.
     await _publish(engine, SettingsReload())

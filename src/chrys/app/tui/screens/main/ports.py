@@ -20,7 +20,6 @@ from chrys.foundation.events.types import (
     ApprovalRequest,
     ApprovalResponse,
     ApprovalReviewed,
-    Event,
     HookConfirmationRequest,
     QuestionToUser,
 )
@@ -66,12 +65,6 @@ type ConfirmMessage = StatusMessage | Text
 # Runs async work in a screen worker. The work is called only once the worker
 # starts, so a worker cancelled before it runs leaves no unawaited coroutine.
 type StartWorker = Callable[[Callable[[], Awaitable[object]]], object]
-
-
-class EventPublisher(Protocol):
-    """Minimal event publishing port."""
-
-    async def publish(self, event: Event) -> None: ...
 
 
 class EngineProvider(Protocol):

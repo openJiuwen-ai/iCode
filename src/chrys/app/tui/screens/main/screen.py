@@ -82,7 +82,7 @@ from chrys.app.tui.screens.main.settings_persistence import (
 )
 from chrys.app.tui.screens.main.shell_mode import ShellModeController
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, running_model
-from chrys.app.tui.screens.main.subscriptions import MainScreenSubscriptions
+from chrys.app.tui.screens.main.subscriptions import main_screen_handlers
 from chrys.app.tui.screens.main.suggestions import SuggestionCallbacks, SuggestionHandler
 from chrys.app.tui.screens.main.tool_action_bridge import ToolActionBridge
 from chrys.app.tui.screens.main.view_adapter import MainScreenViewAdapter
@@ -568,7 +568,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         )
         self._rollback_controller = self._new_rollback_controller()
         self._navigation = self._new_navigation_controller()
-        self._tool_actions = ToolActionBridge(publisher=self._services.bus, debug=self._debug)
+        self._tool_actions = ToolActionBridge(events=self._services.session_events, debug=self._debug)
         self._events = BackendEventHandler(
             state=self._state,
             services=self._services,
@@ -702,8 +702,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             model_left_out=self._prompt_card.model_left_out,
             show_error_notice=self._events.notify_held_error,
         )
-        self._subscriptions = MainScreenSubscriptions(
-            bus=self._services.bus,
+        self._subscriptions = main_screen_handlers(
             events=self._events,
             sessions=self._sessions,
             execution_handler=self._on_execution_changed,
@@ -2095,7 +2094,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 timeout=8,
                 markup=False,
             )
-        await self._subscriptions.subscribe_all()
+        await self._services.session_events.observe(*self._subscriptions)
         await self._btw.subscribe()
         await self._workflow.subscribe()
         self._sync_execution_chrome()
@@ -2121,7 +2120,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         await self._workflow.close()
         await self._btw.shutdown()
         try:
-            await self._subscriptions.unsubscribe_all()
+            await self._services.session_events.close()
         finally:
             self._session_title.stop_activity()
             await self._workspace_branch.close()
@@ -3890,7 +3889,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         """Bubbled from :class:`AskUserToolCall` inline response controls."""
         event.stop()
         self._events.inline_question_answered(event.request_id)
-        await self._tool_actions.submit_ask_user_inline(event.request_id, event.answers)
+        await self._tool_actions.publish_ask_user_response(event.request_id, event.answers)
 
     def action_quit(self) -> None:
         self._navigation.quit()

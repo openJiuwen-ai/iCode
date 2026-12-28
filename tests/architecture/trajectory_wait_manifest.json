@@ -4236,6 +4236,15 @@
       "ApprovalModes.set_mode": [
         ["awaitable", "await self._bus.publish(command, raise_handler_errors=True, isolate_handler_cancellation=True)", "unresolved"]
       ],
+      "SessionEvents.close": [
+        ["awaitable", "await self._bus.unsubscribe(event_type, deliver)", "unresolved"]
+      ],
+      "SessionEvents.observe": [
+        ["awaitable", "await self._bus.subscribe(entry.event_type, deliver)", "unresolved"]
+      ],
+      "SessionEvents.respond": [
+        ["awaitable", "await self._bus.publish(response)", "unresolved"]
+      ],
       "SessionRollbacks.commit": [
         ["awaitable", "await self._bus.publish(command)", "unresolved"]
       ],
@@ -4274,11 +4283,10 @@
         ["wrapper", "await self._control(UserInjectSteer(injection_id=injection_id))", "unresolved", "chrys.sdk.TurnInputs._control"]
       ],
       "TurnInputs.submit": [
-        ["awaitable", "await self._bus.subscribe(Error, capture)", "unresolved"],
-        ["awaitable", "await self._bus.subscribe(Warning, capture)", "unresolved"],
+        ["awaitable", "await admission.observe(EventSubscription(Error, capture), EventSubscription(Warning, capture))", "unresolved"],
+        ["awaitable", "await admission.observe(EventSubscription(AgentLoadFailed, capture))", "unresolved"],
         ["awaitable", "await self._bus.publish(command, isolate_handler_cancellation=True)", "unresolved"],
-        ["awaitable", "await self._bus.unsubscribe(Warning, capture)", "unresolved"],
-        ["awaitable", "await self._bus.unsubscribe(Error, capture)", "unresolved"]
+        ["awaitable", "await admission.close()", "unresolved"]
       ],
       "TurnInputs.withdraw": [
         ["wrapper", "await self._control(UserInjectCancel(injection_id=injection_id))", "unresolved", "chrys.sdk.TurnInputs._control"]
