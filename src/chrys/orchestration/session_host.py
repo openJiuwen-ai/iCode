@@ -99,7 +99,15 @@ from chrys.orchestration.local_session import LocalSession
 from chrys.orchestration.workflows.catalog import WorkflowCatalog
 from chrys.orchestration.workflows.preview import PreparedWorkflow
 from chrys.orchestration.workflows.runner import WorkflowRunResult
-from chrys.sdk import ApprovalModes, SessionRollbacks, SessionSettings, SessionTransitions, SessionTurns, TurnInputs
+from chrys.sdk import (
+    ApprovalModes,
+    SessionDiff,
+    SessionRollbacks,
+    SessionSettings,
+    SessionTransitions,
+    SessionTurns,
+    TurnInputs,
+)
 from chrys.sdk import Cancelled as Cancelled
 from chrys.sdk import EndTurn as EndTurn
 from chrys.sdk import Errored as Errored
@@ -455,6 +463,10 @@ class ChrysSessionHost:
     @property
     def transitions(self) -> SessionTransitions:
         return SessionTransitions(self._bus)
+
+    @property
+    def diffs(self) -> SessionDiff:
+        return SessionDiff(self._state_store, self._engine)
 
     async def history(self) -> SessionTranscript | None:
         """Read the current session's persisted transcript, including compressed segments."""

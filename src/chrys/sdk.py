@@ -52,6 +52,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.models.workspace_operations import WorkspaceOperation
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.mutations.diff import SessionDiff
 from chrys.service.mutations.rollback_preview import RollbackPreview
 from chrys.service.state.replay import SessionHistory
 
@@ -76,6 +77,7 @@ __all__ = [
     "Refused",
     "RetryUnavailable",
     "RollbackPreview",
+    "SessionDiff",
     "SessionEvents",
     "SessionHistory",
     "SessionRollbacks",

@@ -323,7 +323,7 @@ class TestSessionFileSummary:
 
     def test_two_edits_same_turn_netting_to_original_is_filtered(self, tmp_path: Path) -> None:
         """Single turn: A → B → A. Two edits, no net change → filtered."""
-        from chrys.app.tui.screens.diff.screen import _build_period_entries
+        from chrys.service.mutations.diff import _build_period_entries
 
         f = tmp_path / "reverted.py"
         f.write_text("A", encoding="utf-8")
@@ -347,7 +347,7 @@ class TestSessionFileSummary:
 
     def test_eol_only_modify_is_kept_as_zero_line_diff_entry(self, tmp_path: Path) -> None:
         """Line-ending-only changes have no line-count delta, but still changed bytes."""
-        from chrys.app.tui.screens.diff.screen import _build_period_entries, _build_session_entries
+        from chrys.service.mutations.diff import _build_period_entries, _build_session_entries
 
         f = tmp_path / "Power.yaml"
         f.write_bytes(b"name: Power\n")
@@ -370,7 +370,7 @@ class TestSessionFileSummary:
 
     def test_bom_only_modify_is_kept_as_metadata_only_diff_entry(self, tmp_path: Path) -> None:
         """Byte-level encoding changes can decode to identical text and still be real changes."""
-        from chrys.app.tui.screens.diff.screen import _build_period_entries, _build_session_entries
+        from chrys.service.mutations.diff import _build_period_entries, _build_session_entries
 
         f = tmp_path / "Power.yaml"
         f.write_bytes(b"\xef\xbb\xbfname: Power\n")
@@ -467,7 +467,7 @@ class TestSessionFileSummary:
 
     def test_turn_diff_keeps_move_when_destination_bytes_are_unchanged(self, tmp_path: Path) -> None:
         """A MOVE remains visible even when the destination hash itself is net-zero."""
-        from chrys.app.tui.screens.diff.screen import _build_period_entries
+        from chrys.service.mutations.diff import _build_period_entries
 
         src = tmp_path / "src.py"
         dst = tmp_path / "dst.py"
@@ -500,7 +500,7 @@ class TestSessionFileSummary:
         different content).  This test guards against the
         last-op-fallback pitfall in _build_session_entries.
         """
-        from chrys.app.tui.screens.diff.screen import _build_session_entries
+        from chrys.service.mutations.diff import _build_session_entries
 
         f = tmp_path / "replaced.py"
         f.write_text("X", encoding="utf-8")

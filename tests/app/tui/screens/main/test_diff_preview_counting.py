@@ -18,12 +18,12 @@ from unittest.mock import create_autospec
 import pytest
 
 from chrys.app.tui.screens.main.diff_controller import CurrentDiffLoad, DiffController
-from chrys.app.tui.util.diff_entries import DiffLoadResult
 from chrys.app.tui.widgets.diff_view import compute
 from chrys.app.tui.widgets.sidebar.diff_preview import DiffPreview
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import SessionReady
 from chrys.foundation.platform.process import windows_hidden_subprocess_kwargs
+from chrys.service.mutations.diff_entries import DiffLoadResult
 from tests.app.tui.screens.main.test_diff_preview import RefreshHarness, data, entry
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_app_harness import make_chrys_app

@@ -11,9 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from chrys.app.tui.util.diff_content import read_diff_content
 from chrys.foundation.util.lock import FileLock
 from chrys.service.mutations import idle_cleanup
+from chrys.service.mutations.diff_entries import read_diff_content
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
@@ -328,11 +328,8 @@ def test_rollback_and_diff_degrade_safely_after_idle_mutation_cleanup(tmp_path: 
 
     # /diff marks missing backups via content_omitted instead of misreporting empty/metadata-only diff.
     from chrys.app.acp.server import _diff_entry_payload
-    from chrys.app.tui.screens.diff.screen import (
-        _build_period_entries,
-        _build_session_entries,
-        _entry_is_metadata_only_change,
-    )
+    from chrys.app.tui.screens.diff.screen import _entry_is_metadata_only_change
+    from chrys.service.mutations.diff import _build_period_entries, _build_session_entries
     from chrys.service.mutations.file_snapshot import FileSnapshotRef, snapshot_payload_from_hashes
 
     diff = read_diff_content(store, m_mod.before_hash, m_mod.after_hash)
@@ -346,15 +343,13 @@ def test_rollback_and_diff_degrade_safely_after_idle_mutation_cleanup(tmp_path: 
     assert existing_hash is not None
     assert FileSnapshotRef(store.mutations_dir, existing_hash, m_mod.after_hash).resolve() is None
 
-    acp_entry = _diff_entry_payload(
-        tracker, str(mod_file), tracker.get_session_file_summary()[next(iter(tracker.get_session_file_summary()))]
-    )
+    session_entries = _build_session_entries(tracker, str(work))
+    mod_entry = next(e for e in session_entries if Path(e.path).resolve() == mod_file.resolve())
+    acp_entry = _diff_entry_payload(mod_entry)
     assert acp_entry.get("contentUnavailable") is True
     assert acp_entry["beforeText"] == ""
     assert acp_entry["afterText"] == ""
 
-    session_entries = _build_session_entries(tracker, str(work))
-    mod_entry = next(e for e in session_entries if Path(e.path).resolve() == mod_file.resolve())
     assert mod_entry.content_omitted == "backup_removed"
     assert _entry_is_metadata_only_change(mod_entry) is False
 
@@ -377,8 +372,7 @@ def test_live_diff_missing_blob_single_and_multi_edit(tmp_path: Path) -> None:
     from types import SimpleNamespace
 
     from chrys.app.tui.screens.diff.screen import _entry_is_metadata_only_change
-    from chrys.app.tui.screens.main.diff_controller import LiveDiffTracker
-    from chrys.app.tui.screens.main.live_diff import build_live_diff_entries
+    from chrys.service.mutations.live_diff import LiveDiffTracker, build_live_diff_entries
     from chrys.service.mutations.pipeline import _read_shell_snapshots
     from chrys.service.mutations.store import SnapshotStore
     from chrys.service.mutations.tracker import MutationTracker
@@ -459,8 +453,8 @@ def test_live_diff_missing_blob_single_and_multi_edit(tmp_path: Path) -> None:
 
     # Cross-turn All view: persisted Turn 1 (v1 -> v2_missing) + live Turn 2 (v2_missing -> v3)
     # resolves the readable session endpoints (v1 -> v3) instead of showing backup_removed.
-    from chrys.app.tui.screens.diff.screen import _build_session_entries
-    from chrys.app.tui.screens.main.live_diff import merge_live_entries_into_all
+    from chrys.service.mutations.diff import _build_session_entries
+    from chrys.service.mutations.live_diff import merge_live_entries_into_all
 
     persisted_tracker = MutationTracker(store)
     persisted_tracker.start_turn(1)

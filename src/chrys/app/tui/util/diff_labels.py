@@ -10,10 +10,10 @@ from dataclasses import replace
 
 from rich.text import Text
 
-from chrys.app.tui.util.diff_entries import DiffFileEntry, entry_has_visible_change
-from chrys.app.tui.util.mutation_sources import merge_mutation_source as _merge_source
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
+from chrys.service.mutations.diff_entries import DiffFileEntry, entry_has_visible_change
+from chrys.service.mutations.diff_entries import merge_mutation_source as _merge_source
 from chrys.service.mutations.types import MutationOp, MutationSource
 
 _NO_BACKUP = msg("tui.diff.no_backup", fallback=" (no backup)")

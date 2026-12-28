@@ -15,9 +15,6 @@ import pytest
 import chrys.foundation.auto_memory_paths as auto_memory_paths_module
 import chrys.service.mutations.tracker as tracker_module
 import chrys.service.mutations.types as types_module
-from chrys.app.tui.screens.diff.screen import _build_period_entries, _build_session_entries
-from chrys.app.tui.screens.main.live_diff import LiveFileMutation, build_live_diff_entries, merge_live_entries_into_all
-from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffLoadResult, filter_diff_load_result
 from chrys.foundation.auto_memory_paths import (
     auto_memory_global_dir,
     auto_memory_index_path,
@@ -27,6 +24,9 @@ from chrys.foundation.auto_memory_paths import (
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import directory_ignores_case
+from chrys.service.mutations.diff import _build_period_entries, _build_session_entries
+from chrys.service.mutations.diff_entries import DiffFileEntry, DiffLoadResult, filter_diff_load_result
+from chrys.service.mutations.live_diff import LiveFileMutation, build_live_diff_entries, merge_live_entries_into_all
 from chrys.service.mutations.projection import MutationPathClassifier
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker

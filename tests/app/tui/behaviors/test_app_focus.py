@@ -95,7 +95,7 @@ async def test_native_app_focus_recovers_deferred_diff_footer_actions(
     import asyncio
 
     from chrys.app.tui.screens.diff.screen import DiffScreen
-    from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffLoadResult
+    from chrys.service.mutations.diff_entries import DiffFileEntry, DiffLoadResult
     from chrys.service.mutations.types import MutationOp
 
     load_started = asyncio.Event()

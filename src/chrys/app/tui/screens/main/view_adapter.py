@@ -96,7 +96,7 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.main.engine_read_model import RollbackReadState
     from chrys.app.tui.screens.main.screen import MainScreen
     from chrys.app.tui.screens.main.state import MainScreenState
-    from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffFocus, DiffLoadResult
+    from chrys.app.tui.util.diff_entries import DiffFocus
     from chrys.app.tui.widgets.chrome.commands import ManPageSpec
     from chrys.foundation.events.types import CompactionSample
     from chrys.foundation.i18n import MessageRef
@@ -106,6 +106,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.session_surface import SessionSurface
     from chrys.foundation.models.todos import TodoItem
     from chrys.service.approval.judge import JudgeVerdict
+    from chrys.service.mutations.diff_entries import DiffFileEntry, DiffLoadResult
     from chrys.service.state.folds import FoldItem
     from chrys.service.state.store import StateStore
 

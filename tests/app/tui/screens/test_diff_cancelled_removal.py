@@ -23,9 +23,9 @@ from textual.worker import Worker, WorkerCancelled
 from chrys.app.tui.screens.dialogs.approval.bodies.file_edit import ApprovalDiffPreview
 from chrys.app.tui.screens.diff.rollback_modal import RollbackModal
 from chrys.app.tui.screens.diff.screen import DiffScreen
-from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffLoadResult
 from chrys.app.tui.widgets.chat.tool_view_builders import ToolViewDiff
 from chrys.app.tui.widgets.diff_view import DiffView
+from chrys.service.mutations.diff_entries import DiffFileEntry, DiffLoadResult
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource

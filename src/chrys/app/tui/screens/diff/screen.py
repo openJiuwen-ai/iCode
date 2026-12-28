@@ -47,15 +47,7 @@ from chrys.app.tui.behaviors.right_click_copy import RightClickScreenCopyMixin
 from chrys.app.tui.binding_display import BACK_BINDING, localized_binding
 from chrys.app.tui.i18n import LocaleController, render_str, widget_localizer
 from chrys.app.tui.util.diff_comments import CONTEXT_OMITTED, DiffComment, DiffDraft, LineIdentity, line_hash
-from chrys.app.tui.util.diff_content import DiffContent, read_diff_content
-from chrys.app.tui.util.diff_entries import (
-    CONTENT_OMITTED_BACKUP_REMOVED,
-    SKIP_BACKUP_REMOVED,
-    DiffFileEntry,
-    DiffFocus,
-    DiffLoadResult,
-    entry_has_visible_change,
-)
+from chrys.app.tui.util.diff_entries import SKIP_BACKUP_REMOVED, DiffFocus
 from chrys.app.tui.util.diff_labels import (
     entry_badge_text,
     entry_display_key,
@@ -65,7 +57,6 @@ from chrys.app.tui.util.diff_labels import (
     is_within_cwd,
 )
 from chrys.app.tui.util.liveness import composed_live
-from chrys.app.tui.util.mutation_sources import merge_mutation_source as _merge_source
 from chrys.app.tui.util.removal import remove_children_shielded, remove_shielded
 from chrys.app.tui.widgets import ChrysLoadingIndicator
 from chrys.app.tui.widgets.chrome.draft_text_area import QUOTE_TRUNCATED, QUOTE_TRUNCATED_TITLE
@@ -78,9 +69,12 @@ from chrys.app.tui.widgets.text_area import MESSAGE_EDITOR_PASTE_MAX_TOKENS
 from chrys.foundation.i18n import DisplayPath, MessageDef, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.mutation_scope import MutationScope, WorkflowRunScope
-from chrys.foundation.platform.paths import display_relpath
-from chrys.service.mutations.projection import MutationPathClassifier, project_mutation_endpoints
-from chrys.service.mutations.types import MutationOp, MutationProvenance, SnapshotSkipReason
+from chrys.service.mutations.diff_entries import (
+    CONTENT_OMITTED_BACKUP_REMOVED,
+    DiffFileEntry,
+    DiffLoadResult,
+)
+from chrys.service.mutations.types import MutationOp, SnapshotSkipReason
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
@@ -88,7 +82,6 @@ if TYPE_CHECKING:
 
     from chrys.app.tui.widgets.diff_view import DiffView
     from chrys.foundation.text.draft_references import DraftReference
-    from chrys.service.state.store import StateStore
 
 
 # Key used in Rich ``Style.meta`` to mark the ``[x]``/``[ ]``/``[~]``
@@ -325,289 +318,6 @@ class CheckableTree(Tree):
         # Not a checkbox click — let the base class do its thing
         # (select + fire NodeSelected, or expand/collapse the guide).
         await super()._on_click(event)
-
-
-# ---------------------------------------------------------------------------
-# Data loading helpers
-# ---------------------------------------------------------------------------
-
-
-def _build_period_entries(tracker, turn, cwd: str, *, include_content: bool = True) -> list[DiffFileEntry]:
-    """Build DiffFileEntry list for a single turn from a deserialized tracker."""
-    last_op: dict[str, MutationOp] = {}
-    old_paths: dict[str, str | None] = {}
-    sources: dict[str, str] = {}
-    changed_at: dict[str, float] = {}
-    classifier = MutationPathClassifier()
-    for m in turn.mutations:
-        # Foreign rows are excluded from the summary fold below; keep
-        # this metadata consistent or a peer's op/old_path/source leaks
-        # onto a row whose hashes came from our rows only.
-        if m.provenance is MutationProvenance.FOREIGN:
-            continue
-        projected = project_mutation_endpoints(
-            m.path,
-            m.operation,
-            m.old_path,
-            before_hash=m.before_hash,
-            before_skip=m.before_skip,
-            classifier=classifier,
-        )
-        if projected is None:
-            continue
-        path = projected.path
-        if (change_time := m.changed_at) is not None:
-            changed_at[path] = max(changed_at.get(path, 0.0), change_time)
-            if projected.old_path:
-                changed_at[projected.old_path] = max(changed_at.get(projected.old_path, 0.0), change_time)
-        last_op[path] = projected.operation
-        old_paths[path] = projected.old_path
-        sources[path] = _merge_source(sources.get(path, ""), m.source.value)
-        if projected.old_path:
-            sources[projected.old_path] = _merge_source(sources.get(projected.old_path, ""), m.source.value)
-
-    file_summary = {
-        path: diff
-        for path, diff in tracker.get_period_file_summary(turn.scope).items()
-        # A skip-marked diff is not net-zero even with (None, None)
-        # hashes — the content exists but was never backed up.
-        if not diff.is_net_zero or diff.content_unavailable or last_op.get(path) is MutationOp.MOVE
-    }
-    if not file_summary:
-        return []
-
-    # A MOVE card already represents both paths. Keep the complete two-path
-    # summary for rollback/analytics, but avoid a duplicate DELETE card unless
-    # the source was subsequently recreated or the destination no longer moves.
-    moved_sources = {
-        old_path
-        for path, old_path in old_paths.items()
-        if old_path is not None and path in file_summary and last_op.get(path) is MutationOp.MOVE
-    }
-    entries: list[DiffFileEntry] = []
-    store = tracker.store
-    for file_path, diff in file_summary.items():
-        if classifier.is_reserved(file_path):
-            continue
-        if file_path in moved_sources and diff.after is None and diff.after_skip is None:
-            continue
-        # Content withheld by SnapshotPolicy (too large / binary): no
-        # blobs to render, but the mutation still happened — keep the
-        # row visible with a ``content_omitted`` marker (matching the
-        # live /diff behavior) instead of silently dropping the event.
-        # MOVE keeps its plain rename row — that info is content-free.
-        content_omitted = ""
-        if diff.content_unavailable and last_op.get(file_path) is not MutationOp.MOVE:
-            skip = diff.after_skip or diff.before_skip
-            content_omitted = skip.value if skip else ""
-
-        content = (
-            read_diff_content(store, diff.before, diff.after)
-            if include_content
-            else DiffContent(available=False, before_available=False)
-        )
-        if (
-            include_content
-            and not content.available
-            and not content_omitted
-            and last_op.get(file_path) is not MutationOp.MOVE
-        ):
-            content_omitted = CONTENT_OMITTED_BACKUP_REMOVED
-
-        op = last_op.get(file_path, MutationOp.MODIFY)
-        rel = display_relpath(file_path, cwd)
-
-        entry = DiffFileEntry(
-            path=file_path,
-            rel_path=rel,
-            operation=op,
-            old_path=old_paths.get(file_path),
-            before_text=content.before_text,
-            after_text=content.after_text,
-            is_binary=content.is_binary,
-            encoding=content.encoding,
-            bytes_changed=not diff.is_net_zero or bool(content_omitted),
-            before_hash=diff.before,
-            after_hash=diff.after,
-            before_skip=diff.before_skip,
-            source=sources.get(file_path, ""),
-            content_omitted=content_omitted,
-            before_available=content.before_available,
-            contested=diff.contested,
-            inferred=diff.inferred,
-            last_changed_at=changed_at.get(file_path, 0.0),
-        )
-        if entry_has_visible_change(entry):
-            entries.append(entry)
-
-    entries.sort(key=lambda e: e.rel_path)
-    return entries
-
-
-def _build_session_entries(tracker, cwd: str, *, include_content: bool = True) -> list[DiffFileEntry]:
-    """Build DiffFileEntry list for the net session-wide changeset.
-
-    Aggregates mutations across all turns: each file's ``before_text`` is
-    its pre-session state (from the earliest turn that touched it) and
-    ``after_text`` is its latest state after the last mutation.
-    Net-zero churn is already filtered by ``get_session_file_summary``.
-    """
-    file_summary = tracker.get_session_file_summary()
-    if not file_summary:
-        return []
-
-    # Track last-seen old_path across the session (for MOVE display).
-    # Iterate in turn_id order so "last-seen" is chronological — turns
-    # can be appended with non-monotonic ids via session restore/retry.
-    old_paths: dict[str, str | None] = {}
-    sources: dict[str, str] = {}
-    changed_at: dict[str, float] = {}
-    classifier = MutationPathClassifier()
-    for turn in sorted(tracker.get_all_periods(), key=lambda period: period.period_index):
-        for m in turn.mutations:
-            # Match the summary fold: foreign rows must not contribute
-            # a MOVE's old_path or their source marker to our entries.
-            if m.provenance is MutationProvenance.FOREIGN:
-                continue
-            projected = project_mutation_endpoints(
-                m.path,
-                m.operation,
-                m.old_path,
-                before_hash=m.before_hash,
-                before_skip=m.before_skip,
-                classifier=classifier,
-            )
-            if projected is None:
-                continue
-            path = projected.path
-            if (change_time := m.changed_at) is not None:
-                changed_at[path] = max(changed_at.get(path, 0.0), change_time)
-                if projected.old_path:
-                    changed_at[projected.old_path] = max(changed_at.get(projected.old_path, 0.0), change_time)
-            sources[path] = _merge_source(sources.get(path, ""), m.source.value)
-            if projected.old_path:
-                old_paths[path] = projected.old_path
-                sources[projected.old_path] = _merge_source(sources.get(projected.old_path, ""), m.source.value)
-            elif m.old_path and not projected.source_delete:
-                old_paths[path] = None
-
-    entries: list[DiffFileEntry] = []
-    store = tracker.store
-    for file_path, diff in file_summary.items():
-        if classifier.is_reserved(file_path):
-            continue
-        # Content withheld by SnapshotPolicy on either side: keep the
-        # row (it IS a net change — fully-skipped files are already
-        # netted out by the tracker) but mark it so the pane renders a
-        # message instead of an untruthful empty diff.
-        content_omitted = ""
-        if diff.content_unavailable:
-            skip = diff.after_skip or diff.before_skip
-            content_omitted = skip.value if skip else ""
-
-        content = (
-            read_diff_content(store, diff.before, diff.after)
-            if include_content
-            else DiffContent(available=False, before_available=False)
-        )
-        if include_content and not content.available and not content_omitted:
-            content_omitted = CONTENT_OMITTED_BACKUP_REMOVED
-
-        # Derive net op from skip-aware existence (a side with a
-        # withheld backup still exists on disk).  Net-zero
-        # (before == after) is already filtered by the tracker, so if
-        # both hashes are present here, they necessarily differ → MODIFY.
-        # This is more accurate than the last-recorded op, which for a
-        # pre-existing-file DELETE→CREATE sequence would be CREATE but
-        # the true net effect is MODIFY.
-        if not diff.before_exists and diff.after_exists:
-            op = MutationOp.CREATE
-        elif diff.before_exists and not diff.after_exists:
-            op = MutationOp.DELETE
-        else:
-            op = MutationOp.MODIFY
-
-        rel = display_relpath(file_path, cwd)
-
-        entry = DiffFileEntry(
-            path=file_path,
-            rel_path=rel,
-            operation=op,
-            old_path=old_paths.get(file_path),
-            before_text=content.before_text,
-            after_text=content.after_text,
-            is_binary=content.is_binary,
-            encoding=content.encoding,
-            bytes_changed=True,
-            before_hash=diff.before,
-            after_hash=diff.after,
-            before_skip=diff.before_skip,
-            source=sources.get(file_path, ""),
-            content_omitted=content_omitted,
-            before_available=content.before_available,
-            contested=diff.contested,
-            inferred=diff.inferred,
-            last_changed_at=changed_at.get(file_path, 0.0),
-        )
-        if entry_has_visible_change(entry):
-            entries.append(entry)
-
-    entries.sort(key=lambda e: e.rel_path)
-    return entries
-
-
-def load_diff_entries_by_period(
-    state_store: StateStore,
-    session_id: str,
-    cwd: str,
-    *,
-    mutations_data: dict | None = None,
-    include_content: bool = True,
-) -> DiffLoadResult:
-    """Build execution-scoped and session-wide diffs from persisted state."""
-    import json
-
-    from chrys.service.mutations.store import SnapshotStore
-    from chrys.service.mutations.tracker import MutationTracker
-    from chrys.service.state.store import SESSION_FILE_NAME
-
-    try:
-        path = state_store.session_dir(session_id) / SESSION_FILE_NAME
-        if mutations_data is None:
-            if not path.exists():
-                return DiffLoadResult.empty()
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            state = raw.get("state", {})
-            mutations_data = state.get("chrys_mutations")
-        if not mutations_data:
-            return DiffLoadResult.empty()
-
-        # ``path`` came from ``state_store._session_file(session_id)``, so
-        # ``path.parent`` is already the canonical session folder.  No
-        # need to rederive it — which would re-sanitize the id and break
-        # for canonical (dashed) UUIDs whose folder name is the 12-char
-        # dashless projection, not the raw id.
-        tracker = MutationTracker.deserialize(mutations_data, SnapshotStore(path.parent))
-    except Exception:
-        return DiffLoadResult.empty()
-
-    periods = sorted(tracker.get_all_periods(), key=lambda period: period.period_index)
-    entries_by_period: dict[int, list[DiffFileEntry]] = {}
-    scopes: dict[int, MutationScope] = {}
-    for number, period in enumerate(periods, start=1):
-        scopes[number] = period.scope
-        entries = (
-            _build_period_entries(tracker, period, cwd, include_content=include_content) if period.mutations else []
-        )
-        if entries:
-            entries_by_period[number] = entries
-
-    return DiffLoadResult(
-        all_entries=_build_session_entries(tracker, cwd, include_content=include_content),
-        per_period_entries=entries_by_period,
-        total_periods=len(periods),
-        scopes=scopes,
-    )
 
 
 # ---------------------------------------------------------------------------

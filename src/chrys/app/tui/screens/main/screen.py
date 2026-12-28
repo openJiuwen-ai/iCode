@@ -51,8 +51,6 @@ from chrys.app.tui.screens.main.copy_actions import CopyActionController
 from chrys.app.tui.screens.main.diff_controller import (
     DiffController,
     DiffPreviewController,
-    LiveDiffOwner,
-    LiveDiffTracker,
 )
 from chrys.app.tui.screens.main.engine_read_model import EngineReadModel
 from chrys.app.tui.screens.main.event_handlers import BackendEventCallbacks, BackendEventHandler
@@ -190,6 +188,7 @@ from chrys.foundation.text.draft_references import iter_reference_labels
 from chrys.foundation.text.slash import parse_slash_draft
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.sdk import ApprovalDefaultWrite, ApprovalMode, ApprovalModes
+from chrys.service.mutations.live_diff import LiveDiffOwner, LiveDiffTracker
 from chrys.service.profiles.models.resolver import model_for_agent
 from chrys.service.profiles.models.schema import UNCONFIGURED_MODEL_ID, is_model_profile_selectable
 from chrys.service.session.sub_agent_transcript import load_persisted_sub_agent_transcript

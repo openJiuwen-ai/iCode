@@ -10,10 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from chrys.app.tui.screens.diff.screen import load_diff_entries_by_period
-from chrys.app.tui.util.diff_content import PreviewCountCache, compute_preview_counts, read_diff_content
-from chrys.app.tui.util.diff_entries import DiffFileEntry
+from chrys.app.tui.util.diff_content import PreviewCountCache, compute_preview_counts
 from chrys.app.tui.widgets.diff_view import DiffView
+from chrys.service.mutations.diff import load_diff_entries_by_period
+from chrys.service.mutations.diff_entries import DiffFileEntry, read_diff_content
 from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource

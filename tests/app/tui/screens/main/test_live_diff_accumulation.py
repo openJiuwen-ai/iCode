@@ -8,11 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from chrys.app.tui.screens.main.diff_controller import LiveDiffTracker
 from chrys.app.tui.screens.main.event_handlers import (
     BackendEventHandler,
 )
-from chrys.app.tui.screens.main.live_diff import LiveFileMutation, mutation_op_for_live_op
+from chrys.service.mutations.live_diff import LiveDiffTracker, LiveFileMutation, mutation_op_for_live_op
 from chrys.service.mutations.types import FileMutationTextSnapshot, MutationOp, MutationSource
 from tests.support.tui_helpers import (
     make_backend_handler,

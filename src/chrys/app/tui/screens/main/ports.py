@@ -13,7 +13,7 @@ from rich.text import Text
 
 from chrys.app.tui.notifications import NotificationEvent
 from chrys.app.tui.util.diff_comments import DiffComment, DiffDraft
-from chrys.app.tui.util.diff_entries import DiffFocus, DiffLoadResult
+from chrys.app.tui.util.diff_entries import DiffFocus
 from chrys.app.tui.widgets.chat.messages import ERROR_RETRY_ACTION
 from chrys.app.tui.widgets.sidebar.context import ContextUsageState
 from chrys.foundation.events.types import (
@@ -27,6 +27,7 @@ from chrys.foundation.i18n import MessageRef
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.text.draft_references import DraftReferences
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.mutations.diff_entries import DiffLoadResult
 
 if TYPE_CHECKING:
     from textual.content import Content
@@ -43,7 +44,6 @@ if TYPE_CHECKING:
         QuestionDialogResult,
     )
     from chrys.app.tui.screens.main.engine_read_model import RollbackReadState
-    from chrys.app.tui.util.diff_entries import DiffFileEntry
     from chrys.app.tui.widgets import PromptDraft
     from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
     from chrys.app.tui.widgets.chrome.status_bar import TrailCount
@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.hook_executions import HookExecutionView
     from chrys.foundation.models.invocations import ContentChannel
     from chrys.foundation.models.todos import TodoItem
+    from chrys.service.mutations.diff_entries import DiffFileEntry
     from chrys.service.state.store import StateStore
 
 type SuggestionEntry = SuggestionItem | tuple[str, str | Content]

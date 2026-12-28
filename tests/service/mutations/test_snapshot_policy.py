@@ -485,7 +485,7 @@ def test_turn_entries_show_content_omitted_row(store: SnapshotStore, tmp_path: P
     """The persisted per-turn /diff view keeps a row for a skip-marked
     mutation (marked ``content_omitted``) instead of silently dropping
     the event — matching what live /diff showed during the turn."""
-    from chrys.app.tui.screens.diff.screen import _build_period_entries
+    from chrys.service.mutations.diff import _build_period_entries
 
     f = tmp_path / "img.png"
     f.write_bytes(_BINARY_DATA)
@@ -512,7 +512,7 @@ def test_session_summary_keeps_skipped_create_and_delete(store: SnapshotStore, t
     the session summary and the All view — only the fully-skipped
     MODIFY (exists → exists, nothing provable) is netted out.
     """
-    from chrys.app.tui.screens.diff.screen import _build_session_entries
+    from chrys.service.mutations.diff import _build_session_entries
 
     created = tmp_path / "artifact.bin"
     deleted = tmp_path / "old.bin"
@@ -545,7 +545,7 @@ def test_session_entries_grown_file_is_modify_with_content_omitted(store: Snapsh
     row (skip-aware existence — after side exists despite a None hash)
     marked ``content_omitted``.  A fully-skipped file stays netted out
     by the tracker's session summary."""
-    from chrys.app.tui.screens.diff.screen import _build_session_entries
+    from chrys.service.mutations.diff import _build_session_entries
 
     grown = tmp_path / "notes.txt"
     grown.write_text("small", encoding="utf-8")

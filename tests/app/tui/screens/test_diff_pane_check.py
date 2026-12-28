@@ -31,12 +31,12 @@ from chrys.app.tui.screens.diff.screen import (
     DiffFileEntry,
     DiffPeriodPane,
     DiffScreen,
-    _build_period_entries,
     _checkbox_text,
     _text_eol_label,
 )
-from chrys.app.tui.util.diff_entries import DiffLoadResult
 from chrys.app.tui.widgets import ChrysLoadingIndicator
+from chrys.service.mutations.diff import _build_period_entries
+from chrys.service.mutations.diff_entries import DiffLoadResult
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource

@@ -25,14 +25,14 @@ from chrys.app.tui.binding_display import CLOSE_BINDING, TOGGLE_VIEW_BINDING, lo
 from chrys.app.tui.i18n import render_str
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.screens.diff.screen import DiffPeriodPane
-from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, DiffFileEntry, is_hidden_diff_path
 from chrys.app.tui.util.diff_labels import filter_and_dedupe_entries
-from chrys.app.tui.util.mutation_sources import merge_mutation_source as _merge_source
 from chrys.app.tui.util.removal import remove_children_shielded, remove_shielded
 from chrys.app.tui.widgets import Checkbox, ChrysLoadingIndicator, Select
 from chrys.foundation.i18n import DisplayBlock, DisplayPath, DisplaySequence, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.platform.paths import display_relpath
+from chrys.service.mutations.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, DiffFileEntry, is_hidden_diff_path
+from chrys.service.mutations.diff_entries import merge_mutation_source as _merge_source
 from chrys.service.mutations.types import (
     ROLLBACK_DETECTION_INCOMPLETE,
     ROLLBACK_WARNING_NOTE,

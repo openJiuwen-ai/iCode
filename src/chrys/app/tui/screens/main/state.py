@@ -23,7 +23,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.platform import safe_getcwd
-from chrys.sdk import SessionEvents, SessionHistory, SessionTransitions, TurnInputs
+from chrys.sdk import SessionDiff, SessionEvents, SessionHistory, SessionTransitions, TurnInputs
 from chrys.service.approval.policy import ApprovalMode
 
 logger = logging.getLogger(__name__)
@@ -83,6 +83,10 @@ class MainScreenServices:
     @cached_property
     def session_events(self) -> SessionEvents:
         return SessionEvents(self.bus)
+
+    @property
+    def diffs(self) -> SessionDiff:
+        return SessionDiff(self.state_store, self.engine_provider() if self.engine_provider else None)
 
     @property
     def history(self) -> SessionHistory:

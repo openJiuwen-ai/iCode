@@ -112,6 +112,9 @@ class _FakeClient:
 class _FakeBlobStore:
     blobs: dict[str, bytes]
 
+    def blob_size(self, blob_hash: str) -> int:
+        return len(self.blobs.get(blob_hash, b""))
+
     def read_blob(self, blob_hash: str) -> bytes:
         return self.blobs[blob_hash]
 
@@ -135,6 +138,7 @@ class _FakeMutationTracker:
 
 @dataclass
 class _FakeEngine:
+    mutation_coordinator = None
     workspace = None
     agent_profile: AgentProfile = field(default_factory=lambda: AgentProfile(name="Code"))
     runtime_details: AgentRuntimeDetails = field(default_factory=AgentRuntimeDetails)

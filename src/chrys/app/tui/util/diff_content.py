@@ -5,52 +5,20 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, MAX_COUNTED_LINES, DiffFileEntry
-from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
+from chrys.app.tui.util.diff_entries import MAX_COUNTED_LINES
 from chrys.foundation.util.abandonable import run_abandonable
+from chrys.service.mutations.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, DiffFileEntry
 from chrys.service.mutations.store import SnapshotStore
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
-@dataclass(frozen=True)
-class DiffContent:
-    before_text: str = ""
-    after_text: str = ""
-    is_binary: bool = False
-    encoding: str = "utf-8"
-    available: bool = True
-    before_available: bool = True
-
-
-def read_diff_content(store: SnapshotStore, before_hash: str | None, after_hash: str | None) -> DiffContent:
-    """Decode exactly the same endpoints on every file-change surface."""
-    before = store.read_blob(before_hash) if before_hash else None
-    after = store.read_blob(after_hash) if after_hash else None
-    before_available = before_hash is None or before is not None
-    after_available = after_hash is None or after is not None
-    available = before_available and after_available
-    binary = bool(
-        (before and EncodingDetector.looks_binary(before)) or (after and EncodingDetector.looks_binary(after))
-    )
-    encoding = "utf-8"
-    sample = after or before
-    if sample and not binary:
-        encoding = EncodingDetector().detect_from_bytes(sample).encoding or "utf-8"
-    return DiffContent(
-        before_text="" if binary or before is None else decode_bytes(before),
-        after_text="" if binary or after is None else decode_bytes(after),
-        is_binary=binary,
-        encoding=encoding,
-        available=available,
-        before_available=before_available and not binary,
-    )
-
+from chrys.service.mutations.diff_entries import read_diff_content
 
 type _CountKey = tuple[Path | None, str | None, str | None, str, str]
 

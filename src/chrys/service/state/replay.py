@@ -13,7 +13,15 @@ from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.todos import parse_todo_items
 from chrys.foundation.trajectory.metadata import OPERATION_ID_KEY
 from chrys.foundation.util.abandonable import run_abandonable
-from chrys.service.mutations.file_snapshot import FileSnapshotKey, FileSnapshotPayload, snapshot_payload_from_hashes
+from chrys.service.mutations.file_snapshot import (
+    FileSnapshotKey,
+    FileSnapshotPayload,
+    FileSnapshotRef,
+    should_externalize_snapshot,
+    snapshot_payload_from_hashes,
+)
+from chrys.service.mutations.live_diff import mutation_hashes
+from chrys.service.mutations.store import SnapshotStore
 from chrys.service.workspaces.paths import resolve_workspace_directory
 
 if TYPE_CHECKING:
@@ -114,6 +122,28 @@ class SessionHistory:
             _retry_action(transcript),
         )
 
+    def live_file_snapshot(self, session_id: str, metadata: dict[str, Any]) -> FileSnapshotPayload | None:
+        """Keep small tool results inline and reuse the recorded blobs for large edits."""
+        snapshot = metadata.get("file_snapshot")
+        if not isinstance(snapshot, tuple) or len(snapshot) != 2:
+            return None
+        before, after = snapshot
+        if not isinstance(before, str) or not isinstance(after, str):
+            return None
+        missing = metadata.get("file_snapshot_missing")
+        hashes = mutation_hashes(metadata.get("file_mutation_hashes"))
+        if isinstance(missing, tuple) and len(missing) == 2 and any(missing):
+            return FileSnapshotRef(None, hashes.before, hashes.after, missing=True)
+        if self._store is None or not session_id or (hashes.before is None and hashes.after is None):
+            return before, after
+        if not should_externalize_snapshot((before, after)):
+            return before, after
+        try:
+            directory = SnapshotStore(self._store.session_dir(session_id)).mutations_dir
+        except Exception:
+            return before, after
+        return FileSnapshotRef(directory, hashes.before, hashes.after)
+
     def file_snapshots(
         self,
         session_id: str,
@@ -124,7 +154,6 @@ class SessionHistory:
         if self._store is None:
             return {}
         try:
-            from chrys.service.mutations.store import SnapshotStore
             from chrys.service.mutations.tracker import MutationTracker
 
             mutations_data = state.get("chrys_mutations") if state is not None else None

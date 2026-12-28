@@ -829,6 +829,9 @@ def test_main_chat_uses_the_session_boundary() -> None:
     for name in ("workspace_picker_actions.py", "workspace_actions.py"):
         source = (MAIN_SCREEN / name).read_text(encoding="utf-8")
         assert ".bus.publish(command)" not in source and ".bus.publish(event)" not in source
+    diff = (MAIN_SCREEN / "diff_controller.py").read_text(encoding="utf-8")
+    assert ".mutation_tracker" not in diff and "SnapshotStore" not in diff
+    assert "SnapshotStore" not in (MAIN_SCREEN / "event_handlers.py").read_text(encoding="utf-8")
     inputs = (MAIN_SCREEN / "input_flow.py").read_text(encoding="utf-8")
     for field in ("submit.blocked", "event.started_turn", "event.prepared_contents", "event.accepted"):
         assert field not in inputs

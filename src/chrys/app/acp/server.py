@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 
 from acp import PROTOCOL_VERSION, RequestError
 from acp import schema as acp_schema
+from acp.core import DEFAULT_STDIO_BUFFER_LIMIT_BYTES
 from acp.helpers import text_block, tool_content
 from acp.interfaces import Client
 
@@ -113,7 +114,6 @@ from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_sca
 from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_input_response
 from chrys.foundation.platform.files import surrogate_safe_text
-from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
 from chrys.foundation.util.once_close import finish_close
 from chrys.sdk import (
     ApprovalMode,
@@ -123,10 +123,13 @@ from chrys.sdk import (
     EventSubscription,
     Refused,
     RetryUnavailable,
+    SessionDiff,
     TurnObserver,
     TurnOutcome,
     list_workflows,
 )
+from chrys.service.mutations.diff import net_operation, visible_summary
+from chrys.service.mutations.diff_entries import DiffFileEntry
 from chrys.service.mutations.projection import (
     MutationPathClassifier,
     ProjectedEndpoints,
@@ -137,7 +140,7 @@ from chrys.service.workspaces.commands import WorkspaceCommand, WorkspaceCommand
 
 if TYPE_CHECKING:
     from chrys.app.plugin_management import Preview
-    from chrys.service.mutations.types import FileHashDiff, FileSnapshot
+    from chrys.service.mutations.types import FileSnapshot
     from chrys.service.trajectory.state import TurnRecord
 
 _ALLOW_OPTION_ID = "allow"
@@ -1243,14 +1246,28 @@ class ChrysAcpServer:
             return {}
         if method == "session/mutations":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
-            await self._refresh_mutation_attribution(session_id)
+            session = self._manager.get(session_id)
+            await SessionDiff(None, session.host.engine).refresh()
+            if self._manager.get(session_id) is not session:
+                raise AcpSessionError("The session changed while loading mutations.")
             return self._mutations_payload(session_id)
         if method == "session/diff":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             path = _optional_string_param(params, "path")
             turn = _optional_int_param(params, "turn")
-            await self._refresh_mutation_attribution(session_id)
-            return self._diff_payload(session_id, path=path, turn=turn)
+            session = self._manager.get(session_id)
+            engine = session.host.engine
+            if engine.mutation_tracker is None:
+                return {"sessionId": session_id, "entries": []}
+            try:
+                entries = await SessionDiff(None, engine).entries(
+                    path=path, turn=turn, max_bytes=DEFAULT_STDIO_BUFFER_LIMIT_BYTES
+                )
+            except ValueError as exc:
+                raise _request_error(exc) from exc
+            if self._manager.get(session_id) is not session:
+                raise AcpSessionError("The session changed while loading the diff.")
+            return {"sessionId": session_id, "turn": turn, "entries": [_diff_entry_payload(row) for row in entries]}
         if method == "session/rollback" or method == "session/preview_rollback" or method == "session/commit_rollback":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             target_turn = _int_param(params, "targetTurn")
@@ -2289,16 +2306,6 @@ class ChrysAcpServer:
             "runtimeDetails": _runtime_details_payload(details),
         }
 
-    async def _refresh_mutation_attribution(self, session_id: str) -> None:
-        """Fold newly published peer claims in before a net-summary read.
-
-        Best-effort: failures (including unknown session ids) fall
-        through — the payload builder raises the canonical error.
-        """
-        with contextlib.suppress(Exception):
-            engine = self._manager.get(session_id).host.engine
-            await engine.refresh_mutation_attribution()
-
     async def _session_turns_payload(self, params: dict[str, Any]) -> dict[str, Any]:
         """Project a session's trajectory log into per-turn model-request data.
 
@@ -2404,7 +2411,7 @@ class ChrysAcpServer:
                     "path": path,
                     "beforeHash": diff.before,
                     "afterHash": diff.after,
-                    "operation": _operation_from_hashes(diff.before, diff.after),
+                    "operation": net_operation(diff).value,
                     # Folded provenance badges: a peer session also wrote
                     # this path / the net change includes window-diff
                     # inference.  Foreign-only paths are excluded from
@@ -2413,34 +2420,8 @@ class ChrysAcpServer:
                     "contested": diff.contested,
                     "inferred": diff.inferred,
                 }
-                for path, diff in sorted(file_summary.items())
-                # Content withheld by SnapshotPolicy (too large / binary):
-                # a None hash would mis-read as create/delete.  The shared
-                # classifier reuses the turn rows' reserved-path checks.
-                if not diff.content_unavailable and not classifier.is_reserved(path)
+                for path, diff in visible_summary(list(file_summary.items()), classifier)
             ],
-        }
-
-    def _diff_payload(self, session_id: str, *, path: str | None, turn: int | None) -> dict[str, Any]:
-        session = self._manager.get(session_id)
-        tracker = session.host.engine.mutation_tracker
-        if tracker is None:
-            return {"sessionId": session_id, "entries": []}
-        summary = tracker.get_turn_file_summary(turn) if turn is not None else tracker.get_session_file_summary()
-        classifier = MutationPathClassifier()
-        entries = []
-        for file_path, diff in sorted(summary.items()):
-            if path is not None and file_path != path:
-                continue
-            if classifier.is_reserved(file_path):
-                continue
-            if diff.content_unavailable:
-                continue
-            entries.append(_diff_entry_payload(tracker, file_path, diff))
-        return {
-            "sessionId": session_id,
-            "turn": turn,
-            "entries": entries,
         }
 
     async def _request_input(self, session_id: str, event: QuestionToUser) -> None:
@@ -3071,44 +3052,22 @@ def _mutation_payload(
     }
 
 
-def _diff_entry_payload(tracker: Any, path: str, diff: FileHashDiff) -> dict[str, Any]:
-    before_bytes = tracker.store.read_blob(diff.before) if diff.before else None
-    after_bytes = tracker.store.read_blob(diff.after) if diff.after else None
-    missing_blob = (diff.before is not None and before_bytes is None) or (
-        diff.after is not None and after_bytes is None
-    )
-    is_binary = bool(
-        (before_bytes and EncodingDetector.looks_binary(before_bytes))
-        or (after_bytes and EncodingDetector.looks_binary(after_bytes))
-    )
-    before_text = "" if missing_blob or before_bytes is None or is_binary else decode_bytes(before_bytes)
-    after_text = "" if missing_blob or after_bytes is None or is_binary else decode_bytes(after_bytes)
+def _diff_entry_payload(entry: DiffFileEntry) -> dict[str, Any]:
     payload: dict[str, Any] = {
-        "path": path,
-        "operation": _operation_from_hashes(diff.before, diff.after),
-        "beforeHash": diff.before,
-        "afterHash": diff.after,
-        "beforeText": before_text,
-        "afterText": after_text,
-        "isBinary": is_binary,
-        "bytesChanged": diff.before != diff.after,
-        # Folded provenance badges — same semantics as the ``files``
-        # list in session/mutations, so diff clients can badge entries
-        # without joining against that endpoint.
-        "contested": diff.contested,
-        "inferred": diff.inferred,
+        "path": entry.path,
+        "operation": entry.operation.value,
+        "beforeHash": entry.before_hash,
+        "afterHash": entry.after_hash,
+        "beforeText": entry.before_text,
+        "afterText": entry.after_text,
+        "isBinary": entry.is_binary,
+        "bytesChanged": entry.bytes_changed,
+        "contested": entry.contested,
+        "inferred": entry.inferred,
     }
-    if missing_blob:
+    if entry.content_omitted:
         payload["contentUnavailable"] = True
     return payload
-
-
-def _operation_from_hashes(before_hash: str | None, after_hash: str | None) -> str:
-    if before_hash is None and after_hash is not None:
-        return "create"
-    if before_hash is not None and after_hash is None:
-        return "delete"
-    return "modify"
 
 
 def _declares_sub_agent_pause(capabilities: acp_schema.ClientCapabilities | None) -> bool:

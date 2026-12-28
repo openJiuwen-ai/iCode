@@ -10,8 +10,9 @@ from uuid import uuid4
 from textual.app import App
 from textual.widgets import Tab
 
-from chrys.app.tui.screens.diff.screen import DiffScreen, load_diff_entries_by_period
+from chrys.app.tui.screens.diff.screen import DiffScreen
 from chrys.foundation.models.mutation_scope import WorkflowRunScope
+from chrys.service.mutations.diff import load_diff_entries_by_period
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource

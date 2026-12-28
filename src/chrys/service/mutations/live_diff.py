@@ -1,26 +1,30 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Live /diff model helpers for the main TUI screen."""
+"""Accumulate current-turn tool events and reconcile them with saved file changes."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import logging
+from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from chrys.app.tui.util.diff_entries import (
+from chrys.foundation.platform.paths import display_relpath, resolve_workspace_path
+from chrys.service.mutations.diff_entries import (
     CONTENT_OMITTED_BACKUP_REMOVED,
     filter_diff_entry,
     is_hidden_diff_path,
+    merge_mutation_source,
 )
-from chrys.app.tui.util.mutation_sources import merge_mutation_source
-from chrys.foundation.platform.paths import display_relpath
-from chrys.service.mutations.types import MutationOp
+from chrys.service.mutations.git_state import entry_display_path
+from chrys.service.mutations.types import FileHashDiff, FileMutationTextSnapshot, MutationOp
 
 if TYPE_CHECKING:
-    from chrys.app.tui.util.diff_entries import DiffFileEntry
+    from chrys.service.mutations.diff_entries import DiffFileEntry
     from chrys.service.mutations.store import SnapshotStore
 
+
+logger = logging.getLogger(__name__)
 
 LiveMutationOp = Literal["create", "modify", "delete", "move"]
 
@@ -146,7 +150,7 @@ def build_live_diff_entries(
     cwd: str,
 ) -> list[DiffFileEntry]:
     """Build visible diff viewer entries from accumulated live mutations."""
-    from chrys.app.tui.util.diff_entries import DiffFileEntry, entry_has_visible_change
+    from chrys.service.mutations.diff_entries import DiffFileEntry, entry_has_visible_change
 
     entries: list[DiffFileEntry] = []
     for path, mutation in live_mutations.items():
@@ -194,8 +198,7 @@ def merge_live_entries_into_all(
     entries_filtered: bool = False,
 ) -> list[DiffFileEntry]:
     """Merge current-turn live entries into the session-wide diff entries."""
-    from chrys.app.tui.util.diff_content import read_diff_content
-    from chrys.app.tui.util.diff_entries import DiffFileEntry
+    from chrys.service.mutations.diff_entries import DiffFileEntry, read_diff_content
 
     if entries_filtered:
         merged_entries = list(all_entries)
@@ -348,3 +351,214 @@ def merge_live_entries_into_all(
         merged_entries = [entry for index, entry in enumerate(merged_entries) if index not in dropped_indices]
     merged_entries.sort(key=lambda entry: entry.rel_path)
     return merged_entries
+
+
+class LiveDiffToolResult(Protocol):
+    """Tool-result event surface needed for live diff accumulation."""
+
+    call_id: str
+    metadata: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class LiveDiffOwner:
+    """Session and run identity that owns one live mutation snapshot."""
+
+    session_id: str
+    session_generation: int
+    run_generation: int
+
+
+def _metadata_bool(value: object, *, default: bool) -> bool:
+    """Read a boolean metadata value while preserving explicit ``False``."""
+    return value if isinstance(value, bool) else default
+
+
+def mutation_hashes(value: object) -> FileHashDiff:
+    """Read before/after hashes from event metadata."""
+    if isinstance(value, FileHashDiff):
+        return value
+    if value is not None:
+        logger.debug("dropping unexpected file_mutation_hashes payload: %r", value)
+    return FileHashDiff(before=None, after=None)
+
+
+class LiveDiffTracker:
+    """Accumulate current-turn file mutations for the diff viewer."""
+
+    def __init__(
+        self,
+        *,
+        call_paths: MutableMapping[str, str] | None = None,
+        file_mutations: MutableMapping[str, LiveFileMutation] | None = None,
+        owner: LiveDiffOwner | None = None,
+    ) -> None:
+        self.call_paths: MutableMapping[str, str] = call_paths if call_paths is not None else {}
+        self.file_mutations: MutableMapping[str, LiveFileMutation] = (
+            file_mutations if file_mutations is not None else {}
+        )
+        self.owner = owner
+
+    def reset_for_run_start(self, owner: LiveDiffOwner) -> None:
+        """Clear current-turn state and bind subsequent mutations to *owner*."""
+        self.call_paths.clear()
+        self.file_mutations.clear()
+        self.owner = owner
+
+    def record_tool_start(
+        self,
+        call_id: str,
+        tool_name: str,
+        args: dict[str, Any] | None,
+        *,
+        workspace_cwd: str,
+    ) -> None:
+        """Remember file-tool paths so results can attach snapshots."""
+        if tool_name not in ("write_file", "edit_file") or not args:
+            return
+        path = args.get("file_path") or args.get("path", "")
+        if isinstance(path, str) and path:
+            # Match the mutation ledger and shell snapshots before merging:
+            # tool paths are relative to the workspace, not the process cwd.
+            resolved = resolve_workspace_path(path, base_cwd=workspace_cwd)
+            display = entry_display_path(resolved)
+            if is_hidden_diff_path(display):
+                return
+            self.call_paths[call_id] = display
+
+    def record_tool_result(self, event: LiveDiffToolResult) -> bool:
+        """Accumulate snapshots and report whether this result carries file state."""
+        recorded = False
+        metadata = event.metadata
+        file_snapshot = metadata.get("file_snapshot")
+        if (
+            isinstance(file_snapshot, tuple)
+            and len(file_snapshot) == 2
+            and event.call_id in self.call_paths
+            and isinstance(file_snapshot[0], str)
+            and isinstance(file_snapshot[1], str)
+        ):
+            path = self.call_paths[event.call_id]
+            if not is_hidden_diff_path(path):
+                recorded = True
+                before_text, after_text = file_snapshot
+                hashes = mutation_hashes(metadata.get("file_mutation_hashes"))
+                op = metadata.get("file_mutation_op")
+                changed_at = metadata.get("file_changed_at")
+                skip = hashes.after_skip or hashes.before_skip
+                missing = metadata.get("file_snapshot_missing")
+                before_missing = isinstance(missing, tuple) and len(missing) == 2 and bool(missing[0])
+                after_missing = isinstance(missing, tuple) and len(missing) == 2 and bool(missing[1])
+                self.accumulate_live_mutation(
+                    path,
+                    before_text,
+                    after_text,
+                    op if isinstance(op, str) else None,
+                    bytes_changed=_metadata_bool(
+                        metadata.get("file_bytes_changed"),
+                        default=before_text != after_text,
+                    ),
+                    before_hash=hashes.before,
+                    after_hash=hashes.after,
+                    content_omitted=skip.value if skip else "",
+                    before_missing=before_missing,
+                    after_missing=after_missing,
+                    last_changed_at=float(changed_at) if isinstance(changed_at, int | float) else 0.0,
+                )
+        return self.accumulate_shell_snapshots(metadata) or recorded
+
+    def accumulate_live_mutation(
+        self,
+        path: str,
+        before_text: str,
+        after_text: str,
+        op_str: str | None = None,
+        *,
+        bytes_changed: bool | None = None,
+        before_hash: str | None = None,
+        after_hash: str | None = None,
+        source: str = "",
+        content_omitted: str = "",
+        before_missing: bool = False,
+        after_missing: bool = False,
+        provenance: str = "",
+        contested: bool = False,
+        last_changed_at: float = 0.0,
+    ) -> None:
+        """Record a single live file mutation for the current turn."""
+        if is_hidden_diff_path(path):
+            return
+        latest_op = infer_live_op(before_text, op_str)
+        latest_bytes_changed = before_text != after_text if bytes_changed is None else bytes_changed
+        latest = LiveFileMutation(
+            before_text=before_text,
+            after_text=after_text,
+            operation=latest_op,
+            bytes_changed=latest_bytes_changed,
+            before_hash=before_hash,
+            after_hash=after_hash,
+            source=source,
+            content_omitted=content_omitted,
+            before_missing=before_missing,
+            after_missing=after_missing,
+            provenance=provenance,
+            contested=contested,
+            last_changed_at=last_changed_at,
+        )
+        existing = self.file_mutations.get(path)
+        if existing is not None:
+            merged = merge_live_mutation(existing, latest)
+            if merged is None:
+                self.file_mutations.pop(path, None)
+            else:
+                self.file_mutations[path] = merged
+            return
+
+        if latest_op == "modify" and before_text == after_text and not latest_bytes_changed:
+            return
+        self.file_mutations[path] = latest
+
+    def accumulate_shell_snapshots(self, metadata: dict[str, Any]) -> bool:
+        """Accumulate shell-detected file mutations from event metadata."""
+        shell_snapshots = metadata.get("shell_file_snapshots")
+        if not isinstance(shell_snapshots, dict):
+            return False
+        recorded = False
+        for path, snapshot in shell_snapshots.items():
+            if not isinstance(path, str) or is_hidden_diff_path(path):
+                continue
+            if not isinstance(snapshot, FileMutationTextSnapshot):
+                logger.debug("dropping unexpected shell snapshot payload for %r: %r", path, snapshot)
+                continue
+            recorded = True
+            skip = snapshot.after_skip or snapshot.before_skip
+            self.accumulate_live_mutation(
+                path,
+                snapshot.before_text,
+                snapshot.after_text,
+                snapshot.operation,
+                bytes_changed=snapshot.bytes_changed,
+                before_hash=snapshot.before_hash,
+                after_hash=snapshot.after_hash,
+                source=snapshot.source,
+                content_omitted=skip.value if skip else "",
+                before_missing=snapshot.before_missing,
+                after_missing=snapshot.after_missing,
+                provenance=snapshot.provenance,
+                contested=snapshot.contested,
+                last_changed_at=snapshot.last_changed_at,
+            )
+
+        return recorded
+
+    def has_live_entries(self) -> bool:
+        """Return whether any live mutations are currently tracked."""
+        return bool(self.file_mutations)
+
+    def is_owned_by(self, owner: LiveDiffOwner) -> bool:
+        """Return whether the tracked mutations belong to *owner*."""
+        return self.owner == owner
+
+    def snapshot_file_mutations(self) -> dict[str, LiveFileMutation]:
+        """Return an immutable-value snapshot of the current live turn."""
+        return dict(self.file_mutations)

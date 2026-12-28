@@ -26,7 +26,6 @@ from chrys.app.tui.screens.main.dialog_controllers import (
     QuestionQueueController,
 )
 from chrys.app.tui.screens.main.dialog_gateway import UiGateway, UiGatewayCallbacks
-from chrys.app.tui.screens.main.diff_controller import LiveDiffTracker
 from chrys.app.tui.screens.main.main_screen_presenter import MainScreenPresenter
 from chrys.app.tui.screens.main.ports import (
     BackendEventView,
@@ -149,10 +148,9 @@ from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
 from chrys.orchestration.workdir_migration import MIGRATION_NOTICE
 from chrys.sdk import is_input_refusal
 from chrys.service.approval.policy import ApprovalMode
-from chrys.service.mutations.file_snapshot import FileSnapshotPayload, FileSnapshotRef, should_externalize_snapshot
-from chrys.service.mutations.types import FileHashDiff, recovery_notices
+from chrys.service.mutations.live_diff import LiveDiffTracker
+from chrys.service.mutations.types import recovery_notices
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
-from chrys.service.state.store import StateStore
 
 if TYPE_CHECKING:
     from chrys.app.tui.i18n import LocaleController
@@ -271,45 +269,6 @@ def _usage_source_debug_suffix(source_id: str, *, main_source_id: str) -> str:
         return ""
     short_source = source_id if len(source_id) <= 12 else f"{source_id[:6]}…{source_id[-4:]}"
     return f" source={short_source}"
-
-
-def _metadata_hashes(value: object) -> FileHashDiff:
-    """Read before/after hashes from event metadata."""
-    if isinstance(value, FileHashDiff):
-        return value
-    if value is not None:
-        logger.debug("dropping unexpected file_mutation_hashes payload: %r", value)
-    return FileHashDiff(before=None, after=None)
-
-
-def _chat_file_snapshot_payload(
-    snapshot: object,
-    hashes: FileHashDiff,
-    state_store: StateStore | None,
-    session_id: str,
-    *,
-    missing: object = None,
-) -> FileSnapshotPayload | None:
-    """Return the snapshot payload retained by chat widgets for a file tool."""
-    if not isinstance(snapshot, tuple) or len(snapshot) != 2:
-        return None
-    before, after = snapshot
-    if not isinstance(before, str) or not isinstance(after, str):
-        return None
-    if isinstance(missing, tuple) and len(missing) == 2 and (bool(missing[0]) or bool(missing[1])):
-        return FileSnapshotRef(mutations_dir=None, before_hash=hashes.before, after_hash=hashes.after, missing=True)
-    text_snapshot = (before, after)
-    if not should_externalize_snapshot(text_snapshot):
-        return text_snapshot
-    if state_store is None or not session_id or (hashes.before is None and hashes.after is None):
-        return text_snapshot
-    try:
-        from chrys.service.mutations.store import SnapshotStore
-
-        mutations_dir = SnapshotStore(state_store.session_dir(session_id)).mutations_dir
-    except Exception:
-        return text_snapshot
-    return FileSnapshotRef(mutations_dir=mutations_dir, before_hash=hashes.before, after_hash=hashes.after)
 
 
 class BackendEventHandler:
@@ -452,10 +411,6 @@ class BackendEventHandler:
         """Return whether *event* was sourced before the current UI run."""
         started_at = self._state.run.started_at
         return self._state.run.agent_running and started_at is not None and event.timestamp < started_at
-
-    @property
-    def state_store(self) -> StateStore | None:
-        return self._services.state_store
 
     @property
     def agent_running(self) -> bool:
@@ -1405,15 +1360,7 @@ class BackendEventHandler:
         if not s.agent_running:
             return
         ui = self._ui()
-        file_snapshot = event.metadata.get("file_snapshot")
-        hashes = _metadata_hashes(event.metadata.get("file_mutation_hashes"))
-        chat_file_snapshot = _chat_file_snapshot_payload(
-            file_snapshot,
-            hashes,
-            s.state_store,
-            ui.chat_session_id(),
-            missing=event.metadata.get("file_snapshot_missing"),
-        )
+        chat_file_snapshot = self._services.history.live_file_snapshot(ui.chat_session_id(), event.metadata)
         approval = event.metadata.get("approval")
         canonical_status = canonical_tool_result_status(event.provider_status, event.metadata)
         await ui.add_tool_result(

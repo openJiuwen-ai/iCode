@@ -11,16 +11,16 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from chrys.app.tui.screens.main.diff_controller import DiffController, LiveDiffTracker
-from chrys.app.tui.screens.main.live_diff import build_live_diff_entries
+from chrys.app.tui.screens.main.diff_controller import DiffController
 from chrys.app.tui.screens.main.main_screen_presenter import MainScreenPresenter
 from chrys.app.tui.screens.main.ports import DiffView
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, RunState
-from chrys.app.tui.util.diff_entries import DiffFileEntry, DiffLoadResult
 from chrys.app.tui.util.diff_labels import is_within_cwd
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import InvocationToolCallResult, InvocationToolCallStart
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.service.mutations.diff_entries import DiffFileEntry, DiffLoadResult
+from chrys.service.mutations.live_diff import LiveDiffTracker, build_live_diff_entries
 from chrys.service.mutations.types import FileMutationTextSnapshot, MutationOp
 from tests.support.invocation_events import ORIGIN_IDS, ORIGINS
 from tests.support.symlinks import symlink_or_skip
@@ -119,7 +119,7 @@ async def test_live_tool_paths_use_workspace_for_grouping_and_merging(
         run_generation=lambda: 1,
         session_generation=lambda: 1,
     )
-    merged = controller._merge_live_diff(
+    merged = controller._services.diffs.merge_live(
         DiffLoadResult(all_entries=[persisted], per_period_entries={1: [persisted]}, total_periods=1),
         str(workspace),
         live.snapshot_file_mutations(),

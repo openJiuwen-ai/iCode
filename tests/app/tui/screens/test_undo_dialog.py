@@ -19,8 +19,8 @@ from textual.widgets._select import SelectCurrent, SelectOverlay
 from chrys.app.tui.i18n import LocaleController
 from chrys.app.tui.screens.diff.rollback_modal import RollbackModal
 from chrys.app.tui.screens.diff.screen import CheckableTree, DiffPeriodPane
-from chrys.app.tui.util.diff_entries import DiffFileEntry
 from chrys.foundation.config.settings import Settings
+from chrys.service.mutations.diff_entries import DiffFileEntry
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource

@@ -8,14 +8,14 @@ from dataclasses import replace
 from pathlib import Path
 
 from chrys.app.tui.screens.diff import DiffFileEntry
-from chrys.app.tui.screens.main.live_diff import (
+from chrys.service.mutations.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED
+from chrys.service.mutations.live_diff import (
     LiveFileMutation,
     build_live_diff_entries,
     merge_live_entries_into_all,
     merge_live_mutation,
     mutation_op_for_live_op,
 )
-from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.types import MutationOp, MutationSource
 
