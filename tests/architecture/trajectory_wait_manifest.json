@@ -3003,7 +3003,7 @@
       ],
       "ChrysSessionHost.iter_workflow_events": [
         ["sync_primitive", "async with self._run_lock", "unresolved"],
-        ["async_context", "async with self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES)", "unresolved"],
+        ["async_context", "async with self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY)", "unresolved"],
         ["awaitable", "await self._engine.prepare()", "unresolved"],
         ["awaitable", "await self._bus.publish(request)", "unresolved"],
         ["async_iteration", "async for event in stream", "unresolved"],
@@ -3017,6 +3017,11 @@
       "ChrysSessionHost.load_workflow_session": [
         ["awaitable", "await self._state_store.resolve_startup_session(session_id)", "unresolved"],
         ["awaitable", "await self._state_store.load_workflow_session(meta.session_id)", "workflow-blocking"]
+      ],
+      "ChrysSessionHost.prepare_workflow_run": [
+        ["timeout", "asyncio.timeout(timeout or None)", "unresolved"],
+        ["async_context", "async with deadline", "unresolved"],
+        ["wrapper", "await self.preview_workflow(target, trust=trust)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost.preview_workflow"]
       ],
       "ChrysSessionHost.preview_workflow": [
         ["awaitable", "await catalog.preview(target.workflow_id, timeout=timeout, trust=trust, expected_identity=target.identity if isinstance(target, WorkflowSessionSelection) else None)", "unresolved"],
@@ -3037,7 +3042,8 @@
       ],
       "ChrysSessionHost.run_workflow_until_final": [
         ["async_context", "async with aclosing(events)", "unresolved"],
-        ["async_iteration", "async for event in events", "unresolved"]
+        ["async_iteration", "async for event in events", "unresolved"],
+        ["awaitable", "await delivery", "unresolved"]
       ],
       "ChrysSessionHost.shutdown": [
         ["wrapper", "await self._cancel_startup()", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._cancel_startup"],

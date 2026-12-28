@@ -67,6 +67,7 @@ if TYPE_CHECKING:
 
     from chrys.foundation.events.bus import EventBus
     from chrys.orchestration.workflows.catalog import WorkflowCatalog
+    from chrys.orchestration.workflows.runner import WorkflowRunResult
     from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.schema import ModelProfile
     from chrys.service.workflows.discovery import SkippedSource
@@ -116,6 +117,7 @@ __all__ = [
     "list_workflows",
     "model_profile_summary",
     "refresh_edited_models",
+    "workflow_result_payload",
 ]
 
 
@@ -534,6 +536,35 @@ class WorkflowSummary:
     layout: str
     title: str
     path: str
+
+
+def workflow_result_payload(
+    result: WorkflowRunResult,
+    diagnostics: dict[str, object] | None,
+    *,
+    duration: float,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    """The CLI and ACP terminal record. Outputs retain declaration order."""
+    return {
+        "session_id": result.session_id or session_id,
+        "run_id": result.run_id,
+        "outcome": result.outcome.value,
+        "reason": result.reason,
+        "node_id": result.node_id,
+        "error": result.error,
+        "duration": round(duration, 3),
+        "diagnostics": diagnostics,
+        "outputs": [
+            {
+                "node_id": output.node_id,
+                "activation_id": output.activation_id,
+                "text": output.value.text,
+                "data": output.value.data,
+            }
+            for output in result.outputs
+        ],
+    }
 
 
 def list_workflows(catalog: WorkflowCatalog) -> tuple[list[WorkflowSummary], tuple[SkippedSource, ...]]:

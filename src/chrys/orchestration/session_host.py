@@ -7,7 +7,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection
+import time
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -306,6 +307,14 @@ class WorkflowRunRejectedError(RuntimeError):
     def __init__(self, event: WorkflowRunRejected) -> None:
         super().__init__(f"{event.error}: {event.message}")
         self.event = event
+
+
+class WorkflowBindingReviewRequired(ValueError):
+    """Local trust does not authorize newly resolved plugin bindings."""
+
+    def __init__(self, prepared: PreparedWorkflow) -> None:
+        super().__init__("Review workflow plugin bindings before running.")
+        self.prepared = prepared
 
 
 class WorkflowRunTimeoutError(TimeoutError):
@@ -957,6 +966,27 @@ class ChrysSessionHost:
             raise WorkflowPreviewError(exc.code, exc.message) from exc
         return PreparedWorkflow(target, bind_preview(preview, admitted))
 
+    async def prepare_workflow_run(
+        self, target: WorkflowTarget, *, trust: bool, binding_digest: str | None, timeout: float
+    ) -> tuple[PreparedWorkflow, float]:
+        """Apply explicit local approvals and return the remaining run budget."""
+        started = time.monotonic()
+        deadline = asyncio.timeout(timeout or None)
+        try:
+            async with deadline:
+                prepared = await self.preview_workflow(target, trust=trust)
+        except TimeoutError as exc:
+            if not deadline.expired():
+                raise
+            raise WorkflowRunTimeoutError("Workflow run timed out during preview.") from exc
+        if not self.workflow_catalog.confirm_prepared(prepared.preview, trust=trust, binding_digest=binding_digest):
+            raise WorkflowBindingReviewRequired(prepared)
+        if timeout:
+            timeout -= time.monotonic() - started
+            if timeout <= 0:
+                raise WorkflowRunTimeoutError("Workflow run timed out during preview.")
+        return prepared, timeout
+
     def confirm_workflow(self, prepared: PreparedWorkflow) -> None:
         """Confirm a prepared definition independently of the current browsing selection."""
         catalog = WorkflowCatalog(
@@ -993,7 +1023,10 @@ class ChrysSessionHost:
         if self._run_lock.locked():
             error_message = "Concurrent runs are not supported for a ChrysSessionHost."
             raise RuntimeError(error_message)
-        async with self._run_lock, self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES) as stream:
+        async with (
+            self._run_lock,
+            self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY) as stream,
+        ):
             self._load_registries_if_needed()
             await self._engine.prepare()
             request_id = new_analytics_id()
@@ -1067,6 +1100,8 @@ class ChrysSessionHost:
                         finished = True
                         return
             finally:
+                # Let a backpressured producer finish before we wait for it.
+                stream.finish(discard=True)
                 if deadline_task is not None:
                     deadline_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -1084,7 +1119,7 @@ class ChrysSessionHost:
         *,
         input_text: str = "",
         timeout: float = 0.0,
-        on_event: Callable[[Event], None] | None = None,
+        on_event: Callable[[Event], Awaitable[None] | None] | None = None,
         include_node_activity: bool = False,
     ) -> WorkflowRunResult:
         """Return this run's terminal result, optionally rendering its correlated events."""
@@ -1097,7 +1132,9 @@ class ChrysSessionHost:
                 if isinstance(event, WorkflowRunAccepted):
                     run_id = event.run_id
                 if on_event is not None:
-                    on_event(event)
+                    delivery = on_event(event)
+                    if delivery is not None:
+                        await delivery
         result = self._engine.workflows.result(run_id)
         if result is None:
             error_message = "Workflow run ended without a recorded result."

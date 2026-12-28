@@ -1151,6 +1151,7 @@ async def test_trust_preview_consumes_the_same_deadline_budget_as_the_run(
     clock = create_autospec(time, spec_set=True)
     clock.monotonic.side_effect = [0.0, 1.0, 2.5, 4.0]  # preview consumes 1.5 seconds of the original 25
     monkeypatch.setattr(workflow_cli, "time", clock)
+    monkeypatch.setattr("chrys.orchestration.session_host.time", clock)
     # The real preview and run still start workers under these deadlines: keep both well above a cold start.
     args = workflow_cli.build_parser().parse_args(["run", "chain", "--trust", "--timeout", "25"])
     try:

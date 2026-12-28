@@ -646,8 +646,9 @@ async def test_shutdown_during_a_run_cancels_it_as_a_shutdown(tmp_path: Path, mo
     assert host.engine.workflows.active_run_id is None
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
 async def test_progress_failure_releases_workflow_before_returning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
 ) -> None:
     patch_runtime(monkeypatch, [MockChatClient(responses=[])])
     workers = _track_workers(monkeypatch)
@@ -659,10 +660,15 @@ async def test_progress_failure_releases_workflow_before_returning(
         if isinstance(event, WorkflowRunStarted):
             raise ConnectionError("progress consumer disconnected")
 
+    async def send(event):
+        disconnected(event)
+
     try:
         await confirm(host, "sleeper")
         with pytest.raises(ConnectionError, match="progress consumer disconnected"):
-            await host.run_workflow_until_final(host.workflow_target("sleeper"), on_event=disconnected)
+            await host.run_workflow_until_final(
+                host.workflow_target("sleeper"), on_event=send if asynchronous else disconnected
+            )
         assert host.engine.execution() == ExecutionSnapshot("idle")
         assert host.engine.workflows.active_run_id is None
         await _workers_gone(workers)
