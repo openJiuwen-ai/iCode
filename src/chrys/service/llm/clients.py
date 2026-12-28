@@ -67,6 +67,8 @@ from chrys.service.profiles.models.options import parse_chat_options, parse_http
 from chrys.service.profiles.models.schema import BoundModelProfile, ModelProfile
 
 if TYPE_CHECKING:
+    import ssl
+
     import httpx
     from anthropic import AsyncAnthropic
     from openai import AsyncOpenAI
@@ -268,6 +270,28 @@ def effective_model_base_url(profile: ModelProfile) -> str:
     return _configured_connection_value(profile.base_url, spec.base_url_env, spec.default_base_url)
 
 
+def _profile_ssl_context(*, trust_env: bool) -> ssl.SSLContext:
+    """Share one fresh trust store across this client's direct and proxy transports."""
+    if trust_env and (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")):
+        import httpx
+
+        # Keep HTTPX's file/directory precedence and support for custom bundles.
+        return httpx.create_ssl_context()
+
+    import ssl
+
+    import certifi
+
+    # Loading certifi as PEM text avoids slow OpenSSL file reads on Windows.
+    # Empty cadata would silently select system roots. Keep the file loader
+    # for that case and for bundles containing non-ASCII comments.
+    path = certifi.where()
+    pem = Path(path).read_bytes()
+    if not pem or not pem.isascii():
+        return ssl.create_default_context(cafile=path)
+    return ssl.create_default_context(cadata=pem.decode("ascii"))
+
+
 def _build_profile_http_client(
     profile: ModelProfile,
     timeout: Any,
@@ -301,13 +325,18 @@ def _build_profile_http_client(
     else:
         from openai import DefaultAsyncHttpxClient as HTTPClient
 
+    managed = isinstance(profile, BoundModelProfile)
+    verify: bool | ssl.SSLContext = profile.verify_ssl
+    if verify and transport is None:
+        verify = _profile_ssl_context(trust_env=not managed)
+
     kwargs: dict[str, Any] = {
-        "verify": profile.verify_ssl,
+        "verify": verify,
         "timeout": timeout,
         "follow_redirects": follow_redirects,
     }
 
-    if isinstance(profile, BoundModelProfile):
+    if managed:
         kwargs.update(trust_env=False, follow_redirects=False)
         raw_http_log_path = None
     if profile.bypass_proxy:
@@ -331,7 +360,7 @@ def _build_profile_http_client(
             )
             for event in ("request", "response"):
                 event_hooks[event] = [*event_hooks[event], *raw_hooks.get(event, ())]
-        if isinstance(profile, BoundModelProfile):
+        if managed:
             import httpx
 
             target = httpx.URL(profile.base_url)

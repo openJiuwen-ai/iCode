@@ -10,8 +10,10 @@ URLs.
 
 from __future__ import annotations
 
+import ssl
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import anthropic
 import certifi
@@ -20,7 +22,7 @@ import openai
 import pytest
 
 from chrys.service.llm.clients import _build_profile_http_client, create_client
-from chrys.service.profiles.models.schema import ModelProfile
+from chrys.service.profiles.models.schema import BoundModelProfile, ModelProfile
 
 _BASE_URLS = {"openai": "https://provider.example/v1", "anthropic": "https://provider.example"}
 _PROXY_ENVS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
@@ -67,6 +69,8 @@ def _pool_facts(transport: Any) -> dict[str, Any]:
         "socket_options": pool._socket_options,
         "verify_mode": pool._ssl_context.verify_mode,
         "check_hostname": pool._ssl_context.check_hostname,
+        "verify_flags": pool._ssl_context.verify_flags,
+        "roots": set(pool._ssl_context.get_ca_certs(binary_form=True)),
         "cert_store": pool._ssl_context.cert_store_stats(),
         "proxy_url": None if proxy_url is None else (proxy_url.scheme, proxy_url.host, proxy_url.port),
     }
@@ -113,7 +117,16 @@ def _ca_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("SSL_CERT_FILE", str(bundle))
 
 
-_ENVIRONMENTS = {"default": lambda _monkeypatch, _tmp_path: None, "proxies": _proxies, "ca_bundle": _ca_bundle}
+def _ca_directory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+
+
+_ENVIRONMENTS = {
+    "default": lambda _monkeypatch, _tmp_path: None,
+    "proxies": _proxies,
+    "ca_bundle": _ca_bundle,
+    "ca_directory": _ca_directory,
+}
 
 
 @pytest.mark.parametrize("environment", sorted(_ENVIRONMENTS))
@@ -152,6 +165,93 @@ async def test_chrys_built_client_matches_the_sdk_default(
         assert sdk_facts["transport"]["cert_store"]["x509_ca"] == 1
     if provider == "anthropic":
         assert sdk_facts["transport"]["socket_options"]
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+@pytest.mark.parametrize("bypass", [False, True])
+@pytest.mark.parametrize(
+    ("environment", "source"), [("default", "cadata"), ("ca_bundle", "cafile"), ("ca_directory", "capath")]
+)
+async def test_one_ca_load_per_client_even_with_proxy_mounts(
+    provider: str, bypass: bool, environment: str, source: str, clean_network_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Both SDKs construct proxy transports before applying explicit bypass mounts.
+    _proxies(clean_network_env, tmp_path)
+    _ENVIRONMENTS[environment](clean_network_env, tmp_path)
+    profile = _profile(provider)
+    profile.bypass_proxy = bypass
+    with patch.object(ssl, "create_default_context", wraps=ssl.create_default_context) as create:
+        client = _build_profile_http_client(profile, _timeout(profile))
+    async with client:
+        create.assert_called_once()
+        assert create.call_args.kwargs.keys() == {source}
+        ctx = client._transport._pool._ssl_context
+        proxies = [transport for transport in client._mounts.values() if transport is not None]
+        assert len(proxies) == (0 if bypass else 2)
+        assert all(transport._pool._ssl_context is ctx for transport in proxies)
+
+
+@pytest.mark.parametrize("comment", ["", "# Autorité\n"], ids=["ascii", "non-ascii-comment"])
+async def test_new_client_rereads_certifi_bundle(
+    comment: str, clean_network_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    original = Path(certifi.where()).read_bytes()
+    bundle = tmp_path / "roots.pem"
+    clean_network_env.setattr(certifi, "where", lambda: str(bundle))
+    profile = _profile("openai")
+    bundle.write_bytes(original)
+    async with _build_profile_http_client(profile, _timeout(profile)) as first:
+        before = first._transport._pool._ssl_context
+        first_root = ssl.DER_cert_to_PEM_cert(before.get_ca_certs(binary_form=True)[0])
+        bundle.write_text(comment + first_root, encoding="utf-8")
+        async with _build_profile_http_client(profile, _timeout(profile)) as second:
+            after = second._transport._pool._ssl_context
+            assert after is not before
+            assert after.cert_store_stats()["x509_ca"] == 1
+            assert before.cert_store_stats()["x509_ca"] > 1
+
+
+@pytest.mark.parametrize("contents", [b"", b"# comment only", b"-----BEGIN CERTIFICATE-----\nbroken"])
+async def test_invalid_certifi_bundle_cannot_fall_back_to_system_roots(
+    contents: bytes, clean_network_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bundle = tmp_path / "roots.pem"
+    bundle.write_bytes(contents)
+    clean_network_env.setattr(certifi, "where", lambda: str(bundle))
+    profile = _profile("openai")
+    with pytest.raises(ssl.SSLError):
+        async with _build_profile_http_client(profile, _timeout(profile)):
+            pytest.fail("Invalid CA bundle accepted")
+
+
+async def test_injected_transport_needs_no_ca_bundle(clean_network_env: pytest.MonkeyPatch) -> None:
+    profile = _profile("openai")
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200))
+    with patch.object(certifi, "where", side_effect=AssertionError("unnecessary CA lookup")):
+        async with _build_profile_http_client(profile, _timeout(profile), transport=transport) as client:
+            assert client._transport is transport
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+async def test_managed_client_ignores_environment_ca(
+    provider: str, clean_network_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _proxies(clean_network_env, tmp_path)
+    clean_network_env.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))
+    profile = BoundModelProfile(
+        id="bound",
+        name="bound",
+        provider=provider,
+        binding="review",
+        key_env="REVIEW_TOKEN",
+        base_url=_BASE_URLS[provider],
+    )
+    with patch.object(ssl, "create_default_context", wraps=ssl.create_default_context) as create:
+        client = _build_profile_http_client(profile, _timeout(profile))
+    async with client:
+        assert client.trust_env is False
+        create.assert_called_once()
+        assert create.call_args.kwargs.keys() == {"cadata"}
 
 
 class _Stop(Exception):
