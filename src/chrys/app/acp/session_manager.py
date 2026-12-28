@@ -101,6 +101,8 @@ from chrys.sdk import (
     SettingsChange,
     UserAgentProfileError,
     UserAgentProfiles,
+    agent_profile_summary,
+    model_profile_summary,
 )
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mutations.types import RestoreOutcome, exclusion_reason_label
@@ -639,7 +641,7 @@ class AcpSessionManager:
         """Return available agent profile summaries."""
         self.load_registries()
         return [
-            _agent_profile_info(profile, builtin=self._agent_registry.is_builtin(profile.name))
+            {**agent_profile_summary(profile), "builtin": self._agent_registry.is_builtin(profile.name)}
             for profile in self._agent_registry.list_profiles(include_sub_agent_only=True)
         ]
 
@@ -677,7 +679,7 @@ class AcpSessionManager:
         except UserAgentProfileError as exc:
             raise AcpSessionError(str(exc)) from exc
         return {
-            "profile": _agent_profile_info(saved.profile, builtin=self._agent_registry.is_builtin(name)),
+            "profile": {**agent_profile_summary(saved.profile), "builtin": self._agent_registry.is_builtin(name)},
             "path": str(saved.path),
             **({"ignored_fields": list(saved.ignored_fields)} if saved.ignored_fields else {}),
         }
@@ -731,13 +733,13 @@ class AcpSessionManager:
             reset, changed = UserAgentProfiles(self._agent_registry).reset(name)
         except UserAgentProfileError as exc:
             raise AcpSessionError(str(exc)) from exc
-        return {"profile": _agent_profile_info(reset, builtin=True), "changed": changed}
+        return {"profile": {**agent_profile_summary(reset), "builtin": True}, "changed": changed}
 
     def list_model_profiles(self, *, selectable_only: bool = False) -> list[dict[str, object]]:
         """Return available model profile summaries."""
         self.load_registries()
         return [
-            _model_profile_info(profile)
+            model_profile_summary(profile)
             for profile in self._model_registry.list_profiles()
             if not selectable_only or is_model_profile_selectable(profile)
         ]
@@ -802,7 +804,7 @@ class AcpSessionManager:
         profile_data["id"] = profile_id
         profile = parse_model_mapping(profile_data, Path(f"{profile_id}.yaml"))
         path = ModelProfileEdits(self._model_registry).save(profile)
-        return {"profile": _model_profile_info(profile), "path": str(path)}
+        return {"profile": model_profile_summary(profile), "path": str(path)}
 
     def delete_model_profile(self, profile_id: str) -> dict[str, object]:
         """Delete a model profile from disk and registry."""
@@ -2580,17 +2582,6 @@ def _session_info(meta: ChatSessionMeta, cwd: str, roots: list[str]) -> acp_sche
     )
 
 
-def _agent_profile_info(profile: AgentProfile, *, builtin: bool) -> dict[str, object]:
-    return {
-        "id": profile.id,
-        "name": profile.name,
-        "displayName": profile.display_name,
-        "description": profile.description,
-        "subAgentOnly": profile.sub_agent_only,
-        "builtin": builtin,
-    }
-
-
 _MASK = "***"
 
 
@@ -2809,19 +2800,6 @@ def _safe_profile_file_stem(value: object, *, field_name: str) -> str:
         msg = f"{field_name} must be a filename-safe value, not a path."
         raise AcpSessionError(msg)
     return stem
-
-
-def _model_profile_info(profile: ModelProfile) -> dict[str, object]:
-    return {
-        "id": profile.id,
-        "name": profile.name,
-        "provider": profile.provider,
-        "apiStyle": profile.api_style,
-        "modelId": profile.model_id,
-        "maxContextTokens": profile.max_context_tokens,
-        "stream": profile.stream,
-        "vision": profile.vision,
-    }
 
 
 def jsonable_dataclass(value: object) -> dict[Any, Any]:

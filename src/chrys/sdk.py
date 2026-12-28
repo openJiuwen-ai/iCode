@@ -67,6 +67,8 @@ if TYPE_CHECKING:
 
     from chrys.foundation.events.bus import EventBus
     from chrys.orchestration.workflows.catalog import WorkflowCatalog
+    from chrys.service.profiles.agents.schema import AgentProfile
+    from chrys.service.profiles.models.schema import ModelProfile
     from chrys.service.workflows.discovery import SkippedSource
 
 __all__ = [
@@ -109,8 +111,10 @@ __all__ = [
     "UserAgentProfiles",
     "WorkflowSummary",
     "WorkspaceChange",
+    "agent_profile_summary",
     "is_input_refusal",
     "list_workflows",
+    "model_profile_summary",
     "refresh_edited_models",
 ]
 
@@ -543,6 +547,31 @@ def list_workflows(catalog: WorkflowCatalog) -> tuple[list[WorkflowSummary], tup
 
 type SettingsChange = AgentProfileSwitch | SetModelProfile | SettingsReload
 type SettingsUpdate = ProfileSwitched | ModelProfileSwitched | SettingsReloaded
+
+
+def agent_profile_summary(profile: AgentProfile) -> dict[str, object]:
+    """Common list fields only. Do not serialize launch configuration or instructions."""
+    return {
+        "id": profile.id,
+        "name": profile.name,
+        "displayName": profile.display_name,
+        "description": profile.description,
+        "subAgentOnly": profile.sub_agent_only,
+    }
+
+
+def model_profile_summary(profile: ModelProfile) -> dict[str, object]:
+    """Describe a model without connection details, credentials or arbitrary options."""
+    return {
+        "id": profile.id,
+        "name": profile.name,
+        "provider": profile.provider,
+        "apiStyle": profile.api_style,
+        "modelId": profile.model_id,
+        "maxContextTokens": profile.max_context_tokens,
+        "stream": profile.stream,
+        "vision": profile.vision,
+    }
 
 
 @dataclass(frozen=True)

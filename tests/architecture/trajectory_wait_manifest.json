@@ -6227,6 +6227,12 @@
         ["sleep", "await asyncio.sleep(0.05)", "unresolved"]
       ]
     },
+    "chrys.service.profiles.models.edits": {
+      "refresh_edited_models": [
+        ["thread_pool", "await asyncio.to_thread(registry.read_profiles)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(env_bridge.get_global_default_profile_id)", "unresolved"]
+      ]
+    },
     "chrys.service.prompt_shortcuts.shell": {
       "interpolate_shell": [
         ["async_context", "async with asyncio.TaskGroup()", "unresolved"]

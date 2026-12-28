@@ -268,6 +268,19 @@ def test_app_uses_sdk_for_approval_and_turn_commands() -> None:
                 assert getattr(node.func, "attr", getattr(node.func, "id", None)) not in inputs, path
 
 
+def test_configuration_adapters_delegate_profile_and_default_writes() -> None:
+    """Keep file mutations behind the shared profile and host services."""
+    forbidden = {
+        "chrys.service.profiles.agents.serializer": {"save_profile", "delete_profile"},
+        "chrys.service.profiles.models.serializer": {"save_profile", "delete_profile"},
+        "chrys.foundation.config.settings_store": {"persist"},
+    }
+    for adapter in ("acp/session_manager.py", "tui/screens/models/screen.py", "tui/screens/agents/config.py"):
+        for node in ast.walk(_parse(SRC / "app" / adapter)):
+            if isinstance(node, ast.ImportFrom) and node.module in forbidden:
+                assert not forbidden[node.module].intersection(alias.name for alias in node.names), adapter
+
+
 def test_relative_cross_tier_imports_are_checked() -> None:
     path = SRC / "service" / "llm" / "foo.py"
     tree = ast.parse("from ...orchestration.engine import engine\n", filename=str(path))

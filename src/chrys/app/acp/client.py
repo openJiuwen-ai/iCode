@@ -57,6 +57,14 @@ class SessionExtensions:
             warning_codes=tuple(result["warningCodes"]),
         )
 
+    async def settings_options(self) -> list[dict[str, Any]]:
+        """Return the saved, process and session values advertised by this host."""
+        return (await self._call("settings/options"))["options"]
+
+    async def set_config_option(self, key: str, value: object | None) -> dict[str, Any]:
+        """Persist a host default and reload this session. None clears the default."""
+        return await self._call("session/set_config_option", key=key, value=value)
+
     async def set_workspace(self, primary_cwd: str) -> dict[str, Any]:
         return await self._call("session/set_workspace", primaryCwd=primary_cwd)
 
