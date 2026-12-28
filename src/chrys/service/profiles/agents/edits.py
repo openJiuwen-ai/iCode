@@ -15,7 +15,7 @@ from chrys.foundation.text.yaml_io import dump_yaml
 from chrys.service.profiles.agents import serializer
 from chrys.service.profiles.agents.cloning import name_key
 from chrys.service.profiles.agents.loader import _parse_profile, scan_profile_dir
-from chrys.service.profiles.agents.registry import BUILTIN_PROFILE_NAMES, _is_canonical_profile_file
+from chrys.service.profiles.agents.registry import _is_canonical_profile_file
 from chrys.service.profiles.file_scan import (
     is_filename_safe_profile_name,
     profile_fingerprint,
@@ -263,7 +263,7 @@ class AgentProfileEdits:
     def delete(self, name: str, *, cascade: bool = False) -> AgentProfile | None:
         """Editors require an explicit unlink. ACP removes the references in the same transaction."""
         with serializer.profile_directory_lock(self._directory):
-            if name in BUILTIN_PROFILE_NAMES or name not in self._original:
+            if self._registry.protects_builtin_name(name) or name not in self._original:
                 raise ProfileEditConflict(name)
             parents = self._registry.profiles_referencing(name) if cascade else []
             # A packaged template has no user file to change. An override does.
@@ -290,7 +290,7 @@ class AgentProfileEdits:
             for old, profile in changes:
                 key = name_key(profile.name)
                 if key in targets or (
-                    profile.name in BUILTIN_PROFILE_NAMES and not self._registry.is_builtin(profile.name)
+                    self._registry.protects_builtin_name(profile.name) and not self._registry.is_builtin(profile.name)
                 ):
                     raise ProfileEditConflict(profile.name)
                 if old is None:
@@ -301,7 +301,7 @@ class AgentProfileEdits:
                 elif (
                     old not in self._original
                     or old in sources
-                    or (old != profile.name and old in BUILTIN_PROFILE_NAMES)
+                    or (old != profile.name and self._registry.protects_builtin_name(old))
                     or self._settings(profile)["id"] != self._original[old]["id"]
                 ):
                     raise ProfileEditConflict(old)

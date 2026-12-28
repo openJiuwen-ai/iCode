@@ -1000,6 +1000,10 @@ class AgentProfileRegistry:
         """Check whether a profile was loaded from the builtins directory."""
         return name in self._builtin_profiles
 
+    def protects_builtin_name(self, name: str) -> bool:
+        """User-only scans can see overrides without templates. In-memory hosts own their names."""
+        return self.is_builtin(name) or (self._user_dir is not None and name in BUILTIN_PROFILE_NAMES)
+
     def resolve_builtin_filename(self, name: str) -> str | None:
         """Resolve a name that could address a builtin's shadow on a caseless filesystem.
 
