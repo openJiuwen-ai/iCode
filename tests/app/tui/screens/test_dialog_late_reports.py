@@ -321,7 +321,7 @@ _OPENED: dict[str, tuple[type[Screen], Callable]] = {
     "model-picker": (ModelsScreen, lambda cls: cls(_models(), "main")),
     "models-page": (ModelConfigScreen, _models_page),
     "new-folder": (NewFolderDialog, lambda cls: cls(Path.cwd())),
-    "rollback": (RollbackModal, lambda cls: cls(tracker=None, available_turns=[0, 1], cwd=str(Path.cwd()))),
+    "rollback": (RollbackModal, lambda cls: cls(available_turns=[0, 1], cwd=str(Path.cwd()))),
     "save-theme": (SaveThemeDialog, _save_theme),
     "session-title": (SessionTitleDialog, lambda cls: cls(auto_title="Auto title")),
     "sessions": (SessionsScreen, lambda cls: cls(JsonFileStateStore(Path.cwd()))),
