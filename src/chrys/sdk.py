@@ -31,6 +31,7 @@ from chrys.foundation.events.types import (
     ProfileSwitched,
     RetryWaitSkip,
     SessionClear,
+    SessionDelete,
     SessionNew,
     SessionOnlySwitch,
     SessionRestore,
@@ -48,7 +49,11 @@ from chrys.foundation.events.types import (
     UserRetry,
     UserRollback,
     Warning,
+    WorkflowCancelRequest,
+    WorkflowModelChangeRequest,
     WorkflowNodeAnswer,
+    WorkflowNodeRetryRequest,
+    WorkflowRunRequest,
     WorkspaceChange,
 )
 from chrys.foundation.models.workspace_operations import WorkspaceOperation
@@ -62,6 +67,7 @@ from chrys.service.profiles.agents.edits import AgentProfileEdits
 from chrys.service.profiles.agents.user_profiles import UserAgentProfileError, UserAgentProfiles
 from chrys.service.profiles.models.edits import ModelProfileEdits, refresh_edited_models
 from chrys.service.state.replay import SessionHistory
+from chrys.service.workflows.artifacts import WorkflowRunFiles
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -111,6 +117,7 @@ __all__ = [
     "TurnOutcome",
     "UserAgentProfileError",
     "UserAgentProfiles",
+    "WorkflowRunFiles",
     "WorkflowSummary",
     "WorkspaceChange",
     "agent_profile_summary",
@@ -135,6 +142,11 @@ type SessionResponse = (
     | ApprovalAutoFulfillBlocked
     | AskUserResponse
     | WorkflowNodeAnswer
+    | WorkflowNodeRetryRequest
+    | WorkflowRunRequest
+    | WorkflowCancelRequest
+    | WorkflowModelChangeRequest
+    | SessionDelete
     | HookConfirmationResponse
     | InvocationRetryRequested
     | InvocationAbortRequested
@@ -170,7 +182,7 @@ class SessionEvents:
             self._subscriptions[key] = deliver
 
     async def respond(self, response: SessionResponse) -> None:
-        """Send a decision directly, even while the view is rendering another event."""
+        """Send a decision or interactive command directly, even while the view is rendering another event."""
         await self._bus.publish(response)
 
     async def close(self) -> None:

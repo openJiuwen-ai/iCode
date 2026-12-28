@@ -18,9 +18,9 @@ from textual.widgets import Collapsible, Static, TabbedContent, TabPane
 
 from chrys.app.tui import i18n as tui_i18n
 from chrys.app.tui.screens.dialogs.workflow_confirm import WorkflowConfirmDialog
-from chrys.app.tui.screens.main import workflow_content
 from chrys.app.tui.widgets.workflow.info import WorkflowInfo
 from chrys.foundation.config.settings import Settings
+from chrys.service.workflows import artifacts
 from chrys.service.workflows.layout import SPEC_FILE
 from tests.orchestration.workflows._hosting import make_workdir, write_workflow
 from tests.support.tui_app_harness import make_chrys_app
@@ -166,7 +166,7 @@ async def test_info_uses_selected_runs_saved_environment_and_discards_late_reads
         rendered = asyncio.Event()
         main.call_after_refresh(rendered.set)
         await wait_for(rendered.is_set, pilot=pilot)
-        original = workflow_content.read_run_spec
+        original = artifacts.read_run_spec
 
         def delayed_read(path: Path) -> dict:
             if path.name == run_ids[0]:
@@ -175,7 +175,7 @@ async def test_info_uses_selected_runs_saved_environment_and_discards_late_reads
             return original(path)
 
         read = create_autospec(original, side_effect=delayed_read)
-        monkeypatch.setattr(workflow_content, "read_run_spec", read)
+        monkeypatch.setattr(artifacts, "read_run_spec", read)
         preview = create_autospec(main._workflow.browser.catalog.preview)
         monkeypatch.setattr(main._workflow.browser.catalog, "preview", preview)
         try:

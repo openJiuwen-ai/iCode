@@ -123,10 +123,9 @@ from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import bind_saved_model_name
 from chrys.service.state.store import AmbiguousSessionIdError as AmbiguousSessionIdError
 from chrys.service.state.store import JsonFileStateStore, SessionTranscript, StartupSessionInUseError, StateStore
+from chrys.service.workflows.artifacts import WorkflowRunFiles
 from chrys.service.workflows.discovery import Discovery
-from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED
-from chrys.service.workflows.store import read_run_output
 from chrys.service.workspaces.registry import RegistrySnapshot
 
 _AGENT_PROFILE_NOT_FOUND = msg(
@@ -946,28 +945,19 @@ class ChrysSessionHost:
             trust=trust,
             expected_identity=target.identity if isinstance(target, WorkflowSessionSelection) else None,
         )
-        if not preview.source.plugin and not await asyncio.to_thread(catalog.has_plugins):
-            return PreparedWorkflow(target, preview)
-
-        from chrys.orchestration.workflows.preview import WorkflowPreviewError, bind_preview
-        from chrys.orchestration.workflows.settings import preview_bindings
-        from chrys.service.workflows.admission import AdmissionError
-
-        self._load_registries_if_needed()
-        try:
-            admitted = await preview_bindings(
-                preview.manifest,
+        if await catalog.needs_bindings(preview):
+            self._load_registries_if_needed()
+            loaded = await catalog.resolve_preview(
+                preview,
                 workspace=target.workspace,
                 selected=target.model,
                 agent_registry=self._agent_registry,
                 model_registry=self._model_registry,
                 settings_handle=self._engine.settings_handle,
-                startup=self._engine.loaded_settings,
-                workflow=preview.source.route,
+                startup=self._engine.workflows.startup_settings,
             )
-        except AdmissionError as exc:
-            raise WorkflowPreviewError(exc.code, exc.message) from exc
-        return PreparedWorkflow(target, bind_preview(preview, admitted))
+            preview = loaded.preview
+        return PreparedWorkflow(target, preview)
 
     async def prepare_workflow_run(
         self, target: WorkflowTarget, *, trust: bool, binding_digest: str | None, timeout: float
@@ -1179,10 +1169,8 @@ class ChrysSessionHost:
         directory = self._state_store.session_dir(result.session_id) if result.session_id else self.workflow_session_dir
         if directory is None:
             return None
-        try:
-            return await asyncio.to_thread(read_run_output, run_dir(directory, result.run_id))
-        except (OSError, ValueError) as exc:
-            return {"error": str(exc)}
+        files = WorkflowRunFiles.for_run(directory, result.run_id)
+        return await asyncio.to_thread(files.diagnostics)
 
     @property
     def active_workflow_session_id(self) -> str | None:

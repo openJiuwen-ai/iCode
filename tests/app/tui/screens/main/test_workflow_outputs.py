@@ -12,7 +12,7 @@ import pytest
 from textual.containers import VerticalScroll
 from textual.widgets import Button, Static
 
-from chrys.app.tui.screens.main import workflow_content
+from chrys.service.workflows import artifacts
 from chrys.service.workflows.store import RunRecord, node_value_path
 from tests.app.tui.screens.main._workflow_support import select_archived_run
 from tests.orchestration.workflows._hosting import make_workdir
@@ -70,8 +70,8 @@ async def test_all_output_nodes_remain_accessible(
             )
         finally:
             await store.close()
-        read_output = create_autospec(workflow_content.read_node_output, side_effect=workflow_content.read_node_output)
-        monkeypatch.setattr(workflow_content, "read_node_output", read_output)
+        read_output = create_autospec(artifacts.read_node_output, side_effect=artifacts.read_node_output)
+        monkeypatch.setattr(artifacts, "read_node_output", read_output)
         await select_archived_run(main, pilot, store.header.run_id)
         await wait_for(lambda: app.screen is main and main._workflow_panel.run_id == store.header.run_id, pilot=pilot)
         await select_workflow_view(main, pilot, "output")

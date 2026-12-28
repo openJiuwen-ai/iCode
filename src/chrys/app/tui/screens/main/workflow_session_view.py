@@ -21,6 +21,7 @@ from chrys.app.tui.widgets.workflow.projector import ObservedRun, WorkflowProjec
 from chrys.app.tui.widgets.workflow.records import read_observed_run
 from chrys.foundation.events import types as events
 from chrys.foundation.models.workflow_session import WorkflowSessionSelection, WorkspaceSnapshot
+from chrys.sdk import WorkflowRunFiles
 from chrys.service.workflows.artifacts import WorkflowRunRecord, session_runs
 from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.store import read_run_header
@@ -41,7 +42,7 @@ class WorkflowSessionView:
         self.projector = WorkflowProjector()
         self.content = WorkflowContent(
             panel=host.panel,
-            session_dir=self._session_dir,
+            run_files=self._run_files,
             spawn=host.spawn,
             refresh=host.request_refresh,
             show_error=host.show_error,
@@ -83,6 +84,10 @@ class WorkflowSessionView:
         session_id = self.host.session_id
         store = self.host.services.state_store
         return store.session_dir(session_id) if session_id and store is not None else None
+
+    def _run_files(self, run_id: str) -> WorkflowRunFiles | None:
+        directory = self._session_dir()
+        return WorkflowRunFiles.for_run(directory, run_id) if directory is not None and run_id else None
 
     def view_run(self) -> ObservedRun | None:
         run_id = self.host.panel.run_id
@@ -265,7 +270,7 @@ class WorkflowSessionView:
             self.host.show_error(text.DELETE_ACTIVE.bind())
             return
         generation = self.host.generation
-        await self.host.services.bus.publish(events.SessionDelete(session_id=session_id))
+        await self.host.events.respond(events.SessionDelete(session_id=session_id))
         store = self.host.services.state_store
         if (
             store is not None
@@ -285,14 +290,14 @@ class WorkflowSessionView:
 
     def open_result(self) -> None:
         """Show the selected run's final outputs; a finished run's outputs never change, so nothing refreshes."""
-        run, directory = self.view_run(), self._session_dir()
+        run = self.view_run()
         if run is None or run.finished is None or not run.finished.outputs:
             return
         self.host.panel.app.push_screen(
             WorkflowResultDialog(
                 tuple(run.finished.outputs),
                 kinds={node["id"]: node["kind"] for node in run.started.manifest.get("nodes", [])},
-                directory=run_dir(directory, run.started.run_id) if directory is not None else None,
+                files=self._run_files(run.started.run_id),
                 outcome=run.finished.outcome,
                 locale_controller=self.host.locale_controller,
             )

@@ -3022,8 +3022,8 @@
       ],
       "ChrysSessionHost.preview_workflow": [
         ["awaitable", "await catalog.preview(target.workflow_id, timeout=timeout, trust=trust, expected_identity=target.identity if isinstance(target, WorkflowSessionSelection) else None)", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(catalog.has_plugins)", "unresolved"],
-        ["wrapper", "await preview_bindings(preview.manifest, workspace=target.workspace, selected=target.model, agent_registry=self._agent_registry, model_registry=self._model_registry, settings_handle=self._engine.settings_handle, startup=self._engine.loaded_settings, workflow=preview.source.route)", "unresolved", "chrys.orchestration.workflows.settings.preview_bindings"]
+        ["awaitable", "await catalog.needs_bindings(preview)", "unresolved"],
+        ["awaitable", "await catalog.resolve_preview(preview, workspace=target.workspace, selected=target.model, agent_registry=self._agent_registry, model_registry=self._model_registry, settings_handle=self._engine.settings_handle, startup=self._engine.workflows.startup_settings)", "unresolved"]
       ],
       "ChrysSessionHost.restore_session": [
         ["wrapper", "await self._resolve_restore_session_id(session_id)", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._resolve_restore_session_id"],
@@ -3052,7 +3052,7 @@
         ["wrapper", "await self._cancel_startup()", "unresolved", "chrys.orchestration.session_host.ChrysSessionHost._cancel_startup"]
       ],
       "ChrysSessionHost.workflow_diagnostics": [
-        ["thread_pool", "await asyncio.to_thread(read_run_output, run_dir(directory, result.run_id))", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(files.diagnostics)", "unresolved"]
       ],
       "collect_workspace_warnings": [
         ["awaitable", "await bus.subscribe(Warning, collect_workspace_warning)", "unresolved"],
@@ -3567,6 +3567,9 @@
       ]
     },
     "chrys.orchestration.workflows.catalog": {
+      "WorkflowCatalog.needs_bindings": [
+        ["thread_pool", "await asyncio.to_thread(self.has_plugins)", "unresolved"]
+      ],
       "WorkflowCatalog.preview": [
         ["timeout", "async with asyncio.timeout(timeout)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(self._discover_one, workflow_id)", "unresolved"],
@@ -3589,6 +3592,10 @@
       ],
       "WorkflowCatalog.preview.report": [
         ["awaitable", "await self._bus.publish(WorkflowPreviewProgress(request_id=request_id, workflow_id=workflow_id, stage=stage, title=title, node_count=node_count))", "unresolved"]
+      ],
+      "WorkflowCatalog.resolve_preview": [
+        ["wrapper", "await preview_bindings(preview.manifest, workflow=preview.source.route, workspace=workspace, selected=selected, agent_registry=agent_registry, model_registry=model_registry, settings_handle=settings_handle, startup=startup)", "unresolved", "chrys.orchestration.workflows.settings.preview_bindings"],
+        ["thread_pool", "await asyncio.to_thread(profile_catalog, self.workdir)", "unresolved"]
       ]
     },
     "chrys.orchestration.workflows.coordinator": {
@@ -3617,7 +3624,7 @@
         ["awaitable", "await self._persistence.state_store.delete_session(session_id, allow_active=True)", "unresolved"]
       ],
       "WorkflowCoordinator._load_run_settings": [
-        ["wrapper", "await load_workflow_settings(workdir, startup=self._startup_settings, handle=self._settings_handle)", "unresolved", "chrys.orchestration.workflows.settings.load_workflow_settings"],
+        ["wrapper", "await load_workflow_settings(workdir, startup=self.startup_settings, handle=self._settings_handle)", "unresolved", "chrys.orchestration.workflows.settings.load_workflow_settings"],
         ["awaitable", "await self._bus.publish(replace(warning, request_id=request_id))", "unresolved"]
       ],
       "WorkflowCoordinator._on_session_deleted": [

@@ -19,7 +19,6 @@ from textual.widgets import Button, Static, Tab, Tabs
 from chrys.app.tui import i18n as tui_i18n
 from chrys.app.tui.screens.dialogs import workflow_result
 from chrys.app.tui.screens.dialogs.workflow_result import WorkflowResultDialog
-from chrys.app.tui.screens.main import workflow_content
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.tool_call import ToolCall
 from chrys.app.tui.widgets.chrome.footer import ChrysFooter
@@ -29,6 +28,7 @@ from chrys.app.tui.widgets.workflow.values import ShownValue, ValueDocument, Wor
 from chrys.foundation.events import types as events
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.execution import ExecutionSnapshot
+from chrys.service.workflows import artifacts
 from chrys.service.workflows.store import RunRecord
 from tests.orchestration.workflows._hosting import make_workdir
 from tests.support.pilot_barrier import screen_is_settled
@@ -279,14 +279,14 @@ async def test_damaged_and_missing_results_do_not_hide_the_others(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(make_workdir(tmp_path))
-    original = workflow_result.read_node_output
+    original = artifacts.read_node_output
 
     def read_node_output(directory: Path, activation_id: str, attempt: int, *, node_kind: str = "") -> Any:
         if activation_id == "output-3":
             raise OSError("[red]disk\x1b[2J failed")
         return original(directory, activation_id, attempt, node_kind=node_kind)
 
-    monkeypatch.setattr(workflow_result, "read_node_output", create_autospec(original, side_effect=read_node_output))
+    monkeypatch.setattr(artifacts, "read_node_output", create_autospec(original, side_effect=read_node_output))
     app = make_chrys_app(tmp_path / "sessions", engine=WorkflowEngine())
     async with app.run_test(size=(140, 42)) as pilot:
         main = app._main_screen
@@ -443,7 +443,7 @@ async def test_closing_the_result_cancels_its_read_before_widgets_are_removed(
         main = app._main_screen
         assert main is not None
         dialog = WorkflowResultDialog(
-            (events.WorkflowOutputSummary("out", "out@1", "summary", 1),), kinds={}, directory=None, outcome="completed"
+            (events.WorkflowOutputSummary("out", "out@1", "summary", 1),), kinds={}, files=None, outcome="completed"
         )
         app.push_screen(dialog)
         try:
@@ -473,11 +473,11 @@ async def test_closing_a_covered_result_leaves_the_screen_above_it(tmp_path: Pat
     app = make_chrys_app(tmp_path / "sessions", engine=WorkflowEngine())
     async with app.run_test(size=(120, 40)) as pilot:
         dialog = WorkflowResultDialog(
-            (events.WorkflowOutputSummary("out", "out@1", "summary", 1),), kinds={}, directory=None, outcome="completed"
+            (events.WorkflowOutputSummary("out", "out@1", "summary", 1),), kinds={}, files=None, outcome="completed"
         )
         await app.push_screen(dialog)
         cover = WorkflowResultDialog(
-            (events.WorkflowOutputSummary("other", "other@1", "other", 1),), kinds={}, directory=None, outcome=""
+            (events.WorkflowOutputSummary("other", "other@1", "other", 1),), kinds={}, files=None, outcome=""
         )
         await app.push_screen(cover)
         await wait_for(lambda: app.screen is cover and cover.is_mounted, pilot=pilot)
@@ -494,7 +494,7 @@ async def test_a_read_finishing_during_shutdown_does_not_update_the_dialog(
     app = make_chrys_app(tmp_path / "sessions", engine=WorkflowEngine())
     async with app.run_test(size=(120, 40)) as pilot:
         dialog = WorkflowResultDialog(
-            (events.WorkflowOutputSummary("out", "out@1", "summary", 1),), kinds={}, directory=None, outcome="completed"
+            (events.WorkflowOutputSummary("out", "out@1", "summary", 1),), kinds={}, files=None, outcome="completed"
         )
         await app.push_screen(dialog)
         [view] = _views(dialog)
@@ -536,7 +536,7 @@ async def test_app_shutdown_does_not_wait_for_a_held_result_read(
             dialog = WorkflowResultDialog(
                 (events.WorkflowOutputSummary("out", "out@1", "summary", 1),),
                 kinds={},
-                directory=None,
+                files=None,
                 outcome="completed",
             )
             app.push_screen(dialog)
@@ -586,14 +586,16 @@ async def test_showing_result_and_its_dialog_leaves_a_populated_main_screen_alon
         # The Output tab loads the finished run's outputs on its own and relayouts when they arrive;
         # holding that read leaves the spies with what Result and its dialog do.
         output_read, release_output = Event(), Event()
-        original_read = workflow_content.read_node_output
+        original_read = artifacts.read_node_output
 
         def held_read(directory: Path, activation_id: str, attempt: int, *, node_kind: str = "") -> Any:
-            output_read.set()
-            assert release_output.wait(timeout=10)
+            # Both views use the same reader. Block the tab's first read only.
+            if not output_read.is_set():
+                output_read.set()
+                assert release_output.wait(timeout=10)
             return original_read(directory, activation_id, attempt, node_kind=node_kind)
 
-        monkeypatch.setattr(workflow_content, "read_node_output", create_autospec(original_read, side_effect=held_read))
+        monkeypatch.setattr(artifacts, "read_node_output", create_autospec(original_read, side_effect=held_read))
         layout = create_autospec(main._refresh_layout, side_effect=main._refresh_layout)
         styles = create_autospec(main.update_node_styles, side_effect=main.update_node_styles)
         recompose = create_autospec(footer.recompose, side_effect=footer.recompose)
@@ -625,7 +627,7 @@ async def test_the_result_view_documents_hold_the_values_read() -> None:
             events.WorkflowOutputSummary("archived", "archived@1", "", 1),
         ),
         kinds={},
-        directory=None,
+        files=None,
         outcome="completed",
     )._read()
     assert documents == [
@@ -637,12 +639,12 @@ async def test_the_result_view_documents_hold_the_values_read() -> None:
 def test_an_unreadable_record_shows_its_error_above_the_live_summary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    read = create_autospec(workflow_result.read_node_output, side_effect=OSError("[red]disk\x1b[2J failed"))
-    monkeypatch.setattr(workflow_result, "read_node_output", read)
+    read = create_autospec(artifacts.read_node_output, side_effect=OSError("[red]disk\x1b[2J failed"))
+    monkeypatch.setattr(artifacts, "read_node_output", read)
     documents = WorkflowResultDialog(
         (events.WorkflowOutputSummary("live", "live@1", "Live summary", 2),),
         kinds={"live": "python"},
-        directory=tmp_path,
+        files=artifacts.WorkflowRunFiles(tmp_path),
         outcome="completed",
     )._read()
     read.assert_called_once_with(tmp_path, "live@1", 2, node_kind="python")

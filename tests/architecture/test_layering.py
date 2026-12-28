@@ -281,6 +281,14 @@ def test_configuration_adapters_delegate_profile_and_default_writes() -> None:
                 assert not forbidden[node.module].intersection(alias.name for alias in node.names), adapter
 
 
+def test_workflow_result_views_do_not_read_storage_directly() -> None:
+    """Both output surfaces must use the same run reader and record validation."""
+    for view in ("main/workflow_content.py", "dialogs/workflow_result.py"):
+        for node in ast.walk(_parse(SRC / "app/tui/screens" / view)):
+            if isinstance(node, ast.ImportFrom):
+                assert not (node.module or "").startswith("chrys.service.workflows"), view
+
+
 def test_relative_cross_tier_imports_are_checked() -> None:
     path = SRC / "service" / "llm" / "foo.py"
     tree = ast.parse("from ...orchestration.engine import engine\n", filename=str(path))

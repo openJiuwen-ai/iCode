@@ -177,7 +177,7 @@ class WorkflowCoordinator:
         self._turn_state = turn_state
         self._settings_handle = settings_handle
         self._allow_git_writes = lambda: settings_handle.settings.approval_allow_git_writes
-        self._startup_settings = settings_handle.loaded
+        self.startup_settings: Final = settings_handle.loaded
         self._agent_registry = agent_registry
         self._model_registry = model_registry
         self._mode = RunMode.INTERACTIVE if allow_user_interaction else RunMode.HEADLESS
@@ -597,7 +597,7 @@ class WorkflowCoordinator:
             logger.debug("workflow run %s released the execution lease (session %s)", execution.run_id, session_id)
 
     async def _load_run_settings(self, workdir: Path, *, request_id: str) -> Settings:
-        effective = await load_workflow_settings(workdir, startup=self._startup_settings, handle=self._settings_handle)
+        effective = await load_workflow_settings(workdir, startup=self.startup_settings, handle=self._settings_handle)
         for warning in settings_warning_events(effective):
             await self._bus.publish(replace(warning, request_id=request_id))
         return effective.settings

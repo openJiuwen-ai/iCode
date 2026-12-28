@@ -22,7 +22,7 @@ from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.orchestration.workflows.catalog import WorkflowCatalog
 from chrys.orchestration.workflows.preview import PreparedWorkflow
 from chrys.orchestration.workflows.worker_client import WorkflowWorkerClient
-from chrys.service.workflows.artifacts import read_node_records, read_run_source, session_runs
+from chrys.service.workflows.artifacts import WorkflowRunFiles, read_node_records, read_run_source, session_runs
 from chrys.service.workflows.discovery import SOURCE_KIND_BUILTIN, WorkflowSource, global_workflows_dir
 from chrys.service.workflows.ledger import ledger_path
 from chrys.service.workflows.protocol import LIMITS
@@ -254,3 +254,12 @@ async def test_preview_waits_for_cleanup_on_deadline_or_cancellation(
         if not caller.done():
             caller.cancel()
         await asyncio.gather(caller, return_exceptions=True)
+
+
+@pytest.mark.parametrize("content", [b'{"native": null}', b'{"load":{"text": 123}}', b'{"error": ["invalid"]}'])
+def test_invalid_diagnostics_return_a_displayable_error(tmp_path: Path, content: bytes) -> None:
+    files = WorkflowRunFiles(tmp_path)
+    assert files.diagnostics() is None
+    atomic_write_owner_only_bytes(tmp_path / store_module.RUN_OUTPUT_FILE, content)
+    result = files.diagnostics()
+    assert result and isinstance(result["error"], str)
