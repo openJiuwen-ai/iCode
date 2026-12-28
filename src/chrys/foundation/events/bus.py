@@ -87,6 +87,10 @@ class EventBus:
         if handler in handlers:
             handlers.remove(handler)
 
+    def in_stream_callback(self) -> bool:
+        """A bounded reader cannot await an operation that drains its own producer."""
+        return any(stream._queue.is_reader() for stream in self._streams)
+
     def stream(self, *event_types: type[Event], capacity: int = 0) -> _EventStream:
         """Create an async iterator that yields events of the given types.
 
@@ -119,11 +123,14 @@ class _StreamQueue(asyncio.Queue[Event]):
 
     reader: asyncio.Task[object] | None = None
 
-    def full(self) -> bool:
-        if not super().full() or self.reader is asyncio.current_task():
+    def is_reader(self) -> bool:
+        if self.reader is None:
             return False
         readers = _inline_readers.get()
-        return not readers or self.reader not in readers
+        return self.reader is asyncio.current_task() or (readers is not None and self.reader in readers)
+
+    def full(self) -> bool:
+        return super().full() and not self.is_reader()
 
 
 class _EventStream:

@@ -449,7 +449,8 @@ class ChrysSessionHost:
 
     @property
     def rollbacks(self) -> SessionRollbacks:
-        return SessionRollbacks(self._bus, self._engine.rollback.preview)
+        # The producer can finish while the reader is still rendering the final reply.
+        return SessionRollbacks(self._bus, self._engine.rollback.preview, turn_active=self._run_lock.locked)
 
     @property
     def turns(self) -> SessionTurns:
@@ -715,7 +716,7 @@ class ChrysSessionHost:
                 async for event in stream:
                     if not self._event_belongs_to_session(event, self.session_id, self._restore_session_id):
                         continue
-                    if not allows_headless_event(event):
+                    if not allows_headless_event(event) or (isinstance(event, Error) and event.request_id):
                         continue
                     if isinstance(event, InvocationMessage) and event.origin.kind == "turn" and event.is_final:
                         final = event

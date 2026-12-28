@@ -2225,6 +2225,9 @@
         ["wrapper", "await self._publish_workspace_updated_snapshot(token.session_id)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._publish_workspace_updated_snapshot"],
         ["wrapper", "await self._rebuild_workspace(permit, plan, commit, operation=operation)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._rebuild_workspace"]
       ],
+      "RuntimeControls._publish_missing_model": [
+        ["awaitable", "await self._bus.publish(Error(code='model_profile_not_found', message=f\"Model profile '{profile_id}' not found\", display_message=_CONTROLS_MODEL_PROFILE_NOT_FOUND.bind(profile_id=profile_id), session_id=self._session.session_id))", "unresolved"]
+      ],
       "RuntimeControls._publish_model_satisfied_or_denied": [
         ["wrapper", "await self._publish_model_switched_snapshot(profile_id, session_id)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._publish_model_switched_snapshot"],
         ["wrapper", "await self._publish_rebuild_denied(denied, session_id)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._publish_rebuild_denied"]
@@ -2257,6 +2260,9 @@
         ["awaitable", "await self._bus.unsubscribe(WorkspaceUpdated, record_update)", "unresolved"],
         ["awaitable", "await self._lifecycle.workspaces.warn_membership_write(self._session.session_id or '', LEAVE_MEMBERSHIP_WRITE_FAILED.bind(name=plan.departure.name), commit.failure)", "unresolved"]
       ],
+      "RuntimeControls._reject_stale_settings": [
+        ["awaitable", "await self._bus.publish(Error(code='manual_settings_reload_denied' if manual else 'runtime_mutation_session_changed', message=format_message(message), display_message=message, session_id=event.session_id))", "unresolved"]
+      ],
       "RuntimeControls._reload_agent_profile": [
         ["thread_pool", "await asyncio.to_thread(discover_profiles, self._session_workdir(), agents if missing_agent else None, profiles.models)", "unresolved"]
       ],
@@ -2265,6 +2271,7 @@
         ["awaitable", "await self._bus.publish(dataclasses.replace(warning, session_id=self._session.session_id))", "unresolved"]
       ],
       "RuntimeControls.on_profile_switch": [
+        ["wrapper", "await self._reject_stale_settings(event)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._reject_stale_settings"],
         ["awaitable", "await self._bus.publish(Error(code='no_registry', message='No profile registry configured \u2014 cannot switch profiles', display_message=_CONTROLS_NO_REGISTRY.bind(), session_id=self._session.session_id))", "unresolved"],
         ["awaitable", "await self._bus.publish(Error(code='profile_not_found', message=f\"Profile '{event.profile_name}' not found\", display_message=_CONTROLS_PROFILE_NOT_FOUND.bind(profile_name=event.profile_name), session_id=self._session.session_id))", "unresolved"],
         ["awaitable", "await self._permits.acquire_rebuild_permit(token)", "unresolved"],
@@ -2276,7 +2283,7 @@
       ],
       "RuntimeControls.on_session_only_switch": [
         ["awaitable", "await self._bus.publish(Error(code='profile_not_found', message=f\"Profile '{event.agent}' not found\", display_message=_CONTROLS_PROFILE_NOT_FOUND.bind(profile_name=event.agent), session_id=self._session.session_id))", "unresolved"],
-        ["awaitable", "await self._bus.publish(Error(code='model_profile_not_found', message=f\"Model profile '{event.model_profile}' not found\", display_message=_CONTROLS_MODEL_PROFILE_NOT_FOUND.bind(profile_id=event.model_profile), session_id=self._session.session_id))", "unresolved"],
+        ["wrapper", "await self._publish_missing_model(event.model_profile)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._publish_missing_model"],
         ["awaitable", "await self._bus.publish(Error(code='runtime_mutation_not_ready', message='No active agent \u2014 cannot switch model', display_message=_CONTROLS_MODEL_SWITCH_NOT_READY.bind(), session_id=self._session.session_id))", "unresolved"],
         ["awaitable", "await self._permits.acquire_rebuild_permit(token)", "unresolved"],
         ["wrapper", "await self._publish_rebuild_denied(permit, token.session_id)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._publish_rebuild_denied"],
@@ -2290,14 +2297,16 @@
         ["wrapper", "await finish_close(write)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "RuntimeControls.on_set_model_profile": [
+        ["wrapper", "await self._reject_stale_settings(event)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._reject_stale_settings"],
         ["awaitable", "await self._bus.publish(Error(code='runtime_mutation_not_ready', message='No active agent \u2014 cannot switch model', display_message=_CONTROLS_MODEL_SWITCH_NOT_READY.bind(), session_id=self._session.session_id))", "unresolved"],
         ["awaitable", "await self._permits.acquire_rebuild_permit(token)", "unresolved"],
         ["wrapper", "await self._publish_model_satisfied_or_denied(event.profile_id, permit, token.session_id)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._publish_model_satisfied_or_denied"],
+        ["wrapper", "await self._publish_missing_model(event.profile_id)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._publish_missing_model"],
         ["wrapper", "await self._start_or_restart_with_permit(permit, self._session.agent_profile, operation='model_switch', session={})", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._start_or_restart_with_permit"],
         ["wrapper", "await self._publish_model_switched_snapshot(event.profile_id, token.session_id)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._publish_model_switched_snapshot"]
       ],
       "RuntimeControls.on_settings_reload": [
-        ["awaitable", "await self._bus.publish(Error(code='manual_settings_reload_denied', message=format_message(message), display_message=message, session_id=event.session_id))", "unresolved"],
+        ["wrapper", "await self._reject_stale_settings(event)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._reject_stale_settings"],
         ["wrapper", "await self._acquire_rebuild_permit_or_publish_error(token, manual=event.manual)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._acquire_rebuild_permit_or_publish_error"],
         ["thread_pool", "await asyncio.to_thread(load_settings, workdir=self._session_workdir(), eval_context=self._reload_eval_context(), **pins)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(profiles.scan)", "unresolved"],

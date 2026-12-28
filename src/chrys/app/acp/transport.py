@@ -20,6 +20,28 @@ from acp.task.supervisor import TaskSupervisor
 class ServerMessageStore(InMemoryMessageStateStore):
     """Keep the SDK's outgoing correlation without its unbounded incoming history."""
 
+    def register_outgoing(self, request_id: int, method: str) -> asyncio.Future[Any]:
+        # The SDK registers before awaiting the writer. A cancelled request may
+        # never reach the wire, so there will be no response to remove its id.
+        reply = super().register_outgoing(request_id, method)
+        owner = asyncio.current_task()
+
+        def abandon(_task: asyncio.Task[Any]) -> None:
+            self.resolve_outgoing(request_id, None)
+
+        def release(done: asyncio.Future[Any]) -> None:
+            if owner is not None:
+                owner.remove_done_callback(abandon)
+            if done.cancelled():
+                self.resolve_outgoing(request_id, None)
+            else:
+                done.exception()  # The writer may have failed before the caller awaited the reply.
+
+        if owner is not None:
+            owner.add_done_callback(abandon)
+        reply.add_done_callback(release)
+        return reply
+
     def begin_incoming(self, method: str, params: Any) -> IncomingMessage:
         # The dispatcher owns this record until completion. The handler receives
         # the original params directly, so no second reference is needed here.

@@ -1244,3 +1244,58 @@ async def test_sender_isolates_a_large_reply_and_drains_transient_bursts(monkeyp
         release.set()
         await sender.close()
         await supervisor.shutdown()
+
+
+@pytest.mark.parametrize("queued", [True, False])
+async def test_cancelled_reverse_request_releases_its_correlation(monkeypatch, queued):
+    from acp.connection import Connection
+
+    from chrys.app.acp import transport
+
+    writes = []
+    release = asyncio.Event()
+
+    class Writer:
+        def is_closing(self):
+            return False
+
+        def write(self, data):
+            writes.append(data)
+
+        async def drain(self):
+            await release.wait()
+
+    monkeypatch.setattr(transport, "_MAX_SENDERS", 1)
+    store = transport.ServerMessageStore()
+    connection = Connection(
+        None,
+        Writer(),
+        asyncio.StreamReader(),
+        state_store=store,
+        sender_factory=transport.AbortableMessageSender,
+        listening=False,
+    )
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            if queued:
+                tasks.create_task(connection.send_notification("session/update", {}))
+                await wait_for(lambda: bool(writes), description="output saturated")
+            else:
+                release.set()
+            permission = tasks.create_task(connection.send_request("session/request_permission", {}))
+            await wait_for(
+                lambda: (
+                    connection._sender._waiting == 1 if queued else bool(writes) and not connection._sender._pending
+                ),
+                description="permission waiting for capacity or response",
+            )
+            assert len(store._outgoing) == 1
+            permission.cancel()
+            release.set()
+        assert permission.cancelled()
+        assert not store._outgoing
+        await connection.send_notification("session/update", {})
+        assert len(writes) == 2
+    finally:
+        release.set()
+        await connection.close()

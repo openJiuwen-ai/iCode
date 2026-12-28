@@ -961,3 +961,112 @@ async def test_stop_while_waiting_for_model_load_does_not_start_a_prompt(acp: Ac
     assert switch.result().applied
     assert prompt.result().kind == "cancelled"
     assert acp.model.call_count == calls
+
+
+async def test_denied_settings_request_does_not_fail_the_running_prompt(acp: Acp) -> None:
+    session = await acp.open("one")
+    hold = acp.model.hold = Hold()
+    async with asyncio.TaskGroup() as tasks:
+        prompt = tasks.create_task(acp.server.prompt([text_block("hello")], session_id=session.session_id))
+        try:
+            await wait_for(
+                lambda: hold.entered.is_set() or prompt.done(),
+                timeout=ENGINE_TURN_TIMEOUT,
+                description="model processing the prompt",
+            )
+            assert hold.entered.is_set()
+            with pytest.raises(RequestError):
+                await acp.full(session)
+        finally:
+            hold.release()
+    assert prompt.result().stop_reason == "end_turn"
+    assert acp.model.call_count == 1
+
+
+@pytest.mark.parametrize("child_task", [False, True])
+async def test_turn_observer_cannot_wait_for_its_own_rebuild(acp: Acp, child_task: bool) -> None:
+    session = await acp.open("one")
+    host = session.host
+    receipts = []
+
+    async def observe(event: ev.Event) -> None:
+        if isinstance(event, ev.TurnStarted):
+            change = host.session_settings.apply(ev.SetModelProfile(profile_id=B))
+            receipts.append((await asyncio.gather(change))[0] if child_task else await change)
+
+    async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+        outcome = await host.turns.prompt("hello", on_event=observe)
+    assert outcome.kind == "end_turn"
+    (receipt,) = receipts
+    assert not receipt.applied and receipt.result.code == "runtime_mutation_busy"
+    assert model_in_use(session) == A
+    assert (await host.session_settings.apply(ev.SetModelProfile(profile_id=B))).applied
+
+
+async def test_stale_settings_binding_cannot_change_the_active_session(acp: Acp) -> None:
+    from chrys.sdk import SessionSettings
+
+    session = await acp.open("one")
+    stale = SessionSettings(session.host.event_bus, session_id="another-session")
+    for command in (ev.SetModelProfile(profile_id=B), ev.AgentProfileSwitch(profile_name=AGENT), ev.SettingsReload()):
+        receipt = await stale.apply(command)
+        assert not receipt.applied and receipt.result.code == "runtime_mutation_session_changed"
+    assert model_in_use(session) == A
+
+
+async def test_turn_observer_cannot_wait_for_rollback_quiescence(acp: Acp) -> None:
+    host = (await acp.open("one")).host
+    await host.turns.prompt("first")
+    preview = await host.rollbacks.preview(0)
+    seen = []
+
+    async def observe(event: ev.Event) -> None:
+        if isinstance(event, ev.TurnStarted):
+            with pytest.raises(RuntimeError, match="turn to finish"):
+                await host.rollbacks.preview(0)
+            with pytest.raises(RuntimeError, match="turn to finish"):
+                await asyncio.gather(host.rollbacks.commit(preview))
+            seen.append(event.turn_number)
+
+    assert (await host.turns.prompt("second", on_event=observe)).kind == "end_turn"
+    assert seen == [2]
+    assert (await host.rollbacks.preview(1)).target_turn == 1
+
+
+async def test_missing_model_is_refused_before_pinning_in_both_clients(acp: Acp) -> None:
+    session = await acp.open("one")
+    host = session.host
+    before = host.engine.settings_handle.base
+    with pytest.raises(RequestError):
+        await acp.server.set_session_model(model_id="deleted-model", session_id=session.session_id)
+    receipt = await host.session_settings.apply(ev.SetModelProfile(profile_id="deleted-model"))
+    assert not receipt.applied and receipt.result.code == "model_profile_not_found"
+    assert host.engine.settings_handle.base is before
+    assert model_in_use(session) == A
+
+
+async def test_rollback_waits_for_the_last_prompt_event_to_be_consumed(acp: Acp) -> None:
+    host = (await acp.open("one")).host
+    await host.turns.prompt("first")
+    prior = await host.rollbacks.preview(0)
+    hold = Hold()
+
+    async def observe(event: ev.Event) -> None:
+        if isinstance(event, ev.TurnStarted):
+            await hold.pass_through()
+
+    async with asyncio.TaskGroup() as tasks:
+        prompt = tasks.create_task(host.turns.prompt("second", on_event=observe))
+        try:
+            await wait_for(lambda: hold.entered.is_set() or prompt.done(), description="observer rendering turn")
+            assert hold.entered.is_set()
+            await host.engine.wait_for_run_task()
+            assert not host.engine.execution_busy()
+            with pytest.raises(RuntimeError, match="turn to finish"):
+                await host.rollbacks.preview(1)
+            with pytest.raises(RuntimeError, match="turn to finish"):
+                await host.rollbacks.commit(prior)
+        finally:
+            hold.release()
+    assert prompt.result().kind == "end_turn"
+    assert (await host.rollbacks.preview(1)).target_turn == 1

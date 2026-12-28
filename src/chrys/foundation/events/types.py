@@ -1487,6 +1487,8 @@ class Error(Event):
     """
     note_message_id: str | None = None
     """Echo a queued retry note's client id when the retry is dropped before TurnStarted."""
+    request_id: str = ""
+    """A separate control request owns this error, even when a prompt shares the session."""
 
 
 @dataclass

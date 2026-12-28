@@ -180,7 +180,11 @@ class RetryUnavailable(RuntimeError):
 
 
 class SessionTurns:
-    """A single session's prompt, retry and cancellation, independent of the transport."""
+    """A single session's prompt, retry and cancellation.
+
+    Observers may cancel or change approval mode inline. Wait for the turn
+    result before requesting a settings rebuild or rollback from that reader.
+    """
 
     def __init__(
         self,
@@ -217,13 +221,25 @@ class SessionTurns:
 
 
 class SessionRollbacks:
-    """Preview a target, then consume that preview on the same live session."""
+    """Preview and commit on the same idle session, after its last turn has returned."""
 
-    def __init__(self, bus: EventBus, preview: Callable[[int], Awaitable[RollbackPreview]]) -> None:
+    def __init__(
+        self,
+        bus: EventBus,
+        preview: Callable[[int], Awaitable[RollbackPreview]],
+        *,
+        turn_active: Callable[[], bool] | None = None,
+    ) -> None:
         self._bus = bus
         self._preview = preview
+        self._turn_active = turn_active or bus.in_stream_callback
+
+    def _require_idle(self) -> None:
+        if self._turn_active():
+            raise RuntimeError("Wait for the turn to finish before rolling back.")
 
     async def preview(self, target_turn: int) -> RollbackPreview:
+        self._require_idle()
         return await self._preview(target_turn)
 
     @staticmethod
@@ -243,6 +259,7 @@ class SessionRollbacks:
     async def commit(
         self, preview: RollbackPreview, *, revert_changes: bool = False, selected_paths: list[str] | None = None
     ) -> SessionTransitionResult:
+        self._require_idle()
         command = self.confirmation(
             preview.session_id,
             preview.preview_id,
@@ -299,11 +316,22 @@ class SessionSettings:
         self._session_id = session_id
 
     async def apply(self, command: SettingsChange) -> SettingsReceipt:
-        sid = self._session_id() if callable(self._session_id) else self._session_id
+        """Return a busy receipt if a turn observer would wait for its own producer."""
+        binding = self._session_id
+        sid = binding if binding is None or isinstance(binding, str) else binding()
         if sid is not None and command.session_id is not None and sid != command.session_id:
             raise ValueError("Settings change targets a different session.")
+        sid = sid if sid is not None else command.session_id
+        if self._bus.in_stream_callback():
+            error = Error(
+                code="runtime_mutation_busy",
+                message="Wait for the turn to finish before changing settings.",
+                session_id=sid,
+                request_id=command.event_id,
+            )
+            return SettingsReceipt(error, (), False, None)
         # Each dispatch owns its mutable reply fields, even when the caller reuses a command.
-        command = replace(command, session_id=sid if sid is not None else command.session_id)
+        command = replace(command, session_id=sid)
         if isinstance(command, AgentProfileSwitch | SettingsReload):
             command.applied = False
         if isinstance(command, SettingsReload):
@@ -325,6 +353,8 @@ class SessionSettings:
                 return
             if sid is not None and sid != event.session_id:
                 return
+            if isinstance(event, Error):
+                event.request_id = command.event_id
             if isinstance(event, Warning):
                 warnings.append(event)
             elif result is None:
