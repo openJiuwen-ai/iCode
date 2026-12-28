@@ -926,7 +926,7 @@ async def test_the_budget_counts_refreshing_the_defaults_after_the_install(acp: 
     locked, unlock = threading.Event(), threading.Event()
 
     def another_writer() -> None:
-        with acp.manager._global_settings_lock:
+        with acp.manager._defaults._lock:
             locked.set()
             unlock.wait()
 

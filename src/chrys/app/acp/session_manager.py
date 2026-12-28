@@ -9,7 +9,6 @@ import contextlib
 import logging
 import os
 import tempfile
-import threading
 import uuid
 from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Iterable, Sequence
@@ -40,21 +39,10 @@ from chrys.app.workspace_commands import (
     WORKSPACE_UPDATE_FAILED,
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
-from chrys.foundation.config.context import EvalContext
 from chrys.foundation.config.errors import ConfigValueError
-from chrys.foundation.config.process_settings import reattribute_command_line, route_restart_settings
-from chrys.foundation.config.runtime_pointer import (
-    MODEL_POINTER_ENV,
-    MODEL_POINTER_KEY,
-    SessionDefaultModel,
-    model_selection_revision,
-    set_model_pointer,
-)
-from chrys.foundation.config.settings_store import LoadedSettings, load_settings, persist
-from chrys.foundation.config.spec import SettingOrigin, Source
-from chrys.foundation.config.user_settings import flatten_user_doc, user_settings_path
+from chrys.foundation.config.runtime_pointer import MODEL_POINTER_KEY
+from chrys.foundation.config.settings_store import LoadedSettings
 from chrys.foundation.config.warnings import settings_warning_events
-from chrys.foundation.config.yaml_store import read_yaml_doc
 from chrys.foundation.errors.display import with_display_hint
 from chrys.foundation.events.types import (
     AgentLoadFailed,
@@ -107,6 +95,7 @@ from chrys.sdk import (
     ApprovalModes,
     EventSubscription,
     RollbackPreview,
+    SessionDefaults,
     SessionEvents,
     SessionRollbacks,
     SessionSettings,
@@ -610,7 +599,7 @@ class AcpSessionManager:
         model_registry: ModelProfileRegistry | None = None,
         on_successful_turn: Callable[[], None] | None = None,
     ) -> None:
-        self._loaded_settings = loaded_settings
+        self._defaults = SessionDefaults(loaded_settings)
         self._profile_name = profile_name
         self._approval_mode = approval_mode
         self._process_cwd = _resolve_dir(process_cwd) if process_cwd is not None else None
@@ -630,13 +619,6 @@ class AcpSessionManager:
         self._delete_claims: dict[str, ManagedSession | None] = {}
         # Serialize fresh starts while they derive settings and open a host.
         self._lock = asyncio.Lock()
-        # Guards the whole global-settings transaction — document write, model
-        # pointer, published base settings — so the three can never disagree.
-        # A thread lock, not an asyncio one: these run under
-        # ``asyncio.to_thread`` because they touch the settings file, so two
-        # config requests genuinely execute them in parallel. Reentrant because
-        # the refresh takes it for its own callers as well as inside a write.
-        self._global_settings_lock = threading.RLock()
 
     @property
     def state_store(self) -> StateStore:
@@ -949,40 +931,13 @@ class AcpSessionManager:
         return {"id": profile_id, "deleted": deleted}
 
     def set_config_option(self, key: str, value: object) -> dict[str, object]:
-        """Persist a supported Chrys config option to the user settings document.
-
-        Validation is the settings store's own: the same coercer that will
-        read the value back judges it on the way in, and a rejected value
-        never reaches the file.
-
-        No ``os.environ`` mirror: a mirrored value would come back as the
-        ``ENV`` layer and outrank the very document this just wrote. The one
-        exception is the model pointer, whose environment entry is this
-        process's live selection channel, not a configuration source.
-
-        Document, pointer and published settings move together under one lock.
-        Concurrent requests reach this from separate worker threads, and the
-        pointer outranks the document it was written from — so two clients
-        setting a model interleaved can otherwise commit one profile to disk
-        and install the other as the live pointer, leaving a process whose
-        model changes when it restarts.
-        """
+        """Translate the legacy empty-string removal convention at the wire boundary."""
         option = _config_option(key)
-        text_value = "" if value is None else str(value)
-        with self._global_settings_lock:
-            result = (
-                persist({option.setting_key: text_value}) if text_value else persist({}, remove=(option.setting_key,))
-            )
-            try:
-                result.require_saved()
-            except ConfigValueError as exc:
-                msg = f"Could not save config option {key!r}. {exc}"
-                raise AcpSessionError(msg) from exc
-            stored = result.written[option.setting_key] if text_value else ""
-            if option.env_alias == MODEL_POINTER_ENV:
-                pointer = str(stored) if stored else None
-                set_model_pointer(pointer, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))
-            self._refresh_default_settings()
+        text = "" if value is None else str(value)
+        try:
+            stored = self._defaults.write(option.setting_key, text or None)
+        except ConfigValueError as exc:
+            raise AcpSessionError(f"Could not save config option {key!r}. {exc}") from exc
         return {
             "key": key,
             "envKey": option.env_alias,
@@ -991,47 +946,23 @@ class AcpSessionManager:
         }
 
     def get_config_options(self, session_id: str | None = None) -> dict[str, object]:
-        """Return supported config options: durable values plus provenance.
-
-        ``value`` is what the user document stores. The effective pair is
-        named ``baseValue``/``baseSource`` because without a ``session_id``
-        the manager — which holds many sessions — can only answer for its
-        base settings, not claim any one session's view. Passing a
-        ``session_id`` adds ``sessionValue``/``sessionSource`` read from that
-        session's own loaded settings.
-
-        The whole snapshot is taken inside the same transaction lock the
-        writers hold. Without it this read falls into the gap a write leaves
-        between committing the document and republishing the base settings —
-        the document's file lock is released at the first of those, not the
-        second — and the reply pairs the newly stored ``value`` with the
-        superseded ``baseValue``/``baseSource``, which is exactly the
-        contradiction the three fields exist to rule out. Taking the lock
-        before the document's own is the order every writer uses.
-        """
-        with self._global_settings_lock:
-            session_loaded = self.get(session_id).host.engine.loaded_settings if session_id else None
-            doc = read_yaml_doc(user_settings_path()) or {}
-            keys = frozenset(option.setting_key for option in _SUPPORTED_CONFIG_OPTIONS)
-            values, _ = flatten_user_doc(doc, keys)
-            base = self._loaded_settings
-            base_values = asdict(base.settings)
-            session_values = asdict(session_loaded.settings) if session_loaded is not None else {}
-        fields = _config_setting_fields()
-
+        """Project only the public options and keep their original wire order."""
+        session = self.get(session_id).host.engine.loaded_settings if session_id else None
+        values = self._defaults.read((option.setting_key for option in _SUPPORTED_CONFIG_OPTIONS), session=session)
         options: list[dict[str, object]] = []
         for option in _SUPPORTED_CONFIG_OPTIONS:
+            snapshot = values[option.setting_key]
             entry: dict[str, object] = {
                 "key": option.logical_key,
                 "envKey": option.env_alias,
                 "settingKey": option.setting_key,
-                "value": _config_display_value(values.get(option.setting_key, "")),
-                "baseValue": _config_display_value(base_values[fields[option.setting_key]]),
-                "baseSource": base.source_for(option.setting_key).layer.name.lower(),
+                "value": _config_display_value(snapshot.stored),
+                "baseValue": _config_display_value(snapshot.base),
+                "baseSource": snapshot.base_source.name.lower(),
             }
-            if session_loaded is not None:
-                entry["sessionValue"] = _config_display_value(session_values[fields[option.setting_key]])
-                entry["sessionSource"] = session_loaded.source_for(option.setting_key).layer.name.lower()
+            if snapshot.session_source is not None:
+                entry["sessionValue"] = _config_display_value(snapshot.session)
+                entry["sessionSource"] = snapshot.session_source.name.lower()
             options.append(entry)
         payload: dict[str, object] = {"options": options}
         if session_id:
@@ -1136,7 +1067,7 @@ class AcpSessionManager:
             mcp_overlay = _mcp_overlay(mcp_servers)
             # Off-thread: the load reads settings files. Derived per session
             # because each session's cwd names its own project trust domain.
-            session_loaded = await asyncio.to_thread(self._session_loaded_settings, resolved_cwd)
+            session_loaded = await asyncio.to_thread(self._defaults.for_workspace, resolved_cwd)
             if warnings is not None:
                 warnings.extend(settings_warning_events(session_loaded))
             host, title_updater = self._build_host(
@@ -1216,7 +1147,7 @@ class AcpSessionManager:
                     if additional_directories is not None
                     else None
                 )
-                session_loaded = await asyncio.to_thread(self._session_loaded_settings, resolved_cwd)
+                session_loaded = await asyncio.to_thread(self._defaults.for_workspace, resolved_cwd)
                 host, title_updater = self._build_host(
                     profile_name="",
                     session_id=canonical_id,
@@ -1791,7 +1722,7 @@ class AcpSessionManager:
             result = await self._reload_settings_locked(
                 session, warnings=warnings, follow_process_model=follow_process_model
             )
-        await asyncio.to_thread(self._refresh_default_settings)
+        await asyncio.to_thread(self._defaults.refresh)
         return result
 
     async def _reload_settings_locked(
@@ -1845,7 +1776,7 @@ class AcpSessionManager:
             unfinished = str(exc)
         try:
             async with asyncio.timeout_at(deadline):
-                await asyncio.to_thread(self._refresh_default_settings, strict=True)
+                await asyncio.to_thread(self._defaults.refresh, strict=True)
         except Exception:
             # Installed already, and a new session reads the files for itself.
             logger.warning("Could not refresh the ACP defaults after a full reload", exc_info=True)
@@ -1885,7 +1816,7 @@ class AcpSessionManager:
         """
         session = self.get(session_id)
         async with self._mutating_session(session):
-            choosing_model = _config_option(key).env_alias == MODEL_POINTER_ENV
+            choosing_model = _config_option(key).setting_key == MODEL_POINTER_KEY
             if choosing_model and isinstance(value, str) and value and not is_managed_model_route(value):
                 # Another editor may have reassigned the name. Resolve it against
                 # current files without changing the live registry before the save.
@@ -1899,7 +1830,7 @@ class AcpSessionManager:
             # Let the settings write finish even if the caller cancels while it takes the file lock.
             result = await finish_close(asyncio.create_task(asyncio.to_thread(self.set_config_option, key, value)))
             await self._reload_settings_locked(session, warnings=warnings, follow_process_model=choosing_model)
-        await asyncio.to_thread(self._refresh_default_settings)
+        await asyncio.to_thread(self._defaults.refresh)
         return result
 
     async def set_workspace(
@@ -2407,85 +2338,6 @@ class AcpSessionManager:
         )
         raise AcpSessionError(msg)
 
-    def _session_loaded_settings(self, cwd: str) -> LoadedSettings:
-        """Derive one session's settings under its own project trust domain.
-
-        The manager's base settings are deliberately workdir-free — a
-        manager-level project layer would leak one session's trust decisions
-        into every other — so each session re-loads with its resolved cwd as
-        the project root. Everything process-wide still flows from the base:
-        RESTART values are held at what this process is running on, the
-        command line keeps the credit for what it decided, and the launch-time
-        ``--ask-user-timeout`` is carried across as the CLI layer it is, since
-        a re-read of the environment cannot produce it. Under the global
-        settings lock so the base read cannot straddle a concurrent write's
-        document/publish gap.
-        """
-        with self._global_settings_lock:
-            base = self._loaded_settings
-            candidate = load_settings(
-                workdir=Path(cwd),
-                eval_context=EvalContext(
-                    frontend_default_max_transient_retries=base.settings.frontend_default_max_transient_retries
-                ),
-            )
-            candidate = _past_stale_seeded_pointer(candidate)
-            loaded, _deferred = route_restart_settings(reattribute_command_line(candidate, base), base)
-            return loaded.overlay(Source.CLI, ask_user_timeout_seconds=base.settings.ask_user_timeout_seconds)
-
-    def _refresh_default_settings(self, *, strict: bool = False) -> None:
-        # Read, route and publish as one step. Every writer refreshes after its
-        # own write, so serializing this makes the last refresh to publish also
-        # the last to read — without the lock, two clients configuring two
-        # sessions at once can have the slower one publish a snapshot taken
-        # before the faster one's write, and every session created afterwards
-        # runs on settings that are on disk but not in this manager. Taken here
-        # rather than only at the write sites because a reload refreshes too.
-        with self._global_settings_lock:
-            # The launch-time ``--ask-user-timeout`` is a CLI value, not something a
-            # settings reload can produce, so it is carried across as the
-            # layer it came from rather than folded into the new load.
-            timeout = self._loaded_settings.settings.ask_user_timeout_seconds
-            # RESTART routing applies to future sessions too: one process, one
-            # value, so a host built after this refresh must not act on a value
-            # the already-running hosts cannot. The deferred keys need no report
-            # here — the session that triggered the refresh had its own reload,
-            # which already said so on its bus.
-            #
-            # Strict after a full reload: an unreadable file then raises, leaving
-            # the defaults as they were. That read's model is for the session that
-            # asked; these defaults say what a new session will get.
-            if strict:
-                load_settings(manual_reload=True, session_scoped_model=True)
-            fresh = _past_stale_seeded_pointer(load_settings())
-            loaded, _deferred = route_restart_settings(fresh, self._loaded_settings)
-            self._loaded_settings = loaded.overlay(Source.CLI, ask_user_timeout_seconds=timeout)
-
-
-def _past_stale_seeded_pointer(loaded: LoadedSettings) -> LoadedSettings:
-    """Let the file's current model through a pointer that startup seeded from an older version of it.
-
-    Startup parks the file's model in the process pointer, credited to the file,
-    and the pointer outranks the file on every later load. A session built after
-    the file changed would start on what it used to say, so it takes the file's
-    value now and keeps it until a process-wide model choice is made.
-    A pointer from any other source (a shell export, a process-wide selection)
-    is a real choice and stands, as it does when the file cannot be read.
-    """
-    origin = loaded.source_for(MODEL_POINTER_KEY)
-    value = loaded.file_model
-    if origin.layer is not Source.USER or loaded.document_error is not None or loaded.settings.model_profile == value:
-        return loaded
-    settled = SessionDefaultModel(
-        value, origin if value else SettingOrigin(layer=Source.DEFAULT), model_selection_revision()
-    )
-    return replace(
-        loaded,
-        settings=replace(loaded.settings, model_profile=value),
-        provenance={**loaded.provenance, MODEL_POINTER_KEY: settled.origin},
-        session_default_model=settled,
-    )
-
 
 def _report_line(line: MessageRef) -> dict[str, JsonValue] | None:
     """One line of a full reload's summary, saying what an ACP server does rather than what the TUI does."""
@@ -2659,15 +2511,6 @@ def _mcp_config_from_data(data: dict[str, object]) -> MCPServerConfig:
         msg = "MCP server config is invalid."
         raise AcpSessionError(msg)
     return agent.tools.mcp[0]
-
-
-def _config_setting_fields() -> dict[str, str]:
-    """Map each supported setting key to its ``Settings`` attribute name."""
-    from chrys.foundation.config.settings import Settings
-    from chrys.foundation.config.spec import field_names_by_key
-
-    names = field_names_by_key(Settings)
-    return {option.setting_key: names[option.setting_key] for option in _SUPPORTED_CONFIG_OPTIONS}
 
 
 def _config_display_value(stored: object) -> str:

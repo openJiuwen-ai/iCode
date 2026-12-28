@@ -64,6 +64,7 @@ from chrys.foundation.config.spec import (
     SettingSpec,
     Source,
     WorkdirMerge,
+    field_names_by_key,
     kind_accepts,
     specs_by_field,
 )
@@ -96,10 +97,16 @@ _FRONTEND_DEFAULT_FIELD = "frontend_default_max_transient_retries"
 
 _EMPTY_MAP: Final[Mapping[str, Any]] = MappingProxyType({})
 
+_FIELD_NAMES: Final = field_names_by_key(Settings)
 _LIVE_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
     {entry.key: name for name, entry in specs_by_field(Settings).items() if entry.apply is Apply.LIVE}
 )
 """Dotted key → ``Settings`` field for the tier a frontend puts in force itself, as a live choice."""
+
+
+def is_user_setting_overridden(origin: SettingOrigin) -> bool:
+    """A user document edit cannot supersede environment or project values."""
+    return origin.layer in (Source.WORKDIR, Source.ENV)
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +247,10 @@ class LoadedSettings:
             warning.key == "sandbox.files.enabled" and warning.origin.layer is Source.USER and warning.rejected
             for warning in self.warnings
         ) and all(self.next_source_for(key).layer is Source.DEFAULT for key in SANDBOX_KEYS)
+
+    def value_for(self, key: str) -> Any:
+        """Effective value in this snapshot, excluding deferred next-start choices."""
+        return vars(self.settings)[_FIELD_NAMES[key]]
 
     def next_source_for(self, key: str) -> SettingOrigin:
         """Source of a saved choice in the settings panel, including a deferred switch."""
@@ -1455,6 +1466,13 @@ class PersistResult:
         raise ConfigValueError(
             self.cleanup_confirmation_message() or INVALID_SETTING.bind(key=DisplaySequence(tuple(self.rejected)))
         )
+
+    def confirm(self, handle: SettingsHandle) -> None:
+        """Publish a successful write even when no settings editor is open."""
+        self.require_saved()
+        handle.confirm_written(self.written)
+        if "approval.default_mode" in self.written:
+            handle.note_approval_default_written(self.written["approval.default_mode"])
 
     def cleanup_confirmation_message(self) -> MessageRef | None:
         if any(verdict.reason is CoerceReason.IDLE_CLEANUP_CONFIRMATION_REQUIRED for verdict in self.rejected.values()):

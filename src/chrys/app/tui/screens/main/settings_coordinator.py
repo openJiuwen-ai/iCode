@@ -1,18 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Process-level state behind the Settings dialog.
-
-The dialog is transient; this is not. It owns the debounced persistence
-queue, remembers which written values the live settings have not caught up
-with yet (``desired``), decides when a RELOAD is due and publishes exactly one
-``SettingsReload`` per close, and routes LIVE keys to the writer that already
-persists and overlays them.
-"""
+"""Bind the settings editor to UI effects and settle changes on dialog close."""
 
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import logging
 import weakref
 from collections import deque
@@ -21,21 +13,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from chrys.app.tui.screens.settings import (
-    DEFERRED_KEYS,
-    NotificationPorts,
-    SessionStoragePorts,
-    Suggestions,
-    is_greyed_layer,
-    rendered_keys,
-)
+from chrys.app.tui.screens.settings import NotificationPorts, SessionStoragePorts, Suggestions
 from chrys.foundation.config.errors import config_error_display
-from chrys.foundation.config.process_settings import running_sandbox_selection
-from chrys.foundation.config.settings import Settings, probe_session_root
-from chrys.foundation.config.spec import Apply, ChoiceProvider, field_names_by_key, specs_by_key
+from chrys.foundation.config.settings import probe_session_root
+from chrys.foundation.config.spec import ChoiceProvider
 from chrys.foundation.events.types import SettingsReload
 from chrys.foundation.i18n import msg
-from chrys.foundation.sandbox.selection import SANDBOX_KEYS, SandboxBackend, select_backend
+from chrys.sdk import SettingsEdits
 
 if TYPE_CHECKING:
     from chrys.app.tui.i18n import LocaleController
@@ -58,12 +42,6 @@ _CONFIRM_TITLE = msg("tui.settings.confirm.title", fallback="Confirm setting")
 _CONFIRM_BUTTON = msg("tui.settings.confirm.button", fallback="Continue")
 SETTINGS_TITLE = msg("tui.settings.title", fallback="Settings")
 
-# RELOAD keys the TUI reads only at startup: the engine's rebuild keeps its
-# current agent profile and approval mode, so a reload triggered for these
-# alone would rebuild for nothing. They stay RELOAD in the foundation (other
-# hosts do apply them on reload); they just never mark this panel dirty.
-_STARTUP_ONLY_RELOAD_KEYS = frozenset({"agent.default_profile", "approval.default_mode"})
-
 
 @dataclass(frozen=True, slots=True)
 class SettingsCoordinatorCallbacks:
@@ -80,14 +58,6 @@ class SettingsCoordinatorCallbacks:
     turn_in_progress: Callable[[], bool]
     apply_approval_defer_while_judging: Callable[[bool], None]
     apply_approval_allow_git_writes: Callable[[bool], None]
-
-
-def _values_by_key(loaded: LoadedSettings) -> dict[str, Any]:
-    names = field_names_by_key(Settings)
-    by_field = dataclasses.asdict(loaded.settings)
-    values = {key: by_field[name] for key, name in names.items()}
-    values.update({key: value for key, (value, _) in loaded.sandbox_next_start.items()})
-    return values
 
 
 class _NotificationPortsImpl:
@@ -155,17 +125,7 @@ class SettingsCoordinator:
         self._view = view
         self._callbacks = callbacks
         self._locale_controller = locale_controller
-        self._specs = specs_by_key(Settings)
-        self._panel_keys = rendered_keys() | DEFERRED_KEYS
-        self._restart_keys = frozenset(key for key in self._panel_keys if self._specs[key].apply is Apply.RESTART)
-        self._reload_keys = (
-            frozenset(key for key in self._panel_keys if self._specs[key].apply is Apply.RELOAD)
-            - _STARTUP_ONLY_RELOAD_KEYS
-        )
-        in_force = _values_by_key(settings_handle.loaded)
-        self.restart_in_force: Mapping[str, Any] = {key: in_force[key] for key in self._restart_keys}
-        self._desired: dict[str, Any] = {}
-        self._reload_dirty = False
+        self._edits = SettingsEdits(settings_handle)
         self._close_epoch = 0
         self._ack = False
         self._finalize_task: asyncio.Task[None] | None = None
@@ -183,7 +143,7 @@ class SettingsCoordinator:
         """Remember the open dialog (weakly) so writes and reloads reproject it."""
         self._dialog = weakref.ref(dialog)
         self._dialog_open = True
-        self._prune_desired()
+        self._edits.prune()
 
     def _reproject_dialog(self) -> None:
         if not self._dialog_open:
@@ -300,52 +260,16 @@ class SettingsCoordinator:
             raise ValueError(msg_text)
 
     def projected_value(self, key: str) -> Any:
-        loaded = self._settings_handle.loaded
-        values = _values_by_key(loaded)
-        current = values[key]
-        if is_greyed_layer(loaded.next_source_for(key)):
-            self._desired.pop(key, None)
-            return current
-        if key not in SANDBOX_KEYS and key in self._desired and self._desired[key] == current:
-            del self._desired[key]
-        return self._queue.projected_value(key, self._desired.get(key, current))
+        return self._edits.projected_value(key, self._queue.pending_values)
 
     def sandbox_edit_pending(self) -> bool:
-        """A complete selector edit supersedes a rejected file value in the open dialog."""
-        return "sandbox.backend" in self._desired or self._queue.projected_value("sandbox.backend", None) is not None
-
-    def _sandbox_apply(self) -> Apply | None:
-        """The process backend and backend switches take effect at startup."""
-        loaded = self.loaded
-        if not loaded.sandbox_next_start and self._desired.keys().isdisjoint(SANDBOX_KEYS):
-            return None
-        current = loaded.settings
-        running = running_sandbox_selection(current)
-        values = {key: value for key, (value, _) in loaded.sandbox_next_start.items()} | self._desired
-        saved = select_backend(
-            backend=values.get("sandbox.backend", current.sandbox_backend),
-            enabled=values.get("sandbox.enabled", current.sandbox_enabled),
-            files_enabled=values.get("sandbox.files.enabled", current.sandbox_files_enabled),
-        )
-        if running == saved:
-            return None
-        if running.backend != saved.backend or running.backend == SandboxBackend.PROCESS or saved.problem:
-            return Apply.RESTART
-        return Apply.RELOAD
+        return self._edits.sandbox_edit_pending(self._queue.pending_values)
 
     def restart_pending_keys(self) -> frozenset[str]:
-        pending = frozenset(
-            key
-            for key in self._restart_keys
-            if key not in SANDBOX_KEYS and key in self._desired and self._desired[key] != self.restart_in_force[key]
-        )
-        return pending | {"sandbox.backend"} if self._sandbox_apply() is Apply.RESTART else pending
+        return self._edits.restart_pending_keys()
 
     def reload_dirty(self) -> bool:
-        # A later choice can undo an earlier sandbox edit before the dialog closes.
-        return self._reload_dirty or (
-            not self._desired.keys().isdisjoint(SANDBOX_KEYS) and self._sandbox_apply() is Apply.RELOAD
-        )
+        return self._edits.reload_dirty()
 
     def turn_in_progress(self) -> bool:
         return self._callbacks.turn_in_progress()
@@ -386,19 +310,7 @@ class SettingsCoordinator:
 
     # ── write / reload feedback ─────────────────────────────────────
     def on_written(self, result: PersistResult) -> None:
-        """A persisted batch landed: remember it and mark a reload if needed."""
-        for key, value in result.written.items():
-            if key in self._panel_keys and self._specs[key].apply is not Apply.LIVE:
-                self._desired[key] = value
-        if "approval.default_mode" in result.written:
-            # The shared handle has already recorded this receipt, including any environment override.
-            self.projected_value("approval.default_mode")
-        if self.loaded.sandbox_needs_repair and not result.written.keys().isdisjoint(SANDBOX_KEYS):
-            # Repairing the on-disk selector may leave the effective value
-            # unchanged. Read it back so the rejection is retired as well.
-            self._reload_dirty = True
-        if any(key in self._reload_keys and key not in SANDBOX_KEYS for key in result.written):
-            self._reload_dirty = True
+        self._edits.on_written(result)
         self._reproject_dialog()
 
     def on_write_failed(self) -> None:
@@ -409,36 +321,10 @@ class SettingsCoordinator:
         """``SettingsReloaded`` arrived, from our finalize task or elsewhere."""
         if self._finalize_task is not None and asyncio.current_task() is self._finalize_task:
             self._ack = True
-        # Keep a newer choice intact, even its fields that matched the old
-        # snapshot. The user may have undone an edit while the reload ran.
-        # A fresh read may also have rejected an invalid external edit.
-        revision = self.loaded.sandbox_write_revision
-        if revision == self._settings_handle.sandbox_write_revision:
-            for key in SANDBOX_KEYS:
-                self._desired.pop(key, None)
-        self._prune_desired()
+        missed_sandbox_edit = self._edits.on_reloaded()
         self._reproject_dialog()
-        # An external reload may change the running backend's enable bit
-        # after the panel closed and found that its save was a no-op.
-        if (
-            revision is not None
-            and revision < self._settings_handle.sandbox_write_revision
-            and not self._dialog_open
-            and self._sandbox_apply() is Apply.RELOAD
-        ):
+        if missed_sandbox_edit and not self._dialog_open:
             self._ensure_finalize()
-
-    def _prune_desired(self) -> None:
-        if not self._desired:
-            return
-        loaded = self._settings_handle.loaded
-        values = _values_by_key(loaded)
-        for key in list(self._desired):
-            if is_greyed_layer(loaded.next_source_for(key)) or (
-                key not in SANDBOX_KEYS
-                and (values[key] == self._desired[key] or (key in self._reload_keys and not self._reload_dirty))
-            ):
-                del self._desired[key]
 
     async def wait_for_finalize(self, failures_before_flush: int) -> str | MessageRef | None:
         """Also surface a task that failed and was cleared while the caller flushed the write queue."""
@@ -466,15 +352,15 @@ class SettingsCoordinator:
             # Checked after the flush, the last await before the reload.
             if self._dialog_open:
                 return
-            if not self.reload_dirty():
+            if not self._edits.begin_reload():
                 return
-            self._reload_dirty = False
             self._ack = False
-            await self._callbacks.reload_settings(SettingsReload())
-            if not self._ack:
-                self._reload_dirty = True
-                return
-            if self._close_epoch == epoch:
+            try:
+                await self._callbacks.reload_settings(SettingsReload())
+            finally:
+                if not self._ack:
+                    self._edits.reload_failed()
+            if not self._ack or self._close_epoch == epoch:
                 return
 
     async def _flush(self) -> None:

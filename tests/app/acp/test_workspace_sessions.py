@@ -476,14 +476,14 @@ async def test_cold_load_validates_the_workspace_primary(
         assert str(caught.value) == f"The primary folder of workspace “Team”, {primary}, does not exist."
         return
 
-    load = workspace_acp._session_loaded_settings
+    load = workspace_acp._defaults.for_workspace
 
     def delete_after_cwd_validation(cwd):
         registry.delete(workspace.id)
         return load(cwd)
 
     with monkeypatch.context() as patch:
-        patch.setattr(workspace_acp, "_session_loaded_settings", delete_after_cwd_validation)
+        patch.setattr(workspace_acp._defaults, "for_workspace", delete_after_cwd_validation)
         with pytest.raises(AcpSessionError, match="workspace of this session changed"):
             await workspace_acp.load_session(cwd=str(primary), session_id="target", mcp_servers=None)
     assert registry.snapshot().workspace_id_for_session("target") is None
@@ -512,13 +512,13 @@ async def test_cold_load_uses_the_validated_cwd_when_the_workspace_primary_retar
         name="cwd", transport="stdio", command=sys.executable, args=["-c", probe, str(report), str(CWD_SERVER)]
     )
     workspace_acp._agent_registry.register(replace(PROFILE, tools=replace(PROFILE.tools, mcp=[server])))
-    load_settings = workspace_acp._session_loaded_settings
+    load_settings = workspace_acp._defaults.for_workspace
 
     def retarget_before_loading_settings(cwd):
         retarget_workdir_alias(alias, second)
         return load_settings(cwd)
 
-    monkeypatch.setattr(workspace_acp, "_session_loaded_settings", retarget_before_loading_settings)
+    monkeypatch.setattr(workspace_acp._defaults, "for_workspace", retarget_before_loading_settings)
     result = await workspace_acp.load_session(cwd=str(first), session_id="target", mcp_servers=None)
     assert Path(report.read_text(encoding="utf-8")).samefile(first)
     engine = result.session.host.engine
@@ -1176,14 +1176,14 @@ async def test_cold_load_keeps_the_explicit_roots_when_registered_references_cha
     registry.set_session_workspace("target", workspace.id)
     await save_acp_chat("target", primary)
     missing.rmdir()
-    load_settings = workspace_acp._session_loaded_settings
+    load_settings = workspace_acp._defaults.for_workspace
 
     def change_references_before_loading_settings(cwd):
         missing.mkdir()
         retarget_workdir_alias(alias, new)
         return load_settings(cwd)
 
-    monkeypatch.setattr(workspace_acp, "_session_loaded_settings", change_references_before_loading_settings)
+    monkeypatch.setattr(workspace_acp._defaults, "for_workspace", change_references_before_loading_settings)
     result = await workspace_acp.load_session(
         cwd=str(primary), session_id="target", mcp_servers=None, additional_directories=[str(old.resolve())]
     )
@@ -1211,10 +1211,12 @@ async def test_cold_load_only_loads_skills_from_registered_and_effective_referen
         (folder / "SKILL.md").write_text(
             f"---\nname: {name}\ndescription: Test skill\n---\nUse it.\n", encoding="utf-8"
         )
-    loaded = workspace_acp._loaded_settings
+    loaded = workspace_acp._defaults._base
     loaded = replace(loaded, settings=replace(loaded.settings, workdir_skills_enabled=True))
     freeze_workspace_settings(monkeypatch, loaded)
-    monkeypatch.setattr(session_manager, "load_settings", create_autospec(load_settings, return_value=loaded))
+    monkeypatch.setattr(
+        "chrys.orchestration.session_defaults.load_settings", create_autospec(load_settings, return_value=loaded)
+    )
     workspace_acp._agent_registry.register(
         replace(PROFILE, skills=replace(PROFILE.skills, auto_load_cwd_agents_skills=True))
     )

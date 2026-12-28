@@ -91,9 +91,10 @@ class SettingsPersistenceQueue:
         self.save_task = task
         task.add_done_callback(self._on_save_done)
 
-    def projected_value(self, key: str, fallback: Any) -> Any:
-        """Include edits waiting in the debounce window."""
-        return self._pending_values.get(key, fallback)
+    @property
+    def pending_values(self) -> Mapping[str, Any]:
+        """Values waiting in this editor's debounce window."""
+        return self._pending_values
 
     async def flush(self) -> bool:
         """Join concurrent flushes, including their disk write, and report failure."""

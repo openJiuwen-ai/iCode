@@ -95,14 +95,14 @@ async def test_config_option_rejected_by_idle_cleanup_reports_the_blocking_setti
     send_runtime_update = AsyncMock()
     monkeypatch.setattr(manager, "_reload_settings_locked", reload_settings)
     monkeypatch.setattr(server, "_send_runtime_update", send_runtime_update)
-    settings_before = manager._loaded_settings
+    settings_before = manager._defaults._base
     session_settings_before = session.host.engine.loaded_settings
 
     rejected = persist({"mutations.snapshot.max_idle_days": 7})
     assert not rejected.ok
     request = {"sessionId": session.session_id, "key": "theme", "value": value}
     with monkeypatch.context() as patch:
-        patch.setattr(session_manager_module, "persist", lambda *_args, **_kwargs: rejected)
+        patch.setattr("chrys.orchestration.session_defaults.persist", lambda *_args, **_kwargs: rejected)
         with pytest.raises(RequestError) as error:
             await server.ext_method("session/set_config_option", request)
 
@@ -112,7 +112,7 @@ async def test_config_option_rejected_by_idle_cleanup_reports_the_blocking_setti
     assert "mutations.snapshot.max_idle_days" in detail
     assert "requires confirmation for idle backup cleanup" in detail
     assert path.read_bytes() == original
-    assert manager._loaded_settings is settings_before
+    assert manager._defaults._base is settings_before
     assert session.host.engine.loaded_settings is session_settings_before
     reload_settings.assert_not_awaited()
     send_runtime_update.assert_not_awaited()
@@ -153,7 +153,7 @@ def test_two_concurrent_config_writes_both_reach_the_base_settings(monkeypatch: 
             second_published.wait(0.3)
         return loaded
 
-    monkeypatch.setattr("chrys.app.acp.session_manager.load_settings", load_with_a_gap)
+    monkeypatch.setattr("chrys.orchestration.session_defaults.load_settings", load_with_a_gap)
 
     def write_theme() -> None:
         manager.set_config_option("theme", "dark")
@@ -192,13 +192,13 @@ def test_session_loaded_settings_derives_each_sessions_own_workdir_root(
     loud.mkdir()
     freeze_process_env()
 
-    quiet_loaded = manager._session_loaded_settings(str(quiet))
-    loud_loaded = manager._session_loaded_settings(str(loud))
+    quiet_loaded = manager._defaults.for_workspace(str(quiet))
+    loud_loaded = manager._defaults.for_workspace(str(loud))
 
     assert quiet_loaded.settings.session_title_auto is False
     assert quiet_loaded.source_for("session.title.auto").layer is Source.WORKDIR
     assert loud_loaded.settings.session_title_auto is True
-    assert manager._loaded_settings.settings.session_title_auto is True
+    assert manager._defaults._base.settings.session_title_auto is True
     # The launch-time timeout stays the CLI layer's, not a re-read's.
     assert quiet_loaded.source_for("tools.ask_user.timeout_seconds").layer is Source.CLI
 
@@ -309,7 +309,7 @@ def test_two_concurrent_model_writes_leave_the_pointer_agreeing_with_the_documen
             second_done.wait(0.3)
         return result
 
-    monkeypatch.setattr("chrys.app.acp.session_manager.persist", persist_with_a_gap)
+    monkeypatch.setattr("chrys.orchestration.session_defaults.persist", persist_with_a_gap)
 
     def write_model_a() -> None:
         manager.set_config_option("model_profile", "model-a")
@@ -349,7 +349,7 @@ def test_a_config_read_cannot_land_between_a_write_and_its_republish(monkeypatch
         released.wait(10)
         return result
 
-    monkeypatch.setattr("chrys.app.acp.session_manager.persist", persist_then_stall)
+    monkeypatch.setattr("chrys.orchestration.session_defaults.persist", persist_then_stall)
 
     payloads: list[dict[str, object]] = []
     writer = threading.Thread(target=lambda: manager.set_config_option("theme", "dark"))
@@ -530,7 +530,7 @@ async def test_set_config_option_refreshes_settings_for_future_sessions(
 ) -> None:
     _StartedHost.instances.clear()
     manager = _manager(str(tmp_path), _StaticListStore([]))
-    manager._loaded_settings = LoadedSettings(
+    manager._defaults._base = LoadedSettings(
         settings=Settings(model_profile="old-model", ask_user_timeout_seconds=None),
         provenance={},
     )
@@ -542,7 +542,7 @@ async def test_set_config_option_refreshes_settings_for_future_sessions(
     await manager.new_session(cwd=str(tmp_path), mcp_servers=None)
 
     loaded = _StartedHost.instances[-1].kwargs["loaded_settings"]
-    assert manager._loaded_settings.settings.model_profile == "new-model"
+    assert manager._defaults._base.settings.model_profile == "new-model"
     assert loaded.settings.model_profile == "new-model"
     # The pointer write registered this process as the writer, so the refresh
     # attributes it to the runtime instead of blaming the environment.

@@ -538,7 +538,7 @@ async def test_reload_settings_surfaces_handler_error(tmp_path) -> None:
 @pytest.mark.asyncio
 async def test_reload_settings_awaits_completion_event(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     manager = _manager(str(tmp_path), _StaticListStore([]))
-    manager._loaded_settings = LoadedSettings(
+    manager._defaults._base = LoadedSettings(
         settings=Settings(model_profile="old-model", ask_user_timeout_seconds=None),
         provenance={},
     )
@@ -559,8 +559,8 @@ async def test_reload_settings_awaits_completion_event(monkeypatch: pytest.Monke
 
     assert isinstance(result, SettingsReloaded)
     assert result.session_id == "s1"
-    assert manager._loaded_settings.settings.model_profile == "new-model"
-    assert manager._loaded_settings.settings.ask_user_timeout_seconds is None
+    assert manager._defaults._base.settings.model_profile == "new-model"
+    assert manager._defaults._base.settings.ask_user_timeout_seconds is None
 
 
 @pytest.mark.asyncio

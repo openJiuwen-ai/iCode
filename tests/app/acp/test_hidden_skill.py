@@ -10,8 +10,8 @@ from unittest.mock import create_autospec
 import pytest
 from acp.helpers import text_block
 
-from chrys.app.acp import session_manager
 from chrys.app.acp.server import ChrysAcpServer
+from chrys.orchestration import session_defaults
 from chrys.service.approval.policy import ApprovalMode
 from tests.app import _hidden_skill_support as hidden
 from tests.app.acp._server_fakes import _FakeClient
@@ -24,7 +24,7 @@ async def test_acp_can_explicitly_invoke_a_hidden_skill(tmp_path, monkeypatch, p
     skill_root = await asyncio.to_thread(hidden.write_hidden_skill, tmp_path / "skills")
     name, loaded, profiles, models, client, store = hidden.hidden_skill_runtime(tmp_path, monkeypatch, skill_root)
     monkeypatch.setattr(
-        session_manager, "load_settings", create_autospec(session_manager.load_settings, return_value=loaded)
+        session_defaults, "load_settings", create_autospec(session_defaults.load_settings, return_value=loaded)
     )
     async with running_acp_manager(
         loaded,
