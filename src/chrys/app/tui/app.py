@@ -114,8 +114,10 @@ from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.platform.signals import HANGUP_SIGNALS
 from chrys.foundation.util.session_ids import session_short_id
 from chrys.orchestration.engine.workspaces import workspace_error_display
+from chrys.orchestration.local_session import LocalSession, build_interactive_engine, load_local_profiles
 from chrys.orchestration.startup import catalog_load_warning
 from chrys.orchestration.workdir_migration import MIGRATION_NOTICE
+from chrys.sdk import SessionEvents
 from chrys.service.profiles.agents.registry import (
     AgentProfileRegistry,
     is_managed_agent_selector,
@@ -343,6 +345,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         self._startup_loading_indicator: ChrysLoadingIndicator | None = None
         self._bus = event_bus
         self._engine = engine
+        self._session = LocalSession(engine)
         self._takeover_listener: TakeoverListener | None = None
         if settings_handle is not None and settings is not None and settings is not settings_handle.settings:
             error_message = "Pass either settings or settings_handle, not two different ones."
@@ -390,7 +393,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         # OSC 7501 reporting lives and dies with the app: subscribed before
         # any screen mounts (so the first turn event is never missed) and
         # torn down first on unmount.
-        self._program_status_reporter = ProgramStatusReporter(event_bus, app_provider=lambda: self)
+        self._program_status_reporter = ProgramStatusReporter(SessionEvents(event_bus), app_provider=lambda: self)
         # Projected from the loaded settings: bootstrap folds any legacy
         # ``notifications.yaml`` into the settings document before those
         # settings are loaded, so this view never reads the retired file.
@@ -1319,23 +1322,13 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
 
     def _takeover_idle(self) -> bool:
         screen = self._main_screen
-        engine = self._engine
-        tasks = engine.session.background_tasks
         return (
             not self._exit
             and not self._closing
             and screen is not None
             and self.screen is screen
             and screen.idle_for_takeover()
-            and engine.session_id is not None
-            and engine.session.guard.owns(engine.session_id)
-            and not engine.session.shutting_down
-            and engine.session.pending_conversation_save is None
-            and not engine.permits.agent_loading
-            and not engine.side_questions_block_takeover
-            and not engine.execution_busy()
-            and engine.turns.turn_state.lease.workflow_start_refusal() is None
-            and not (tasks and tasks.running)
+            and self._session.can_yield_session()
         )
 
     def _finish_takeover(self) -> None:
@@ -1533,11 +1526,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         restoring_session = bool(self._startup_session_id)
         try:
             while self._startup_session_id:
-                # A missing launch plugin may become available after restoring a different agent.
-                launch = profile
-                if launch is None and is_managed_agent_selector(self._profile_name):
-                    launch = self._profile_name
-                await self._engine.prepare(launch)
+                await self._session.prepare_restore(profile, selector=self._profile_name if profile is None else "")
                 problem = await self._restore_startup_session(screen, self._startup_session_id)
                 if problem is None:
                     self._startup_session_id = ""
@@ -1545,7 +1534,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                     return True
                 screen.cancel_startup_session_restore()
                 screen.set_startup_agent_loading(True)
-                await self._engine.reset_after_failed_startup_restore()
+                await self._session.reset_failed_restore()
                 screen.set_startup_workspace_pending(False)
                 start_new = await self._choose_new_startup_session(screen, problem)
                 screen.set_startup_workspace_pending(True)
@@ -1556,9 +1545,9 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 await self._exit_missing_agent()
                 return False
             if self._startup_workspace_id is None:
-                await self._engine.start(profile)
+                await self._session.start_new(profile)
             else:
-                await self._engine.start(
+                await self._session.start_new(
                     profile,
                     workspace_id=self._startup_workspace_id,
                     workspace=Workspace.from_cwd(self._startup_workspace_cwd),
@@ -1728,13 +1717,8 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 with contextlib.suppress(asyncio.CancelledError):
                     await self._left_behind_task
             self._left_behind_task = None
-            await self._engine.shutdown()
-            # After the engine: its shutdown drains a still-finalizing run
-            # whose success callback can schedule one last title task; the
-            # updater must outlive the engine so that task is
-            # cancelled and awaited (its closed flag backstops other hosts).
-            if self._session_title_updater is not None:
-                await self._session_title_updater.shutdown()
+            updater = self._session_title_updater
+            await self._session.close(after_turns=updater.shutdown if updater is not None else None)
         finally:
             # Clipboard failures must not prevent engine, signal or title cleanup.
             try:
@@ -1858,7 +1842,6 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
     from chrys.app.features.session_title import SessionTitleUpdater
     from chrys.app.update_check import for_this_copy
     from chrys.foundation.config.warnings import settings_warning_events
-    from chrys.orchestration.engine.assembly import assemble_agent_engine
     from chrys.orchestration.startup import bootstrap_runtime, configure_utf8_stdio, start_idle_mutation_cleanup
     from chrys.service.state.store import JsonFileStateStore
 
@@ -1935,19 +1918,10 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
         bootstrap = bootstrap_runtime(workdir=root)
 
         bus = EventBus()
-        registry = AgentProfileRegistry()
-        if selected is not None:
-            try:
-                registry.load_all_readonly()
-            except ConfigError as exc:
-                parser.exit(1, f"{render_str(Localizer(bootstrap.loaded.settings.locale), exc.display)}\n")
-        else:
-            registry.load_all()
-        model_registry = ModelProfileRegistry()
-        model_registry.load_all()
-        from chrys.service.plugins.runtime import discover_profiles
-
-        discover_profiles(root, registry, model_registry)
+        try:
+            registry, model_registry = load_local_profiles(root, read_only=selected is not None)
+        except ConfigError as exc:
+            parser.exit(1, f"{render_str(Localizer(bootstrap.loaded.settings.locale), exc.display)}\n")
         loaded = _apply_startup_active_model_selection(parser, bootstrap.loaded, model_registry, args.model)
         state_store = JsonFileStateStore()
         session_title_updater = SessionTitleUpdater(bus, state_store)
@@ -1956,16 +1930,15 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
             on_buddy_successful_turn()
             session_title_updater.on_turn_finished()
 
-        engine = assemble_agent_engine(
+        engine = build_interactive_engine(
             bus,
-            loaded_settings=loaded,
-            agent_registry=registry,
-            state_store=state_store,
-            model_registry=model_registry,
+            loaded,
+            registry,
+            model_registry,
+            state_store,
             on_successful_turn=_on_successful_turn,
             on_turn_started=session_title_updater.on_turn_started,
             surface=SessionSurface.TUI,
-            record_hook_runs=True,
         )
 
         # Last before the app runs: Textual would type the terminal's replies into the prompt as keys.

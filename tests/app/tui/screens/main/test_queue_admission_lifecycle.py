@@ -239,6 +239,8 @@ async def test_edit_before_submit_message_dispatch_survives_successful_admission
         if outcome == "fresh_turn":
             await _finish_old_turn(bus)
             event.started_turn = True
+        else:
+            event.queued = True
 
     await bus.subscribe(UserMessage, admit)
     settings, registry = make_mock_settings_and_registry()

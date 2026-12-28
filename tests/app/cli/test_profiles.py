@@ -12,6 +12,7 @@ import pytest
 from chrys.app.cli import profiles as profiles_cli
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings
+from chrys.orchestration import local_session
 from chrys.orchestration.startup import RuntimeBootstrap
 from chrys.service.profiles.agents.schema import AcpAgentConfig, AgentProfile, ModelConfig
 from chrys.service.profiles.models.schema import ModelProfile
@@ -57,7 +58,8 @@ def _patch_runtime(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
         return RuntimeBootstrap(loaded=LoadedSettings(settings=settings, provenance={}))
 
     monkeypatch.setattr(profiles_cli, "bootstrap_runtime", fake_bootstrap_runtime)
-    monkeypatch.setattr(profiles_cli, "AgentProfileRegistry", FakeAgentRegistry)
+    monkeypatch.setattr(local_session, "AgentProfileRegistry", FakeAgentRegistry)
+    monkeypatch.setattr(local_session, "ModelProfileRegistry", FakeModelRegistry)
     monkeypatch.setattr(profiles_cli, "ModelProfileRegistry", FakeModelRegistry)
 
 

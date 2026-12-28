@@ -23,7 +23,7 @@ import base64
 import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Literal
 
 from chrys.app.tui.terminal.title import (
     app_terminal_title_writer,
@@ -56,13 +56,11 @@ from chrys.foundation.events.types import (
     WorkflowRunFinished,
 )
 from chrys.foundation.models.ask_user import AskUserQuestion
+from chrys.sdk import EventSubscription, SessionEvents
 from chrys.service.workflows.outcomes import run_status
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable
-
-    from chrys.foundation.events.bus import EventBus
-    from chrys.foundation.events.types import Event, InvocationEvent
+    from chrys.foundation.events.types import InvocationEvent
     from chrys.foundation.models.invocations import InvocationOrigin
 
 type ProgramState = Literal["idle", "working", "done", "blocked", "error"]
@@ -187,11 +185,10 @@ class ProgramStatusReporter:
     are compared with the last one that was successfully written.
     """
 
-    def __init__(self, bus: EventBus, *, app_provider: Callable[[], object]) -> None:
-        self._bus = bus
+    def __init__(self, events: SessionEvents, *, app_provider: Callable[[], object]) -> None:
+        self._events = events
         self._app_provider = app_provider
         self._last: _ProgramStatusRecord | None = None
-        self._subscribed = False
         # Pending human decisions, each keyed by the id that resolves it.
         self._approvals: dict[str, str] = {}
         self._judging: dict[str, str] = {}
@@ -205,51 +202,39 @@ class ProgramStatusReporter:
         self._outcome: _ProgramStatusRecord | None = None
         self._interrupted = False
         self._session_id = ""
-        # Bound methods are held once so unsubscribe gets the same handlers
-        # subscribe registered. The handler parameter stays ``Any`` so one
-        # heterogeneous table serves every event type, exactly like the main
-        # screen's subscription table.
-        self._entries: tuple[tuple[type[Event], Callable[[Any], Awaitable[None]]], ...] = (
-            (ExecutionChanged, self.on_execution_changed),
-            (UserInterrupt, self.on_user_interrupt),
-            (InvocationMessage, self.on_invocation_message),
-            (Error, self.on_error),
-            (ApprovalRequest, self.on_approval_request),
-            (ApprovalReviewed, self.on_approval_reviewed),
-            (ApprovalResponse, self.on_approval_response),
-            (ApprovalCancelled, self.on_approval_cancelled),
-            (QuestionToUser, self.on_question_to_user),
-            (AskUserResponse, self.on_ask_user_response),
-            (AskUserTimedOut, self.on_ask_user_timed_out),
-            (InvocationPaused, self.on_invocation_paused),
-            (InvocationResumed, self._release_pause),
-            (InvocationAborted, self._release_pause),
-            (InvocationCascadeAborted, self._release_pause),
-            (InvocationSettled, self._release_pause),
-            (WorkflowNodeAskUser, self.on_workflow_node_ask_user),
-            (WorkflowNodeAnswered, self.on_workflow_node_answered),
-            (WorkflowNodeStateChanged, self.on_workflow_node_state_changed),
-            (WorkflowRunFinished, self.on_workflow_run_finished),
-            (SessionReady, self.on_session_ready),
-            (SessionRestored, self.on_session_restored),
+        self._entries = (
+            EventSubscription(ExecutionChanged, self.on_execution_changed),
+            EventSubscription(UserInterrupt, self.on_user_interrupt),
+            EventSubscription(InvocationMessage, self.on_invocation_message),
+            EventSubscription(Error, self.on_error),
+            EventSubscription(ApprovalRequest, self.on_approval_request),
+            EventSubscription(ApprovalReviewed, self.on_approval_reviewed),
+            EventSubscription(ApprovalResponse, self.on_approval_response),
+            EventSubscription(ApprovalCancelled, self.on_approval_cancelled),
+            EventSubscription(QuestionToUser, self.on_question_to_user),
+            EventSubscription(AskUserResponse, self.on_ask_user_response),
+            EventSubscription(AskUserTimedOut, self.on_ask_user_timed_out),
+            EventSubscription(InvocationPaused, self.on_invocation_paused),
+            EventSubscription(InvocationResumed, self._release_pause),
+            EventSubscription(InvocationAborted, self._release_pause),
+            EventSubscription(InvocationCascadeAborted, self._release_pause),
+            EventSubscription(InvocationSettled, self._release_pause),
+            EventSubscription(WorkflowNodeAskUser, self.on_workflow_node_ask_user),
+            EventSubscription(WorkflowNodeAnswered, self.on_workflow_node_answered),
+            EventSubscription(WorkflowNodeStateChanged, self.on_workflow_node_state_changed),
+            EventSubscription(WorkflowRunFinished, self.on_workflow_run_finished),
+            EventSubscription(SessionReady, self.on_session_ready),
+            EventSubscription(SessionRestored, self.on_session_restored),
         )
 
     async def subscribe(self) -> None:
         """Register every handler, then establish the idle root record."""
-        if self._subscribed:
-            return
-        for event_type, handler in self._entries:
-            await self._bus.subscribe(event_type, handler)
-        self._subscribed = True
+        await self._events.observe(*self._entries)
         self._refresh()
 
     async def unsubscribe(self) -> None:
         """Remove every registered handler."""
-        if not self._subscribed:
-            return
-        for event_type, handler in self._entries:
-            await self._bus.unsubscribe(event_type, handler)
-        self._subscribed = False
+        await self._events.close()
 
     async def close(self) -> None:
         """Report idle for a quit-in-progress, then stop reporting.

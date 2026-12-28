@@ -4,27 +4,43 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal
+from datetime import datetime
+from types import MethodType
+from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentProfileSwitch,
+    ApprovalAutoFulfillBlocked,
     ApprovalDefaultWrite,
     ApprovalModeResult,
+    ApprovalResponse,
+    AskUserResponse,
+    BackgroundTaskStop,
     Error,
     Event,
+    HookConfirmationResponse,
+    InvocationAbortRequested,
+    InvocationRetryRequested,
     ModelProfileSwitched,
     ProfileSwitched,
+    RetryWaitSkip,
+    SessionClear,
+    SessionNew,
     SessionOnlySwitch,
+    SessionRestore,
     SessionTransitionResult,
     SetApprovalMode,
     SetModelProfile,
     SettingsReload,
     SettingsReloaded,
+    ShellToBackground,
+    SleepSkip,
     UserInjectCancel,
     UserInjectSteer,
     UserInterrupt,
@@ -33,6 +49,7 @@ from chrys.foundation.events.types import (
     UserRollback,
     Warning,
 )
+from chrys.foundation.models.workspace_operations import WorkspaceOperation
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mutations.rollback_preview import RollbackPreview
 
@@ -52,11 +69,15 @@ __all__ = [
     "Cancelled",
     "EndTurn",
     "Errored",
+    "EventSubscription",
+    "InputReceipt",
     "Refused",
     "RetryUnavailable",
     "RollbackPreview",
+    "SessionEvents",
     "SessionRollbacks",
     "SessionSettings",
+    "SessionTransitions",
     "SessionTurns",
     "SetModelProfile",
     "SettingsChange",
@@ -66,8 +87,66 @@ __all__ = [
     "TurnObserver",
     "TurnOutcome",
     "WorkflowSummary",
+    "is_input_refusal",
     "list_workflows",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class EventSubscription[E: Event]:
+    """A notification type paired with its ordered handler."""
+
+    event_type: type[E]
+    handler: Callable[[E], Awaitable[None]] = field(hash=False)
+
+
+type SessionResponse = (
+    ApprovalResponse
+    | ApprovalAutoFulfillBlocked
+    | AskUserResponse
+    | HookConfirmationResponse
+    | InvocationRetryRequested
+    | InvocationAbortRequested
+    | RetryWaitSkip
+    | ShellToBackground
+    | SleepSkip
+    | BackgroundTaskStop
+)
+
+
+class SessionEvents:
+    """A single consumer's session lifetime, independent of any one prompt stream."""
+
+    def __init__(self, bus: EventBus) -> None:
+        self._bus = bus
+        self._subscriptions: dict[tuple[type[Event], MethodType | int], Callable[[Event], Awaitable[None]]] = {}
+
+    async def observe(self, *subscriptions: EventSubscription[Any]) -> None:
+        """Await each handler inline so a result cannot overtake mounting its tool card."""
+        for entry in subscriptions:
+            # Re-reading a bound method creates a new object. Other callables can be
+            # value-equal while belonging to different consumers.
+            handler = entry.handler
+            key = (entry.event_type, handler if isinstance(handler, MethodType) else id(handler))
+            if key in self._subscriptions:
+                continue
+
+            # Give each registration its own identity for EventBus.unsubscribe.
+            def deliver(event: Event, subscription: EventSubscription[Any] = entry) -> Awaitable[None]:
+                return subscription.handler(event)
+
+            await self._bus.subscribe(entry.event_type, deliver)
+            self._subscriptions[key] = deliver
+
+    async def respond(self, response: SessionResponse) -> None:
+        """Send a decision directly, even while the view is rendering another event."""
+        await self._bus.publish(response)
+
+    async def close(self) -> None:
+        """Detach only this consumer, leaving other views and the session running."""
+        while self._subscriptions:
+            (event_type, _), deliver = self._subscriptions.popitem()
+            await self._bus.unsubscribe(event_type, deliver)
 
 
 class ApprovalModes:
@@ -151,25 +230,138 @@ TurnOutcome = EndTurn | Cancelled | Errored | Refused
 type TurnObserver = Callable[[Event], Awaitable[None]]
 
 
+_SUBMIT_BLOCKING_ERROR_CODES = {
+    "image_attachment_error",
+    "vision_unsupported",
+    "hook_blocked",
+    "not_ready",
+    "prompt_admission_conflict",
+    "plugin_build_stale",
+    "plugin_route_unavailable",
+    "retry_missing_user_anchor",
+    "working_dir_missing",
+    "workflow_active",
+    # A prompt shortcut's message: its commands failed, its shortcut is gone from this
+    # working folder, or a turn started meanwhile; or the switch it asked for named
+    # an agent or model that is gone.
+    "prompt_shortcut_command_failed",
+    "prompt_shortcut_unavailable",
+    "prompt_shortcut_busy",
+    "profile_not_found",
+    "model_profile_not_found",
+}
+
+
+def is_input_refusal(event: Error | Warning) -> bool:
+    """Only inline refusals belong to the submit. A running turn keeps its own errors."""
+    if isinstance(event, Warning):
+        return event.code in {
+            "image_attachment_error",
+            "image_attachment_retry_unsupported",
+            "image_attachment_while_running",
+            "sub_agent_paused",
+        }
+    return event.code in _SUBMIT_BLOCKING_ERROR_CODES or event.code.startswith("runtime_mutation_")
+
+
+type InputRefusal = Error | Warning | AgentLoadFailed
+type InputStatus = Literal["started", "queued", "retry", "switched", "refused", "cancelled"]
+
+
+@dataclass(frozen=True, slots=True)
+class InputReceipt:
+    """Admission only. Queued text is delivered later through UserInjectResult."""
+
+    status: InputStatus
+    request_id: str
+    timestamp: datetime
+    text: str = ""
+    client_message_id: str | None = None
+    injection_id: str | None = None
+    contents: tuple[Any, ...] | None = None
+    refusal: InputRefusal | None = None
+    model_left_out: bool = False
+
+
+# Input and settings listeners can dispatch each other inline. Only the innermost
+# request owns replies until its publish returns.
+_receipt_owner: ContextVar[object | None] = ContextVar("receipt_owner", default=None)
+
+
 class TurnInputs:
     """Ordered admission for interactive clients. Acknowledgements precede rendering."""
 
     def __init__(self, bus: EventBus) -> None:
         self._bus = bus
 
-    async def submit(self, command: UserMessage | UserRetry | SessionOnlySwitch) -> None:
-        """The engine fills the receipt in place, including prepared images and retry acceptance."""
-        await self._bus.publish(command, isolate_handler_cancellation=True)
+    async def submit(self, command: UserMessage | UserRetry | SessionOnlySwitch) -> InputReceipt:
+        owner = asyncio.current_task()
+        request = object()
+        refusal: InputRefusal | None = None
 
-    async def cancel(self, session_id: str | None = None) -> None:
-        await self._bus.publish(UserInterrupt(session_id=session_id), isolate_handler_cancellation=True)
+        async def capture(event: InputRefusal) -> None:
+            nonlocal refusal
+            if _receipt_owner.get() is not request or asyncio.current_task() is not owner or refusal is not None:
+                return
+            if isinstance(event, AgentLoadFailed) or is_input_refusal(event):
+                refusal = event
 
-    async def withdraw(self, injection_id: str) -> None:
-        await self._bus.publish(UserInjectCancel(injection_id=injection_id))
+        admission = SessionEvents(self._bus)
+        try:
+            await admission.observe(EventSubscription(Error, capture), EventSubscription(Warning, capture))
+            if isinstance(command, SessionOnlySwitch):
+                await admission.observe(EventSubscription(AgentLoadFailed, capture))
+            with _receipt_owner.set(request):
+                await self._bus.publish(command, isolate_handler_cancellation=True)
+        finally:
+            await admission.close()
+
+        if isinstance(command, SessionOnlySwitch):
+            return InputReceipt(
+                "switched" if command.applied else "refused",
+                command.event_id,
+                command.timestamp,
+                refusal=None if command.applied else refusal,
+                model_left_out=command.model_left_out,
+            )
+        status: InputStatus = "cancelled" if command.cancel_requested or command.admission_cancelled else "refused"
+        contents = None
+        injection_id = None
+        if isinstance(command, UserRetry):
+            if command.accepted:
+                status = "retry"
+        else:
+            injection_id = command.injection_id
+            if command.started_turn:
+                status = "started"
+                if command.prepared_contents is not None:
+                    contents = tuple(command.prepared_contents)
+            elif command.queued:
+                status = "queued"
+        return InputReceipt(
+            status=status,
+            request_id=command.event_id,
+            timestamp=command.timestamp,
+            text=command.text,
+            client_message_id=command.client_message_id,
+            injection_id=injection_id,
+            contents=contents,
+            refusal=refusal if status == "refused" else None,
+        )
+
+    async def cancel(self, session_id: str | None = None) -> bool:
+        """Acknowledge the interrupt request. The turn settles independently."""
+        return await self._control(UserInterrupt(session_id=session_id))
+
+    async def withdraw(self, injection_id: str) -> bool:
+        return await self._control(UserInjectCancel(injection_id=injection_id))
 
     async def steer(self, injection_id: str) -> bool:
-        action = UserInjectSteer(injection_id=injection_id)
-        await self._bus.publish(action)
+        return await self._control(UserInjectSteer(injection_id=injection_id))
+
+    async def _control(self, action: UserInterrupt | UserInjectCancel | UserInjectSteer) -> bool:
+        with _receipt_owner.set(None):
+            await self._bus.publish(action, isolate_handler_cancellation=True)
         return action.accepted
 
 
@@ -215,6 +407,24 @@ class SessionTurns:
                 if observe is not None:
                     await observe(item)
         raise RuntimeError("Session ended without a turn outcome.")
+
+
+class SessionTransitions:
+    """Start fresh, clear or restore using the engine's single transition transaction."""
+
+    def __init__(self, bus: EventBus) -> None:
+        self._bus = bus
+
+    async def apply(self, command: SessionNew | SessionClear | SessionRestore) -> SessionTransitionResult | None:
+        """Leave the receipt on the request too if cancellation crosses the commit point."""
+        if (
+            isinstance(command, SessionRestore)
+            and command.workspace_id
+            and command.workspace_operation == WorkspaceOperation.NONE
+        ):
+            command.workspace_operation = WorkspaceOperation.SELECT
+        await self._bus.publish(command)
+        return command.result
 
 
 class SessionRollbacks:
@@ -296,7 +506,6 @@ def list_workflows(catalog: WorkflowCatalog) -> tuple[list[WorkflowSummary], tup
 
 type SettingsChange = AgentProfileSwitch | SetModelProfile | SettingsReload
 type SettingsUpdate = ProfileSwitched | ModelProfileSwitched | SettingsReloaded
-_settings_request: ContextVar[object | None] = ContextVar("settings_request", default=None)
 
 
 @dataclass(frozen=True)
@@ -355,7 +564,7 @@ class SessionSettings:
 
         async def collect(event: SettingsUpdate | Error | AgentLoadFailed | Warning) -> None:
             nonlocal result
-            if _settings_request.get() is not request:
+            if _receipt_owner.get() is not request:
                 return
             if sid is not None and sid != event.session_id:
                 return
@@ -367,7 +576,7 @@ class SessionSettings:
                 result = event
 
         topics = (expected, Error, AgentLoadFailed, Warning)
-        with _settings_request.set(request):
+        with _receipt_owner.set(request):
             for topic in topics:
                 await self._bus.subscribe(topic, collect)
             try:

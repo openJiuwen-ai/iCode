@@ -39,6 +39,7 @@ from chrys.foundation.events.types import (
 from chrys.orchestration.engine.run.active_injection import ActiveTurnInjector
 from chrys.orchestration.engine.state.machine import EngineState, Trigger
 from chrys.orchestration.engine.trajectory import TrajectoryRecorder
+from chrys.sdk import TurnInputs
 from chrys.service.agent_middleware.injection import InjectionMiddleware
 from chrys.service.agent_middleware.system_reminder import CurrentRunReminderScope, CurrentRunReminderTarget
 from chrys.service.hooks.events import HookEvent
@@ -338,17 +339,26 @@ class _TrajectoryRecorderWithContext:
         return self._context
 
 
+async def _cancelled_display(_result: UserInjectResult) -> None:
+    raise asyncio.CancelledError
+
+
 @pytest.mark.asyncio
 async def test_cancel_removes_queued_injection_and_approval_context() -> None:
     """A queued injection is withdrawn from the middleware and judge context."""
     host = _Host(executor_running=True)
     host.session.hook_manager = _PromptHookManager(HookDecision(system_reminders=["hook context"]))
     _install_active_run(host)
+    await host._bus.subscribe(UserInjectResult, _cancelled_display)
     results = await _collect_inject_results(host._bus)
 
     try:
         event = UserMessage(text="change of plans", injection_id="inj-1")
-        await on_user_message(host, event)
+        await host._bus.subscribe(UserMessage, lambda message: on_user_message(host, message))
+        await host._bus.subscribe(UserInjectCancel, lambda action: on_user_inject_cancel(host, action))
+        inputs = TurnInputs(host._bus)
+        receipt = await inputs.submit(event)
+        assert receipt.status == "queued" and receipt.injection_id == "inj-1"
         # Queued into the live run: the frontend keeps showing it as pending.
         assert event.started_turn is False
         assert host.current.loaded.bindings.approval_context == ["change of plans"]
@@ -356,7 +366,8 @@ async def test_cancel_removes_queued_injection_and_approval_context() -> None:
         assert host.current.loaded.reminder_middleware.queued == []
         assert host.current.loaded.bindings.injected_reminders == [("hook context",)]
 
-        await on_user_inject_cancel(host, UserInjectCancel(injection_id="inj-1"))
+        assert await inputs.withdraw("inj-1")
+        assert not await inputs.withdraw("inj-1")
     finally:
         await _cancel_active_run(host)
 
@@ -510,14 +521,19 @@ async def test_cancel_during_admission_aborts_before_commit() -> None:
     host = _Host(executor_running=True)
     host.session.hook_manager = _BlockingPromptHookManager(HookDecision(system_reminders=["from hook"]))
     _install_active_run(host)
+    await host._bus.subscribe(UserInjectResult, _cancelled_display)
     results = await _collect_inject_results(host._bus)
 
-    task = asyncio.create_task(on_user_message(host, UserMessage(text="withdraw me", injection_id="inj-1")))
+    await host._bus.subscribe(UserMessage, lambda message: on_user_message(host, message))
+    await host._bus.subscribe(UserInjectCancel, lambda action: on_user_inject_cancel(host, action))
+    inputs = TurnInputs(host._bus)
+    task = asyncio.create_task(inputs.submit(UserMessage(text="withdraw me", injection_id="inj-1")))
     try:
         await asyncio.wait_for(host.session.hook_manager.entered.wait(), timeout=5.0)
-        await on_user_inject_cancel(host, UserInjectCancel(injection_id="inj-1"))
+        assert await inputs.withdraw("inj-1")
         host.session.hook_manager.release.set()
-        await asyncio.wait_for(task, timeout=5.0)
+        receipt = await asyncio.wait_for(task, timeout=5.0)
+        assert receipt.status == "cancelled" and receipt.injection_id == "inj-1"
     finally:
         host.session.hook_manager.release.set()
         with contextlib.suppress(asyncio.CancelledError):
@@ -530,6 +546,49 @@ async def test_cancel_during_admission_aborts_before_commit() -> None:
     assert [(r.consumed, r.injection_id) for r in results] == [(False, "inj-1")]
     # The admission observed and consumed the mark on its way out.
     assert host._turn_state.cancelled_injection_ids == set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consumed", [False, True])
+async def test_withdraw_during_post_queue_refresh(monkeypatch: pytest.MonkeyPatch, consumed: bool) -> None:
+    """A refresh can outlive delivery, and its cancellation cannot undo admission."""
+    host = _Host(executor_running=True)
+    inputs = TurnInputs(host._bus)
+    await host._bus.subscribe(UserMessage, lambda message: on_user_message(host, message))
+    await host._bus.subscribe(UserInjectCancel, lambda action: on_user_inject_cancel(host, action))
+    queue = host.current.loaded.bindings.injection
+    withdrawals = []
+
+    async def refresh(*_args, **_kwargs) -> None:
+        if consumed:
+            assert [item.text for item in queue.drain_pending()] == ["queued text"]
+        withdrawals.append(await inputs.withdraw("inj-1"))
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(ActiveTurnInjector, "_publish_staged_runtime_skill_refresh", refresh)
+    _install_active_run(host)
+    try:
+        receipt = await inputs.submit(UserMessage(text="queued text", injection_id="inj-1"))
+        assert withdrawals == [not consumed]
+        assert receipt.status == "queued"
+        assert not queue.has_pending
+    finally:
+        await _cancel_active_run(host)
+
+
+@pytest.mark.asyncio
+async def test_reused_message_reports_only_the_current_admission() -> None:
+    host = _Host()
+    inputs = TurnInputs(host._bus)
+    await host._bus.subscribe(UserMessage, lambda message: on_user_message(host, message))
+    message = UserMessage(text="one")
+    assert (await inputs.submit(message)).status == "started"
+    await host._turn_state.lease.run_task
+    host.session.hook_manager.decision = HookDecision(blocked=True, block_reason="blocked")
+    receipt = await inputs.submit(message)
+    assert receipt.status == "refused"
+    assert receipt.refusal is not None and receipt.refusal.code == "hook_blocked"
+    assert host.run_texts == ["one"]
 
 
 @pytest.mark.asyncio
@@ -633,7 +692,10 @@ async def test_uncancelled_submit_with_injection_id_still_starts_fresh_turn(remi
         install_loaded_agent(host, reminder_middleware=None)
 
     event = UserMessage(text="still wanted", injection_id="inj-1")
-    await on_user_message(host, event)
+    await host._bus.subscribe(UserMessage, lambda message: on_user_message(host, message))
+    receipt = await TurnInputs(host._bus).submit(event)
+    assert receipt.status == "started" and receipt.request_id == event.event_id
+    assert receipt.text == event.text and receipt.injection_id == "inj-1"
     # Marked before the publish returns, so the frontend shows a new turn
     # rather than an injection still waiting for its run — and returned
     # before the run's task could start, so its first events find that turn.

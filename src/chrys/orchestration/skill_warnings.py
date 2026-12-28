@@ -33,5 +33,6 @@ async def publish_skill_warnings(
                 message=warning.message,
                 display_message=warning.display_message,
                 session_id=session_id,
-            )
+            ),
+            isolate_handler_cancellation=True,
         )

@@ -192,10 +192,11 @@ async def test_continue_shows_waiting_feedback_until_new_activity(tmp_path: Path
     entered = asyncio.Event()
     release = asyncio.Event()
 
-    async def admit(_event: UserRetry) -> None:
+    async def admit(event: UserRetry) -> None:
         entered.set()
         await release.wait()
-        if activity == "rejected":
+        event.accepted = activity != "rejected"
+        if not event.accepted:
             await bus.publish(Error(code="retry_missing_user_anchor", message="Cannot continue."))
 
     await bus.subscribe(UserRetry, admit)
@@ -357,9 +358,14 @@ async def test_continue_shows_waiting_feedback_until_new_activity(tmp_path: Path
 
 
 async def test_continue_shows_resuming_while_waiting_for_the_transcript(tmp_path: Path) -> None:
+    async def resume(event: UserRetry) -> None:
+        event.accepted = True
+
+    bus = EventBus()
+    await bus.subscribe(UserRetry, resume)
     settings, registry = make_mock_settings_and_registry()
     app = make_chrys_app(
-        tmp_path, engine=SessionGenerationEngine(), event_bus=EventBus(), settings=settings, model_registry=registry
+        tmp_path, engine=SessionGenerationEngine(), event_bus=bus, settings=settings, model_registry=registry
     )
     app.animation_level = "none"
     async with app.run_test(size=(100, 30)) as pilot:

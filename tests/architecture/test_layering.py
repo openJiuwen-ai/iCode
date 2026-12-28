@@ -1668,7 +1668,6 @@ def _engine_component_access_violations(source: str, module: str) -> list[tuple[
     # These names denote admission records, a kernel session, and a recorder method.
     record_reads = {
         (("execution", "PreAdmissionPreparationTracker", "preparation"), "self.current.preparation"),
-        (("run/active_injection", "_PreparationOwnership", "hand_off"), "self.tracker.current"),
         (("run/resume", "TurnResumePolicy", "retry_request"), "self.backend.session"),
         (("run/resume", "TurnResumePolicy", "retry_request"), "self.backend.session.state"),
         (
@@ -1767,7 +1766,6 @@ def test_component_access_guard_accepts_direct_dependencies_and_owned_records(so
             "self.current.preparation",
             "self.current.writer",
         ),
-        ("run/active_injection", "_PreparationOwnership", "hand_off", "self.tracker.current", "self.tracker.session"),
         (
             "run/resume",
             "TurnResumePolicy",

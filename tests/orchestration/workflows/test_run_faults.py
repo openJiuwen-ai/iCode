@@ -57,6 +57,7 @@ from chrys.orchestration.session_host import HeadlessRunError, WorkflowRunReject
 from chrys.orchestration.workflows.agent_node import WorkflowAgentShell
 from chrys.orchestration.workflows.preview import PreparedWorkflow
 from chrys.orchestration.workflows.worker_client import WorkflowWorkerClient
+from chrys.sdk import TurnInputs
 from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEventMiddleware
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.session.persistence import SessionPersistence
@@ -490,8 +491,11 @@ async def test_the_session_is_frozen_while_a_run_is_active(tmp_path: Path, monke
             assert host.engine.is_turn_lifecycle_active
             assert host.engine.workflows.active_run_id == run_id
 
-            await bus.publish(UserMessage(text="hello", session_id=session_id))
-            await bus.publish(UserRetry(session_id=session_id))
+            inputs = TurnInputs(bus)
+            for command in (UserMessage(text="hello", session_id=session_id), UserRetry(session_id=session_id)):
+                receipt = await inputs.submit(command)
+                assert receipt.status == "refused"
+                assert isinstance(receipt.refusal, Error) and receipt.refusal.code == "workflow_active"
             await bus.publish(rollback_command := UserRollback(target_turn=0, session_id=session_id))
             await bus.publish(new_command := SessionNew(session_id=session_id))
             await bus.publish(SessionFork(session_id=session_id))

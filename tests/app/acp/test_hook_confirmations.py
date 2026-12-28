@@ -27,6 +27,7 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import HookConfirmationRequest, HookConfirmationResponse, Warning
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE
 from chrys.orchestration.session_host import EndTurn
+from chrys.sdk import SessionEvents
 from chrys.service.hooks.confirmation import HookConfirmationResult, HookConfirmationService
 from chrys.service.hooks.operation import HookOperation
 from tests.app.acp._server_fakes import (
@@ -49,7 +50,7 @@ async def _setup(client: _FakeClient) -> tuple[EventBus, HookConfirmationService
     bus = EventBus()
     service = HookConfirmationService(bus=bus, enabled=True)
     await service.start()
-    adapter = AcpSessionHookConfirmations(_SESSION, bus, lambda: client)  # type: ignore[arg-type,return-value]
+    adapter = AcpSessionHookConfirmations(_SESSION, SessionEvents(bus), lambda: client)  # type: ignore[arg-type,return-value]
     await adapter.subscribe()
     return bus, service, adapter
 
@@ -314,7 +315,7 @@ async def test_closing_right_after_a_claim_answers_it_unavailable_exactly_once()
     # answer: from the task when it ran (the client failed), from the close when it never did.
     client = _FakeClient(permission_exc=RuntimeError("client went away"))
     bus = EventBus()
-    adapter = AcpSessionHookConfirmations(_SESSION, bus, lambda: client)  # type: ignore[arg-type,return-value]
+    adapter = AcpSessionHookConfirmations(_SESSION, SessionEvents(bus), lambda: client)  # type: ignore[arg-type,return-value]
     await adapter.subscribe()
     answers: list[str] = []
 
@@ -538,7 +539,7 @@ async def test_an_answer_counts_when_given_however_long_the_card_takes_to_settle
     bus = EventBus()
     service = HookConfirmationService(bus=bus, enabled=True, timeout_seconds=30)
     await service.start()
-    adapter = AcpSessionHookConfirmations(_SESSION, bus, lambda: client)  # type: ignore[arg-type,return-value]
+    adapter = AcpSessionHookConfirmations(_SESSION, SessionEvents(bus), lambda: client)  # type: ignore[arg-type,return-value]
     await adapter.subscribe()
 
     result = await asyncio.wait_for(_ask(service, _tool_operation()), timeout=5)

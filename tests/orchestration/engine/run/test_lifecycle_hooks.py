@@ -23,6 +23,7 @@ from chrys.foundation.events.types import (
     RuntimeSkillDetails,
     UserInject,
     UserInjectResult,
+    UserInterrupt,
     UserMessage,
     UserRetry,
     Warning,
@@ -35,11 +36,13 @@ from chrys.foundation.trajectory.context import TrajectoryContext
 from chrys.foundation.trajectory.event_types import EventType
 from chrys.kernel import Content, Message
 from chrys.orchestration.engine.execution import PendingRetry, RetryInput
+from chrys.orchestration.engine.run.coordinator import TurnCoordinator
 from chrys.orchestration.engine.run.finalizer import _expire_current_run_scope
 from chrys.orchestration.engine.run.retry import RetryCoordinator
 from chrys.orchestration.engine.run.runtime_skills import RuntimeSkillRefresher
 from chrys.orchestration.engine.run.turn_hooks import PromptSubmitGate
 from chrys.orchestration.engine.state.machine import EngineState, Trigger
+from chrys.sdk import TurnInputs
 from chrys.service.agent_middleware.system_reminder import CurrentRunReminderScope, CurrentRunReminderTarget
 from chrys.service.hooks.events import HookEvent
 from chrys.service.hooks.manager import HookManager
@@ -56,8 +59,8 @@ from tests.support.turn_services import make_turn_coordinator, make_turn_retry
 from tests.support.waiting import wait_for
 
 
-async def on_user_message(host: object, event: UserMessage) -> None:
-    await make_turn_coordinator(
+def _coordinator(host: _Host) -> TurnCoordinator:
+    return make_turn_coordinator(
         current=host.current,
         session=host.session,
         turn_state=host._turn_state,
@@ -69,39 +72,19 @@ async def on_user_message(host: object, event: UserMessage) -> None:
         trajectory_recorder=host._trajectory_recorder,
         run_and_save=host.run_and_save,
         retry_and_save=host.retry_and_save,
-    ).on_user_message(event)  # type: ignore[arg-type]
+    )
 
 
-async def on_user_retry(host: object, event: UserRetry) -> None:
-    await make_turn_coordinator(
-        current=host.current,
-        session=host.session,
-        turn_state=host._turn_state,
-        permits=host.permits,
-        loader=host.loader,
-        bus=host._bus,
-        fsm=host._fsm,
-        history=host._history,
-        trajectory_recorder=host._trajectory_recorder,
-        run_and_save=host.run_and_save,
-        retry_and_save=host.retry_and_save,
-    ).on_user_retry(event)  # type: ignore[arg-type]
+async def on_user_message(host: _Host, event: UserMessage) -> None:
+    await _coordinator(host).on_user_message(event)
 
 
-async def on_user_inject(host: object, event: UserInject) -> None:
-    await make_turn_coordinator(
-        current=host.current,
-        session=host.session,
-        turn_state=host._turn_state,
-        permits=host.permits,
-        loader=host.loader,
-        bus=host._bus,
-        fsm=host._fsm,
-        history=host._history,
-        trajectory_recorder=host._trajectory_recorder,
-        run_and_save=host.run_and_save,
-        retry_and_save=host.retry_and_save,
-    ).on_user_inject(event)  # type: ignore[arg-type]
+async def on_user_retry(host: _Host, event: UserRetry) -> None:
+    await _coordinator(host).on_user_retry(event)
+
+
+async def on_user_inject(host: _Host, event: UserInject) -> None:
+    await _coordinator(host).on_user_inject(event)
 
 
 class _PromptHookManager:
@@ -145,6 +128,9 @@ class _BlockingPromptHookManager:
 
 
 class _Executor:
+    def invalidate_active(self, cause: str) -> None:
+        pass
+
     def __init__(self, *, running: bool = False) -> None:
         self.running = running
         self.trajectory_context = None
@@ -414,6 +400,9 @@ class _Host:
 
 
 class _TrajectoryRecorder:
+    def interrupt_requested_soon(self) -> None:
+        pass
+
     def __init__(self, context: Any = None) -> None:
         self._context = context
 
@@ -822,7 +811,9 @@ async def test_user_retry_text_allowed_by_user_prompt_submit_hook() -> None:
     host = _Host(decision=HookDecision(system_reminders=["remember this"]))
     errors = await _collect_errors(host._bus)
 
-    await on_user_retry(host, UserRetry(text="continue with note"))
+    await host._bus.subscribe(UserRetry, _coordinator(host).on_user_retry)
+    receipt = await TurnInputs(host._bus).submit(UserRetry(text="continue with note", client_message_id="guide"))
+    assert receipt.status == "retry" and receipt.client_message_id == "guide" and receipt.refusal is None
     assert host._turn_state.lease.run_task is not None
     await host._turn_state.lease.run_task
 
@@ -994,6 +985,37 @@ async def test_skill_commit_failure_withdraws_input(route: str, monkeypatch: pyt
         sink.assert_operations_settled()
     finally:
         await _cancel_active_run(host)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command_type", [UserMessage, UserRetry])
+async def test_stop_during_prompt_hook_returns_cancelled_receipt(command_type: type[UserMessage | UserRetry]) -> None:
+    host = _Host(decision=HookDecision())
+    host._turn_state.lease.clear_pending_retry(outcome=PreparationOutcome.DROPPED)
+    hook = _BlockingPromptHookManager(HookDecision())
+    host.session.hook_manager = hook
+    turns = _coordinator(host)
+    await host._bus.subscribe(UserMessage, turns.on_user_message)
+    await host._bus.subscribe(UserRetry, turns.on_user_retry)
+    await host._bus.subscribe(UserInterrupt, turns.on_user_interrupt)
+    inputs = TurnInputs(host._bus)
+    command = command_type(text="check the files")
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        submission = tasks.create_task(inputs.submit(command))
+        await hook.entered.wait()
+        assert await inputs.cancel()
+        hook.release.set()
+
+    assert submission.result().status == "cancelled"
+    assert host.run_texts == host.retry_texts == []
+
+    # Stop belongs to the interrupted submission, even when the client reuses its command.
+    host.finish_runs.set()
+    host.session.hook_manager = _PromptHookManager(HookDecision())
+    receipt = await inputs.submit(command)
+    if host._turn_state.lease.run_task is not None:
+        await host._turn_state.lease.run_task
+    assert receipt.status == ("started" if command_type is UserMessage else "retry")
 
 
 @pytest.mark.asyncio
@@ -1546,11 +1568,18 @@ async def test_user_inject_invalid_scoped_reminder_target_does_not_commit_provid
 
 
 @pytest.mark.asyncio
-async def test_user_inject_publishes_warnings_returned_by_staged_refresh_commit() -> None:
+@pytest.mark.parametrize("cancelled_observer", [None, Warning, AgentRuntimeUpdated])
+async def test_user_inject_publishes_warnings_returned_by_staged_refresh_commit(cancelled_observer) -> None:
+    async def cancelled(event: Warning | AgentRuntimeUpdated) -> None:
+        raise asyncio.CancelledError
+
     warning = SkillProviderWarning(code="skill_load_error", message="Skill 'demo' failed to load")
     host = _Host(decision=HookDecision(), executor_running=True)
     install_loaded_agent(host, skills_provider=_StagedSkillsProvider([], commit_warnings=[warning]))
     _install_active_run(host)
+    if cancelled_observer is not None:
+        await host._bus.subscribe(cancelled_observer, cancelled)
+    updates = await _collect_runtime_updates(host._bus)
     warnings = await _collect_warnings(host._bus)
 
     try:
@@ -1560,6 +1589,7 @@ async def test_user_inject_publishes_warnings_returned_by_staged_refresh_commit(
 
     assert [event.code for event in warnings] == ["skill_load_error"]
     assert warnings[0].message == "Skill 'demo' failed to load"
+    assert len(updates) == 1
 
 
 @pytest.mark.asyncio

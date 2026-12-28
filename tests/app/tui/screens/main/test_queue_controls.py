@@ -28,19 +28,26 @@ from tests.support.tui_helpers import click_when_settled
 from tests.support.waiting import wait_for
 
 
+async def _record_admissions(bus: EventBus) -> list[UserMessage]:
+    messages: list[UserMessage] = []
+
+    async def admit(event: UserMessage) -> None:
+        messages.append(event)
+        event.started_turn = event.injection_id is None
+        event.queued = not event.started_turn
+
+    await bus.subscribe(UserMessage, admit)
+    return messages
+
+
 @pytest.mark.parametrize("terminal", ["completed", "error"])
 @pytest.mark.parametrize("outcome", ["consumed", "abandoned", "missing"])
 async def test_terminal_queue_releases_composer_before_late_outcome(
     tmp_path: Path, terminal: str, outcome: str
 ) -> None:
     bus = EventBus()
-    messages: list[UserMessage] = []
+    messages = await _record_admissions(bus)
 
-    async def admit(event: UserMessage) -> None:
-        messages.append(event)
-        event.started_turn = event.injection_id is None
-
-    await bus.subscribe(UserMessage, admit)
     settings, registry = make_mock_settings_and_registry()
     app = make_chrys_app(tmp_path, event_bus=bus, settings=settings, model_registry=registry)
     async with app.run_test(size=(100, 30)) as pilot:
@@ -88,7 +95,7 @@ async def test_terminal_queue_releases_composer_before_late_outcome(
 
 async def test_rejected_steer_after_terminal_cannot_restore_queue_buttons(tmp_path: Path) -> None:
     bus = EventBus()
-    messages: list[UserMessage] = []
+    messages = await _record_admissions(bus)
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -96,11 +103,6 @@ async def test_rejected_steer_after_terminal_cannot_restore_queue_buttons(tmp_pa
         entered.set()
         await release.wait()
 
-    async def admit(event: UserMessage) -> None:
-        messages.append(event)
-        event.started_turn = event.injection_id is None
-
-    await bus.subscribe(UserMessage, admit)
     await bus.subscribe(UserInjectSteer, hold_steer)
     settings, registry = make_mock_settings_and_registry()
     app = make_chrys_app(tmp_path, event_bus=bus, settings=settings, model_registry=registry)
@@ -140,7 +142,7 @@ async def test_main_screen_queue_controls_keep_one_message_and_the_original_draf
     tmp_path: Path, action: str, submit: str
 ) -> None:
     bus = EventBus()
-    messages: list[UserMessage] = []
+    messages = await _record_admissions(bus)
     controls: list[object] = []
 
     async def on_control(event: UserInjectSteer | UserInjectCancel | UserInterrupt) -> None:
@@ -148,7 +150,6 @@ async def test_main_screen_queue_controls_keep_one_message_and_the_original_draf
         if isinstance(event, UserInjectSteer):
             event.accepted = True
 
-    await bus.subscribe(UserMessage, messages.append)
     await bus.subscribe(UserInjectSteer, on_control)
     await bus.subscribe(UserInjectCancel, on_control)
     await bus.subscribe(UserInterrupt, on_control)
@@ -235,6 +236,7 @@ async def test_queue_and_steering_controls_only_refresh_the_input_row(
     async def promote(event: UserInjectSteer) -> None:
         event.accepted = True
 
+    await _record_admissions(bus)
     await bus.subscribe(UserInjectSteer, promote)
     async with app.run_test(size=(100, 30)) as pilot:
         main = app._main_screen

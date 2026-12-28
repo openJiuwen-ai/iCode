@@ -31,6 +31,7 @@ from chrys.foundation.i18n.formatting import format_message
 
 # Bind the runtime's platform getter before the help test patches the platform module.
 from chrys.foundation.models import session_env as session_env
+from chrys.orchestration.local_session import LocalSession
 from chrys.orchestration.startup import RuntimeBootstrap
 from tests.support.platform_fakes import platform_with_config_dir
 from tests.support.symlinks import junction_or_skip, symlink_or_skip
@@ -413,8 +414,8 @@ def test_main_restores_terminal_when_app_run_raises(
     monkeypatch.setattr(tui_app, "_print_settings_save_failure", lambda _app: calls.append("tell-unsaved"))
     monkeypatch.setattr(tui_app, "ask_terminal", lambda _env, *, enabled: None)
     monkeypatch.setattr(tui_app, "EventBus", object)
-    monkeypatch.setattr(tui_app, "AgentProfileRegistry", _Registry)
-    monkeypatch.setattr(tui_app, "ModelProfileRegistry", _Registry)
+    monkeypatch.setattr("chrys.orchestration.local_session.AgentProfileRegistry", _Registry)
+    monkeypatch.setattr("chrys.orchestration.local_session.ModelProfileRegistry", _Registry)
     monkeypatch.setattr("chrys.service.state.store.JsonFileStateStore", object)
     monkeypatch.setattr("chrys.orchestration.engine.assembly.assemble_agent_engine", _Engine)
 
@@ -542,8 +543,8 @@ def test_main_passes_startup_args_to_app(
 
     monkeypatch.setattr(tui_app, "ask_terminal", _ask_terminal)
     monkeypatch.setattr(tui_app, "EventBus", object)
-    monkeypatch.setattr(tui_app, "AgentProfileRegistry", _AgentRegistry)
-    monkeypatch.setattr(tui_app, "ModelProfileRegistry", _ModelRegistry)
+    monkeypatch.setattr("chrys.orchestration.local_session.AgentProfileRegistry", _AgentRegistry)
+    monkeypatch.setattr("chrys.orchestration.local_session.ModelProfileRegistry", _ModelRegistry)
     monkeypatch.setattr("chrys.service.state.store.JsonFileStateStore", object)
     monkeypatch.setattr("chrys.orchestration.engine.assembly.assemble_agent_engine", _Engine)
 
@@ -569,6 +570,8 @@ def test_main_passes_startup_args_to_app(
         assert snapshot.workspace(workspace.id) == workspace
         assert Path(captured_kwargs["startup_workspace_cwd"]) == bootstrap_roots[0]
         assert workspace.primary_cwd == str(alias)
+    assert captured_engine_kwargs["allow_user_interaction"] is True
+    assert captured_engine_kwargs["initial_approval_mode"] is None
     loaded = captured_engine_kwargs["loaded_settings"]
     assert isinstance(loaded, LoadedSettings)
     # The app must read through the engine's own handle. Anything else — even
@@ -729,7 +732,7 @@ async def test_unmount_drains_title_updater_after_engine_shutdown(
         _program_status_reporter = _Reporter()
         _terminal_graphics = _Graphics()
         _session_title_updater = _Updater()
-        _engine = _Engine()
+        _session = LocalSession(_Engine())
         _gc_freeze = _Freeze()
         _gc_freeze_watchdog = _Timer()
 
@@ -895,7 +898,7 @@ async def test_start_engine_surfaces_early_startup_failure() -> None:
             notifications.append((title, severity, message))
 
     app = object.__new__(ChrysApp)
-    app._engine = _Engine()
+    app._session = LocalSession(_Engine())
     app._locale_controller = tui_i18n.LocaleController(Settings(locale="en"))
     app._startup_session_id = ""
     app._startup_workspace_id = None
@@ -916,7 +919,8 @@ async def test_start_engine_restores_startup_session_after_start() -> None:
         async def prepare(self, profile: object) -> None:
             calls.append(("prepare", profile))
 
-        async def reset_after_failed_startup_restore(self) -> None:
+        async def reset_after_failed_startup_restore(self, *, reload_settings: bool) -> None:
+            assert reload_settings
             calls.append(("reset_restore", None))
 
         async def start(self, profile: object) -> None:
@@ -934,7 +938,7 @@ async def test_start_engine_restores_startup_session_after_start() -> None:
             calls.append(("restore", session_id, allow_while_loading, saved_cwd))
 
     app = object.__new__(ChrysApp)
-    app._engine = _Engine()
+    app._session = LocalSession(_Engine())
     app._locale_controller = tui_i18n.LocaleController(Settings(locale="en"))
     app._state_store = _Store()
     app._startup_session_id = "session-1"
@@ -966,7 +970,8 @@ async def test_start_engine_restores_canonical_startup_session_id() -> None:
         async def prepare(self, profile: object) -> None:
             calls.append(("prepare", profile))
 
-        async def reset_after_failed_startup_restore(self) -> None:
+        async def reset_after_failed_startup_restore(self, *, reload_settings: bool) -> None:
+            assert reload_settings
             calls.append(("reset_restore", None))
 
         async def start(self, profile: object) -> None:
@@ -984,7 +989,7 @@ async def test_start_engine_restores_canonical_startup_session_id() -> None:
             calls.append(("restore", session_id, allow_while_loading, saved_cwd))
 
     app = object.__new__(ChrysApp)
-    app._engine = _Engine()
+    app._session = LocalSession(_Engine())
     app._state_store = _Store()
     app._startup_session_id = "canonicalsess"
     app._startup_workspace_id = None
@@ -1024,6 +1029,7 @@ async def test_explicit_startup_restore_waits_for_choice_and_retries(outcome: st
     app = object.__new__(ChrysApp)
     app._locale_controller = SimpleNamespace(localizer=Localizer("en"))
     app._engine = AsyncMock()
+    app._session = LocalSession(app._engine)
     app._startup_session_id = selector
     app._startup_workspace_id = None
     app._deferred_settings_warnings = []
@@ -1167,7 +1173,8 @@ async def test_startup_sidebar_waits_for_reset_and_choice_without_changing_loadi
     if not start_fails:
         app._show_startup_failure = failed
 
-    async def reset():
+    async def reset(*, reload_settings: bool):
+        assert reload_settings
         assert loading is True
         assert str(panel.query_one(".workspace-empty").render()) == "Loading workspaces"
         calls.append("reset")
@@ -1186,6 +1193,7 @@ async def test_startup_sidebar_waits_for_reset_and_choice_without_changing_loadi
         reset_after_failed_startup_restore=reset,
         start=AsyncMock(side_effect=RuntimeError("startup exploded") if start_fails else None),
     )
+    app._session = LocalSession(app._engine)
     app._choose_new_startup_session = choose
     async with WidgetApp(lambda: panel).run_test():
         # Starting a new session instead leaves the one the launch asked for unopened.
@@ -1214,7 +1222,8 @@ async def test_start_engine_dismisses_startup_modal_before_startup_session_resto
         async def prepare(self, profile: object) -> None:
             calls.append(("prepare", profile))
 
-        async def reset_after_failed_startup_restore(self) -> None:
+        async def reset_after_failed_startup_restore(self, *, reload_settings: bool) -> None:
+            assert reload_settings
             calls.append(("reset_restore", None))
 
         async def start(self, profile: object) -> None:
@@ -1236,7 +1245,7 @@ async def test_start_engine_dismisses_startup_modal_before_startup_session_resto
     monkeypatch.setattr(startup_dialog, "dismiss", lambda result=None: calls.append(("dismiss", result)))
 
     app = object.__new__(ChrysApp)
-    app._engine = _Engine()
+    app._session = LocalSession(_Engine())
     app._state_store = _Store()
     app._startup_session_id = "session-1"
     app._startup_workspace_id = None
@@ -1283,7 +1292,8 @@ async def test_start_engine_cancels_active_startup_modal_before_startup_session_
         async def prepare(self, profile: object) -> None:
             calls.append(("prepare", profile))
 
-        async def reset_after_failed_startup_restore(self) -> None:
+        async def reset_after_failed_startup_restore(self, *, reload_settings: bool) -> None:
+            assert reload_settings
             calls.append(("reset_restore", None))
 
         async def start(self, profile: object) -> None:
@@ -1303,7 +1313,7 @@ async def test_start_engine_cancels_active_startup_modal_before_startup_session_
     monkeypatch.setattr(tui_app.asyncio, "sleep", fake_sleep)
 
     app = object.__new__(ChrysApp)
-    app._engine = _Engine()
+    app._session = LocalSession(_Engine())
     app._state_store = _Store()
     app._startup_session_id = "session-1"
     app._startup_workspace_id = None
@@ -1347,7 +1357,8 @@ async def test_start_engine_drops_deferred_settings_warnings_after_a_successful_
         async def prepare(self, profile: object) -> None:
             calls.append("prepare")
 
-        async def reset_after_failed_startup_restore(self) -> None:
+        async def reset_after_failed_startup_restore(self, *, reload_settings: bool) -> None:
+            assert reload_settings
             calls.append("reset_restore")
 
         async def start(self, profile: object) -> None:
@@ -1372,7 +1383,7 @@ async def test_start_engine_drops_deferred_settings_warnings_after_a_successful_
     await bus.subscribe(Warning, _record)
 
     app = object.__new__(ChrysApp)
-    app._engine = _Engine()
+    app._session = LocalSession(_Engine())
     app._state_store = _Store()
     app._startup_session_id = "session-1"
     app._startup_workspace_id = None
@@ -1400,7 +1411,8 @@ async def test_start_engine_flushes_deferred_settings_warnings_when_falling_back
         async def prepare(self, profile: object) -> None:
             calls.append("prepare")
 
-        async def reset_after_failed_startup_restore(self) -> None:
+        async def reset_after_failed_startup_restore(self, *, reload_settings: bool) -> None:
+            assert reload_settings
             calls.append("reset_restore")
 
         async def start(self, profile: object) -> None:
@@ -1449,7 +1461,7 @@ async def test_start_engine_flushes_deferred_settings_warnings_when_falling_back
     await bus.subscribe(Warning, _record)
 
     app = object.__new__(ChrysApp)
-    app._engine = _Engine()
+    app._session = LocalSession(_Engine())
     app._locale_controller = tui_i18n.LocaleController(Settings(locale="en"))
     app._state_store = _Store()
     app._startup_session_id = "session-1"
@@ -1504,6 +1516,7 @@ async def test_workspace_startup_error_is_localized(tmp_path, locale, outcome, r
         else workspace_not_found("private-selector")
     )
     app._engine = SimpleNamespace(prepare=AsyncMock(), start=AsyncMock(side_effect=failure))
+    app._session = LocalSession(app._engine)
     app.exit = Mock()
     screen = create_autospec(MainScreen, instance=True)
     if outcome == "declined":

@@ -215,4 +215,4 @@ class RuntimeSkillRefresher:
 
     async def _publish_runtime_update(self, manifest: AgentManifest, *, session_id: str | None) -> None:
         """Publish the current runtime catalog."""
-        await self._bus.publish(manifest.runtime_update(session_id))
+        await self._bus.publish(manifest.runtime_update(session_id), isolate_handler_cancellation=True)

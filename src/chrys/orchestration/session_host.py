@@ -89,17 +89,17 @@ from chrys.foundation.models.workflow_session import (
     WorkspaceSnapshot,
 )
 from chrys.foundation.models.workspace import Workspace, session_workdirs
-from chrys.foundation.models.workspace_operations import WorkspaceOperation
 from chrys.foundation.platform import get_platform
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine.assembly import assemble_agent_engine
 from chrys.orchestration.engine.engine import AgentEngine
 from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
+from chrys.orchestration.local_session import LocalSession
 from chrys.orchestration.workflows.catalog import WorkflowCatalog
 from chrys.orchestration.workflows.preview import PreparedWorkflow
 from chrys.orchestration.workflows.runner import WorkflowRunResult
-from chrys.sdk import ApprovalModes, SessionRollbacks, SessionSettings, SessionTurns, TurnInputs
+from chrys.sdk import ApprovalModes, SessionRollbacks, SessionSettings, SessionTransitions, SessionTurns, TurnInputs
 from chrys.sdk import Cancelled as Cancelled
 from chrys.sdk import EndTurn as EndTurn
 from chrys.sdk import Errored as Errored
@@ -442,6 +442,7 @@ class ChrysSessionHost:
             async_subagents=async_subagents,
             auto_memory_host=auto_memory_host,
         )
+        self._local = LocalSession(self._engine)
 
     @property
     def approval_modes(self) -> ApprovalModes:
@@ -601,8 +602,8 @@ class ChrysSessionHost:
         profile = self._resolve_profile(self._profile_selector)
         if self._engine.session_id is not None:
             # An earlier fresh start may have allocated an ID before its build failed.
-            await self._engine.reset_after_failed_startup_restore(reload_settings=False)
-        await self._engine.start(
+            await self._local.reset_failed_restore(reload_settings=False)
+        await self._local.start_new(
             profile,
             workspace_id=self._workspace_id,
             workspace=self._launch_workspace(),
@@ -620,7 +621,7 @@ class ChrysSessionHost:
         if self._profile_selector and not is_managed_agent_selector(self._profile_selector):
             # Validate early for CLI diagnostics, but restore must receive the original selector.
             self._resolve_profile(self._profile_selector)
-        await self._engine.prepare()
+        await self._local.prepare_restore()
         # Promote a requested short id to the canonical id used by restore events and future idempotent starts.
         self._restore_session_id = target_session_id
         request = SessionRestore(
@@ -629,7 +630,6 @@ class ChrysSessionHost:
             workspace_snapshot=self._workspace_snapshot,
             primary_cwd=self._cwd,
             workspace_id=self._workspace_id,
-            workspace_operation=WorkspaceOperation.SELECT if self._workspace_id else WorkspaceOperation.NONE,
             profile_name=self._profile_selector,
             working_dirs=(
                 [d.path for d in session_workdirs(self._workspace) if not d.is_primary]
@@ -639,10 +639,9 @@ class ChrysSessionHost:
         )
 
         try:
-            await self._bus.publish(request)
+            result = await SessionTransitions(self._bus).apply(request)
         finally:
-            result = request.result
-            if result is None or result.runtime_session_id is None:
+            if request.result is None or request.result.runtime_session_id is None:
                 self._started = False
         if result is None:
             raise HeadlessRunError(
@@ -726,7 +725,7 @@ class ChrysSessionHost:
             self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY) as stream,
         ):
             self._last_turn_outcome = None
-            request = replace(command, cancel_requested=False)
+            request = replace(command, cancel_requested=False, admission_cancelled=False)
             self._active_input = request
             admitted = False
 
@@ -797,7 +796,10 @@ class ChrysSessionHost:
                 else:
                     await producer
             outcome = self._resolve_run_outcome(
-                final=final, error=error, question=question, cancelled=request.cancel_requested
+                final=final,
+                error=error,
+                question=question,
+                cancelled=request.cancel_requested or request.admission_cancelled,
             )
             self._last_turn_outcome = outcome
             yield outcome
@@ -1113,7 +1115,7 @@ class ChrysSessionHost:
                 self._turn_stream.finish(discard=True)
             await self._cancel_startup()
         finally:
-            await self._engine.shutdown()
+            await self._local.close()
             self._started = False
 
     def _load_registries_if_needed(self) -> None:

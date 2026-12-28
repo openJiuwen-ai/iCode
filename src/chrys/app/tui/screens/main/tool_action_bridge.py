@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from chrys.app.tui.screens.main.ports import EventPublisher
 from chrys.foundation.events.types import (
     ApprovalResponse,
     AskUserResponse,
@@ -20,20 +19,21 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
+from chrys.sdk import SessionEvents
 
 
 class ToolActionBridge:
     """Publish backend events for inline tool action controls."""
 
-    def __init__(self, *, publisher: EventPublisher, debug: Callable[[str, str], None]) -> None:
-        self._publisher = publisher
+    def __init__(self, *, events: SessionEvents, debug: Callable[[str, str], None]) -> None:
+        self._events = events
         self._debug = debug
 
     async def request_sub_agent_retry(
         self, invocation_id: str, *, session_id: str = "", pause_event_id: str = ""
     ) -> None:
         """Publish a sub-agent retry request."""
-        await self._publisher.publish(
+        await self._events.respond(
             InvocationRetryRequested(invocation_id=invocation_id, session_id=session_id, pause_event_id=pause_event_id)
         )
         self._log(f"InvocationRetryRequested inv={invocation_id}")
@@ -42,53 +42,48 @@ class ToolActionBridge:
         self, invocation_id: str, *, session_id: str = "", pause_event_id: str = ""
     ) -> None:
         """Publish a sub-agent abort request."""
-        await self._publisher.publish(
+        await self._events.respond(
             InvocationAbortRequested(invocation_id=invocation_id, session_id=session_id, pause_event_id=pause_event_id)
         )
         self._log(f"InvocationAbortRequested inv={invocation_id}")
 
     async def skip_sleep(self, call_id: str) -> None:
         """Publish a sleep-skip request."""
-        await self._publisher.publish(SleepSkip(call_id=call_id))
+        await self._events.respond(SleepSkip(call_id=call_id))
         self._log(f"SleepSkip call={call_id}")
 
     async def skip_retry_wait(self, wait_id: str) -> None:
         """Publish a request to retry now instead of waiting out the backoff."""
-        await self._publisher.publish(RetryWaitSkip(wait_id=wait_id))
+        await self._events.respond(RetryWaitSkip(wait_id=wait_id))
         self._log(f"RetryWaitSkip wait={wait_id}")
 
     async def move_shells_to_background(self) -> None:
         """Publish a request to move the main agent's running shell commands to the background."""
-        await self._publisher.publish(ShellToBackground())
+        await self._events.respond(ShellToBackground())
         self._log("ShellToBackground")
 
     async def stop_background_task(self, task_id: str) -> None:
         """Publish a request to stop one background command."""
-        await self._publisher.publish(BackgroundTaskStop(task_id=task_id))
+        await self._events.respond(BackgroundTaskStop(task_id=task_id))
         self._log(f"BackgroundTaskStop task={task_id}")
-
-    async def submit_ask_user_inline(self, request_id: str, answers: tuple[AskUserAnswer, ...]) -> None:
-        """Publish an inline ask-user response."""
-        await self._publisher.publish(AskUserResponse(request_id=request_id, answers=answers))
-        self._log("AskUserResponse", f"{len(answers)} answers")
 
     async def publish_hook_confirmation_answer(
         self, session_id: str | None, request_id: str, answer: HookConfirmationAnswer
     ) -> None:
         """Answer the hook confirmation this screen claimed and showed."""
-        await self._publisher.publish(
+        await self._events.respond(
             HookConfirmationResponse(session_id=session_id, request_id=request_id, answer=answer)
         )
         self._log(f"HookConfirmationResponse req={request_id} answer={answer}")
 
     async def publish_approval_response(self, response: ApprovalResponse) -> None:
         """Publish the dialog result without losing how the wait ended."""
-        await self._publisher.publish(response)
+        await self._events.respond(response)
         self._log("ApprovalResponse", "approved" if response.approved else "declined")
 
     async def publish_ask_user_response(self, request_id: str, answers: tuple[AskUserAnswer, ...]) -> None:
-        """Publish a modal ask-user response."""
-        await self._publisher.publish(AskUserResponse(request_id=request_id, answers=answers))
+        """Answer an inline or modal question."""
+        await self._events.respond(AskUserResponse(request_id=request_id, answers=answers))
         self._log("AskUserResponse", f"{len(answers)} answers")
 
     def _log(self, event_type: str, detail: str = "") -> None:

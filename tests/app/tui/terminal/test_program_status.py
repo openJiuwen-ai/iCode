@@ -47,6 +47,7 @@ from chrys.foundation.events.types import (
 from chrys.foundation.models.ask_user import AskUserQuestion
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.sdk import SessionEvents
 from tests.support.tui_app_harness import make_chrys_app
 
 if TYPE_CHECKING:
@@ -129,7 +130,7 @@ async def _make_reporter(monkeypatch: pytest.MonkeyPatch, app: _App | None = Non
     monkeypatch.delenv("TEXTUAL_DRIVER", raising=False)
     bus = EventBus()
     holder = app if app is not None else _App()
-    reporter = ProgramStatusReporter(bus, app_provider=lambda: holder)
+    reporter = ProgramStatusReporter(SessionEvents(bus), app_provider=lambda: holder)
     await reporter.subscribe()
     return bus, holder.writes
 
@@ -929,7 +930,7 @@ async def test_failed_write_is_resent_on_the_next_report(monkeypatch: pytest.Mon
     monkeypatch.delenv("TEXTUAL_DRIVER", raising=False)
     bus = EventBus()
     app = _App(_FailingDriver())
-    reporter = ProgramStatusReporter(bus, app_provider=lambda: app)
+    reporter = ProgramStatusReporter(SessionEvents(bus), app_provider=lambda: app)
     await reporter.subscribe()
     # The initial idle write failed; nothing was remembered as sent.
 
@@ -950,7 +951,7 @@ async def test_close_reports_idle_then_stops(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.delenv("TEXTUAL_DRIVER", raising=False)
     bus = EventBus()
     app = _App()
-    reporter = ProgramStatusReporter(bus, app_provider=lambda: app)
+    reporter = ProgramStatusReporter(SessionEvents(bus), app_provider=lambda: app)
     await reporter.subscribe()
     await bus.publish(ExecutionChanged(snapshot=ExecutionSnapshot("turn")))
     await bus.publish(
@@ -969,7 +970,7 @@ async def test_unsubscribe_stops_reporting(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.delenv("TEXTUAL_DRIVER", raising=False)
     bus = EventBus()
     app = _App()
-    reporter = ProgramStatusReporter(bus, app_provider=lambda: app)
+    reporter = ProgramStatusReporter(SessionEvents(bus), app_provider=lambda: app)
     await reporter.subscribe()
     app.writes.clear()
 

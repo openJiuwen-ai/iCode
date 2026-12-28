@@ -28,8 +28,8 @@ from tests.support.waiting import wait_for
 def test_unmount_shuts_down_buddy_before_flushing_notifications() -> None:
     calls: list[str] = []
 
-    class _Subscriptions:
-        async def unsubscribe_all(self) -> None:
+    class _SessionEvents:
+        async def close(self) -> None:
             calls.append("unsubscribe")
 
     class _BuddyCommand:
@@ -55,7 +55,7 @@ def test_unmount_shuts_down_buddy_before_flushing_notifications() -> None:
         _workflow_timer=None,
         _workflow=SimpleNamespace(close=close_workflow),
         _btw=SimpleNamespace(shutdown=close_btw),
-        _subscriptions=_Subscriptions(),
+        _services=SimpleNamespace(session_events=_SessionEvents()),
         _suggestions=SimpleNamespace(buddy_command=_BuddyCommand()),
         _session_title=SimpleNamespace(stop_activity=lambda: calls.append("session_title_stop")),
         _workspace_branch=SimpleNamespace(close=close_workspace_branch),
@@ -236,10 +236,10 @@ def test_inline_ask_user_submit_publishes_response() -> None:
     answered: list[str] = []
     screen = object.__new__(MainScreen)
     screen._workflow = SimpleNamespace(workflow_mode=False)
-    screen._services = MainScreenServices(bus=EventBus())
+    screen._services = MainScreenServices(bus=bus)
     screen._events = SimpleNamespace(inline_question_answered=answered.append)
     screen._debug = lambda *_args: None
-    screen._tool_actions = ToolActionBridge(publisher=bus, debug=screen._debug)
+    screen._tool_actions = ToolActionBridge(events=screen._services.session_events, debug=screen._debug)
 
     async def _collect(event: AskUserResponse) -> None:
         # The terminal tab stops asking for an answer before it is sent.

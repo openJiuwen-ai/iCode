@@ -397,6 +397,8 @@ class TurnCoordinator:
         returning so sequential ``EventBus.publish`` callers can render the exact
         multimodal payload that will be sent to the model.
         """
+        event.started_turn = event.queued = False
+        event.admission_cancelled = False
         if event.cancel_requested:
             return
         interrupt_revision = self._turn_state.interrupt_revision
@@ -413,6 +415,11 @@ class TurnCoordinator:
             handed_off = await self._admit_user_message(
                 event, interrupt_revision, preparation_tracker=preparation_tracker
             )
+            if not handed_off and (
+                turn_state.interrupt_revision != interrupt_revision
+                or turn_state.is_injection_cancelled(event.injection_id)
+            ):
+                event.admission_cancelled = True
         except asyncio.CancelledError:
             preparation = preparation_tracker.preparation
             if (
@@ -433,7 +440,8 @@ class TurnCoordinator:
             raise
         finally:
             turn_state.lease.deregister_pre_admission_preparation(preparation_tracker.current)
-            turn_state.finish_inflight_injection(event.injection_id)
+            if not event.queued:
+                turn_state.finish_inflight_injection(event.injection_id)
             preparation = preparation_tracker.preparation
             if (
                 preparation is not None
@@ -486,17 +494,7 @@ class TurnCoordinator:
             if self._fsm.is_running():
                 if await self._refuse_shortcut_injection(event, preparation):
                     return False
-                return await self._injector.inject(
-                    event.text,
-                    created_at=event.timestamp,
-                    route="fsm_active",
-                    reject_images_without_target=True,
-                    injection_id=event.injection_id,
-                    preparation=preparation,
-                    preparation_tracker=preparation_tracker,
-                    steer=event.steer,
-                    from_local_shortcut=event.prompt_shortcut is not None,
-                )
+                return await self._injector.inject(event, route="fsm_active", tracker=preparation_tracker)
 
             # If a previous run task is still cleaning up (e.g., interrupt teardown),
             # wait for it to finish before starting a new run. Without this, the
@@ -506,17 +504,7 @@ class TurnCoordinator:
                     # TurnBindings is actively running (not just cleaning up) — inject
                     if await self._refuse_shortcut_injection(event, preparation):
                         return False
-                    return await self._injector.inject(
-                        event.text,
-                        created_at=event.timestamp,
-                        route="executor_fallback",
-                        reject_images_without_target=True,
-                        injection_id=event.injection_id,
-                        preparation=preparation,
-                        preparation_tracker=preparation_tracker,
-                        steer=event.steer,
-                        from_local_shortcut=event.prompt_shortcut is not None,
-                    )
+                    return await self._injector.inject(event, route="executor_fallback", tracker=preparation_tracker)
                 # TurnBindings finished but _post_run() is still running (session
                 # save, FSM transition). Wait for cleanup to complete so the
                 # new run starts from a clean state.
@@ -792,7 +780,7 @@ class TurnCoordinator:
         if shortcut_pin is not None and self._history.is_bound:
             self._history.state[MANAGED_PLUGIN_HISTORY_KEY] = True
 
-    async def on_user_interrupt(self, _event: UserInterrupt) -> None:
+    async def on_user_interrupt(self, event: UserInterrupt) -> None:
         """Handle user interrupt.
 
         Cascades to every live sub-agent controller first so paused
@@ -821,6 +809,7 @@ class TurnCoordinator:
             return
         executor = self._current.loaded.bindings if self._current.loaded is not None else None
         interrupt_task = self._turn_state.lease.run_task
+        event.accepted = True
         self._trajectory_recorder.interrupt_requested_soon()
         if executor is not None:
             # Latched for the run task before any wait: a pass not yet running never starts, and
@@ -847,6 +836,7 @@ class TurnCoordinator:
 
     async def on_user_inject(self, event: UserInject) -> None:
         """Handle user injection: delivered before the next model call, or steering (``UserInject.steer``)."""
+        event.queued = False
         self._turn_state.begin_inflight_injection(event.injection_id)
         preparation_tracker = PreAdmissionPreparationTracker()
         handed_off = False
@@ -858,16 +848,7 @@ class TurnCoordinator:
                 if preparation is not None:
                     await preparation.finished(outcome=PreparationOutcome.NOT_READY)
                 return
-            handed_off = await self._injector.inject(
-                event.text,
-                created_at=event.timestamp,
-                route="fsm_active",
-                reject_images_without_target=False,
-                injection_id=event.injection_id,
-                preparation=preparation,
-                preparation_tracker=preparation_tracker,
-                steer=event.steer,
-            )
+            handed_off = await self._injector.inject(event, route="fsm_active", tracker=preparation_tracker)
         except asyncio.CancelledError:
             preparation = preparation_tracker.preparation
             if (
@@ -888,7 +869,8 @@ class TurnCoordinator:
             raise
         finally:
             self._turn_state.lease.deregister_pre_admission_preparation(preparation_tracker.current)
-            self._turn_state.finish_inflight_injection(event.injection_id)
+            if not event.queued:
+                self._turn_state.finish_inflight_injection(event.injection_id)
             preparation = preparation_tracker.preparation
             if (
                 preparation is not None
@@ -925,15 +907,13 @@ class TurnCoordinator:
         if not injection_id:
             return
         executor = self._current.loaded.bindings if self._current.loaded is not None else None
-        if executor is None:
+        removed = executor.cancel_injection(injection_id) if executor is not None else None
+        if executor is None or removed is None:
             if self._turn_state.is_injection_inflight(injection_id):
                 self._turn_state.mark_injection_cancelled(injection_id)
+                event.accepted = True
             return
-        removed = executor.cancel_injection(injection_id)
-        if removed is None:
-            if self._turn_state.is_injection_inflight(injection_id):
-                self._turn_state.mark_injection_cancelled(injection_id)
-            return
+        event.accepted = True
         executor.approval.remove_user_message(removed.text)
         if removed.preparation is not None:
             removed.preparation.finished_soon(
@@ -947,7 +927,8 @@ class TurnCoordinator:
                 created_at=removed.created_at,
                 injection_id=injection_id,
                 session_id=self._session.session_id,
-            )
+            ),
+            isolate_handler_cancellation=True,
         )
 
     async def _refuse_shortcut_injection(self, event: UserMessage, preparation: PreparationTrace | None) -> bool:
@@ -975,6 +956,7 @@ class TurnCoordinator:
         """Publish an abandoned result and return True for a cancelled locked submit."""
         if not self._turn_state.discard_injection_cancellation(event.injection_id):
             return False
+        event.admission_cancelled = True
         await self._bus.publish(
             UserInjectResult(
                 text=event.text,
@@ -982,7 +964,8 @@ class TurnCoordinator:
                 created_at=event.timestamp,
                 injection_id=event.injection_id,
                 session_id=self._session.session_id,
-            )
+            ),
+            isolate_handler_cancellation=True,
         )
         return True
 

@@ -244,7 +244,8 @@ async def build_agent(
                         injection_id=consumed.injection_id,
                         item_id=consumed.analytics_item_id,
                         session_id=session_id,
-                    )
+                    ),
+                    isolate_handler_cancellation=True,
                 )
 
         if newly_consumed:

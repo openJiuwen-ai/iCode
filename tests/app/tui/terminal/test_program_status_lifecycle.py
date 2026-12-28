@@ -22,6 +22,7 @@ from chrys.foundation.events.types import (
     WorkflowRunFinished,
 )
 from chrys.foundation.models.execution import ExecutionSnapshot
+from chrys.sdk import SessionEvents
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from tests.app.tui.screens.main._workflow_support import (
     WorkflowEngine,
@@ -71,7 +72,7 @@ async def test_acknowledging_the_context_clears_a_done_or_an_error_result_alike(
 ) -> None:
     monkeypatch.delenv("TEXTUAL_DRIVER", raising=False)
     bus, app = EventBus(), _App()
-    reporter = ProgramStatusReporter(bus, app_provider=lambda: app)
+    reporter = ProgramStatusReporter(SessionEvents(bus), app_provider=lambda: app)
     await reporter.subscribe()
     try:
         await bus.publish(ExecutionChanged(snapshot=ExecutionSnapshot("workflow", run_id="run")))
@@ -193,7 +194,7 @@ async def test_queued_retry_reports_working_and_done_without_an_idle_lease_gap(
     )
     bus, engine = started.bus, started.engine
     app = _App()
-    reporter = ProgramStatusReporter(bus, app_provider=lambda: app)
+    reporter = ProgramStatusReporter(SessionEvents(bus), app_provider=lambda: app)
     await reporter.subscribe()
     snapshots: list[str] = []
 

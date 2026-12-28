@@ -601,7 +601,8 @@ async def test_abandoned_injection_notification_cancellation_cannot_strand_later
         def __init__(self) -> None:
             self.publish_count = 0
 
-        async def publish(self, _event: object) -> None:
+        async def publish(self, _event: object, *, isolate_handler_cancellation: bool) -> None:
+            assert isolate_handler_cancellation
             self.publish_count += 1
             raise asyncio.CancelledError
 

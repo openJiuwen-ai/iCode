@@ -492,6 +492,7 @@ class RuntimeControls:
         ``event.applied`` is set before the publish returns: True when what was
         asked is in force.
         """
+        event.applied = event.model_left_out = False
         agent: AgentProfile | None = None
         if event.agent:
             agent = self._agent_registry.get(event.agent) if self._agent_registry is not None else None

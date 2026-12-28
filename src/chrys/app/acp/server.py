@@ -122,6 +122,7 @@ from chrys.sdk import (
     Cancelled,
     EndTurn,
     Errored,
+    EventSubscription,
     Refused,
     RetryUnavailable,
     TurnObserver,
@@ -502,8 +503,7 @@ class ChrysAcpServer:
 
         Title generation is a post-turn side call, so its event lands after
         the prompt's event stream has already closed — only a long-lived
-        subscription on the session's bus can deliver it live.  The
-        subscription dies with the host bus when the session closes.
+        observation can deliver it live. The session closes it after the title updater.
         """
         session_id = session.session_id
 
@@ -516,7 +516,7 @@ class ChrysAcpServer:
                     update=session_title_info_update(event),
                 )
 
-        await session.host.event_bus.subscribe(SessionTitleUpdated, _on_title_updated)
+        await session.events.observe(EventSubscription(SessionTitleUpdated, _on_title_updated))
 
     async def _watch_approval_mode(self, session: ManagedSession) -> None:
         """One delivery path, whether or not a prompt stream is also open."""
@@ -551,7 +551,7 @@ class ChrysAcpServer:
             finally:
                 session.mode_deliveries.discard(delivery)
 
-        await session.host.event_bus.subscribe(ApprovalModeUpdated, on_mode)
+        await session.events.observe(EventSubscription(ApprovalModeUpdated, on_mode))
 
     async def _watch_nested_wait_cancellations(self, session: ManagedSession) -> None:
         """Subscribe out of band so serialized prompt delivery cannot hide cancellation."""
@@ -577,11 +577,13 @@ class ChrysAcpServer:
                 (session_id, event.request_id),
             )
 
-        await session.host.event_bus.subscribe(ApprovalCancelled, _on_approval_cancelled)
-        await session.host.event_bus.subscribe(AskUserTimedOut, _on_ask_user_cleared)
+        await session.events.observe(
+            EventSubscription(ApprovalCancelled, _on_approval_cancelled),
+            EventSubscription(AskUserTimedOut, _on_ask_user_cleared),
+        )
         # Hook confirmations travel the same way: out of band, for every entry alike. The session owns
         # them before they subscribe, so every way it closes (a failed setup's included) closes them.
-        confirmations = AcpSessionHookConfirmations(session_id, session.host.event_bus, self._client_or_error)
+        confirmations = AcpSessionHookConfirmations(session_id, session.new_observer(), self._client_or_error)
         session.hook_confirmations = confirmations
         await confirmations.subscribe()
 
@@ -2438,7 +2440,7 @@ class ChrysAcpServer:
 
     async def _request_input(self, session_id: str, event: QuestionToUser) -> None:
         client = self._client_or_error()
-        event_bus = self._manager.get(session_id).host.event_bus
+        events = self._manager.get(session_id).events
         loop = asyncio.get_running_loop()
         cancel_future: asyncio.Future[None] = loop.create_future()
         cancel_key = (session_id, event.request_id)
@@ -2451,7 +2453,7 @@ class ChrysAcpServer:
         if already_cancelled:
             # The wait died before we could ask: sending the request anyway
             # would render a stale dialog on the client (nothing revokes it).
-            await event_bus.publish(
+            await events.respond(
                 AskUserResponse(
                     request_id=event.request_id,
                     cancelled=True,
@@ -2506,7 +2508,7 @@ class ChrysAcpServer:
         else:
             response_event = AskUserResponse(request_id=event.request_id, answers=outcome)
         response_event.session_id = event.session_id or session_id
-        await event_bus.publish(response_event)
+        await events.respond(response_event)
 
     async def _request_permission(
         self,
@@ -2519,9 +2521,9 @@ class ChrysAcpServer:
         client = self._client_or_error()
         remember: ReuseChoice = ""
         session = self._manager.get(session_id)
-        event_bus = session.host.event_bus
+        events = session.events
         if event.human_only and self._legacy_chrys_permission_client:
-            await event_bus.publish(
+            await events.respond(
                 ApprovalResponse(
                     request_id=event.request_id,
                     approved=False,
@@ -2580,7 +2582,7 @@ class ChrysAcpServer:
         if already_cancelled:
             # The wait died before we could ask: sending the request anyway
             # would render a stale dialog on the client (nothing revokes it).
-            await event_bus.publish(
+            await events.respond(
                 ApprovalResponse(
                     request_id=event.request_id,
                     approved=False,
@@ -2734,7 +2736,7 @@ class ChrysAcpServer:
             if self._pending_permission_cancels.get(cancel_key) is cancel_future:
                 self._pending_permission_cancels.pop(cancel_key, None)
         try:
-            await event_bus.publish(
+            await events.respond(
                 ApprovalResponse(
                     request_id=event.request_id,
                     approved=approved,

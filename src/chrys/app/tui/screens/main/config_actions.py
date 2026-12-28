@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from chrys.app.tui.notifications import NotificationService
     from chrys.app.tui.screens.main.ports import ProfileDescriptionProvider, RuntimeConfigView, StartWorker
     from chrys.app.tui.screens.main.settings_coordinator import SettingsCoordinator
-    from chrys.foundation.events.types import SessionOnlySwitch
+    from chrys.sdk import InputReceipt
     from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
 
@@ -80,7 +80,7 @@ class RuntimeConfigCallbacks:
     debug: Callable[[str, str], None]
     notification_service: Callable[[], NotificationService]
     settings_coordinator: Callable[[], SettingsCoordinator]
-    pick_model: Callable[[str], Awaitable[SessionOnlySwitch | None]]
+    pick_model: Callable[[str], Awaitable[InputReceipt | None]]
     user_picked: Callable[[], None]
     """The user chose an agent or model; a prompt shortcut's pending switch gives way to it.
 
@@ -225,7 +225,7 @@ class RuntimeConfigController:
                 return
             if switch.model_left_out:
                 self._explain_model_lock()
-            elif switch.applied:
+            elif switch.status == "switched":
                 self._callbacks.user_picked()
             return
         try:

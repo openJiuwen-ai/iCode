@@ -23,7 +23,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.platform import safe_getcwd
-from chrys.sdk import TurnInputs
+from chrys.sdk import SessionEvents, SessionTransitions, TurnInputs
 from chrys.service.approval.policy import ApprovalMode
 
 logger = logging.getLogger(__name__)
@@ -79,6 +79,14 @@ class MainScreenServices:
     apply_saved_model_on_restore: bool = True
     engine_provider: Callable[[], AgentEngine] | None = None
     workspace_mru_max_entries: int = DEFAULT_WORKSPACE_MRU_MAX_ENTRIES
+
+    @cached_property
+    def session_events(self) -> SessionEvents:
+        return SessionEvents(self.bus)
+
+    @cached_property
+    def transitions(self) -> SessionTransitions:
+        return SessionTransitions(self.bus)
 
     @cached_property
     def turn_inputs(self) -> TurnInputs:
@@ -376,7 +384,6 @@ class SubmitCoordinator:
 
     active: bool = False
     text: str = ""
-    blocked: bool = False
     kind: SubmitKind = "turn"
     # The task publishing the submit, named just before it publishes.
     # ``EventBus.publish`` awaits its handlers in order, so the backend's
@@ -407,10 +414,9 @@ class SubmitCoordinator:
         session_generation: int = 0,
         cwd: str = "",
     ) -> None:
-        """Mark a submit as active and clear any previous block decision."""
+        """Claim the composer for this submit."""
         self.active = True
         self.text = text
-        self.blocked = False
         self.kind = kind
         self.publisher = None
         self.draft = draft
@@ -452,15 +458,10 @@ class SubmitCoordinator:
         """Return whether the code running now is inside this submit's publish."""
         return self.active and self.publisher is not None and asyncio.current_task() is self.publisher
 
-    def block(self) -> None:
-        """Record that the backend refused the submit."""
-        self.blocked = True
-
     def clear(self) -> None:
         """Reset submit state after the publish phase is complete."""
         self.active = False
         self.text = ""
-        self.blocked = False
         self.kind = "turn"
         self.publisher = None
         self.draft = None
