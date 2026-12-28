@@ -15,6 +15,8 @@ import logging
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from chrys.foundation.config.runtime_pointer import MODEL_POINTER_KEY, SessionDefaultModel, model_selection_revision
+from chrys.foundation.config.spec import Source
 from chrys.foundation.models.plugins import looks_like_qualified_plugin_route
 from chrys.service.profiles.models.schema import (
     DEFAULT_MAX_CONTEXT_TOKENS,
@@ -26,7 +28,6 @@ from chrys.service.profiles.models.schema import (
 if TYPE_CHECKING:
     from chrys.foundation.config.settings import Settings
     from chrys.foundation.config.settings_store import LoadedSettings
-    from chrys.foundation.config.spec import Source
     from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
 
@@ -121,6 +122,34 @@ def resolve_selectable_profile(registry: ModelProfileRegistry | None, selector: 
     if profile is None or not is_model_profile_selectable(profile):
         return None
     return profile
+
+
+def stable_model_selector(registry: ModelProfileRegistry | None, selector: str) -> str:
+    """Resolve local display names to IDs. Plugin routes depend on the workspace."""
+    if not selector or is_managed_model_route(selector):
+        return selector
+    profile = resolve_selectable_profile(registry, selector)
+    return profile.id if profile is not None else selector
+
+
+def bind_saved_model_name(registry: ModelProfileRegistry | None, loaded: LoadedSettings) -> LoadedSettings:
+    """Keep the saved default's identity before another session refreshes the shared registry."""
+    name = loaded.settings.model_profile
+    if not name or name != loaded.file_model:
+        return loaded
+    origin = loaded.source_for(MODEL_POINTER_KEY)
+    if origin.layer is not Source.USER:
+        return loaded
+    model_id = stable_model_selector(registry, name)
+    if model_id == name:
+        return loaded
+    settled = loaded.session_default_model
+    revision = settled.revision if settled else model_selection_revision()
+    return replace(
+        loaded,
+        settings=replace(loaded.settings, model_profile=model_id),
+        session_default_model=SessionDefaultModel(model_id, origin, revision, selector=name),
+    )
 
 
 def format_available_profile_labels(registry: ModelProfileRegistry) -> str:

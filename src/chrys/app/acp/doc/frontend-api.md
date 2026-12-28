@@ -32,7 +32,7 @@ Direction principles:
 4. Some UI stays frontend-native even with a shared backend: editor diff rendering,
    terminal integration, file pickers, notifications, settings UI.
 5. Extensions use the `chrys/*`, `session/*`, `sub_agent/*`, `profiles/*`,
-   `providers/*`, `settings/*`, or `mcp/*` namespaces and are documented here.
+   `providers/*`, `settings/*`, `workflows/*`, or `mcp/*` namespaces and are documented here.
 
 ## Transport
 
@@ -47,6 +47,15 @@ ACP escape hatches:
 
 Param keys are camelCase; most request handlers also accept the legacy
 `session_id` spelling. Unknown methods raise JSON-RPC `method_not_found`.
+
+Keep reading stdout while a request is pending, including during approval.
+The server queues up to 64 frames within one stdio byte budget, including the
+frame being written. Up to 64 more callers can wait for capacity. A response
+too large for one frame returns JSON-RPC error `-32603` with its request ID
+when the error fits. Check session state before retrying a mutating request.
+A broken pipe, a stalled asynchronous write (30 seconds), excess waiting
+callers or an update that cannot fit in one frame closes the connection.
+Each completed write resets the stall timer for the remaining frames.
 
 ### Capability discovery
 
@@ -161,6 +170,7 @@ workspace and the directory stays the same, it keeps the workspace and skips
 the soft restart. For an Unspecified session, the agent soft-restarts on every
 call. The returned `primaryCwd` uses the installed path spelling.
 The returned `workingDirs` lists the session's installed reference folders.
+If rollback restores an earlier working directory, subsequent workspace commands use that directory.
 Stop, close and delete can abandon the initial directory precheck without waiting
 for it to finish. A cancelled precheck cannot later change the workspace.
 If installation succeeded but later cleanup failed, the installed workspace
@@ -216,7 +226,12 @@ Approval mode uses ACP's native session-mode mechanism, not an extension:
 - `session/new` / `session/load` advertise `modes` (`SessionModeState`):
   available `manual` / `auto` / `bypass` + the current mode.
 - `set_session_mode(mode_id, session_id)` switches it.
-- A successful `session/set_mode` has an empty result. On a healthy connection
+- By default a successful `session/set_mode` has an empty result. If the client declares
+  `clientCapabilities._meta.chrys.modeResult: true` and the server echoes the flag in
+  `agentCapabilities._meta.chrys`, the response carries `_meta.chrys.modeResult`
+  with `mode`, `revision` and `warningCodes` for that request. Compare revisions only
+  within a live session. A missing receipt is an acknowledgement only. Do not retry
+  the write to recover metadata. On a healthy connection
   it emits one standard `current_mode_update` (`session/update`) per call, including
   repeated selections and changes during a turn. Use the response to settle
   the request. Notifications refresh the view and have no request ID.
@@ -386,6 +401,8 @@ All routed through `ext_method`.
 |---|---|---|
 | `session/delete` | `sessionId`, `cwd?` | Delete a saved session scoped to cwd. |
 | `session/inject` | `sessionId`, `text` | Inject a prompt into the active turn. Rejected when no turn is running (use `session/prompt` to start one). |
+| `session/preview_rollback` | `sessionId`, `targetTurn` | Returns a single-use `previewId`, candidate `paths`, `recoveryOnly`, `exclusions`, warning codes and `blockedByMissingBackup`. The preview omits files already restored and ordinary file edits that canceled each other out, unless another restore depends on them. A new preview supersedes this session's previous one. |
+| `session/commit_rollback` | `sessionId`, `previewId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Requires both preview and commit capabilities. For file restoration, omit the selection or use null to select the previewed set. An empty list selects no writes and can still export backups. Omit the selection for chat-only rollback. Read `committed`, `reachedTarget`, `runtimeSessionId`, `saveSucceeded` (null if no post-restore save was attempted), `synchronized`, `errorCode` and the file `result` independently. Files omitted from the preview as already restored stay out of `untouchedPaths` if they still match at commit. Check `untouchedPaths`, `recoveryPath` and `swapRecoveryPath` before removing any backups. A failed replay can follow a committed change. Require a new preview after a conflict. Never automatically repeat an uncertain commit or substitute the legacy call. |
 | `session/rollback` | `sessionId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Roll back; replays history + emits `chrys/rollback_result`. When `revertChanges` is `true`, omitting `selectedPaths` (or `null`) reverts all eligible files, `[]` reverts no files, and a non-empty list restricts reversion to those paths. Response/notification carry `rolledBackUserText` (first discarded user prompt, for restoring the composer), `exclusions` (`[{path, reason}]`, reason = `RollbackExclusionReason` value like `"unrestorable"` / `"move_poisoned"`) for files the plan dropped, and advisory `warnings` (strings). `unverified_content` leaves the current file untouched when rollback cannot confirm its content came from the recorded shell operation (or when an older session lacks proof), and exports any available prior version for recovery. If the rollback window encounters `backup_removed` and the request asks to revert files, the RPC rejects with an error before changing files or session state. |
 | `session/switch_agent` | `sessionId`, `agentProfile` | Switch active agent profile in-session. Unknown profile → immediate error; switching to the active profile is a no-op (no 60s wait) whose response still carries the live runtime (model/tools/skills), so it won't blank client state. |
 | `session/set_workspace` | `sessionId`, `primaryCwd` | Change primary workspace cwd. `primaryCwd` is validated strictly (must exist + be a directory, resolved absolutely) like `new`/`load`. Soft-restarts the agent and pushes `chrys/runtime_update` (skills/MCP/memory/context may change). A session in a workspace skips the restart when the directory is physically the same. |
@@ -413,6 +430,21 @@ need to handle `permission_review` or `answer_withdrawn` as protocol events.
 Approval mode and model switching are **not** here — they use standard ACP
 `set_session_mode` / `set_session_model` (see *Standard ACP*).
 
+### Using extensions from a Python frontend
+
+Bind `chrys.app.acp.client.SessionExtensions(agent, hello, session_id)` with the agent connection,
+its initialize response and the full id returned by new or load. Keep using the standard
+ACP library for prompt, cancel, approval mode and model selection. Check `can_rollback`
+before offering the rollback picker. Both operations must be advertised by that connection.
+Pass the returned preview to `commit_rollback` once, then inspect its receipt before refreshing
+the view. On disconnect, discard the binding and any outstanding previews.
+
+For file recovery, `session/diff` shows the recorded edits. Files may have changed since
+then. Restoring a selected path can overwrite edits saved **before** the preview without
+keeping a copy of those edits. Show the current file alongside the proposed restore
+before confirming. If the client cannot check the live file, offer chat-only rollback.
+Changes detected after preview invalidate the selection or leave the affected file untouched.
+
 ### Read-only queries
 
 | Method | Params | Returns |
@@ -421,6 +453,7 @@ Approval mode and model switching are **not** here — they use standard ACP
 | `session/mutations` | `sessionId` | Per-turn mutation summary + rollback turns + file summary. Turns are `{turnNumber, turnId, mutationCount, mutations}`: `turnId` is the string turn identity when exactly one registered turn carries that ordinal, and `null` when several do (a failed or cancelled turn lets the running ordinal and the saved one drift apart) or none does — `turnNumber`, `mutationCount` and the mutations are returned either way, and the mutations are never attributed to the last same-numbered turn. Mutations carry `beforeSkip`/`afterSkip` (`"too_large"` / `"binary"` / `null`) when a side's content backup was withheld by snapshot policy; such files are excluded from the `files` summary. Each mutation also carries `provenance` (`"proven"` / `"assumed"` / `"foreign"`) + `contested` (bool); `turns[].mutations` and `mutationCount` are the **raw event log** (foreign rows included — clients filter/badge themselves), while the net-level `files` list excludes foreign changes and carries folded `contested`/`inferred` badges. |
 | `session/diff` | `sessionId`, `path?`, `turn?` | Before/after text diff entries (binary-aware). Entries whose content backup was withheld by snapshot policy (oversized/binary files) are omitted; entries whose backup blob is missing or unreadable on disk (for example after idle cleanup) are retained with empty `beforeText`/`afterText` and `contentUnavailable: true`. Each entry carries the same folded `contested`/`inferred` badges as the `session/mutations` `files` list, so clients can badge diffs without joining the two endpoints. |
 | `session/history` | `sessionId`, `cwd?` | Persisted history scoped to the requesting workspace cwd, like `load` and `delete`. Returns `{sessionId, turns, messages, compressedBlocks}`. See **Rendering persisted history** below. |
+| `workflows/list` | `sessionId` | Active `workflows` with the same id, source kind, layout, title and path as CLI JSON, plus `skipped` diagnostics. Uses the active workspace. No workflow code runs and no trust is granted. |
 | `session/turns` | `sessionId`, `cwd?`, `turnId?` | Per-turn model-request data read from the session's trajectory log: `{sessionId, coverage, gapCount, turns, supersededTurns, unassignedPasses, sessionLevel}`. `turns` preserves log start order even when an older registry overwrote a same-numbered turn; each turn is `{turnId, turnNumber, userMessageId, inheritedFrom, traceAvailable, coverage, status, startedAt, endedAt, usage, usageUnreportedCalls, modelCallCount, failedModelCallCount, requestAttemptCount, retryCount, passes, modelCalls, retries}`. A turn holds one entry per **pass** (a retry adds a pass to the same `turnId`). Its `endedAt` is the latest pass’s end time, or `null` while that pass is unfinished. `turnNumber` comes from the registry when available, otherwise from the first logged pass that supplies it, including for superseded turns. `modelCalls[].attempts[]` are HTTP attempts of one call; `requestAttemptId` is the model request's id and has nothing to do with JSON-RPC `id`. A `modelCall` whose `model.exchange.started` the log lost is reported with `startedAt: null`; readable request attempts survive even when both exchange markers are missing. A readable terminal recovers missing `agentProfile`, `provider` and `requestModel` without replacing facts from a readable start. A call with no terminal has `endedAt: null` and `outcome: null`. Either missing boundary makes its turn and session `partial`. The request retains its envelope pass id: an unplaceable pass belongs in `unassignedPasses`, and a request outside every pass belongs in `sessionLevel`. Each `retries[]` entry is `{retryId, passId, reasonCode, delayMs, retryMode, started}` (no timestamp — the trajectory records none for a retry) and is counted in `retryCount` only when `started` is `true`: a `retry.scheduled` whose `retry.started` never arrived is a backoff an interrupt cancelled mid-sleep, so it is reported with `started: false` and the session is `partial` while it is open. For a retry without `passId`, the branch turn observed at `retry.scheduled` fixes its ownership: later turns and rollbacks cannot move or drop an assigned retry. If the schedule is missing, the branch at `retry.started` is used. `sessionLevel` holds calls outside every turn (a title generated afterwards). Coverage: `exact` only when the scan found no corruption, no unaccounted gap, no unsupported record, no torn tail and nothing unplaceable, and nothing is left outstanding; otherwise `partial`. `gapCount` counts explicit gaps only, so `gapCount == 0` does not mean `exact`. A turn is `partial` when damage overlaps any of its passes or it holds a call with a missing boundary or an unfinished backoff. Each pass ends at its finish record; an unfinished pass extends to the next pass start or the scan tail. An unfinished retry is checked independently of earlier finished passes, and a gap between finished passes and their retries touches neither pass. `coverage`, `usage` and every count cover **this** session's log only — a fork-inherited turn (`inheritedFrom` set, `traceAvailable: false`) brings no source-session numbers or calls, and its `coverage` describes the absence of a local record, not damage to one; read `traceAvailable` first. `supersededTurns` are the turns a rollback discarded, plus a failed or cancelled turn that left nothing and was dropped when the next prompt started (that prompt reuses its `turnNumber`); a turn a fork inherited and then removed either way has no local record of either, so it appears in neither list. Rollback records written before this upgrade used the ordinals of their day, so their superseded set can be off by one turn. Model calls made inside an external ACP sub-agent are invisible here — only the invocation granularity is recorded. `turnId` returns just that turn (`invalid_params` when no turn matches) and keeps it in the list it belongs to — a superseded turn appears in `supersededTurns` with `turns` empty, while a fork-inherited turn appears in `turns`. Filtered responses have empty `unassignedPasses`, and the session-level `coverage` still describes the whole scan. Replayed history carries the same ids: `session/load` and `session/rollback` stamp `_meta.chrys.turnId`/`turnNumber` on replayed user text and images, answers, tool cards and the synthesized terminal update of a call whose result was never persisted. Scoped to the requesting workspace cwd, like `session/history`. |
 | `settings/options` | `sessionId?` | Supported config keys under all three names (`key`, `envKey`, `settingKey`). Each entry carries the durable document `value` plus `baseValue`/`baseSource` — the manager's base settings, deliberately not called any session's view. With `sessionId`, entries add `sessionValue`/`sessionSource` read from that session's own loaded settings. |
 | `mcp/list` | `sessionId` | MCP tools + failures from runtime details. |
@@ -463,7 +496,7 @@ until the invocation settles.
 | `profiles/agents/write` | `profile` | Persist user settings. Built-in system and compaction prompts remain package-owned; create a custom agent with a new name and ID to change them. If explicitly submitted prompts differ from the built-in values, the response includes `ignored_fields` (using `instructions` and/or `compaction.last_words_template`); other settings are still saved. Unchanged or omitted prompt fields produce no warning. Masked `"***"` MCP secrets are restored from the stored profile. |
 | `profiles/agents/delete` | `name` | Delete a user agent profile. Built-in profiles are rejected; clients should migrate the previous "delete shadow to restore built-in" behavior to `profiles/agents/reset`. |
 | `profiles/agents/reset` | `name` | Reset a built-in profile while retaining Skills, MCP, Memory, and Extensions settings. System and compaction prompts remain package-owned and are excluded from reset comparisons. Returns `changed: false` when no shadow or resettable changes exist. |
-| `profiles/models/list` | — | Summaries of locally saved model profiles, with secrets omitted. |
+| `profiles/models/list` | — | Summaries of locally saved model profiles, with secrets omitted. Includes incomplete profiles for editing. Use `availableModels` for session selection. |
 | `profiles/models/read` | `id` | Full model profile. **`api_key` masked as `"***"`.** |
 | `profiles/models/write` | `profile` | Persist. `api_key` of `""`/`"***"` preserves the stored key. Omitting `stream` or sending `null` streams for a new profile and keeps the stored value on an update; `false` (or another false spelling such as `0` or `""`) turns streaming off. |
 | `profiles/models/delete` | `id` | Delete a model profile. |
@@ -588,6 +621,13 @@ default and reports `controls.reload_session_model_removed`. Setting
 the target session follows it at once, other sessions without a model of their own
 at their next reload, and new sessions start with it. Without such a choice, a new
 session starts from the settings file as it is at that moment.
+
+When a client explicitly sets `model_profile` by display name through
+`session/set_config_option`, iCode checks the latest saved profiles. If the name
+identifies a single selectable local model, iCode saves and returns its ID.
+Workspace-specific plugin routes keep their original spelling.
+
+If the saved default names a model by display name, the session keeps its resolved ID from startup through settings reloads and workspace changes while the same selection and profile remain available. Reusing that name for another model does not switch the session.
 
 Definitions in profile files are shared across sessions: a full reload updates them
 for every session's next use without rebuilding or reconnecting any other session.

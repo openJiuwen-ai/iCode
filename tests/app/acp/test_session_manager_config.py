@@ -500,7 +500,7 @@ def test_get_config_options_with_a_session_id_adds_that_sessions_scope(
     session_loaded = LoadedSettings(settings=Settings(), provenance={}).overlay(Source.CLI, theme="session-dark")
     manager._sessions["s1"] = ManagedSession(
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_SettingsScopeHost(session_loaded),  # type: ignore[arg-type]
     )
 

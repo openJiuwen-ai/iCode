@@ -153,6 +153,7 @@ async def replay_session_history(
     state_store: StateStore,
     session_id: str,
     *,
+    require_transcript: bool = False,
     prefer_recovery: bool = False,
     tool_kind_resolver: Callable[[str], str] | None = None,
     check_active: Callable[[], None] | None = None,
@@ -166,6 +167,8 @@ async def replay_session_history(
     transcript = await state_store.load_session_transcript(
         session_id, prefer_recovery=prefer_recovery, include_folds=True
     )
+    if transcript is None and require_transcript:
+        raise OSError("Session transcript is unavailable after rollback.")
     if transcript is None or not (transcript.folds or transcript.messages):
         return {}
 

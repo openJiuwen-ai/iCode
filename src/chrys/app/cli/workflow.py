@@ -11,7 +11,7 @@ import logging
 import math
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Final
 
@@ -27,7 +27,7 @@ from chrys.app.cli.progress import ProgressWriter, WorkflowProgress, guarded, pr
 from chrys.app.parsing import SanitizingArgumentParser, add_help_option, add_startup_session_option, default_to_list
 from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
 from chrys.foundation.config.settings import DEFAULT_AGENT_PROFILE
-from chrys.foundation.events.types import WorkflowRunAccepted
+from chrys.foundation.events.types import Event, WorkflowRunAccepted
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar, sanitize_terminal_block
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.platform import get_platform
@@ -47,14 +47,8 @@ from chrys.orchestration.workflows.coordinator import REJECT_NOT_CONFIRMED
 from chrys.orchestration.workflows.preview import PreparedWorkflow, WorkflowPreviewError
 from chrys.orchestration.workflows.runner import WorkflowRunResult
 from chrys.orchestration.workflows.validation import Diagnostic, ValidationReport, validate_workflow_path
-from chrys.service.approval.policy import ApprovalMode
-from chrys.service.workflows.discovery import (
-    SOURCE_KIND_BUILTIN,
-    Discovery,
-)
-from chrys.service.workflows.layout import run_dir
+from chrys.sdk import ApprovalMode, WorkflowSummary, list_workflows
 from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED, RunOutcome
-from chrys.service.workflows.store import read_run_output
 
 logger = logging.getLogger(__name__)
 
@@ -140,59 +134,21 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-@dataclass(frozen=True, slots=True)
-class _WorkflowRow:
-    workflow_id: str
-    source_kind: str
-    layout: str
-    path: str
-    title: str
-
-
-def _rows(catalog: WorkflowCatalog, discovery: Discovery) -> list[_WorkflowRow]:
-    """List builtin and confirmed user titles without executing workflow code."""
-    ledger = catalog.ledger()
-    return [
-        _WorkflowRow(
-            source.workflow_id,
-            source.source_kind,
-            source.layout,
-            source.canonical_path,
-            catalog.title(source, ledger=ledger) or "",
-        )
-        for source in discovery.sources
-    ]
-
-
 def _list_command(args: argparse.Namespace) -> int:
     prepared = headless.prepare_runtime()
     headless.write_pending_warnings(prepared, as_json=args.json)
     catalog = WorkflowCatalog(config_dir=get_platform().config_dir, workdir=Path.cwd())
-    discovery = catalog.discover()
-    for skipped in discovery.skipped:
+    rows, diagnostics = list_workflows(catalog)
+    for skipped in diagnostics:
         headless.write_warning(f"Skipped {skipped.path}: {skipped.reason}", as_json=args.json, code="workflow_skipped")
-    rows = _rows(catalog, discovery)
     if args.json:
-        headless.write_json(
-            {
-                "workflows": [
-                    {
-                        "id": row.workflow_id,
-                        "source": row.source_kind,
-                        "layout": row.layout,
-                        "title": row.title,
-                        "path": row.path,
-                    }
-                    for row in rows
-                ]
-            }
-        )
+        headless.write_json({"workflows": [asdict(row) for row in rows]})
         return 0
     _print_workflows(rows)
     return 0
 
 
-def _print_workflows(rows: list[_WorkflowRow]) -> None:
+def _print_workflows(rows: list[WorkflowSummary]) -> None:
     console = display.stdout_console()
     if not rows:
         console.print(Text("No workflows found."))
@@ -204,8 +160,8 @@ def _print_workflows(rows: list[_WorkflowRow]) -> None:
     table.add_column("Path", overflow="fold")
     for row in rows:
         table.add_row(
-            _cell(row.workflow_id),
-            Text(row.source_kind),
+            _cell(row.id),
+            Text(row.source),
             _cell(row.title or "-"),
             _cell(row.path),
         )
@@ -372,37 +328,24 @@ def _workflow_progress(args: argparse.Namespace, runtime: PreparedRuntime) -> Wo
 
 def _confirm_preview(host: ChrysSessionHost, prepared: PreparedWorkflow, args: argparse.Namespace) -> None:
     preview = prepared.preview
-    digest = preview.binding_digest
-    if args.confirm_bindings is not None and (not digest or args.confirm_bindings != digest):
-        raise ValueError("The workflow plugin binding digest does not match. Review the workflow again.")
-    if bindings := preview.plugin_bindings:
-        ledger = host.workflow_catalog.ledger()
-        entry = preview.ledger_entry()
-        if not args.trust and entry.source_kind != SOURCE_KIND_BUILTIN:
-            # Unchanged source can build a different graph. Only --trust approves a new definition.
-            recorded = ledger.recorded(
-                entry.canonical_path, entry.source_kind, entry.execution_scope, workflow_id=entry.workflow_id
-            )
-            if recorded is None or recorded.spec_digest != entry.spec_digest:
-                raise WorkflowPreviewError(
-                    REJECT_NOT_CONFIRMED, "Workflow definition changed. Pass --trust to review it."
-                )
-        if args.confirm_bindings is None and not ledger.is_confirmed(entry):
-            if args.json:
-                details = json.dumps(bindings, sort_keys=True)
-            else:
-                rows = [f"{args.workflow_id} in {bindings['workspace']}"]
-                if root := bindings["root"]:
-                    rows.append(root["origin"])
-                    if root["interpreter"]:
-                        rows.append(root["interpreter"])
-                rows.extend(f"{key}: {', '.join(refs)}" for key, refs in bindings["components"].items())
-                details = sanitize_legacy_scalar(" · ".join(rows))
-            raise ValueError(
-                f"Review workflow plugin bindings {details} and pass --confirm-bindings {digest} to approve."
-            )
-    if digest or preview.source.source_kind != SOURCE_KIND_BUILTIN:
-        host.confirm_workflow(prepared)
+    if host.workflow_catalog.confirm_prepared(preview, trust=args.trust, binding_digest=args.confirm_bindings):
+        return
+    bindings = preview.plugin_bindings
+    if bindings is None:
+        raise ValueError("Workflow bindings are unavailable. Preview the workflow again.")
+    if args.json:
+        details = json.dumps(bindings, sort_keys=True)
+    else:
+        rows = [f"{args.workflow_id} in {bindings['workspace']}"]
+        if root := bindings["root"]:
+            rows.append(root["origin"])
+            if root["interpreter"]:
+                rows.append(root["interpreter"])
+        rows.extend(f"{key}: {', '.join(refs)}" for key, refs in bindings["components"].items())
+        details = sanitize_legacy_scalar(" · ".join(rows))
+    raise ValueError(
+        f"Review workflow plugin bindings {details} and pass --confirm-bindings {preview.binding_digest} to approve."
+    )
 
 
 async def _run_command(args: argparse.Namespace) -> int:
@@ -419,7 +362,7 @@ async def _run_command(args: argparse.Namespace) -> int:
     )
     cleanup_scheduled = False
 
-    async def on_accepted(event: WorkflowRunAccepted) -> None:
+    def on_accepted() -> None:
         nonlocal cleanup_scheduled
         if cleanup_scheduled:
             return
@@ -429,7 +372,6 @@ async def _run_command(args: argparse.Namespace) -> int:
         except Exception:
             logger.warning("Could not schedule idle mutation cleanup", exc_info=True)
 
-    await host.event_bus.subscribe(WorkflowRunAccepted, on_accepted)
     started = time.monotonic()
     try:
         if session_id:
@@ -458,33 +400,27 @@ async def _run_command(args: argparse.Namespace) -> int:
                 timeout -= time.monotonic() - preview_started
                 if timeout <= 0:
                     raise WorkflowRunTimeoutError("Workflow run timed out during preview.")
-        run_id = ""
-        on_event = None if progress is None else guarded(progress.handle)
+        render = None if progress is None else guarded(progress.handle)
+
+        def on_event(event: Event) -> None:
+            if isinstance(event, WorkflowRunAccepted):
+                on_accepted()
+            if render is not None:
+                render(event)
+
         try:
-            async for event in host.iter_workflow_events(
+            result = await host.run_workflow_until_final(
                 target,
                 input_text=args.input,
                 timeout=timeout,
+                on_event=on_event,
                 include_node_activity=progress is not None,
-            ):
-                if isinstance(event, WorkflowRunAccepted):
-                    run_id = event.run_id
-                if on_event is not None:
-                    on_event(event)
+            )
         except BaseException:
             if progress is not None:
                 progress.failed()
             raise
-        result = host.engine.workflows.result(run_id)
-        if result is None:
-            error_message = "Workflow run ended without a recorded result."
-            raise RuntimeError(error_message)
-        diagnostics = None
-        if host.workflow_session_dir is not None:
-            try:
-                diagnostics = await asyncio.to_thread(read_run_output, run_dir(host.workflow_session_dir, run_id))
-            except (OSError, ValueError) as exc:
-                diagnostics = {"error": str(exc)}
+        diagnostics = await host.workflow_diagnostics(result)
         duration = time.monotonic() - started
         if progress is not None and diagnostics:
             progress.captured(diagnostics)
@@ -607,7 +543,8 @@ def main(argv: list[str] | None = None) -> int:
         headless.write_error(headless.exception_message(exc), as_json=args.json, code="workflow_not_found")
         return 1
     except WorkflowPreviewError as exc:
-        headless.write_error(exc.message, as_json=args.json, code=exc.code)
+        message = f"{exc.message} Pass --trust to review it." if exc.code == REJECT_NOT_CONFIRMED else exc.message
+        headless.write_error(message, as_json=args.json, code=exc.code)
         return 1
     except SessionNotFoundError as exc:
         headless.write_error(headless.exception_message(exc), as_json=args.json, code="session_not_found")

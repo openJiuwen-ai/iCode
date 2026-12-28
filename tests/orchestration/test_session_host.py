@@ -20,6 +20,7 @@ from chrys.foundation.events.types import (
     AgentLoadFinished,
     AgentLoadStarted,
     AgentRuntimeUpdated,
+    ApprovalModeUpdated,
     ApprovalRequest,
     AskUserResponse,
     Error,
@@ -136,34 +137,6 @@ async def test_session_host_initial_workspace_uses_validated_cwd(
         assert Path(host.engine.workspace.primary_cwd) == workdir
     finally:
         await host.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_session_host_defers_observing_unfinished_cancelled_run_task(monkeypatch: pytest.MonkeyPatch) -> None:
-    observed: list[BaseException | None] = []
-
-    def _record_exception(task: asyncio.Task[object]) -> None:
-        if task.done() and not task.cancelled():
-            observed.append(task.exception())
-
-    monkeypatch.setattr(ChrysSessionHost, "_observe_task_exception", staticmethod(_record_exception))
-
-    async def _fail_later() -> None:
-        await asyncio.sleep(0)
-        raise RuntimeError("late failure")
-
-    task = asyncio.create_task(_fail_later())
-
-    ChrysSessionHost._observe_or_defer_task_exception(task)
-    assert observed == []
-
-    with pytest.raises(RuntimeError, match="late failure"):
-        await task
-    await asyncio.sleep(0)
-
-    assert len(observed) == 1
-    assert isinstance(observed[0], RuntimeError)
-    assert str(observed[0]) == "late failure"
 
 
 @pytest.mark.asyncio
@@ -288,23 +261,81 @@ async def test_session_host_cancel_between_turns_does_not_cancel_next_turn(
     assert second.text == "second"
 
 
-def test_session_host_coerce_user_message_does_not_mutate_input(tmp_path) -> None:
-    settings, model_registry = _make_settings_and_models()
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+async def test_sdk_reload_does_not_import_local_profiles_into_injected_registries(
+    monkeypatch, tmp_path, manual
+) -> None:
+    from chrys.sdk import SetModelProfile, SettingsReload
+    from chrys.service.profiles.models.serializer import save_profile
+
+    client = MockChatClient()
+    _patch_runtime(monkeypatch, [client, client, client], [])
+    settings, models = _make_settings_and_models()
+    agents = _make_agent_registry(_make_profile())
+    save_profile(ModelProfile(id="mock-profile", name="Other", provider="mock", model_id="other"))
     host = ChrysSessionHost(
         profile_name="Headless",
         settings=settings,
-        agent_registry=_make_agent_registry(_make_profile(approval_default="skip")),
-        model_registry=model_registry,
+        agent_registry=agents,
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    try:
+        await host.start()
+        assert (await host.session_settings.apply(SetModelProfile(profile_id="mock-profile"))).applied
+        assert (await host.session_settings.apply(SettingsReload(manual=manual))).applied
+        assert host.engine.current.manifest.active_profile.model_id == "mock"
+        assert models.get("mock-profile").model_id == "mock"
+        assert agents.user_directory is models.user_directory is None
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_sdk_input_is_owned_before_the_first_listener(monkeypatch, tmp_path, cancel: bool) -> None:
+    from chrys.sdk import Cancelled, EndTurn
+    from tests.support.waiting import wait_for
+
+    client = MockChatClient(responses=[MockResponse(text="done")])
+    _patch_runtime(monkeypatch, [client], [])
+    settings, models = _make_settings_and_models()
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
         state_store=JsonFileStateStore(tmp_path / "sessions"),
     )
     original = UserMessage(text="hello", session_id="client-session")
+    pending = []
+    release = asyncio.Event()
 
-    coerced = host._coerce_user_message(original)
+    async def observe(command: UserMessage) -> None:
+        pending.append(command)
+        await release.wait()
 
-    assert coerced is not original
-    assert coerced.text == "hello"
-    assert coerced.session_id is None
-    assert original.session_id == "client-session"
+    await host.event_bus.subscribe(UserMessage, observe)
+    try:
+        await host.start()
+        async with asyncio.TaskGroup() as tasks:
+            task = tasks.create_task(host.turns.prompt(original))
+            try:
+                await wait_for(lambda: bool(pending) or task.done(), description="input waiting for the first listener")
+                (command,) = pending
+                assert command is not original and command.text == original.text
+                assert command.session_id == host.session_id
+                if cancel:
+                    await host.turns.cancel()
+            finally:
+                release.set()
+        assert isinstance(task.result(), Cancelled if cancel else EndTurn)
+        assert len(client.call_history) == (0 if cancel else 1)
+        assert original.session_id == "client-session" and not original.cancel_requested
+    finally:
+        await host.event_bus.unsubscribe(UserMessage, observe)
+        await host.shutdown()
 
 
 @pytest.mark.asyncio
@@ -1184,3 +1215,337 @@ async def test_session_host_retries_the_failed_turn_with_the_note_in_history(
     ]
     assert [text.splitlines()[0] for text in user_texts] == ["do it", "also check env vars"]
     assert [record.turn_id for record in transcript.turns] == [opening.turn_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exit_kind",
+    ["cancel", "observer_error", "complete", "observer_cancel", "observer_mode", "cancel_twice", "external_cancel"],
+)
+async def test_sdk_owns_one_result_and_drains_or_interrupts_a_backlogged_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exit_kind: str
+) -> None:
+    from chrys.foundation.events.types import UserInterrupt, Warning
+    from chrys.sdk import Cancelled, EndTurn, RetryUnavailable
+
+    client = MockChatClient(responses=[MockResponse(text="done"), MockResponse(text="again")])
+    _patch_runtime(monkeypatch, [client], [])
+    settings, models = _make_settings_and_models()
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    produced, received, interrupted = [], [], []
+    interrupt_started, finish_interrupt = asyncio.Event(), asyncio.Event()
+    mode_updates = []
+
+    async def burst(_: UserMessage) -> None:
+        for index in range(256):
+            await host.event_bus.publish(Warning(session_id=host.session_id, message=str(index), code="probe"))
+            produced.append(index)
+
+    async def interrupt(event: UserInterrupt) -> None:
+        interrupted.append(event.session_id)
+        if exit_kind == "cancel_twice":
+            interrupt_started.set()
+            await finish_interrupt.wait()
+        if exit_kind in ("observer_cancel", "external_cancel"):
+            # A cancellation can publish while the stream has no free slots.
+            for _ in range(66):
+                await host.event_bus.publish(Warning(session_id=host.session_id, code="interrupted"))
+
+    async def observe(event: Event) -> None:
+        if isinstance(event, ApprovalModeUpdated):
+            mode_updates.append(event)
+        if isinstance(event, Warning) and event.code == "probe":
+            received.append(int(event.message))
+            entered.set()
+            await release.wait()
+            if exit_kind == "observer_cancel" and len(received) == 1:
+                await host.turns.cancel()
+            if exit_kind == "observer_mode" and len(received) == 1:
+                await asyncio.gather(host.approval_modes.set_mode("manual"))
+            if exit_kind == "observer_error":
+                raise LookupError("consumer left")
+
+    try:
+        await host.start()
+        with pytest.raises(RetryUnavailable):
+            await host.turns.retry()
+        await host.event_bus.subscribe(UserMessage, burst)
+        await host.event_bus.subscribe(UserInterrupt, interrupt)
+        task = asyncio.create_task(host.turns.prompt("first", on_event=observe))
+        try:
+            await entered.wait()
+            assert 0 < len(produced) < 256
+            with pytest.raises(RuntimeError, match="Concurrent turns"):
+                await host.turns.prompt("overlap")
+            if exit_kind == "external_cancel":
+                # ACP releases a blocked permission wait only after the interrupt.
+                await asyncio.wait_for(host.turns.cancel(), timeout=3)
+            if exit_kind in ("cancel", "cancel_twice"):
+                task.cancel()
+            if exit_kind == "cancel_twice":
+                await interrupt_started.wait()
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+                finish_interrupt.set()
+            release.set()
+            if exit_kind in ("complete", "observer_mode"):
+                assert await asyncio.wait_for(task, timeout=3) == EndTurn(final_text="done")
+                assert len(mode_updates) == int(exit_kind == "observer_mode")
+                assert received == produced == list(range(256))
+                assert not interrupted
+            elif exit_kind in ("observer_cancel", "external_cancel"):
+                assert isinstance(await asyncio.wait_for(task, timeout=3), Cancelled)
+                assert interrupted == [host.session_id]
+                assert received == produced
+            else:
+                with pytest.raises(asyncio.CancelledError if exit_kind.startswith("cancel") else LookupError):
+                    await task
+                assert interrupted == [host.session_id]
+        finally:
+            finish_interrupt.set()
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        await host.event_bus.unsubscribe(UserMessage, burst)
+        assert not host.event_bus._streams
+        assert not host.engine.is_running
+        assert isinstance(await host.turns.prompt("next"), EndTurn)
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_releases_a_backlogged_turn_before_its_view_closes(monkeypatch, tmp_path) -> None:
+    from chrys.sdk import Cancelled
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
+
+    client = MockChatClient(responses=[MockResponse(text="x" * 600, chunk_size=1, chunk_delay=0)])
+    _patch_runtime(monkeypatch, [client], [])
+    settings, models = _make_settings_and_models()
+    models.get("mock-profile").stream = True
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    paused, release = asyncio.Event(), asyncio.Event()
+
+    async def render(event: Event) -> None:
+        if isinstance(event, TurnStarted):
+            paused.set()
+            await release.wait()
+
+    await host.start()
+    prompt = asyncio.create_task(host.turns.prompt("hello", on_event=render))
+    try:
+        await wait_for(
+            lambda: prompt.done() or (paused.is_set() and host.event_bus._streams[0]._queue.full()),
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="rendering paused with a full stream",
+        )
+        assert not prompt.done()
+        close = asyncio.create_task(host.shutdown())
+        try:
+            await wait_for(close.done, description="shutdown without a consumer")
+        finally:
+            release.set()
+            await close
+        assert isinstance(await prompt, Cancelled)
+        assert not host.engine.is_turn_lifecycle_active
+    finally:
+        release.set()
+        await asyncio.gather(prompt, return_exceptions=True)
+        await host.shutdown()
+
+
+def _startup_host(monkeypatch, tmp_path) -> ChrysSessionHost:
+    _patch_runtime(monkeypatch, [MockChatClient(responses=[MockResponse(text="done")])], [])
+    settings, models = _make_settings_and_models()
+    return ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", [AgentLoadStarted, AgentLoadFinished])
+@pytest.mark.parametrize("prompt", [False, True])
+async def test_shutdown_from_inline_load_listener_unwinds_startup(monkeypatch, tmp_path, event, prompt) -> None:
+    from chrys.sdk import Cancelled
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+
+    host = _startup_host(monkeypatch, tmp_path)
+
+    async def close(_event: Event) -> None:
+        await host.shutdown()
+
+    await host.event_bus.subscribe(event, close)
+    try:
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+            if prompt:
+                assert isinstance(await host.turns.prompt("first"), Cancelled)
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await host.start()
+        assert host.engine.current.loaded is None
+        assert not host._started
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prewarm", [False, True])
+async def test_sdk_cancel_during_startup_releases_the_turn(monkeypatch, tmp_path, prewarm) -> None:
+    from chrys.sdk import Cancelled, EndTurn
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
+
+    host = _startup_host(monkeypatch, tmp_path)
+    loading, release = asyncio.Event(), asyncio.Event()
+    create = builder_module.create_client
+
+    async def slow_create(*args, **kwargs):
+        loading.set()
+        await release.wait()
+        return await create(*args, **kwargs)
+
+    monkeypatch.setattr(builder_module, "create_client", slow_create)
+    try:
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks:
+            prompt = tasks.create_task(host.turns.prompt("first"))
+            await loading.wait()
+            if prewarm:
+                warm = tasks.create_task(host.start())
+                await wait_for(lambda: host._startup_waiters == 2, description="prewarm joined first load")
+            await host.turns.cancel()
+            await wait_for(prompt.done, description="cancelled prompt released before startup completes")
+            assert isinstance(prompt.result(), Cancelled)
+            if prewarm:
+                assert not warm.done()
+            release.set()
+        assert await host.turns.prompt("next") == EndTurn(final_text="done")
+    finally:
+        release.set()
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["prewarm_first", "prompt_first", "during_cleanup", "close_during_cleanup"])
+async def test_cancelling_first_startup_waiter_preserves_the_other(monkeypatch, tmp_path, case) -> None:
+    from chrys.sdk import Cancelled, EndTurn
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+
+    host = _startup_host(monkeypatch, tmp_path)
+    prompt_first = case == "prompt_first"
+    late = case in ("during_cleanup", "close_during_cleanup")
+    loading, joined, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event(), asyncio.Event()
+    create = builder_module.create_client
+    start = host.start
+
+    async def slow_create(*args, **kwargs):
+        if not loading.is_set():
+            loading.set()
+            try:
+                await release.wait()
+            finally:
+                draining.set()
+                await release.wait()
+        return await create(*args, **kwargs)
+
+    async def join_startup() -> None:
+        joined.set()
+        await start()
+
+    monkeypatch.setattr(builder_module, "create_client", slow_create)
+    try:
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks:
+            first = tasks.create_task(host.turns.prompt("first") if prompt_first else host.start())
+            await loading.wait()
+            if late:
+                first.cancel()
+                await draining.wait()
+            monkeypatch.setattr(host, "start", join_startup)
+            second = tasks.create_task(host.start() if prompt_first else host.turns.prompt("first"))
+            await joined.wait()
+            if case == "close_during_cleanup":
+                tasks.create_task(host.shutdown())
+            if late:
+                release.set()
+            else:
+                first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            if not late:
+                assert not second.done()
+                release.set()
+        if case == "close_during_cleanup":
+            assert isinstance(second.result(), Cancelled)
+            assert host.engine.current.loaded is None
+            return
+        assert second.result() == (None if prompt_first else EndTurn(final_text="done"))
+        assert host.engine.current.loaded is not None
+    finally:
+        release.set()
+        await host.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["explicit", "streaming", "paused"])
+async def test_shutdown_stops_first_load_before_releasing_the_engine(monkeypatch, tmp_path, entry) -> None:
+    from chrys.sdk import Cancelled
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT
+
+    host = _startup_host(monkeypatch, tmp_path)
+    loading, rendering, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    stopped = asyncio.Event()
+    create = builder_module.create_client
+
+    async def slow_create(*args, **kwargs):
+        loading.set()
+        try:
+            await release.wait()
+            return await create(*args, **kwargs)
+        finally:
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            stopped.set()
+
+    async def render(event: Event) -> None:
+        if isinstance(event, AgentLoadStarted):
+            rendering.set()
+            if entry == "paused":
+                await release.wait()
+
+    monkeypatch.setattr(builder_module, "create_client", slow_create)
+    try:
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT), asyncio.TaskGroup() as tasks:
+            run = tasks.create_task(
+                host.start() if entry == "explicit" else host.turns.prompt("first", on_event=render)
+            )
+            await loading.wait()
+            if entry != "explicit":
+                await rendering.wait()
+            await host.shutdown()
+            assert stopped.is_set()
+            release.set()
+        if entry == "explicit":
+            assert run.cancelled()
+        else:
+            assert isinstance(run.result(), Cancelled)
+        assert host.engine.current.loaded is None
+        assert not host._started
+    finally:
+        release.set()
+        await host.shutdown()

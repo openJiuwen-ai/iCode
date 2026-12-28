@@ -133,3 +133,67 @@ async def test_disabled_guard_still_advertises_sandbox_protocol(monkeypatch):
     chrys = response.agent_capabilities.field_meta["chrys"]
     assert chrys["sandbox"] == {"state": "inactive", "requested": False, "mechanism": "", "reasons": []}
     assert "chrys/sandbox_denied" in chrys["notifications"]
+
+
+@pytest.mark.parametrize(
+    "chrys",
+    [
+        None,
+        {"apiVersion": 1, "methods": ["session/preview_rollback", "session/commit_rollback"]},
+        {"apiVersion": 2, "methods": ["session/rollback"]},
+        {"apiVersion": 2, "methods": ["session/preview_rollback"]},
+        {"apiVersion": 2, "methods": ["session/commit_rollback"]},
+    ],
+)
+async def test_missing_rollback_capability_never_falls_back_to_a_write(chrys):
+    from unittest.mock import AsyncMock
+
+    from acp import PROTOCOL_VERSION, schema
+
+    from chrys.app.acp.client import SessionExtensions
+    from chrys.sdk import RollbackPreview
+
+    hello = schema.InitializeResponse(
+        protocolVersion=PROTOCOL_VERSION,
+        agentCapabilities=schema.AgentCapabilities(field_meta={"chrys": chrys}),
+    )
+    agent = AsyncMock()
+    session = SessionExtensions(agent, hello, "one")
+    assert not session.can_rollback
+    with pytest.raises(NotImplementedError):
+        await session.preview_rollback(0)
+    with pytest.raises(NotImplementedError):
+        await session.commit_rollback(RollbackPreview("token", "one", 0, (), (), (), (), False))
+    agent.ext_method.assert_not_called()
+
+
+@pytest.mark.parametrize("opt_in", [True, False, None, "true"])
+async def test_mode_receipts_require_explicit_negotiation_and_never_save_defaults(opt_in):
+    from acp import PROTOCOL_VERSION, schema
+
+    from chrys.app.acp.client import SessionExtensions
+    from chrys.sdk import ApprovalModeResult
+
+    changes = []
+
+    class Manager(_DeclaringManager):
+        async def set_approval_mode(self, session_id, mode):
+            changes.append((session_id, mode))
+            return ApprovalModeResult(session_id=session_id, mode=mode, revision=3, warning_codes=("notice",))
+
+    server = server_module.ChrysAcpServer(Manager(), initial_vision=False)
+    hello = await server.initialize(
+        protocol_version=PROTOCOL_VERSION,
+        client_capabilities=schema.ClientCapabilities(field_meta={"chrys": {"modeResult": opt_in}}),
+    )
+    client = SessionExtensions(server, hello, "one")
+    with pytest.raises(PermissionError):
+        await client.set_mode("auto", save_default=True)
+    assert changes == []
+    receipt = await client.set_mode("manual")
+    if opt_in is True:
+        assert receipt == ApprovalModeResult(session_id="one", mode="manual", revision=3, warning_codes=("notice",))
+    else:
+        assert receipt is None
+        assert (await server.set_session_mode("auto", "two")).field_meta is None
+    assert changes == ([("one", "manual")] if opt_in is True else [("one", "manual"), ("two", "auto")])

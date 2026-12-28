@@ -78,10 +78,11 @@ class ProfileReload:
         ):
             raise ConfigError(_STALE.bind())
 
-    def scan(self, *, read_only: bool = False) -> None:
+    def scan(self, *, read_only: bool = False, bound_only: bool = False) -> None:
+        """An embedded session must not import unrelated profiles from the host defaults."""
         kept: list[str] = []
         skipped: list[str] = []
-        if self.models is not None:
+        if self.models is not None and (not bound_only or self.models.user_directory is not None):
             files = scan_models(self.models.directory)
             self._model_files = files
             if files.directory_error is not None:
@@ -97,7 +98,7 @@ class ProfileReload:
                         continue
                     kept.append(location)
                 self.models.register(model, source=path)
-        if self.agents is not None:
+        if self.agents is not None and (not bound_only or self.agents.user_directory is not None):
             scan = scan_agents(self.agents.directory)
             self._agent_files = scan
             if scan.directory_error is not None:
@@ -146,7 +147,7 @@ class ProfileReload:
             self.report.append(_CHANGED.bind())
 
     def normalize(self) -> None:
-        if self.agents is None:
+        if self.agents is None or self._agent_files is None:
             self._normalize()
             return
         try:

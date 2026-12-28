@@ -150,6 +150,7 @@ class WorkflowRunResult:
     error: str = ""
     reason: str = ""
     duration: float = 0.0  # seconds
+    session_id: str = ""
 
 
 class WorkerCallbacks:
@@ -1389,6 +1390,7 @@ class WorkflowRunner:
         if self._journal.storage_failed:
             outcome = RunOutcome.STORAGE_FAILED
         self._result = WorkflowRunResult(
+            session_id=self._journal.store.header.session_id,
             run_id=self._run_id,
             outcome=outcome,
             outputs=outputs,

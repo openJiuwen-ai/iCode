@@ -560,18 +560,43 @@ async def test_a_choice_set_back_to_what_it_was_still_reaches_a_session_that_set
     assert model_in_use(session) == C
 
 
-async def test_a_display_name_passed_to_another_model_leaves_the_session_on_the_one_it_meant(acp: Acp) -> None:
-    session = await acp.open("one")
+@pytest.mark.parametrize("first_change", ["full", "reload", "option", "workspace"])
+async def test_a_display_name_passed_to_another_model_leaves_the_session_on_the_one_it_meant(
+    acp: Acp, first_change: str
+) -> None:
+    one = await acp.open("one")
     save_model(mock_model(A, "Shared"))
     edit_key(acp.settings, MODEL_POINTER_KEY, "Shared")
-    await acp.full(session)
-    assert model_in_use(session) == A
+    await acp.full(one)
+    two = await acp.open("two")  # Starts on the name, with no previous full reload.
+    assert model_in_use(one) == model_in_use(two) == A
 
     save_model(mock_model(A, "Renamed"))
     save_model(mock_model(C, "Shared"))
-    await acp.full(session)
+    await acp.full(one)
+    if first_change == "full":
+        await acp.full(two)
+    elif first_change == "reload":
+        await acp.reload(two)
+    elif first_change == "option":
+        await acp.set_option(two, "rollback_snapshots_keep", "9")
+    else:
+        moved = acp.home / "moved"
+        moved.mkdir()
+        await acp.server.ext_method("session/set_workspace", {"sessionId": two.session_id, "primaryCwd": str(moved)})
+    assert model_in_use(one) == model_in_use(two) == A
+    await acp.full(two)
+    assert model_in_use(two) == A
+    await acp.full(one)
+    assert model_in_use(one) == A
 
-    assert model_in_use(session) == A
+    # Ordinary reload reads the file but does not adopt the new choice until a full reload.
+    edit_key(acp.settings, MODEL_POINTER_KEY, B)
+    await acp.reload(one)
+    assert model_in_use(one) == A
+    await acp.full(one)
+    assert model_in_use(one) == B
+    assert model_in_use(two) == A
 
 
 async def test_a_model_the_user_chose_whose_file_is_gone_gives_way_on_a_full_reload(acp: Acp) -> None:
@@ -664,6 +689,38 @@ async def test_setting_the_default_model_option_is_followed_by_a_session_that_ha
     assert get_model_pointer() == (C, SettingOrigin(layer=Source.PROCESS_RUNTIME))
     await acp.reload(session)
     assert model_in_use(session) == C
+
+
+async def test_saving_a_named_default_uses_the_current_owner_after_an_external_rename(acp: Acp) -> None:
+    session = await acp.open("one")
+    await acp.server.ext_method("profiles/models/write", {"profile": {"id": B, "name": "Production"}})
+    # A second editor moved the name while this ACP session stayed open.
+    save_model(mock_model(B, "Development"))
+    save_model(mock_model(C, "Production"))
+
+    saved = await acp.set_option(session, "model_profile", "Production")
+
+    assert saved["value"] == get_model_pointer()[0] == C
+    assert session.host.engine.settings_handle.base.file_model == C
+    assert model_in_use(session) == model_in_use(await acp.open("two")) == C
+
+
+@pytest.mark.parametrize("reuse_name", [False, True])
+async def test_saving_a_named_default_keeps_the_model_after_rename(acp: Acp, reuse_name: bool) -> None:
+    session = await acp.open("one")
+    await acp.server.ext_method("profiles/models/write", {"profile": {"id": B, "name": "Project model"}})
+    saved = await acp.set_option(session, "model_profile", "Project model")
+    assert model_in_use(session) == B
+
+    await acp.server.ext_method("profiles/models/write", {"profile": {"id": B, "name": "Renamed"}})
+    if reuse_name:
+        await acp.server.ext_method("profiles/models/write", {"profile": {"id": C, "name": "Project model"}})
+    await acp.set_option(session, "rollback_snapshots_keep", "9")
+
+    assert model_in_use(session) == B
+    assert model_in_use(await acp.open("two")) == B
+    assert saved["value"] == get_model_pointer()[0] == B
+    assert session.host.engine.settings_handle.base.file_model == B
 
 
 async def test_a_new_session_keeps_a_process_wide_choice_and_a_pointer_it_cannot_check(acp: Acp) -> None:
@@ -912,3 +969,283 @@ async def test_a_failure_after_the_install_answers_what_was_installed(acp: Acp) 
     assert (reply["installed"], reply["complete"]) == (True, False)
     assert reply["detail"] == "A later step failed."
     assert model_in_use(session) == B
+
+
+async def test_reload_settings_keeps_the_shared_registry_until_a_renamed_child_is_readable(acp: Acp) -> None:
+    from chrys.service.profiles.agents.schema import AgentProfile, SubAgentRef, SubAgentsConfig
+
+    session = await acp.open("one")
+    registry = acp.manager._agent_registry
+    directory = registry.directory
+
+    def write_parent(target: str) -> None:
+        agents = SubAgentsConfig(agents=[SubAgentRef(profile=target, tool_name="delegate")])
+        save_agent(AgentProfile(name="Alpha", id="c0ffee000001", sub_agents=agents), target_dir=directory)
+
+    write_parent("Child")
+    path = save_agent(AgentProfile(name="Child", id="c0ffee000002"), target_dir=directory)
+    registry.load_user_profiles(directory)
+    before = registry.snapshot()
+    before_build = session.host.engine.current.loaded
+    path.unlink()
+    write_parent("Helper")
+    (directory / "Helper.yaml").write_text("name: [", encoding="utf-8")
+    with pytest.raises(RequestError, match=r"Helper\.yaml"):
+        await acp.reload(session)
+    assert registry.snapshot() == before and session.host.engine.current.loaded is before_build
+
+    save_agent(AgentProfile(name="Helper", id="c0ffee000002"), target_dir=directory)
+    await acp.reload(session)
+    assert session.host.engine.current.loaded is not before_build
+    assert registry.get("Alpha").sub_agents.agents[0].profile == "Helper"
+    assert registry.get("Child") is None and registry.get("Helper").id == "c0ffee000002"
+
+
+async def test_sdk_ordinary_reload_reads_edited_profiles(acp: Acp) -> None:
+    host = (await acp.open("one")).host
+    original = host.engine.agent_profile
+    save_agent(replace(original, instructions="Edited outside the session."))
+    receipt = await host.session_settings.apply(ev.SettingsReload())
+    assert receipt.applied and receipt.refreshed_agent == (original.name, original.id)
+    assert host.engine.current.manifest.profile_instructions == "Edited outside the session."
+
+
+async def test_cancelled_input_listener_does_not_release_an_active_turn(acp: Acp) -> None:
+    host = (await acp.open("one")).host
+    acp.model.scripted = [MockResponse(text="First"), MockResponse(text="Second")]
+
+    async def listener(_event: ev.UserMessage) -> None:
+        dependency = asyncio.get_running_loop().create_future()
+        dependency.cancel()
+        await dependency
+
+    await host.event_bus.subscribe(ev.UserMessage, listener)
+    try:
+        first = await host.turns.prompt("first")
+    finally:
+        await host.event_bus.unsubscribe(ev.UserMessage, listener)
+    assert first.final_text == "First"
+    assert not host.engine.is_turn_lifecycle_active
+    assert (await host.turns.prompt("second")).final_text == "Second"
+    assert acp.model.call_count == 2
+
+
+async def test_sdk_settings_bind_manual_reload_to_the_current_session(acp: Acp) -> None:
+    session = await acp.open("one")
+    other = await acp.open("two")
+    pointer = get_model_pointer()
+    edit_key(acp.settings, MODEL_POINTER_KEY, B)
+    controls = session.host.session_settings
+    command = ev.SettingsReload(manual=True)
+    receipt = await controls.apply(command)
+    assert isinstance(receipt.result, ev.SettingsReloaded)
+    assert receipt.result.session_id == session.session_id
+    assert receipt.applied and not command.applied
+    assert model_in_use(session) == B
+    await acp.reload(other)
+    assert model_in_use(other) == A
+    assert get_model_pointer() == pointer
+    with pytest.raises(ValueError, match="session"):
+        await controls.apply(ev.SettingsReload(session_id="other"))
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_stop_while_waiting_for_model_load_does_not_start_a_prompt(acp: Acp, monkeypatch, retry: bool) -> None:
+    session = await acp.open("one")
+    host = session.host
+    if retry:
+        acp.model.failures.append(ValueError("first attempt failed"))
+        assert (await host.turns.prompt("first")).kind == "error"
+    calls = acp.model.call_count
+    loading, release, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    idle = host.engine.permits.wait_for_agent_load_idle
+
+    async def observe_gate() -> None:
+        waiting.set()
+        await idle()
+
+    async def pause(_event: ev.AgentLoadStarted) -> None:
+        loading.set()
+        await release.wait()
+
+    await host.event_bus.subscribe(ev.AgentLoadStarted, pause)
+    async with asyncio.TaskGroup() as tasks:
+        switch = tasks.create_task(host.session_settings.apply(ev.SetModelProfile(profile_id=B)))
+        try:
+            await wait_for(lambda: loading.is_set() or switch.done(), description="model switch in progress")
+            assert loading.is_set()
+            monkeypatch.setattr(host.engine.permits, "wait_for_agent_load_idle", observe_gate)
+            prompt = tasks.create_task(host.turns.retry() if retry else host.turns.prompt("do not execute"))
+            await wait_for(lambda: waiting.is_set() or prompt.done(), description="prompt waiting for model")
+            assert waiting.is_set() and not prompt.done()
+            await host.turns.cancel()
+        finally:
+            release.set()
+    assert switch.result().applied
+    assert prompt.result().kind == "cancelled"
+    assert acp.model.call_count == calls
+
+
+async def test_denied_settings_request_does_not_fail_the_running_prompt(acp: Acp) -> None:
+    session = await acp.open("one")
+    hold = acp.model.hold = Hold()
+    async with asyncio.TaskGroup() as tasks:
+        prompt = tasks.create_task(acp.server.prompt([text_block("hello")], session_id=session.session_id))
+        try:
+            await wait_for(
+                lambda: hold.entered.is_set() or prompt.done(),
+                timeout=ENGINE_TURN_TIMEOUT,
+                description="model processing the prompt",
+            )
+            assert hold.entered.is_set()
+            with pytest.raises(RequestError):
+                await acp.full(session)
+        finally:
+            hold.release()
+    assert prompt.result().stop_reason == "end_turn"
+    assert acp.model.call_count == 1
+
+
+@pytest.mark.parametrize("child_task", [False, True])
+async def test_turn_observer_cannot_wait_for_its_own_rebuild(acp: Acp, child_task: bool) -> None:
+    session = await acp.open("one")
+    host = session.host
+    receipts = []
+
+    async def observe(event: ev.Event) -> None:
+        if isinstance(event, ev.TurnStarted):
+            change = host.session_settings.apply(ev.SetModelProfile(profile_id=B))
+            receipts.append((await asyncio.gather(change))[0] if child_task else await change)
+
+    async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+        outcome = await host.turns.prompt("hello", on_event=observe)
+    assert outcome.kind == "end_turn"
+    (receipt,) = receipts
+    assert not receipt.applied and receipt.result.code == "runtime_mutation_busy"
+    assert model_in_use(session) == A
+    assert (await host.session_settings.apply(ev.SetModelProfile(profile_id=B))).applied
+
+
+async def test_legacy_reader_cannot_await_its_own_rebuild(acp: Acp) -> None:
+    session = await acp.open("one")
+    host = session.host
+    receipts = []
+    async for event in host.iter_turn_events("hello"):
+        if isinstance(event, ev.TurnStarted):
+            change = host.session_settings.apply(ev.SetModelProfile(profile_id=B))
+            receipts.extend(await asyncio.gather(change))
+    (receipt,) = receipts
+    assert not receipt.applied and receipt.result.code == "runtime_mutation_busy"
+    assert model_in_use(session) == A
+
+
+async def test_stale_settings_binding_cannot_change_the_active_session(acp: Acp) -> None:
+    from chrys.sdk import SessionSettings
+
+    session = await acp.open("one")
+    stale = SessionSettings(session.host.event_bus, session_id="another-session")
+    for command in (ev.SetModelProfile(profile_id=B), ev.AgentProfileSwitch(profile_name=AGENT), ev.SettingsReload()):
+        receipt = await stale.apply(command)
+        assert not receipt.applied and receipt.result.code == "runtime_mutation_session_changed"
+    assert model_in_use(session) == A
+
+
+async def test_turn_observer_cannot_wait_for_rollback_quiescence(acp: Acp) -> None:
+    host = (await acp.open("one")).host
+    await host.turns.prompt("first")
+    preview = await host.rollbacks.preview(0)
+    seen = []
+
+    async def observe(event: ev.Event) -> None:
+        if isinstance(event, ev.TurnStarted):
+            with pytest.raises(RuntimeError, match="turn to finish"):
+                await host.rollbacks.preview(0)
+            with pytest.raises(RuntimeError, match="turn to finish"):
+                await asyncio.gather(host.rollbacks.commit(preview))
+            seen.append(event.turn_number)
+
+    assert (await host.turns.prompt("second", on_event=observe)).kind == "end_turn"
+    assert seen == [2]
+    assert (await host.rollbacks.preview(1)).target_turn == 1
+
+
+async def test_missing_model_is_refused_before_pinning_in_both_clients(acp: Acp) -> None:
+    session = await acp.open("one")
+    host = session.host
+    before = host.engine.settings_handle.base
+    with pytest.raises(RequestError):
+        await acp.server.set_session_model(model_id="deleted-model", session_id=session.session_id)
+    receipt = await host.session_settings.apply(ev.SetModelProfile(profile_id="deleted-model"))
+    assert not receipt.applied and receipt.result.code == "model_profile_not_found"
+    assert host.engine.settings_handle.base is before
+    assert model_in_use(session) == A
+
+
+async def test_rollback_waits_for_the_last_prompt_event_to_be_consumed(acp: Acp) -> None:
+    host = (await acp.open("one")).host
+    await host.turns.prompt("first")
+    prior = await host.rollbacks.preview(0)
+    hold = Hold()
+
+    async def observe(event: ev.Event) -> None:
+        if isinstance(event, ev.TurnStarted):
+            await hold.pass_through()
+
+    async with asyncio.TaskGroup() as tasks:
+        prompt = tasks.create_task(host.turns.prompt("second", on_event=observe))
+        try:
+            await wait_for(lambda: hold.entered.is_set() or prompt.done(), description="observer rendering turn")
+            assert hold.entered.is_set()
+            await host.engine.wait_for_run_task()
+            assert not host.engine.execution_busy()
+            with pytest.raises(RuntimeError, match="turn to finish"):
+                await host.rollbacks.preview(1)
+            with pytest.raises(RuntimeError, match="turn to finish"):
+                await host.rollbacks.commit(prior)
+        finally:
+            hold.release()
+    assert prompt.result().kind == "end_turn"
+    assert (await host.rollbacks.preview(1)).target_turn == 1
+
+
+@pytest.mark.parametrize("route", ["sdk", "preview", "legacy"])
+async def test_rollback_restores_the_workspace_for_subsequent_commands(acp: Acp, route: str) -> None:
+    session = await acp.open("original")
+    sid = session.session_id
+    original = session.cwd
+    for text in ("one", "two"):
+        await acp.server.prompt([text_block(text)], session_id=sid)
+    moved = acp.home / "moved"
+    moved.mkdir()
+    await acp.server.ext_method("session/set_workspace", {"sessionId": sid, "primaryCwd": str(moved)})
+    assert session.cwd == str(moved.resolve())
+    args = {"sessionId": sid, "targetTurn": 1}
+    if route == "sdk":
+        rollbacks = session.host.rollbacks
+        assert (await rollbacks.commit(await rollbacks.preview(1))).committed
+    elif route == "preview":
+        preview = await acp.server.ext_method("session/preview_rollback", args)
+        receipt = await acp.server.ext_method("session/commit_rollback", {**args, "previewId": preview["previewId"]})
+        assert receipt["synchronized"]
+    else:
+        await acp.server.ext_method("session/rollback", args)
+    assert session.host.engine.workspace_primary_cwd == original
+    assert session.cwd == original
+    assert session.host.workflow_catalog.workdir == Path(original)
+    await acp.server.prompt([text_block("/workspace new TestWorkspace")], session_id=sid)
+    created = next(
+        w for w in acp.manager.state_store.workspace_registry.snapshot().workspaces if w.name == "TestWorkspace"
+    )
+    assert created.primary_cwd == original
+
+
+async def test_incomplete_models_are_editable_but_not_offered_for_selection(acp: Acp) -> None:
+    from chrys.service.profiles.models.schema import ModelProfile
+
+    save_model(ModelProfile(id="draft", name="Profile 1"))
+    session = await acp.open("one")
+    await acp.reload(session)
+    profiles = await acp.server.ext_method("profiles/models/list", {})
+    assert "draft" in {row["id"] for row in profiles["models"]}
+    available = acp.server._session_model_state(session.session_id).available_models
+    assert {item.model_id for item in available} == {A, B, C}

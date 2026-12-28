@@ -18,6 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from chrys.foundation.config.errors import config_error_display
 from chrys.foundation.events.types import Error, RollbackResult, SessionRestore, UserRollback, Warning
@@ -26,6 +27,7 @@ from chrys.foundation.models.plugins import MANAGED_PLUGIN_HISTORY_KEY
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.util.async_tasks import await_task_quiescence
 from chrys.foundation.util.lock import FileLock
+from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine.session_lifecycle import SESSION_RESTART_FAILED
 from chrys.orchestration.engine.state.machine import EngineState
 from chrys.orchestration.engine.transitions import (
@@ -35,6 +37,7 @@ from chrys.orchestration.engine.transitions import (
     transition_rollback,
 )
 from chrys.service.mutations.restore_view import RollbackFiles
+from chrys.service.mutations.rollback_preview import FileEvidence, RollbackPreview, peer_check, preview_plan
 from chrys.service.mutations.snapshot_files import (
     read_rollback_snapshot,
     rollback_snapshot_for_target,
@@ -103,6 +106,10 @@ _ROLLBACK_CONVERSATION_CHANGED = msg(
 _ROLLBACK_CONVERSATION_ADVANCED = msg(
     "rollback.conversation_advanced",
     fallback="Discard cancelled because the conversation advanced from turn {expected_turn} to turn {current_turn}.",
+)
+_ROLLBACK_PREVIEW_CHANGED = msg(
+    "rollback.preview_changed",
+    fallback="The discard preview is no longer valid. Reopen the picker and review the files before confirming.",
 )
 _ROLLBACK_RUNTIME_CHANGED = msg(
     "rollback.runtime_changed",
@@ -320,6 +327,13 @@ def capture_snapshot_writer(session: ActiveSession, settings_handle: SettingsHan
     return write
 
 
+@dataclass(frozen=True)
+class _PendingRollback:
+    view: RollbackPreview
+    version: tuple[int, int, int, int, str]
+    files: FileEvidence
+
+
 class RollbackController:
     """Validates rollback requests and restores session and workspace state."""
 
@@ -353,6 +367,7 @@ class RollbackController:
         self._workspace_change_tracker = workspace_change_tracker
         self._trajectory_recorder = trajectory_recorder
         self._settings_handle = settings_handle
+        self._preview: _PendingRollback | None = None
 
     async def begin_rollback_projection(
         self,
@@ -411,6 +426,99 @@ class RollbackController:
         turns.add(0)
         return sorted(turns)
 
+    def _version(self) -> tuple[int, int, int, int, str]:
+        return (
+            self._permits.session_generation,
+            self._session.turn_number,
+            self._turn_state.lease.conversation_revision,
+            self._permits.build_generation,
+            self._session.workspace_cwd(),
+        )
+
+    def _project_files(self, target: int) -> tuple[FileEvidence, RollbackPlan | None]:
+        tracker = self._session.mutation_tracker
+        if tracker is None:
+            return FileEvidence(), None
+        augment = peer_check(tracker, self._session.mutation_coordinator)
+        plan = preview_plan(tracker, target, self._session.workspace_cwd(), augment)
+        return FileEvidence.capture(tracker, plan)
+
+    async def _files_under_permit(self, target: int) -> tuple[FileEvidence, RollbackPlan | None]:
+        await finish_close(asyncio.create_task(self._lifecycle.refresh_mutation_attribution(force=True)))
+        # A cancelled worker still reads the live ledger. Keep the permit until it exits.
+        return await finish_close(asyncio.create_task(asyncio.to_thread(self._project_files, target)))
+
+    async def preview(self, target_turn: int) -> RollbackPreview:
+        """Keep only the newest preview. Never hold the permit while a user decides."""
+        sid = self._session.session_id
+        if not sid or self._fsm.state not in (EngineState.IDLE, EngineState.INTERRUPTED, EngineState.FAILED):
+            raise RuntimeError("Rollback preview requires an idle session.")
+        owner = await self.begin_rollback_projection(
+            session_id=sid, session_generation=self._permits.session_generation
+        )
+        if owner is None:
+            raise RuntimeError("Rollback preview is unavailable during a session transition.")
+        try:
+            await await_task_quiescence(self._turn_state.lease.run_task)
+            if type(target_turn) is not int or target_turn not in await finish_close(
+                asyncio.create_task(asyncio.to_thread(self.available_turns))
+            ):
+                raise ValueError("The requested rollback turn is unavailable.")
+            view, _ = await self.project_files(target_turn)
+            return view
+        finally:
+            self.finish_rollback_projection(owner)
+
+    async def project_files(self, target_turn: int) -> tuple[RollbackPreview, RollbackPlan | None]:
+        """Pin the exact plan used for rendering under the caller's projection permit."""
+        sid = self._session.session_id
+        if not sid:
+            raise RuntimeError("No active session.")
+        version = self._version()
+        files, plan = await self._files_under_permit(target_turn)
+        if self._version() != version or self._session.session_id != sid:
+            raise RuntimeError("Session changed while preparing rollback.")
+        view = RollbackPreview(
+            preview_id=uuid4().hex,
+            session_id=sid,
+            target_turn=target_turn,
+            paths=tuple(row[0] for row in files.entries),
+            recovery_only=files.recovery_only,
+            exclusions=files.exclusions,
+            warnings=files.warnings,
+            blocked=files.blocked,
+        )
+        self._preview = _PendingRollback(view, version, files)
+        return view, plan
+
+    async def _confirm_preview(self, event: UserRollback, sid: str, target: int) -> FileEvidence | None:
+        pending = self._preview
+        if pending is None or pending.view.preview_id != event.preview_id:
+            return None
+        self._preview = None
+        view = pending.view
+        if (view.session_id, view.target_turn, pending.version) != (sid, target, self._version()):
+            return None
+        if not event.revert_changes:
+            return pending.files if event.selected_paths is None else None
+        selected = list(view.paths) if event.selected_paths is None else event.selected_paths
+        requested = set(selected)
+        if view.blocked or len(requested) != len(selected) or not requested.issubset(view.paths):
+            return None
+        # The picker can demote a checked destination to a copy when its
+        # source is unchecked. Preserve that promise without expanding writes.
+        copies = set(event.recovery_only).difference(view.recovery_only)
+        if not copies.issubset(set(view.paths) - requested):
+            return None
+        files, _ = await self._files_under_permit(target)
+        if files != pending.files or self._version() != pending.version:
+            return None
+        # Explicitly pin the write set. A later peer check may narrow it but
+        # can never promote an unselected or export-only file to a write.
+        event.selected_paths = selected
+        event.recovery_only = view.recovery_only + tuple(sorted(copies))
+        return files
+
     async def on_user_rollback(
         self,
         event: UserRollback,
@@ -450,7 +558,7 @@ class RollbackController:
             )
             if prepared is None:
                 return
-            target_turn, rolled_back_user_text = prepared
+            target_turn, rolled_back_user_text, evidence = prepared
             await self._execute_user_rollback_with_permit(
                 event,
                 sid=sid,
@@ -458,6 +566,7 @@ class RollbackController:
                 transition_owner=transition_owner,
                 target_turn=target_turn,
                 rolled_back_user_text=rolled_back_user_text,
+                evidence=evidence,
                 lock_timeout_seconds=lock_timeout_seconds,
             )
         finally:
@@ -469,7 +578,7 @@ class RollbackController:
         *,
         sid: str,
         session_generation: int,
-    ) -> tuple[int, str] | None:
+    ) -> tuple[int, str, FileEvidence | None] | None:
         """Quiesce and validate rollback without invalidating the current generation."""
         lifecycle_task = self._turn_state.lease.run_task
         await self._permits.wait_for_agent_load_idle()
@@ -590,7 +699,18 @@ class RollbackController:
             )
             return None
 
-        return target_turn, self.first_rolled_back_user_text(target_turn)
+        evidence = await self._confirm_preview(event, sid, target_turn) if event.preview_id is not None else None
+        if event.preview_id is not None and evidence is None:
+            transition_complete(
+                Warning(
+                    code="rollback_preview_changed",
+                    message=_ROLLBACK_PREVIEW_CHANGED.fallback,
+                    display_message=_ROLLBACK_PREVIEW_CHANGED.bind(),
+                    session_id=sid,
+                )
+            )
+            return None
+        return target_turn, self.first_rolled_back_user_text(target_turn), evidence
 
     async def _execute_user_rollback_with_permit(
         self,
@@ -601,6 +721,7 @@ class RollbackController:
         transition_owner: str,
         target_turn: int,
         rolled_back_user_text: str,
+        evidence: FileEvidence | None,
         lock_timeout_seconds: float,
     ) -> None:
         """Secure rollback resources, then commit immediately before mutation."""
@@ -630,6 +751,7 @@ class RollbackController:
                 transition_owner=transition_owner,
                 target_turn=target_turn,
                 rolled_back_user_text=rolled_back_user_text,
+                evidence=evidence,
                 lock_timeout_seconds=lock_timeout_seconds,
                 welcome_lock_lease=welcome_lock_lease,
                 pending=pending,
@@ -647,6 +769,7 @@ class RollbackController:
         transition_owner: str,
         target_turn: int,
         rolled_back_user_text: str,
+        evidence: FileEvidence | None,
         lock_timeout_seconds: float,
         welcome_lock_lease: _RollbackLockLease,
         pending: contextlib.ExitStack,
@@ -717,13 +840,8 @@ class RollbackController:
                     # plan and thread its report into the result event.
                     plan = await loop.run_in_executor(None, tracker.get_rollback_plan_for_turns, rollback_turn_ids)
                     local_plan = plan
-                    if coordinator is not None:
-                        plan = await loop.run_in_executor(
-                            None,
-                            lambda: coordinator.augment_rollback_plan(
-                                tracker, plan, scope_paths=[workspace_cwd], fallback_root=workspace_cwd
-                            ),
-                        )
+                    if augment := peer_check(tracker, coordinator):
+                        plan = await loop.run_in_executor(None, augment, plan, workspace_cwd)
                     confirmed_plan = plan
                     plan = await loop.run_in_executor(
                         None,
@@ -764,8 +882,9 @@ class RollbackController:
                         await _stage_recovery(store, recovery_group, blob_contents, result, pending)
                     if swap_group and store is not None:
                         swap_directory = await _stage_recovery(store, swap_group, blob_contents, result, pending)
-                    if recovery_group or swap_group:
-                        plan = plan.without_recovery_snapshots()
+                    # Recovery is settled, even if there was nothing to export.
+                    # Later write guards must not trigger a second export.
+                    plan = plan.without_recovery_snapshots()
                     for w in plan.warnings:
                         if (
                             w.message is RollbackFileWarning.DETECTION_INCOMPLETE
@@ -798,7 +917,7 @@ class RollbackController:
                                 result.restore_results = tracker.rollback_turns(
                                     rollback_turn_ids,
                                     only_paths=only_paths,
-                                    plan=plan,
+                                    plan=evidence.guard_writes(plan) if evidence is not None else plan,
                                     blob_contents=blob_contents,
                                 )
                                 if swap_group and swap_directory is not None and store is not None:
@@ -810,6 +929,9 @@ class RollbackController:
                                 result.warnings.extend(recovery_notices(result.restore_results))
                                 if selected.difference(row.path for row in result.restore_results):
                                     result.warnings.append(RollbackFileWarning.RESTORE_UNKNOWN)
+                                if evidence is not None and result.untouched_paths:
+                                    matched = evidence.matched_omissions(tracker, plan)
+                                    result.untouched_paths = [p for p in result.untouched_paths if p not in matched]
                         except Exception as exc:
                             transition_complete(transition_exception(exc, code="rollback_files_failed", session_id=sid))
                             logger.exception("Rollback file-restore failed (target_turn=%d)", target_turn)
@@ -1045,7 +1167,9 @@ class RollbackController:
                 # files the revert retained, so they must be reported directly.
                 self._queue_partial_revert_notice(result)
                 try:
-                    if not await self._writer.save_current_session():
+                    result.save_succeeded = False
+                    result.save_succeeded = await self._writer.save_current_session()
+                    if not result.save_succeeded:
                         raise RuntimeError("Failed to save the rolled-back session.")
                 except Exception as exc:
                     if (transition := current_transition.get()) is not None and (prior := transition.error) is not None:

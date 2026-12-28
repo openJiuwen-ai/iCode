@@ -249,14 +249,23 @@ def test_first_party_imports_follow_layer_dag() -> None:
     assert violations == []
 
 
-def test_app_uses_sdk_for_approval_mode_commands() -> None:
+def test_app_uses_sdk_for_approval_and_turn_commands() -> None:
     """Keep protocol and UI adapters out of the engine command path."""
+    inputs = {"UserInterrupt", "UserInjectSteer", "UserInjectCancel"}
     for path in sorted((SRC / "app").rglob("*.py")):
         for node in ast.walk(_parse(path)):
             if isinstance(node, ast.ImportFrom):
                 assert all(alias.name != "SetApprovalMode" for alias in node.names), path
             if isinstance(node, ast.Attribute):
-                assert node.attr != "SetApprovalMode", path
+                assert node.attr not in {
+                    "SetApprovalMode",
+                    "last_turn_outcome",
+                    "iter_turn_events",
+                    "iter_retry_events",
+                }, path
+            if isinstance(node, ast.Call):
+                # The terminal status indicator observes interrupts and never sends one.
+                assert getattr(node.func, "attr", getattr(node.func, "id", None)) not in inputs, path
 
 
 def test_relative_cross_tier_imports_are_checked() -> None:
@@ -1820,6 +1829,14 @@ def test_background_tasks_have_declared_owners() -> None:
         ("loader", "AgentLoader", "_finish_workspace_install"): (
             1,
             "the committed workspace event is drained with finish_close before releasing the rebuild permit",
+        ),
+        ("rollback", "RollbackController", "preview"): (
+            1,
+            "the preview drains its target scan with finish_close before releasing the projection permit",
+        ),
+        ("rollback", "RollbackController", "_files_under_permit"): (
+            2,
+            "the projection or commit drains both the attribution refresh and file reads before releasing its permit",
         ),
         ("state/controls", "RuntimeControls", "on_set_approval_mode"): (
             1,

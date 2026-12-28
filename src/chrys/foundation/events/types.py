@@ -170,6 +170,8 @@ class UserMessage(Event):
     # calls still running or waiting) and going on from its finished work
     # with this message. Ignored for a message that opens a new turn.
     steer: bool = False
+    cancel_requested: bool = field(default=False, compare=False)
+    """An interrupt arrived while the input was still being dispatched to the engine."""
 
 
 @dataclass
@@ -254,6 +256,8 @@ class UserRetry(Event):
     """Set by the engine before publish returns. True for a queued or started retry."""
     from_local_shortcut: bool = False
     """The note is an expanded local shortcut body, not a typed plugin invocation."""
+    cancel_requested: bool = field(default=False, compare=False)
+    """An interrupt arrived while the input was still being dispatched to the engine."""
 
 
 @dataclass
@@ -352,6 +356,9 @@ class UserRollback(Event):
     restricts the revert to those paths (``[]`` reverts no files while still
     discarding the turns).  Ignored when ``revert_changes`` is False.
     """
+
+    preview_id: str | None = None
+    """When present, require a matching single-use backend preview under the transition fence."""
 
     recovery_only: tuple[str, ...] = ()
     """Picker exclusions whose recorded backups should survive history removal."""
@@ -514,6 +521,8 @@ class SettingsReload(Event):
     """Set by the engine once the reloaded settings are installed."""
     refreshed_agent: tuple[str, str] | None = field(default=None, compare=False)
     """The (name, id) loaded from the registry. Empty when keeping the previous definition."""
+    bound_profiles: bool = False
+    """Reload the directories bound to this host, leaving injected registries in memory."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1484,6 +1493,8 @@ class Error(Event):
     """
     note_message_id: str | None = None
     """Echo a queued retry note's client id when the retry is dropped before TurnStarted."""
+    request_id: str = ""
+    """A separate control request owns this error, even when a prompt shares the session."""
 
 
 @dataclass
@@ -1886,6 +1897,9 @@ class RollbackResult(Event):
 
     discarded_turn_count: int = 0
     """Number of history turns removed, independent of trajectory registry availability."""
+
+    save_succeeded: bool | None = None
+    """Post-restore save outcome. None when no additional save was needed or reached."""
 
     files_reverted: int = 0
     """Count of files that were actually changed on disk by the revert

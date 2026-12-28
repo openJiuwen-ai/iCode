@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from textual.app import App, ComposeResult
-from textual.widgets import Select, TextArea
+from textual.widgets import Button, Select, TextArea
 
 from chrys.app.tui.screens.diff.rollback_modal import RollbackModal
 from chrys.app.tui.screens.main.engine_read_model import RollbackReadState
@@ -26,11 +26,16 @@ from chrys.foundation.i18n.formatting import format_message
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
+from tests.app.tui.screens._rollback_preview import plan_loader, project_files
+from tests.support.rollback_spec import ask
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.waiting import wait_for
+from tests.support.workspace_engine import workspace_case as workspace_case
 
 
 class _EntryEngine:
+    session_id = "session-1"
+    session_generation = 1
     mutation_coordinator = None
     current_turn_number = 3
     conversation_revision = 7
@@ -41,6 +46,14 @@ class _EntryEngine:
         self.workspace_primary_cwd = cwd
         self.fenced = False
         self.target_threads: list[int] = []
+
+    @property
+    def rollback(self):
+        return self
+
+    async def project_files(self, target_turn):
+        assert self.fenced
+        return project_files(self.mutation_tracker, target_turn, self.workspace_primary_cwd)
 
     def available_rollback_turns(self) -> list[int]:
         self.target_threads.append(threading.get_ident())
@@ -124,8 +137,8 @@ def _controller(
         workspace_cwd=lambda: engine.workspace_primary_cwd,
         is_agent_busy=busy,
         is_agent_running=running,
-        current_session_id=lambda: "session-1",
-        session_generation=lambda: 1,
+        current_session_id=lambda: engine.session_id,
+        session_generation=lambda: engine.session_generation,
         turn_lifecycle_task=task,
         profile_name=lambda: "Code",
         reset_welcome_workspace_marker=lambda _cwd: None,
@@ -258,6 +271,7 @@ async def test_interrupt_card_discard_asks_before_it_discards(tmp_path: Path, de
     answer(True)
     await view.progress[0]()
     assert [(event.relative_turns, event.expected_conversation_revision) for event in published] == [(1, 7)]
+    assert published[0].preview_id == "latest-preview"
     assert complete == [True]
 
 
@@ -329,12 +343,20 @@ async def test_last_turn_with_only_creation_and_missing_backup_opens_the_dialog(
 
     await controller.rollback_from_message(clicked_turn, on_complete=lambda: completed.append(True))
     _, load, dismiss = view.pickers[-1]
-    assert await load() is not None
+    state = await load()
+    assert state is not None and state.load_plan is not None
+    owner = await state.projection_acquire()
+    try:
+        plan = await state.load_plan(2)
+        assert plan.blocked_by_missing_backup
+    finally:
+        state.projection_release(owner)
     dismiss((2, False, None))
     [dispatch] = view.progress
     await dispatch()
     [event] = published
     assert event.target_turn == 2
+    assert event.preview_id == "latest-preview"
     assert not event.revert_changes and event.selected_paths is None
     assert completed == [True, True]
 
@@ -514,6 +536,7 @@ async def test_deferred_picker_keeps_clicked_turn_selected_after_loading(tmp_pat
     async def load() -> RollbackReadState:
         return RollbackReadState(
             tracker=tracker,
+            load_plan=plan_loader(tracker, str(tmp_path)),
             available_turns=[0, 1, 2, 3],
             current_turn=4,
             conversation_revision=7,
@@ -595,6 +618,7 @@ async def test_pruned_picker_omits_session_start_and_preselects_latest_retained_
         tracker.start_turn(turn)
     state = RollbackReadState(
         tracker=tracker,
+        load_plan=plan_loader(tracker, str(tmp_path)),
         available_turns=[2, 3, 4, 5, 6],
         current_turn=7,
         conversation_revision=7,
@@ -613,6 +637,7 @@ async def test_pruned_picker_omits_session_start_and_preselects_latest_retained_
         current_turn=7,
         load_state=load if deferred else None,
         initial_selection=initial,
+        load_plan=plan_loader(tracker, str(tmp_path)),
     )
     async with _PickerHost(modal).run_test() as pilot:
         await wait_for(lambda: modal._content_ready, pilot=pilot, description="pruned rollback picker ready")
@@ -621,3 +646,87 @@ async def test_pruned_picker_omits_session_start_and_preselects_latest_retained_
         assert all("Session start" not in label.plain for label, _value in options)
         assert modal.query_one("#rollback-turn-select", Select).value == (6 if initial is None else initial)
         await pilot.press("escape")
+
+
+@pytest.mark.parametrize("external_edit", [False, True])
+async def test_picker_confirmation_goes_back_to_the_projecting_engine(workspace_case, tmp_path, external_edit):
+    from tests.app.tui.screens.test_rollback_modal import _ModalHostApp, _wait_for_content_ready
+
+    class View(_EntryView):
+        def restore_input_text(self, text):
+            self.draft = text
+            return
+
+        def focus_input(self, *, cursor_at_end):
+            pass
+
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "first")
+    await ask(engine, "second")
+    target = tmp_path / "record.txt"
+    tracker = engine.mutation_tracker
+    tracker.start_turn(2)
+    target.write_bytes(b"before")
+    edit = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    target.write_bytes(b"after")
+    tracker.record_after(edit)
+    view = View()
+    controller = _controller(engine, view, engine.event_bus)
+    controller.show_rollback("")
+    initial, load, dismiss = view.pickers[0]
+    modal = RollbackModal(None, [], str(tmp_path), load_state=load, initial_selection=initial)
+    host = _ModalHostApp(modal)
+    async with host.run_test() as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        if external_edit:
+            target.write_bytes(b"other")
+        modal.query_one("#btn-rollback", Button).press()
+        await wait_for(lambda: isinstance(host.dismiss_result, tuple), pilot=pilot, description="confirmed preview")
+    assert host.dismiss_result[:3] == (1, True, [str(target)])
+    dismiss(host.dismiss_result)
+    await view.progress[0]()
+    assert engine.current_turn_number == (2 if external_edit else 1)
+    assert target.read_bytes() == (b"other" if external_edit else b"before")
+    if external_edit:
+        assert "Reopen the picker" in view.notices[-1]
+    else:
+        assert view.draft == "second"
+
+
+async def test_picker_refreshes_peer_claims_before_the_first_preview(workspace_case, tmp_path, monkeypatch):
+    from chrys.app.tui.screens.diff.rollback_modal import DiffPeriodPane
+    from chrys.service.mutations.types import MutationProvenance
+    from tests.app.tui.screens.test_rollback_modal import _ModalHostApp, _wait_for_content_ready
+
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "first")
+    tracker = engine.mutation_tracker
+    tracker.start_turn(1)
+    peer, local = tmp_path / "peer.txt", tmp_path / "local.txt"
+    for path in (peer, local):
+        path.write_bytes(b"before")
+        edit = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, path.name)
+        path.write_bytes(b"after")
+        tracker.record_after(edit)
+
+    view = _EntryView()
+    controller = _controller(engine, view, engine.event_bus)
+    controller.show_rollback("")
+    initial, load, _ = view.pickers[0]
+
+    def reclassify(tracker, *, force, fallback_root):
+        def demote(log):
+            for turn in log.turns:
+                for mutation in turn.mutations:
+                    if mutation.path == str(peer):
+                        mutation.provenance = MutationProvenance.FOREIGN
+            return True
+
+        return tracker.with_locked_log(demote)
+
+    monkeypatch.setattr(engine.mutation_coordinator, "reclassify", reclassify)
+    modal = RollbackModal(None, [], str(tmp_path), load_state=load, initial_selection=initial)
+    async with _ModalHostApp(modal).run_test() as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        pane = modal.query_one(DiffPeriodPane)
+        assert [entry.path for entry in pane._entries] == [str(local)]

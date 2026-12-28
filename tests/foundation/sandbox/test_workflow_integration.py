@@ -407,7 +407,7 @@ def test_approved_external_file_rolls_back_each_turn(sandbox: Sandbox, tool: str
         r"""
 import asyncio, pytest, shlex
 from pathlib import Path
-from chrys.app.tui.screens.diff.rollback_modal import plan_for_target
+from chrys.service.mutations.rollback_preview import plan_for_target
 from chrys.foundation.events.types import ApprovalRequest, ApprovalResponse, RollbackResult, UserRollback
 from chrys.foundation.platform import get_platform
 from tests.support.waiting import ENGINE_TURN_TIMEOUT

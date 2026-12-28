@@ -27,6 +27,12 @@ class _Host:
         self.cancels = 0
 
     @property
+    def rollbacks(self):
+        from chrys.sdk import SessionRollbacks
+
+        return SessionRollbacks(self.event_bus, self.engine.rollback.preview)
+
+    @property
     def session_id(self):
         return self.engine.session_id
 
@@ -47,7 +53,7 @@ async def _active(workspace_case, tmp_path):
     await ask(engine, "second")
     manager = _manager(str(tmp_path), workspace_case.store)
     host = _Host(engine)
-    session = ManagedSession(session_id=engine.session_id, cwd=str(tmp_path), host=host)
+    session = ManagedSession(session_id=engine.session_id, initial_cwd=str(tmp_path), host=host)
     manager._sessions[session.session_id] = session
     return manager, session
 
@@ -724,6 +730,9 @@ async def test_abortable_sender_close_settles_in_flight_and_queued_sends():
     drain_release = asyncio.Event()
 
     class _BlockingWriter:
+        def is_closing(self) -> bool:
+            return False
+
         def write(self, _data: bytes) -> None:
             return None
 
@@ -786,6 +795,9 @@ async def test_abortable_sender_write_error_settles_queued_sends(
     fail_drain = asyncio.Event()
 
     class _FailingWriter:
+        def is_closing(self) -> bool:
+            return False
+
         def write(self, _data: bytes) -> None:
             return None
 
@@ -806,8 +818,9 @@ async def test_abortable_sender_write_error_settles_queued_sends(
         await wait_for(lambda: first.done() and second.done(), description="failed sends settled")
         results = await asyncio.gather(first, second, return_exceptions=True)
         assert isinstance(results[0], expected_type)
-        assert results[1] is None
-        await sender.send({"seq": 3})
+        assert isinstance(results[1], ConnectionError)
+        with pytest.raises(ConnectionError):
+            await sender.send({"seq": 3})
     finally:
         fail_drain.set()
         for pending_task in (first, second):
@@ -930,3 +943,492 @@ def test_abortable_sender_sdk_contract_pin():
     from acp.task.sender import _PendingSend
 
     assert tuple(field.name for field in dataclasses.fields(_PendingSend)) == ("payload", "future")
+
+
+@pytest.mark.parametrize("limit", ["timeout", "frames", "bytes", "closed", "overflow"])
+async def test_stalled_pipe_disconnects_even_after_the_first_send_is_cancelled(monkeypatch, limit):
+    from acp.task.supervisor import TaskSupervisor
+
+    from chrys.app.acp import transport
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    errors = []
+
+    class Writer:
+        def is_closing(self):
+            return limit == "closed"
+
+        def write(self, data):
+            assert data == b'{"n":1}\n'
+
+        async def drain(self):
+            entered.set()
+            await release.wait()
+
+    supervisor = TaskSupervisor(source="test")
+    monkeypatch.setattr(transport, "_WRITE_TIMEOUT", 0.1)
+    if limit in ("frames", "overflow"):
+        monkeypatch.setattr(transport, "_MAX_SENDERS", 1)
+    if limit == "bytes":
+        monkeypatch.setattr(transport, "DEFAULT_STDIO_BUFFER_LIMIT_BYTES", 15)
+    sender = transport.AbortableMessageSender(Writer(), supervisor, on_failure=errors.append)
+    try:
+        if limit != "closed":
+            task = asyncio.create_task(sender.send({"n": 1}))
+            await entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert sender._pending_bytes == 8
+        if limit == "overflow":
+            waiter = asyncio.create_task(sender.send({"n": 2}), eager_start=True)
+            assert not waiter.done()
+            with pytest.raises(ConnectionError, match="Too many"):
+                await sender.send({"n": 3})
+            with pytest.raises(ConnectionError):
+                await waiter
+            assert sender._waiting == 0
+        else:
+            with pytest.raises(ConnectionError):
+                await sender.send({"n": 2})
+        await wait_for(lambda: not sender._pending, description="all write reservations released")
+        assert sender._pending_bytes == 0
+        assert len(errors) == 1 and isinstance(errors[0], ConnectionError)
+        with pytest.raises(ConnectionError):
+            await sender.send({"n": 3})
+        assert len(errors) == 1
+    finally:
+        release.set()
+        await sender.close()
+        await supervisor.shutdown()
+
+
+@pytest.mark.parametrize(
+    "case", ["changed", "older", "duplicate", "outside", "none", "all", "chat", "history", "save_failed"]
+)
+async def test_confirmed_rollback_is_single_use_and_pinned_to_the_preview(workspace_case, tmp_path, case, monkeypatch):
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    manager, session = await _active(workspace_case, tmp_path)
+    engine = session.host.engine
+    path = tmp_path / "document.txt"
+    tracker = engine.mutation_tracker
+    tracker.start_turn(2)
+    path.write_text("before", encoding="utf-8")
+    mutation = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, path.name)
+    path.write_text("after", encoding="utf-8")
+    tracker.record_after(mutation)
+    client = _FakeClient()
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(client)
+    args = {"sessionId": session.session_id, "targetTurn": 1}
+    try:
+        view = await server.ext_method("session/preview_rollback", args)
+        assert view["paths"] == [str(path)]
+        commit = {**args, "previewId": view["previewId"], "revertChanges": case != "chat"}
+        if case == "older":
+            await server.ext_method("session/preview_rollback", args)
+        if case == "history":
+            await ask(engine, "later")
+        if case in ("changed", "chat"):
+            path.write_text("other", encoding="utf-8")
+        if case == "outside":
+            commit["selectedPaths"] = [str(tmp_path / "other")]
+        if case == "duplicate":
+            commit["selectedPaths"] = [str(path)] * 2
+        if case == "none":
+            commit["selectedPaths"] = []
+        if case == "save_failed":
+            monkeypatch.setattr(
+                engine.writer,
+                "save_current_session",
+                create_autospec(engine.writer.save_current_session, return_value=False),
+            )
+        expected = case in ("none", "all", "chat", "save_failed")
+        result = await server.ext_method("session/commit_rollback", commit)
+        assert result["committed"] is result["reachedTarget"] is result["synchronized"] is expected, result
+        if case == "save_failed":
+            assert result["saveSucceeded"] is False
+            assert result["errorCode"] == "rollback_failed"
+        else:
+            assert result["saveSucceeded"] is (True if case in ("all", "none") else None)
+        assert engine.current_turn_number == (1 if expected else 3 if case == "history" else 2)
+        if not expected:
+            assert result["errorCode"] == "rollback_preview_changed"
+        replay = await server.ext_method("session/commit_rollback", commit)
+        assert not replay["committed"]
+        assert path.read_text(encoding="utf-8") == (
+            "other" if case in ("changed", "chat") else "before" if case in ("all", "save_failed") else "after"
+        )
+        assert sum(m == "chrys/rollback_result" for m, _ in client.ext_notifications) == int(expected)
+    finally:
+        await manager.close(session.session_id)
+
+
+async def test_confirmed_rollback_keeps_a_write_that_arrives_after_commit(workspace_case, tmp_path, monkeypatch):
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    manager, session = await _active(workspace_case, tmp_path)
+    tracker = session.host.engine.mutation_tracker
+    path = tmp_path / "record.txt"
+    path.write_text("before", encoding="utf-8")
+    tracker.start_turn(2)
+    edit = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, path.name)
+    path.write_text("after", encoding="utf-8")
+    tracker.record_after(edit)
+    restore = tracker.rollback_turns
+
+    def external_edit(*args, **kwargs):
+        path.write_text("someone else", encoding="utf-8")
+        return restore(*args, **kwargs)
+
+    monkeypatch.setattr(tracker, "rollback_turns", external_edit)
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(_FakeClient())
+    args = {"sessionId": session.session_id, "targetTurn": 1}
+    try:
+        view = await server.ext_method("session/preview_rollback", args)
+        result = await server.ext_method(
+            "session/commit_rollback", {**args, "revertChanges": True, "previewId": view["previewId"]}
+        )
+        assert result["committed"] and result["reachedTarget"]
+        assert path.read_text(encoding="utf-8") == "someone else"
+        assert not result["result"]["restoreResults"][0]["ok"]
+    finally:
+        await manager.close(session.session_id)
+
+
+@pytest.mark.parametrize("missing_transcript", [True, False])
+async def test_a_failed_rollback_replay_does_not_undo_commit_or_report_synchronized(
+    workspace_case, tmp_path, monkeypatch, missing_transcript
+):
+    manager, session = await _active(workspace_case, tmp_path)
+
+    class Disconnecting(_FakeClient):
+        async def ext_notification(self, method, params):
+            if missing_transcript:
+                load = manager.state_store.load_session_transcript
+                monkeypatch.setattr(
+                    manager.state_store, "load_session_transcript", create_autospec(load, return_value=None)
+                )
+                return
+            raise ConnectionError("peer disconnected")
+
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(Disconnecting())
+    args = {"sessionId": session.session_id, "targetTurn": 1}
+    try:
+        view = await server.ext_method("session/preview_rollback", args)
+        result = await server.ext_method("session/commit_rollback", {**args, "previewId": view["previewId"]})
+        assert result["committed"] and result["reachedTarget"]
+        assert not result["synchronized"]
+        assert session.host.engine.current_turn_number == 1
+    finally:
+        await manager.close(session.session_id)
+
+
+async def test_preview_excludes_unverifiable_files_and_keeps_their_backups(workspace_case, tmp_path, monkeypatch):
+    from chrys.service.mutations.store import FileProbe
+    from chrys.service.mutations.types import MutationOp, MutationSource, SnapshotSkipReason
+
+    manager, session = await _active(workspace_case, tmp_path)
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(_FakeClient())
+    args = {"sessionId": session.session_id, "targetTurn": 1}
+    tracker = session.host.engine.mutation_tracker
+    tracker.start_turn(2)
+    text, binary = tmp_path / "text.txt", tmp_path / "data.bin"
+    content = bytes(range(256)) * 16
+    try:
+        for path, data in ((text, b"after"), (binary, content)):
+            path.write_bytes(b"before")
+            mutation = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, path.name)
+            path.write_bytes(data)
+            tracker.record_after(mutation)
+        probe = tracker.store.probe
+
+        def unreadable(path):
+            if path == str(binary):
+                return FileProbe(True, skip_reason=SnapshotSkipReason.UNREADABLE)
+            return probe(path)
+
+        monkeypatch.setattr(tracker.store, "probe", unreadable)
+        view = await server.ext_method("session/preview_rollback", args)
+        assert view["paths"] == [str(text)]
+        assert view["recoveryOnly"] == [str(binary)]
+        assert view["exclusions"] == [{"path": str(binary), "reason": "unverified_content"}]
+        result = await server.ext_method(
+            "session/commit_rollback", {**args, "previewId": view["previewId"], "revertChanges": True}
+        )
+        assert result["committed"] and result["recoveryPath"]
+        assert text.read_bytes() == b"before"
+        assert binary.read_bytes() == content
+    finally:
+        await manager.close(session.session_id)
+
+
+@pytest.mark.parametrize("binary, changed", [(False, False), (True, False), (True, True)])
+async def test_confirmed_rollback_removes_only_the_previewed_creation(workspace_case, tmp_path, binary, changed):
+    from chrys.foundation.platform import get_platform
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    manager, session = await _active(workspace_case, tmp_path)
+    tracker = session.host.engine.mutation_tracker
+    tracker.start_turn(2)
+    path = tmp_path / "output"
+    creation = tracker.record(str(path), MutationOp.CREATE, MutationSource.WRITE_FILE, path.name)
+    path.write_bytes(bytes(range(256)) * 16 if binary else b"created")
+    tracker.record_after(creation)
+    if not binary:
+        path.write_bytes(b"edited before preview")
+    folder = get_platform().config_dir / "rollback-recovery"
+    existing = set(folder.glob("*"))
+    try:
+        rollbacks = session.host.rollbacks
+        preview = await rollbacks.preview(1)
+        assert preview.paths == (str(path),)
+        if changed:
+            path.write_bytes(bytes(range(256)) * 20)
+        result = await rollbacks.commit(preview, revert_changes=True)
+        assert result.committed is not changed
+        assert path.exists() is changed
+        assert set(folder.glob("*")) == existing
+    finally:
+        await manager.close(session.session_id)
+
+
+@pytest.mark.parametrize("limit", ["frames", "bytes", "response"])
+async def test_sender_isolates_a_large_reply_and_drains_transient_bursts(monkeypatch, limit):
+    import json
+
+    from acp.task.supervisor import TaskSupervisor
+
+    from chrys.app.acp import transport
+
+    frames = []
+    release = asyncio.Event()
+
+    class Writer:
+        def is_closing(self):
+            return False
+
+        def write(self, data):
+            frames.append(json.loads(data))
+
+        async def drain(self):
+            await release.wait()
+
+    monkeypatch.setattr(transport, "_MAX_SENDERS", 1 if limit == "frames" else 64)
+    monkeypatch.setattr(transport, "DEFAULT_STDIO_BUFFER_LIMIT_BYTES", 160)
+    supervisor = TaskSupervisor(source="test")
+    sender = transport.AbortableMessageSender(Writer(), supervisor)
+    first = {"jsonrpc": "2.0", "id": 1, "result": "x" * 80}
+    second = {"jsonrpc": "2.0", "id": 2, "result": "x" * (200 if limit == "response" else 80)}
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(sender.send(first))
+            await wait_for(lambda: bool(frames), description="first write in flight")
+            blocked = tasks.create_task(sender.send(second))
+            await asyncio.sleep(0)
+            assert not blocked.done()
+            release.set()
+        await sender.send({"n": 3})
+        assert frames[0] == first and frames[2] == {"n": 3}
+        if limit == "response":
+            assert frames[1]["id"] == 2 and frames[1]["error"]["code"] == -32603
+            assert "result" not in frames[1]
+        else:
+            assert frames[1] == second
+    finally:
+        release.set()
+        await sender.close()
+        await supervisor.shutdown()
+
+
+@pytest.mark.parametrize("phase", ["waiting", "queued", "sent"])
+async def test_cancelled_reverse_request_releases_its_correlation(monkeypatch, phase):
+    from acp.connection import Connection
+
+    from chrys.app.acp import transport
+
+    writes = []
+    release = asyncio.Event()
+
+    class Writer:
+        def is_closing(self):
+            return False
+
+        def write(self, data):
+            writes.append(data)
+
+        async def drain(self):
+            await release.wait()
+
+    monkeypatch.setattr(transport, "_MAX_SENDERS", 1 if phase == "waiting" else 2)
+    store = transport.ServerMessageStore()
+    connection = Connection(
+        None,
+        Writer(),
+        asyncio.StreamReader(),
+        state_store=store,
+        sender_factory=transport.AbortableMessageSender,
+        listening=False,
+    )
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            if phase != "sent":
+                tasks.create_task(connection.send_notification("session/update", {}))
+                await wait_for(lambda: bool(writes), description="output saturated")
+            else:
+                release.set()
+            permission = tasks.create_task(connection.send_request("session/request_permission", {}))
+
+            def ready() -> bool:
+                if phase == "waiting":
+                    return connection._sender._waiting == 1
+                if phase == "queued":
+                    return len(connection._sender._pending) == 2
+                return bool(writes) and not connection._sender._pending
+
+            await wait_for(lambda: ready() or permission.done(), description="permission " + phase)
+            assert not permission.done()
+            assert len(store._outgoing) == 1
+            permission.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await permission
+            release.set()
+        assert permission.cancelled()
+        assert not store._outgoing
+        await connection.send_notification("session/update", {})
+        frames = b"".join(writes).splitlines()
+        assert len(frames) == 2
+        assert (b"session/request_permission" in frames[0]) == (phase == "sent")
+    finally:
+        release.set()
+        await connection.close()
+
+
+async def test_sender_reuses_one_slot_and_restarts_the_stall_budget_on_progress(monkeypatch):
+    from acp.task.supervisor import TaskSupervisor
+
+    from chrys.app.acp import transport
+
+    frames = []
+    first, second = asyncio.Event(), asyncio.Event()
+
+    class Writer:
+        def is_closing(self):
+            return False
+
+        def write(self, data):
+            frames.append(data)
+
+        async def drain(self):
+            await (first if len(frames) == 1 else second).wait()
+
+    monkeypatch.setattr(transport, "_MAX_SENDERS", 2)
+    supervisor = TaskSupervisor(source="test")
+    sender = transport.AbortableMessageSender(Writer(), supervisor)
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            for index in range(3):
+                tasks.create_task(sender.send({"n": index}), eager_start=True)
+            try:
+                await wait_for(lambda: len(frames) == 1, description="first frame in flight")
+                assert len(sender._pending) == 2 and sender._waiting == 1
+                deadline = sender._deadline
+                first.set()
+                await wait_for(lambda: sender._waiting == 0, description="the third frame reuses the first slot")
+                assert len(frames) == 2 and len(sender._pending) == 2
+                assert deadline.cancelled() and sender._deadline is not None
+            finally:
+                first.set()
+                second.set()
+        assert frames == [b'{"n":0}\n', b'{"n":1}\n', b'{"n":2}\n']
+        assert sender._deadline is None
+    finally:
+        await sender.close()
+        await supervisor.shutdown()
+
+
+async def test_rollback_skips_a_user_edit_after_the_agent_undid_its_own_changes(workspace_case, tmp_path):
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    manager, session = await _active(workspace_case, tmp_path)
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(_FakeClient())
+    try:
+        tracker = session.host.engine.mutation_tracker
+        tracker.start_turn(2)
+        path = tmp_path / "notes.txt"
+        path.write_bytes(b"before")
+        for name, value in (("edit", b"changed"), ("undo", b"before")):
+            edit = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, name)
+            path.write_bytes(value)
+            tracker.record_after(edit, settled=True)
+        path.write_bytes(b"user draft")
+
+        args = {"sessionId": session.session_id, "targetTurn": 1}
+        local = await session.host.rollbacks.preview(1)
+        remote = await server.ext_method("session/preview_rollback", args)
+        assert list(local.paths) == remote["paths"] == []
+        assert not tracker.get_rollback_plan_for_turns({2}).entries
+        result = await server.ext_method(
+            "session/commit_rollback", {**args, "previewId": remote["previewId"], "revertChanges": True}
+        )
+        assert result["committed"] and not result["result"]["restoreResults"]
+        assert path.read_bytes() == b"user draft"
+    finally:
+        await manager.close(session.session_id)
+
+
+@pytest.mark.parametrize("case", ["all", "none", "late_edit"])
+async def test_rollback_previews_omit_files_already_back_at_their_original_state(
+    workspace_case, tmp_path, monkeypatch, case
+):
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    manager, session = await _active(workspace_case, tmp_path)
+    server = ChrysAcpServer(manager, initial_vision=False)
+    server.on_connect(_FakeClient())
+    try:
+        tracker = session.host.engine.mutation_tracker
+        tracker.start_turn(2)
+        edited, restored, removed = (tmp_path / name for name in ("edited", "restored", "removed"))
+        for path in (edited, restored, removed):
+            if path != removed:
+                path.write_bytes(b"before")
+            op = MutationOp.CREATE if path == removed else MutationOp.MODIFY
+            mutation = tracker.record(str(path), op, MutationSource.EDIT_FILE, path.name)
+            path.write_bytes(b"after")
+            tracker.record_after(mutation)
+        restored.write_bytes(b"before")
+        removed.unlink()
+
+        args = {"sessionId": session.session_id, "targetTurn": 1}
+        local = await session.host.rollbacks.preview(1)
+        remote = await server.ext_method("session/preview_rollback", args)
+        assert list(local.paths) == remote["paths"] == [str(edited)]
+        commit = {**args, "previewId": remote["previewId"], "revertChanges": True}
+        if case == "none":
+            commit["selectedPaths"] = []
+        if case == "late_edit":
+            restore = tracker.rollback_turns
+
+            def external_edit(*args, **kwargs):
+                restored.write_bytes(b"external")
+                return restore(*args, **kwargs)
+
+            monkeypatch.setattr(tracker, "rollback_turns", external_edit)
+
+        result = await server.ext_method("session/commit_rollback", commit)
+        assert result["committed"]
+        assert result["untouchedPaths"] == {"all": [], "none": [str(edited)], "late_edit": [str(restored)]}[case]
+        expected_writes = [] if case == "none" else [str(edited)]
+        assert [row["path"] for row in result["result"]["restoreResults"]] == expected_writes
+        assert edited.read_bytes() == (b"after" if case == "none" else b"before")
+        assert restored.read_bytes() == (b"external" if case == "late_edit" else b"before")
+        assert not removed.exists()
+    finally:
+        await manager.close(session.session_id)

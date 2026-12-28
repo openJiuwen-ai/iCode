@@ -397,6 +397,9 @@ class TurnCoordinator:
         returning so sequential ``EventBus.publish`` callers can render the exact
         multimodal payload that will be sent to the model.
         """
+        if event.cancel_requested:
+            return
+        interrupt_revision = self._turn_state.interrupt_revision
         if await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id):
             return
         # Track injection-identified submits so a concurrent cancel knows an
@@ -407,7 +410,9 @@ class TurnCoordinator:
         handed_off = False
         try:
             await self._start_pre_admission_preparation(preparation_tracker)
-            handed_off = await self._admit_user_message(event, preparation_tracker=preparation_tracker)
+            handed_off = await self._admit_user_message(
+                event, interrupt_revision, preparation_tracker=preparation_tracker
+            )
         except asyncio.CancelledError:
             preparation = preparation_tracker.preparation
             if (
@@ -441,6 +446,7 @@ class TurnCoordinator:
     async def _admit_user_message(
         self,
         event: UserMessage,
+        interrupt_revision: int,
         *,
         preparation_tracker: PreAdmissionPreparationTracker,
     ) -> bool:
@@ -557,7 +563,10 @@ class TurnCoordinator:
             # A locked-input submit can outlive its run and arrive here as a
             # fresh turn; honor a cancel that landed while it waited so Esc
             # never lets the withdrawn text start a new turn.
-            if await self._abandon_cancelled_injection_submit(event):
+            if (
+                await self._abandon_cancelled_injection_submit(event)
+                or interrupt_revision != self._turn_state.interrupt_revision
+            ):
                 if preparation is not None:
                     await preparation.finished(outcome=PreparationOutcome.CANCELLED)
                 return False
@@ -798,6 +807,7 @@ class TurnCoordinator:
         An input still being checked has no run task yet: the interrupt ends
         it, and any confirmation its hooks wait on, before anything else.
         """
+        self._turn_state.interrupt_revision += 1
         self._turn_state.input_operations.invalidate_all("interrupted")
         if self._permits.agent_loading:
             await self._bus.publish(

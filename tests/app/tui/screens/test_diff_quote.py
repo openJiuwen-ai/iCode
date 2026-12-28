@@ -22,6 +22,7 @@ from chrys.app.tui.widgets.diff_view import CodeColumn, DiffView
 from chrys.app.tui.widgets.diff_view.gutter import GutterColumn
 from chrys.app.tui.widgets.diff_view.rows import RowKind, Side
 from chrys.service.mutations.types import MutationOp
+from tests.app.tui.screens._rollback_preview import plan_loader
 from tests.support.diff_quote_text import diff_quote_text
 from tests.support.toasts import shown_toasts
 from tests.support.tui_helpers import click_when_settled, resize_when_settled
@@ -514,7 +515,9 @@ async def test_rollback_diff_has_no_comment_capability(tmp_path) -> None:
     from tests.app.tui.screens.test_rollback_modal import _make_tracker_with_two_changes
 
     tracker = await asyncio.to_thread(_make_tracker_with_two_changes, tmp_path)
-    modal = RollbackModal(tracker, [0, 1], cwd=str(tmp_path), initial_selection=0)
+    modal = RollbackModal(
+        tracker, [0, 1], cwd=str(tmp_path), initial_selection=0, load_plan=plan_loader(tracker, str(tmp_path))
+    )
     app = _Host()
     async with app.run_test(size=(100, 30)) as pilot:
         app.push_screen(modal)

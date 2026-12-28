@@ -21,6 +21,7 @@ from acp.stdio import spawn_agent_process
 from textual.app import App, ComposeResult
 
 import chrys.orchestration.engine.build.builder as builder_module
+from chrys.app.acp.client import SessionExtensions
 from chrys.app.tui.theme import TuiVariableDefaultsMixin
 from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
 from chrys.foundation.config.settings import Settings
@@ -40,13 +41,13 @@ from chrys.foundation.events.types import (
     InvocationToolCallStart,
     QuestionToUser,
     TurnStarted,
-    UserInterrupt,
     UserMessage,
-    UserRetry,
 )
 from chrys.foundation.models.ask_user import AskUserAnswer
+from chrys.foundation.platform.files import atomic_write_owner_only_text
 from chrys.orchestration.engine.engine import AgentEngine
-from chrys.sdk import ApprovalModes
+from chrys.orchestration.session_host import ChrysSessionHost
+from chrys.sdk import Cancelled, EndTurn, SetModelProfile, list_workflows
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import (
@@ -66,7 +67,6 @@ from tests.app.acp._server_fakes import _FakeClient
 from tests.support import workspace_engine
 from tests.support.platform_fakes import platform_with_config_dir
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, wait_for, with_wait_deadline
-from tests.support.workspace_engine import workspace_case as workspace_case
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -294,11 +294,181 @@ def _write_nested_profiles(config_dir: Path, *, base_url: str) -> None:
     )
 
 
+@contextlib.asynccontextmanager
+async def _remote_session(client: _FakeClient, home: Path, workspace: Path):
+    async with spawn_agent_process(
+        client,
+        sys.executable,
+        "-m",
+        "chrys.app.cli.app",
+        "acp",
+        "-a",
+        "RemoteSmoke",
+        cwd=workspace,
+        env={
+            "CHRYS_SESSION_TITLE_AUTO": "0",
+            "HOME": str(home),
+            "USERPROFILE": str(home),
+            "APPDATA": str(home / "appdata"),
+        },
+        transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
+    ) as (agent, _):
+        hello = await agent.initialize(
+            protocol_version=PROTOCOL_VERSION,
+            client_capabilities=schema.ClientCapabilities(field_meta={"chrys": {"modeResult": True}}),
+        )
+        yield agent, hello
+
+
 @pytest.mark.asyncio
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_approval_modes_match_local_sdk_over_real_stdio(
-    tmp_path: Path, workspace_case, monkeypatch: pytest.MonkeyPatch
+async def test_rollback_preview_and_commit_match_local_sdk_over_real_stdio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    home, workspace = tmp_path / "child", tmp_path / "workspace"
+    workspace.mkdir()
+    model = _ScriptedOpenAiServer(write_path=workspace / "unused")
+    model.release = asyncio.Event()
+    model.release.set()
+    loaded, profiles, models = workspace_engine.mock_workspace_runtime(
+        monkeypatch,
+        client=MockChatClient(responses=[MockResponse(text="Nested Chrys session") for _ in range(2)]),
+    )
+    host = ChrysSessionHost(
+        profile_name=workspace_engine.PROFILE.name,
+        cwd=str(workspace),
+        loaded_settings=loaded,
+        agent_registry=profiles,
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "local-sessions"),
+        allow_user_interaction=True,
+        approval_mode=None,
+    )
+    client = _FakeClient()
+    await model.start()
+    try:
+        for config in (home / ".chrys", home / "appdata" / "chrys"):
+            _write_nested_profiles(config, base_url=model.base_url)
+        async with _remote_session(client, home, workspace) as (agent, hello):
+            sid = (await agent.new_session(cwd=str(workspace))).session_id
+            extensions = SessionExtensions(agent, hello, sid)
+            for prompt in ("first", "second"):
+                assert isinstance(await host.turns.prompt(prompt), EndTurn)
+                assert (await agent.prompt(prompt=[text_block(prompt)], session_id=sid)).stop_reason == "end_turn"
+            local_id = models.list_ids()[0]
+            update = await host.session_settings.apply(SetModelProfile(profile_id=local_id))
+            assert update.applied
+            await agent.set_session_model(model_id="nested-mock", session_id=sid)
+
+            marker = workspace / "unexpected"
+            source = workspace / ".chrys" / "workflows" / "workshop.py"
+            source.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_owner_only_text(source, f"open({str(marker)!r}, 'w').close()")
+            local_rows, _ = await asyncio.to_thread(list_workflows, host.workflow_catalog)
+            remote_rows, _ = await extensions.list_workflows()
+            local_row = next(row for row in local_rows if row.id == "workshop")
+            assert next(row for row in remote_rows if row.id == "workshop") == local_row
+            assert not marker.exists()
+            args = {"sessionId": sid, "targetTurn": 1}
+            here = await host.rollbacks.preview(1)
+            remote = await extensions.preview_rollback(1)
+            assert here.paths == remote.paths == ()
+            assert here.target_turn == remote.target_turn == 1
+            with pytest.raises(ValueError, match="different session"):
+                await extensions.commit_rollback(here)
+            with pytest.raises(ValueError, match="different session"):
+                await host.rollbacks.commit(remote)
+            with pytest.raises(RequestError):
+                await agent.ext_method("session/commit_rollback", args)
+            for first in (True, False):
+                receipt = await host.rollbacks.commit(here)
+                wire = await extensions.commit_rollback(remote)
+                assert receipt.committed is wire["committed"] is first
+                assert wire["synchronized"] is wire["reachedTarget"] is first
+                assert (receipt.error.code if receipt.error else None) == wire["errorCode"]
+                assert host.engine.current_turn_number == 1
+            assert sum(m == "chrys/rollback_result" for m, _ in client.ext_notifications) == 1
+            assert len(model.main_requests) == 2
+            await agent.close_session(session_id=sid)
+    finally:
+        await host.shutdown()
+        await model.close()
+
+
+@pytest.mark.asyncio
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_local_and_stdio_restore_only_the_confirmed_file_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, workspace = tmp_path / "child", tmp_path / "workspace"
+    workspace.mkdir()
+    here, there = workspace / "here.txt", workspace / "there.txt"
+
+    class WriteOnSecondTurn(_ScriptedOpenAiServer):
+        def _response_payload(self, request: dict[str, Any], index: int) -> dict[str, Any]:
+            return super()._response_payload(request, 1 if index == 2 else 3)
+
+    model = WriteOnSecondTurn(write_path=there)
+    profile = replace(workspace_engine.PROFILE, tools=ToolsConfig(builtins=["filesystem.write"]))
+    monkeypatch.setattr(workspace_engine, "PROFILE", profile)
+    loaded, profiles, models = workspace_engine.mock_workspace_runtime(
+        monkeypatch,
+        client=MockChatClient(
+            responses=[
+                MockResponse(text="first"),
+                MockResponse(
+                    tool_calls=[("write_file", "write", {"path": str(here), "content": "nested permission bridge"})]
+                ),
+                MockResponse(text="second"),
+            ]
+        ),
+    )
+    host = ChrysSessionHost(
+        profile_name=profile.name,
+        cwd=str(workspace),
+        loaded_settings=loaded,
+        agent_registry=profiles,
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "local"),
+    )
+    client = _FakeClient()
+    await model.start()
+    try:
+        for config in (home / ".chrys", home / "appdata" / "chrys"):
+            _write_nested_profiles(config, base_url=model.base_url)
+        async with _remote_session(client, home, workspace) as (agent, hello):
+            sid = (await agent.new_session(cwd=str(workspace))).session_id
+            remote = SessionExtensions(agent, hello, sid)
+            for prompt in ("first", "second"):
+                assert isinstance(await host.turns.prompt(prompt), EndTurn)
+                assert (await agent.prompt(prompt=[text_block(prompt)], session_id=sid)).stop_reason == "end_turn"
+            assert here.read_bytes() == there.read_bytes() == b"nested permission bridge"
+            local_view = await host.rollbacks.preview(1)
+            remote_view = await remote.preview_rollback(1)
+            assert local_view.paths == (str(here),)
+            assert remote_view.paths == (str(there),)
+            for first in (True, False):
+                local = await host.rollbacks.commit(local_view, revert_changes=True, selected_paths=[str(here)])
+                assert there.exists() is first
+                wire = await remote.commit_rollback(remote_view, revert_changes=True, selected_paths=[str(there)])
+                assert local.committed is wire["committed"] is first
+                if first:
+                    assert local.rollback is not None
+                    assert local.rollback.files_reverted == wire["result"]["filesReverted"] == 1
+                    assert local.rollback.save_succeeded is wire["saveSucceeded"] is True
+                    assert wire["synchronized"]
+                assert not here.exists() and not there.exists()
+            assert len(model.main_requests) == 3
+            assert sum(m == "chrys/rollback_result" for m, _ in client.ext_notifications) == 1
+            await agent.close_session(session_id=sid)
+    finally:
+        await host.shutdown()
+        await model.close()
+
+
+@pytest.mark.asyncio
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_approval_modes_match_local_sdk_over_real_stdio(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise the same choices while idle, waiting for permission and retrying."""
     home, workspace = tmp_path / "child", tmp_path / "workspace"
     workspace.mkdir()
@@ -309,16 +479,28 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(
         approval=ApprovalConfig(default="require", user_can_override=False),
     )
     monkeypatch.setattr(workspace_engine, "PROFILE", profile)
-    local = await workspace_case(
-        workspace,
+    loaded, profiles, models = workspace_engine.mock_workspace_runtime(
+        monkeypatch,
         client=MockChatClient(
             responses=[
                 MockResponse(tool_calls=[("write_file", "first", {"path": str(local_path), "content": "test"})]),
-                MockResponse(text="done"),
+                MockResponse(text="Nested Chrys session"),
             ]
         ),
     )
-    sdk = ApprovalModes(local.event_bus, session_id=local.session_id)
+    host = ChrysSessionHost(
+        profile_name=profile.name,
+        cwd=str(workspace),
+        loaded_settings=loaded,
+        agent_registry=profiles,
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "local-sessions"),
+        allow_user_interaction=True,
+        approval_mode=None,
+    )
+    await host.start()
+    local = host.engine
+    sdk = host.approval_modes
     generation = local.build_generation
     initial_default = local.settings.default_approval_mode
     model = _ScriptedOpenAiServer(write_path=remote_path)
@@ -350,25 +532,9 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(
         for config in (home / ".chrys", home / "appdata" / "chrys"):
             _write_nested_profiles(config, base_url=model.base_url)
         client = _FakeClient(permission_responder=on_remote_request)
-        async with spawn_agent_process(
-            client,
-            sys.executable,
-            "-m",
-            "chrys.app.cli.app",
-            "acp",
-            "-a",
-            "RemoteSmoke",
-            cwd=workspace,
-            env={
-                "CHRYS_SESSION_TITLE_AUTO": "0",
-                "HOME": str(home),
-                "USERPROFILE": str(home),
-                "APPDATA": str(home / "appdata"),
-            },
-            transport_kwargs={"stderr": asyncio.subprocess.DEVNULL},
-        ) as (agent, _):
-            await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        async with _remote_session(client, home, workspace) as (agent, hello):
             sid = (await agent.new_session(cwd=str(workspace))).session_id
+            extensions = SessionExtensions(agent, hello, sid)
             other = (await agent.new_session(cwd=str(workspace))).session_id
 
             def settings_snapshot() -> dict[Path, bytes]:
@@ -380,7 +546,9 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(
                 result = await sdk.set_mode(mode)
                 assert result.default_write is None
                 assert result.mode == local.approval_mode.value == mode
-                await agent.set_session_mode(mode_id=mode, session_id=sid)
+                remote = await extensions.set_mode(mode)
+                assert remote is not None
+                assert remote == replace(result, session_id=sid)
                 assert settings_snapshot() == initial
 
             await switch("manual")
@@ -392,23 +560,23 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(
             # A pending decision belongs to its request even after switching to bypass.
             async with asyncio.TaskGroup() as tasks:
                 prompt = tasks.create_task(agent.prompt(prompt=[text_block("hello")], session_id=sid))
-                await local.event_bus.publish(UserMessage(text="hello"), raise_handler_errors=True)
+                local_prompt = tasks.create_task(host.turns.prompt("hello"))
                 await local_asked.wait()
                 await remote_asked.wait()
                 for mode in ("manual", "bypass", "bypass"):
                     await switch(mode)
                 assert not prompt.done() and local.is_turn_active
                 model.release = release_retry
-                await local.event_bus.publish(UserInterrupt(), raise_handler_errors=True)
+                await host.turns.cancel()
                 await agent.cancel(session_id=sid)
-                await local.wait_for_run_task()
             cancelled.set()
+            assert isinstance(local_prompt.result(), Cancelled)
             assert prompt.result().stop_reason == "cancelled" and local.can_retry
 
             # Hold the retry open while two sessions share the same settings file.
             async with asyncio.TaskGroup() as tasks:
-                retry = tasks.create_task(agent.ext_method("session/retry", {"sessionId": sid}))
-                tasks.create_task(local.event_bus.publish(UserRetry(), raise_handler_errors=True))
+                retry = tasks.create_task(extensions.retry())
+                local_result = tasks.create_task(host.turns.retry())
                 await local_retry.wait()
                 await model.waiting.wait()
                 try:
@@ -417,7 +585,16 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(
                     await switch("auto")
                 finally:
                     release_retry.set()
-            await local.wait_for_run_task()
+            assert local_result.result() == EndTurn(final_text="Nested Chrys session")
+            assert (
+                "".join(
+                    item.update.content.text
+                    for item in client.updates
+                    if item.session_id == sid and item.update.session_update == "agent_message_chunk"
+                )
+                == local_result.result().final_text
+            )
+            assert len(model.main_requests) == 2
             assert retry.result()["stopReason"] == "end_turn"
             restored = await agent.load_session(session_id=sid, cwd=str(workspace))
             assert restored.modes.current_mode_id == local.approval_mode.value == "auto"
@@ -447,6 +624,7 @@ async def test_approval_modes_match_local_sdk_over_real_stdio(
         cancelled.set()
         release_retry.set()
         await model.close()
+        await host.shutdown()
 
 
 @pytest.mark.integration

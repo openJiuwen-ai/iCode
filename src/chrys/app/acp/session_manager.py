@@ -48,7 +48,7 @@ from chrys.app.workspace_commands import (
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.config.context import EvalContext
-from chrys.foundation.config.errors import ConfigError, ConfigValueError
+from chrys.foundation.config.errors import ConfigValueError
 from chrys.foundation.config.process_settings import reattribute_command_line, route_restart_settings
 from chrys.foundation.config.runtime_pointer import (
     MODEL_POINTER_ENV,
@@ -108,7 +108,15 @@ from chrys.orchestration.session_host import (
     agent_profile_not_found,
     collect_workspace_warnings,
 )
-from chrys.sdk import ApprovalMode, ApprovalModeResult, ApprovalModes
+from chrys.sdk import (
+    ApprovalMode,
+    ApprovalModeResult,
+    ApprovalModes,
+    RollbackPreview,
+    SessionRollbacks,
+    SessionSettings,
+    SettingsChange,
+)
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mutations.types import RestoreOutcome, exclusion_reason_label
 from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
@@ -117,8 +125,8 @@ from chrys.service.profiles.agents.loader import load_profile_from_yaml as load_
 from chrys.service.profiles.agents.loader import read_profile_dir as read_agent_profile_dir
 from chrys.service.profiles.agents.registry import AgentProfileRegistry, is_managed_agent_selector
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
-from chrys.service.profiles.agents.serializer import async_profile_directory_lock, profile_directory_lock
 from chrys.service.profiles.agents.serializer import delete_profile as delete_agent_profile
+from chrys.service.profiles.agents.serializer import profile_directory_lock
 from chrys.service.profiles.agents.serializer import profile_to_dict as agent_profile_to_dict
 from chrys.service.profiles.agents.serializer import stored_profile_name as stored_agent_profile_name
 from chrys.service.profiles.diagnostics import (
@@ -131,9 +139,11 @@ from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
 from chrys.service.profiles.models.loader import load_profile_from_yaml as load_model_profile_from_yaml
 from chrys.service.profiles.models.loader import read_profile_dir as read_model_profile_dir
 from chrys.service.profiles.models.registry import ModelProfileRegistry
-from chrys.service.profiles.models.schema import ModelProfile
+from chrys.service.profiles.models.resolver import is_managed_model_route, stable_model_selector
+from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 from chrys.service.profiles.models.serializer import delete_profile as delete_model_profile
 from chrys.service.profiles.models.serializer import save_profile as save_model_profile
+from chrys.service.profiles.reload import ProfileReload
 from chrys.service.state.store import (
     ChatSessionMeta,
     JsonFileStateStore,
@@ -435,7 +445,7 @@ class ManagedSession:
     """One active Chrys session exposed over ACP."""
 
     session_id: str
-    cwd: str
+    initial_cwd: str
     host: ChrysSessionHost
     # Per-session auto-title generator; the bridge forwards its
     # ``SessionTitleUpdated`` events as ACP ``session_info_update``.
@@ -443,10 +453,7 @@ class ManagedSession:
     # Shows the session's hook confirmations to the client; set by the server as the session is set up,
     # closed with the session whatever else its shutdown runs into.
     hook_confirmations: AcpSessionHookConfirmations | None = None
-    # Serializes runtime-control mutations (model/workspace/profile/settings) so
-    # two concurrent requests on one session can't each resolve from the other's
-    # completion event — ``_await_runtime_mutation_locked`` correlates only by session id
-    # and result type, which is ambiguous under overlap.
+    # Order changes and protect teardown while a runtime rebuild or replay is active.
     mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Prompts serialize per session, not process-wide. Lifecycle operations
     # acquire this lock before shutdown so a host cannot be torn down while a
@@ -476,6 +483,12 @@ class ManagedSession:
     # drops a segment from history to ask for it again tells the client to
     # drop its messages.
     answer_message_ids: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    @property
+    def cwd(self) -> str:
+        """Follow the installed workspace, including a restore or a local SDK rollback."""
+        workspace = self.host.engine.workspace
+        return workspace.primary_cwd if workspace is not None and workspace.primary_cwd else self.initial_cwd
 
     @property
     def profile_name(self) -> str:
@@ -819,10 +832,14 @@ class AcpSessionManager:
             "changed": changed,
         }
 
-    def list_model_profiles(self) -> list[dict[str, object]]:
+    def list_model_profiles(self, *, selectable_only: bool = False) -> list[dict[str, object]]:
         """Return available model profile summaries."""
         self.load_registries()
-        return [_model_profile_info(profile) for profile in self._model_registry.list_profiles()]
+        return [
+            _model_profile_info(profile)
+            for profile in self._model_registry.list_profiles()
+            if not selectable_only or is_model_profile_selectable(profile)
+        ]
 
     def get_model_profile(self, profile_id: str) -> ModelProfile:
         """Look up the saved profile used by ACP reads and credential restoration."""
@@ -1121,7 +1138,7 @@ class AcpSessionManager:
                 raise AcpSessionError(msg)
             managed = ManagedSession(
                 session_id=session_id,
-                cwd=resolved_cwd,
+                initial_cwd=resolved_cwd,
                 host=host,
                 title_updater=title_updater,
             )
@@ -1206,7 +1223,7 @@ class AcpSessionManager:
                 warnings.extend(settings_warning_events(host.engine.loaded_settings))
             managed = ManagedSession(
                 session_id=canonical_id,
-                cwd=resolved_cwd,
+                initial_cwd=resolved_cwd,
                 host=host,
                 title_updater=title_updater,
             )
@@ -1442,6 +1459,35 @@ class AcpSessionManager:
         # between the guard above and event delivery, this cannot spawn a stray run.
         await session.host.event_bus.publish(UserInject(text=text, session_id=session.host.session_id))
 
+    async def preview_rollback(self, session_id: str, target_turn: int) -> RollbackPreview:
+        session = self.get(session_id)
+        async with self._mutating_session(session):
+            if session.turns_reserved or session.host.engine.execution_busy():
+                raise AcpSessionError("Rollback is not available while a turn is active.")
+            async with session.prompt_lock:
+                if self.get(session_id) is not session:
+                    raise AcpSessionError("The session changed before preview.")
+                return await session.host.rollbacks.preview(target_turn)
+
+    async def commit_rollback(
+        self,
+        session_id: str,
+        preview_id: str,
+        *,
+        target_turn: int,
+        revert_changes: bool,
+        selected_paths: list[str] | None,
+        synchronize: Callable[[ManagedSession, RollbackResult], Awaitable[None]],
+    ) -> tuple[SessionTransitionResult, Exception | None]:
+        command = SessionRollbacks.confirmation(
+            session_id,
+            preview_id,
+            target_turn,
+            revert_changes=revert_changes,
+            selected_paths=selected_paths,
+        )
+        return await self._execute_rollback(self.get(session_id), command, synchronize)
+
     async def rollback(
         self,
         session_id: str,
@@ -1464,6 +1510,37 @@ class AcpSessionManager:
             expected_workspace_cwd=engine.session.workspace_cwd(),
             expected_build_generation=engine.build_generation,
         )
+        result, sync_error = await self._execute_rollback(session, command, synchronize)
+        rollback = result.rollback
+        if result.error is None:
+            if rollback is None or not rollback.reached_target:
+                raise AcpSessionError("Rollback did not reach the requested turn.")
+            if sync_error is None:
+                return rollback
+
+        detail = _english_error_with_hint(result.error, fallback="Rollback failed.") if result.error else ""
+        if sync_error is not None:
+            cause = type(sync_error).__name__
+            if message := str(sync_error):
+                cause += f": {message}"
+            detail += ("\n\nFailed" if detail else "failed") + f" to synchronize rollback state: {cause}"
+        if rollback is not None:
+            if rollback.reached_target:
+                detail = f"Rolled back to turn {rollback.target_turn}, but {detail}"
+            # The rollback_result notification itself may have failed.
+            if files := _rollback_file_details(rollback):
+                detail += "\n\n" + files
+        if sync_error is not None:
+            raise RuntimeError(detail) from sync_error
+        raise AcpSessionError(detail)
+
+    async def _execute_rollback(
+        self,
+        session: ManagedSession,
+        command: UserRollback,
+        synchronize: Callable[[ManagedSession, RollbackResult], Awaitable[None]] | None,
+    ) -> tuple[SessionTransitionResult, Exception | None]:
+        engine = session.host.engine
         async with self._mutating_session(session):
             if engine.execution_busy() or not session.reserve_turn():
                 raise AcpSessionError("Rollback is not available while a turn is active.")
@@ -1508,40 +1585,7 @@ class AcpSessionManager:
                         await finish_close(asyncio.create_task(synchronize_captured()))
                     if cancelled is not None:
                         raise cancelled
-                    if result.error is not None:
-                        detail = _english_error_with_hint(result.error, fallback="Rollback failed.")
-                        if rollback is not None:
-                            files = _rollback_file_details(rollback)
-                            if files:
-                                detail += "\n\n" + files
-                            if rollback.reached_target:
-                                detail = f"Rolled back to turn {rollback.target_turn}, but {detail}"
-                        if sync_error is not None:
-                            sync_detail = (
-                                f"{type(sync_error).__name__}: {sync_error}"
-                                if str(sync_error)
-                                else type(sync_error).__name__
-                            )
-                            detail += f"\n\nFailed to synchronize rollback state: {sync_detail}"
-                            raise RuntimeError(detail) from sync_error
-                        raise AcpSessionError(detail)
-                    if rollback is None or not rollback.reached_target:
-                        raise AcpSessionError("Rollback did not reach the requested turn.")
-                    if sync_error is not None:
-                        sync_detail = (
-                            f"{type(sync_error).__name__}: {sync_error}"
-                            if str(sync_error)
-                            else type(sync_error).__name__
-                        )
-                        detail = (
-                            f"Rolled back to turn {rollback.target_turn}, "
-                            f"but failed to synchronize rollback state: {sync_detail}"
-                        )
-                        # The rollback_result notification itself may have failed.
-                        if files := _rollback_file_details(rollback):
-                            detail += "\n\n" + files
-                        raise RuntimeError(detail) from sync_error
-                    return rollback
+                    return result, sync_error
             finally:
                 if reserved:
                     session.release_turn()
@@ -1588,8 +1632,6 @@ class AcpSessionManager:
                 # ACP clients can pass a listed native name that looks like a plugin ID.
                 profile = self._agent_registry.get(profile_name)
             if profile is None:
-                # Invalid profiles publish an Error rather than ProfileSwitched, so reject
-                # here instead of waiting out the 60s timeout for an event that never comes.
                 raise _agent_profile_not_found(profile_name, self._agent_registry)
             if session.host.engine.profile_in_force(profile):
                 return session.host.engine.current_profile_snapshot()
@@ -1597,58 +1639,31 @@ class AcpSessionManager:
                 session,
                 AgentProfileSwitch(profile_name=profile.name, session_id=session.host.session_id),
                 ProfileSwitched,
-                timeout_message=f"Timed out waiting for profile switch: {profile.name}",
                 failure_message="Profile switch failed.",
             )
 
     async def _await_runtime_mutation_locked(
         self,
         session: ManagedSession,
-        command: Event,
+        command: SettingsChange,
         result_type: type[_RuntimeEventT],
         *,
-        timeout_message: str,
         failure_message: str,
-        timeout: float | None = 60,
         warnings: list[Warning] | None = None,
     ) -> _RuntimeEventT:
-        """Publish under the session mutation lock and collect the result, failure, and optional warnings."""
-        bus = session.host.event_bus
-        sid = session.host.session_id
-        loop = asyncio.get_running_loop()
-
-        future: asyncio.Future[_RuntimeEventT] = loop.create_future()
-
-        async def _on_result(event: _RuntimeEventT) -> None:
-            if event.session_id == sid and not future.done():
-                future.set_result(event)
-
-        async def _on_error(event: Error) -> None:
-            if event.session_id == sid and not future.done():
-                future.set_exception(AcpSessionError(event.message or event.code or failure_message))
-
-        async def _on_load_failed(event: AgentLoadFailed) -> None:
-            if event.session_id == sid and not future.done():
-                future.set_exception(AcpSessionError(event.message or failure_message))
-
-        async def _on_warning(event: Warning) -> None:
-            if event.session_id == sid and warnings is not None:
-                warnings.append(event)
-
-        await bus.subscribe(result_type, _on_result)
-        await bus.subscribe(Error, _on_error)
-        await bus.subscribe(AgentLoadFailed, _on_load_failed)
-        await bus.subscribe(Warning, _on_warning)
-        try:
-            await bus.publish(command)
-            return await asyncio.wait_for(future, timeout=timeout)
-        except TimeoutError as exc:
-            raise AcpSessionError(timeout_message) from exc
-        finally:
-            await bus.unsubscribe(result_type, _on_result)
-            await bus.unsubscribe(Error, _on_error)
-            await bus.unsubscribe(AgentLoadFailed, _on_load_failed)
-            await bus.unsubscribe(Warning, _on_warning)
+        """Adapt the shared receipt to ACP errors and the caller's warning collector."""
+        settings = SessionSettings(session.host.event_bus, session_id=session.host.session_id)
+        receipt = await settings.apply(command)
+        if warnings is not None:
+            warnings.extend(receipt.warnings)
+        result = receipt.result
+        if isinstance(result, result_type):
+            return result
+        if isinstance(result, Error):
+            raise AcpSessionError(result.message or result.code or failure_message)
+        if isinstance(result, AgentLoadFailed):
+            raise AcpSessionError(result.message or failure_message)
+        raise AcpSessionError(failure_message)
 
     async def set_model_profile(self, session_id: str, profile_id: str) -> ModelProfileSwitched:
         """Switch the active model for this session while preserving the saved default."""
@@ -1662,7 +1677,6 @@ class AcpSessionManager:
                 session,
                 SetModelProfile(profile_id=profile_id, session_id=session.session_id),
                 ModelProfileSwitched,
-                timeout_message=f"Timed out waiting for model switch: {profile_id}",
                 failure_message="Model switch failed.",
             )
 
@@ -1747,17 +1761,10 @@ class AcpSessionManager:
     async def _reload_settings_locked(
         self, session: ManagedSession, *, warnings: list[Warning] | None, follow_process_model: bool
     ) -> SettingsReloaded:
-        try:
-            async with async_profile_directory_lock(self._agent_registry.directory):
-                self._agent_registry.reload_user_profiles_locked()
-        except (ConfigError, OSError) as exc:
-            raise AcpSessionError(str(exc)) from exc
-        self._model_registry.load_all(self._model_registry.user_directory)
         return await self._await_runtime_mutation_locked(
             session,
             SettingsReload(follow_process_model=follow_process_model),
             SettingsReloaded,
-            timeout_message="Timed out waiting for settings reload.",
             failure_message="Settings reload failed.",
             warnings=warnings,
         )
@@ -1787,12 +1794,9 @@ class AcpSessionManager:
                 before = handle.base
                 result = await self._await_runtime_mutation_locked(
                     session,
-                    SettingsReload(manual=True, session_scoped_model=True, session_id=session.host.session_id),
+                    SettingsReload(manual=True),
                     SettingsReloaded,
-                    timeout_message="Timed out waiting for full settings reload.",
                     failure_message="Full settings reload failed.",
-                    # The request's deadline is the only one: this one would start after the publish.
-                    timeout=None,
                     warnings=warnings,
                 )
         except TimeoutError as exc:
@@ -1845,13 +1849,20 @@ class AcpSessionManager:
         """
         session = self.get(session_id)
         async with self._mutating_session(session):
+            choosing_model = _config_option(key).env_alias == MODEL_POINTER_ENV
+            if choosing_model and isinstance(value, str) and value and not is_managed_model_route(value):
+                # Another editor may have reassigned the name. Resolve it against
+                # current files without changing the live registry before the save.
+                models = self._model_registry
+                if models.user_directory is not None and models.get(value) is None:
+                    profiles = ProfileReload(None, models)
+                    await asyncio.to_thread(profiles.scan, read_only=True)
+                    profiles.check_versions()
+                    models = profiles.models
+                value = stable_model_selector(models, value)
             # Let the settings write finish even if the caller cancels while it takes the file lock.
             result = await finish_close(asyncio.create_task(asyncio.to_thread(self.set_config_option, key, value)))
-            await self._reload_settings_locked(
-                session,
-                warnings=warnings,
-                follow_process_model=_config_option(key).env_alias == MODEL_POINTER_ENV,
-            )
+            await self._reload_settings_locked(session, warnings=warnings, follow_process_model=choosing_model)
         await asyncio.to_thread(self._refresh_default_settings)
         return result
 
@@ -1907,7 +1918,6 @@ class AcpSessionManager:
                 except asyncio.CancelledError as exc:
                     cancelled = exc
                     result = command.result
-                self._sync_workspace_cwd(session)
                 if result is not None and result.workspace_update is not None and synchronize is not None:
                     updated = result.workspace_update
 
@@ -1926,14 +1936,6 @@ class AcpSessionManager:
                 return result.workspace_update
             finally:
                 session.workspace_stop = None
-                self._sync_workspace_cwd(session)
-
-    @staticmethod
-    def _sync_workspace_cwd(session: ManagedSession) -> None:
-        """Read the committed cwd, including when post-install work was cancelled."""
-        workspace = session.host.engine.workspace
-        if workspace is not None:
-            session.cwd = workspace.primary_cwd
 
     async def _set_workspace_locked(
         self, session: ManagedSession, command: WorkspaceChange, warnings: list[Warning] | None
@@ -2077,7 +2079,6 @@ class AcpSessionManager:
             updated = outcome.workspace_update if outcome is not None else None
             return WorkspaceCommandReply(saved, error=True, diagnostic=error.error), updated
         finally:
-            self._sync_workspace_cwd(session)
             for warning in warnings[warning_start:]:
                 session.remember_workspace_receipt(receipt_workspace, warning)
         if (
@@ -2161,7 +2162,7 @@ class AcpSessionManager:
             if canonical_id in self._delete_claims:
                 raise AcpSessionError(f"ACP session is already being deleted: {canonical_id}")
             session = self._sessions.get(canonical_id)
-            active_cwd = _active_cwd(session) if session is not None else None
+            active_cwd = session.cwd if session is not None else None
             installed = _installed_workspace(session) if session is not None else None
             build_generation = session.host.engine.build_generation if session is not None else None
             if session is not None:
@@ -2171,7 +2172,7 @@ class AcpSessionManager:
             if self._sessions.get(canonical_id) is not session or (
                 session is not None
                 and (
-                    _active_cwd(session) != active_cwd
+                    session.cwd != active_cwd
                     or _installed_workspace(session) != installed
                     or session.host.engine.build_generation != build_generation
                 )
@@ -2342,7 +2343,7 @@ class AcpSessionManager:
 
     async def _validate_active_cwd(self, session: ManagedSession, requested_cwd: str) -> Workspace | None:
         workspace = _installed_workspace(session)
-        session_cwd = _active_cwd(session)
+        session_cwd = session.cwd
         build_generation = session.host.engine.build_generation
         cwd = _catalog_cwd(session_cwd, workspace)
         matches = await run_abandonable(
@@ -2350,7 +2351,7 @@ class AcpSessionManager:
         )
         if (
             self._sessions.get(session.session_id) is not session
-            or _active_cwd(session) != session_cwd
+            or session.cwd != session_cwd
             or _installed_workspace(session) != workspace
             or session.host.engine.build_generation != build_generation
         ):
@@ -2805,11 +2806,6 @@ async def _unless_stopped[T](stop: asyncio.Event, work: Coroutine[Any, Any, T], 
 def _installed_workspace(session: ManagedSession) -> Workspace | None:
     workspace = session.host.engine.workspace
     return workspace if workspace is not None and workspace.id else None
-
-
-def _active_cwd(session: ManagedSession) -> str:
-    workspace = session.host.engine.workspace
-    return workspace.primary_cwd if workspace is not None and workspace.primary_cwd else session.cwd
 
 
 def _english_error_with_hint(error: Error | Warning, *, fallback: str) -> str:

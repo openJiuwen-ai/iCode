@@ -74,10 +74,12 @@ Notation:
 | `/man [command]` | — | Show help for built-in slash commands. | No argument: press **Space** or **Enter** to list commands.<br>`command`: command name or alias to display usage, description, aliases, and options. |
 
 > `/rollback` · When iCode cannot confirm the origin of file contents after a shell command, cannot restore a moved source file, or detects later edits before rolling back, it may keep the current file and save the available previous version under `rollback-recovery/` in your config directory. Use the original path mapping in `index.json` to recover it manually, and delete the saved copy once you no longer need it. When rolling back from an older session that lacks command-origin proof, current file content is preserved and any available prior versions can be recovered from `rollback-recovery/`.
+
+> If a file changes between preview and confirmation, reopen the picker to review the new changes. When the picker offers **Save file copies**, the affected files stay in place and the available backups go to `rollback-recovery/`.
 >
 > If an empty file appears while a shell command or Skill script runs, iCode may leave it in place when it cannot confirm which process created it.
 >
-> For files changed by `write_file` or `edit_file`, the picker compares the current file with the saved version when a preview is available. A checked file can lose later edits when restored. Uncheck it to keep your changes. If a selected file cannot be restored, check the recovery folder for its saved version.
+> If iCode edits a file and then puts it back exactly as it was, rollback leaves your later edits alone. For other files changed by `write_file` or `edit_file`, the picker compares the current file with the saved version when a preview is available. A checked file can lose later edits when restored. Uncheck it to keep your changes. If a selected file cannot be restored, check the recovery folder for its saved version.
 >
 > If you edit a file between commands or turns, check the recovery folder for that version too. When undoing a shell command or a file-tool write restores your edit, rolling back an older file-tool write may leave the edited file in place. If a command replaces a file with a link or writes through a link, including a copied one, look for the previous version in the recovery folder.
 >

@@ -12,8 +12,8 @@ import logging
 import re
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from math import isfinite
 from pathlib import Path
@@ -117,8 +117,17 @@ from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_i
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
 from chrys.foundation.util.once_close import finish_close
-from chrys.orchestration.session_host import Cancelled, EndTurn, Errored, Refused, TurnOutcome
-from chrys.sdk import ApprovalMode
+from chrys.sdk import (
+    ApprovalMode,
+    Cancelled,
+    EndTurn,
+    Errored,
+    Refused,
+    RetryUnavailable,
+    TurnObserver,
+    TurnOutcome,
+    list_workflows,
+)
 from chrys.service.mutations.projection import (
     MutationPathClassifier,
     ProjectedEndpoints,
@@ -157,6 +166,8 @@ ACP_EXTENSION_METHODS: tuple[str, ...] = (
     "session/mutations",
     "session/diff",
     "session/rollback",
+    "session/preview_rollback",
+    "session/commit_rollback",
     "sub_agent/retry",
     "sub_agent/abort",
     "session/skip_sleep",
@@ -166,6 +177,7 @@ ACP_EXTENSION_METHODS: tuple[str, ...] = (
     "session/set_config_option",
     "session/set_workspace",
     "session/history",
+    "workflows/list",
     "session/turns",
     "session/retry",
     "profiles/agents/list",
@@ -398,6 +410,7 @@ class ChrysAcpServer:
         self._pending_permission_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_tasks: dict[tuple[str, str], asyncio.Task[acp_schema.RequestPermissionResponse]] = {}
         self._session_pending_approvals: dict[str, dict[str, ApprovalRequest]] = {}
+        self._mode_result = False
         self._legacy_chrys_permission_client = False
         self._input_cancel_tombstones: set[tuple[str, str]] = set()
         self._permission_cancel_tombstones: set[tuple[str, str]] = set()
@@ -433,6 +446,7 @@ class ChrysAcpServer:
         """Return Chrys ACP capabilities."""
         _ = kwargs
         chrys_meta = (client_capabilities.field_meta or {}).get("chrys") if client_capabilities is not None else None
+        self._mode_result = isinstance(chrys_meta, dict) and chrys_meta.get("modeResult") is True
         self._legacy_chrys_permission_client = (
             client_info is not None
             and client_info.name == "chrys"
@@ -470,6 +484,7 @@ class ChrysAcpServer:
                     None,
                     {
                         "apiVersion": ACP_EXTENSION_API_VERSION,
+                        **({"modeResult": True} if self._mode_result else {}),
                         "methods": list(ACP_EXTENSION_METHODS),
                         "notifications": list(ACP_EXTENSION_NOTIFICATIONS),
                         # File-access sandbox of this server process; refusals reach
@@ -730,7 +745,7 @@ class ChrysAcpServer:
             if command is not None:
                 return await self._run_workspace_command(session_id, command)
 
-        async def start(session: ManagedSession) -> AsyncIterator[Event]:
+        async def start(session: ManagedSession, observe: TurnObserver) -> TurnOutcome:
             cancels = session.cancels_requested
             convert = functools.partial(
                 convert_prompt_blocks,
@@ -752,8 +767,7 @@ class ChrysAcpServer:
                 # the turn without awaiting first, so a later cancel reaches it.
                 raise _CancelledBeforeTurn
             message = replace(converted.message, client_message_id=user_message_id)
-            async for event in session.host.iter_turn_events(message):
-                yield event
+            return await session.host.turns.prompt(message, on_event=observe)
 
         turn = await self._run_turn(session_id, start)
         if isinstance(turn.outcome, EndTurn):
@@ -877,10 +891,8 @@ class ChrysAcpServer:
         if session.turns_reserved:
             raise invalid_params({"details": f"Session {session_id} is running a turn; cancel it before retrying."})
 
-        def start(session: ManagedSession) -> AsyncIterator[Event]:
-            if not session.host.engine.can_retry:
-                raise invalid_params({"details": f"Session {session_id} has no turn that can be retried."})
-            return session.host.iter_retry_events(text)
+        def start(session: ManagedSession, observe: TurnObserver) -> Awaitable[TurnOutcome]:
+            return session.host.turns.retry(text, on_event=observe)
 
         turn = await self._run_turn(session_id, start)
         if turn.outcome is None:
@@ -912,7 +924,7 @@ class ChrysAcpServer:
     async def _run_turn(
         self,
         session_id: str,
-        start: Callable[[ManagedSession], AsyncIterator[Event]],
+        start: Callable[[ManagedSession, TurnObserver], Awaitable[TurnOutcome]],
     ) -> _TurnExecution:
         """Execute one turn for *session_id* and report what it produced.
 
@@ -921,7 +933,7 @@ class ChrysAcpServer:
         turn it starts — a fresh prompt today, a retry — shares them. Nothing
         about the request's shape reaches the engine: *start* is called under
         the lock, once the session is known to still be the active one, and it
-        returns the stream of events the turn produces.
+        returns the operation that delivers updates and settles this request.
 
         The reservation comes first and is never waited for: a caller that
         finds a turn in flight fails the request instead of queueing behind it.
@@ -938,10 +950,23 @@ class ChrysAcpServer:
         execution_started = False
         turn_id: str | None = None
         turn_number: int | None = None
+
+        async def observe(event: Event) -> None:
+            nonlocal turn_id, turn_number
+            if isinstance(event, TurnStarted) and turn_id is None:
+                turn_id, turn_number = event.turn_id, event.turn_number
+                if not event.is_retry:
+                    # A new turn: a bare retry never drops an earlier turn's answer.
+                    session.answer_message_ids = {}
+            await self._handle_event(session_id, event, bridge, pending_approvals, waits)
+            if isinstance(event, InvocationAnswerWithdrawn) and event.origin.kind == "turn":
+                await self._retract_answer(session_id, session, bridge, turn_id, event.segment_ids)
+
         try:
             session = self._manager.get(session_id)
             if not session.reserve_turn():
                 raise _TurnInFlight({"details": f"Session {session_id} is running a turn."})
+            cancels = session.cancels_requested
             try:
                 async with session.prompt_lock:
                     try:
@@ -953,27 +978,20 @@ class ChrysAcpServer:
                         # Cumulative usage before the turn: the response reports the
                         # turn's own spend, and only this snapshot says where it began.
                         baseline_usage = self._cumulative_usage(session_id)
-                        events = start(session)
-                        # Only after *start* returned: a retry it refuses runs nothing,
-                        # and its error must not report a spend. A prompt checks its
-                        # content and session once its stream is iterated, so an error
-                        # from those checks comes later, with nothing spent.
                         execution_started = True
                         self._session_pending_approvals[session_id] = pending_approvals
                         try:
-                            async for event in events:
-                                if isinstance(event, TurnStarted) and turn_id is None:
-                                    turn_id, turn_number = event.turn_id, event.turn_number
-                                    if not event.is_retry:
-                                        # A new turn: a bare retry never drops an earlier turn's answer.
-                                        session.answer_message_ids = {}
-                                await self._handle_event(session_id, event, bridge, pending_approvals, waits)
-                                if isinstance(event, InvocationAnswerWithdrawn) and event.origin.kind == "turn":
-                                    await self._retract_answer(session_id, session, bridge, turn_id, event.segment_ids)
+                            if session.cancels_requested != cancels:
+                                raise _CancelledBeforeTurn
+                            outcome = await start(session, observe)
+                        except RetryUnavailable as exc:
+                            execution_started = False
+                            raise invalid_params(
+                                {"details": f"Session {session_id} has no turn that can be retried."}
+                            ) from exc
                         except _CancelledBeforeTurn:
                             outcome = Cancelled(reason="Cancelled before the turn started.")
                         else:
-                            outcome = session.host.last_turn_outcome
                             if isinstance(outcome, Refused):
                                 await self._show_refusal(session_id, outcome.error)
                         finally:
@@ -1080,10 +1098,23 @@ class ChrysAcpServer:
         if mode_id not in ApprovalMode:
             raise invalid_params({"details": "mode_id must be manual, auto, or bypass."})
         try:
-            await self._manager.set_approval_mode(session_id, mode_id)
+            receipt = await self._manager.set_approval_mode(session_id, mode_id)
         except Exception as exc:
             raise _request_error(exc) from exc
-        return acp_schema.SetSessionModeResponse()
+        if not self._mode_result:
+            return acp_schema.SetSessionModeResponse()
+        return acp_schema.SetSessionModeResponse(
+            field_meta=with_chrys_metadata(
+                None,
+                {
+                    "modeResult": {
+                        "mode": receipt.mode,
+                        "revision": receipt.revision,
+                        "warningCodes": list(receipt.warning_codes),
+                    }
+                },
+            )
+        )
 
     async def set_session_model(
         self, model_id: str, session_id: str, **kwargs: Any
@@ -1213,11 +1244,56 @@ class ChrysAcpServer:
             turn = _optional_int_param(params, "turn")
             await self._refresh_mutation_attribution(session_id)
             return self._diff_payload(session_id, path=path, turn=turn)
-        if method == "session/rollback":
+        if method == "session/rollback" or method == "session/preview_rollback" or method == "session/commit_rollback":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             target_turn = _int_param(params, "targetTurn")
+            if method == "session/preview_rollback":
+                try:
+                    view = await self._manager.preview_rollback(session_id, target_turn)
+                except Exception as exc:
+                    raise _request_error(exc) from exc
+                return {
+                    "sessionId": view.session_id,
+                    "previewId": view.preview_id,
+                    "targetTurn": view.target_turn,
+                    "paths": list(view.paths),
+                    "recoveryOnly": list(view.recovery_only),
+                    "exclusions": [{"path": path, "reason": reason} for path, reason in view.exclusions],
+                    "warnings": list(view.warnings),
+                    "blockedByMissingBackup": view.blocked,
+                }
             revert_changes = _bool_param(params, "revertChanges", default=False)
             selected_paths = _string_list_param(params, "selectedPaths")
+            if method == "session/commit_rollback":
+                preview_id = _string_param(params, "previewId")
+                if not preview_id:
+                    raise invalid_params({"details": "previewId is required."})
+                try:
+                    receipt, sync_error = await self._manager.commit_rollback(
+                        session_id,
+                        preview_id,
+                        target_turn=target_turn,
+                        revert_changes=revert_changes,
+                        selected_paths=selected_paths,
+                        synchronize=functools.partial(self._replay_rollback, require_transcript=True),
+                    )
+                except Exception as exc:
+                    raise _request_error(exc) from exc
+                rollback = receipt.rollback
+                reached = rollback is not None and rollback.reached_target
+                return {
+                    "sessionId": session_id,
+                    "committed": receipt.committed,
+                    "reachedTarget": reached,
+                    "runtimeSessionId": receipt.runtime_session_id,
+                    "saveSucceeded": rollback.save_succeeded if rollback else None,
+                    "untouchedPaths": list(rollback.untouched_paths) if rollback else [],
+                    "recoveryPath": rollback.recovery_path if rollback else "",
+                    "swapRecoveryPath": rollback.swap_recovery_path if rollback else "",
+                    "synchronized": receipt.committed and reached and sync_error is None,
+                    "errorCode": receipt.error.code if receipt.error else None,
+                    "result": _rollback_result_payload(rollback) if rollback else None,
+                }
             try:
                 result = await self._manager.rollback(
                     session_id,
@@ -1342,6 +1418,25 @@ class ChrysAcpServer:
             if transcript is None:
                 return {"sessionId": canonical_id, "turns": [], "messages": [], "compressedBlocks": []}
             return session_history_payload(canonical_id, transcript)
+        if method == "workflows/list":
+            session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
+            session = self._manager.get(session_id)
+            catalog = session.host.workflow_catalog
+            rows, skipped = await asyncio.to_thread(list_workflows, catalog)
+            if self._manager.get(session_id) is not session or session.host.workflow_catalog is not catalog:
+                raise AcpSessionError("The session workspace changed during workflow discovery.")
+            return {
+                "workflows": [asdict(row) for row in rows],
+                "skipped": [
+                    {
+                        "path": item.path,
+                        "reason": item.reason,
+                        "sourceKind": item.source_kind,
+                        "workflowId": item.workflow_id,
+                    }
+                    for item in skipped
+                ],
+            }
         if method == "session/turns":
             return await self._session_turns_payload(params)
         if method == "session/retry":
@@ -2045,7 +2140,7 @@ class ChrysAcpServer:
                     name=str(profile.get("name") or profile["id"]),
                     description=_model_info_description(profile),
                 )
-                for profile in self._manager.list_model_profiles()
+                for profile in self._manager.list_model_profiles(selectable_only=True)
             ],
             currentModelId=current,
         )
@@ -2062,20 +2157,25 @@ class ChrysAcpServer:
             return
 
     async def _synchronize_rollback(self, session: ManagedSession, result: RollbackResult) -> None:
+        # The legacy method treats a disconnect after commit as a completed request.
+        with contextlib.suppress(ConnectionError):
+            await self._replay_rollback(session, result)
+
+    async def _replay_rollback(
+        self, session: ManagedSession, result: RollbackResult, *, require_transcript: bool = False
+    ) -> None:
         session.answer_message_ids = {}
-        try:
-            await self._client_or_error().ext_notification("chrys/rollback_result", _rollback_result_payload(result))
-            if result.target_turn > 0:
-                session.answer_message_ids = await replay_session_history(
-                    self._client_or_error(),
-                    self._manager.state_store,
-                    session.session_id,
-                    tool_kind_resolver=self._manager.tool_kind_resolver(session),
-                )
-                await self._send_runtime_update(session)
-            await self._send_plan_update(session)
-        except ConnectionError:
-            return
+        await self._client_or_error().ext_notification("chrys/rollback_result", _rollback_result_payload(result))
+        if result.target_turn > 0:
+            session.answer_message_ids = await replay_session_history(
+                self._client_or_error(),
+                self._manager.state_store,
+                session.session_id,
+                require_transcript=require_transcript,
+                tool_kind_resolver=self._manager.tool_kind_resolver(session),
+            )
+            await self._send_runtime_update(session)
+        await self._send_plan_update(session)
 
     async def _release_session_waits(self, session: ManagedSession) -> None:
         try:

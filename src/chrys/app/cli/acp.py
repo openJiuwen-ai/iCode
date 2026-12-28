@@ -8,6 +8,7 @@ import argparse
 import asyncio
 import logging
 import sys
+from functools import partial
 from typing import cast
 
 import acp as acp_sdk
@@ -139,7 +140,16 @@ def _stop_left_behind() -> None:
 async def _serve_agent(server: ChrysAcpServer) -> None:
     """Own the transport until its in-flight requests have drained."""
     reader, writer = await stdio_streams(limit=DEFAULT_STDIO_BUFFER_LIMIT_BYTES)
+
     # The SDK dispatches structurally; unadvertised optional handlers are absent.
+    def disconnect(error: ConnectionError) -> None:
+        # A partial frame cannot be retried. Wake the listener even if stdin is
+        # still open so the normal connection and session cleanup runs.
+        reader.set_exception(error)
+        # A broken pipe has already scheduled its connection_lost callback.
+        if not writer.is_closing():
+            writer.transport.abort()
+
     connection = AgentSideConnection(
         cast(acp_sdk.Agent, server),
         writer,
@@ -147,7 +157,7 @@ async def _serve_agent(server: ChrysAcpServer) -> None:
         listening=False,
         use_unstable_protocol=True,
         state_store=ServerMessageStore(),
-        sender_factory=AbortableMessageSender,
+        sender_factory=partial(AbortableMessageSender, on_failure=disconnect),
     )
     try:
         await connection.listen()

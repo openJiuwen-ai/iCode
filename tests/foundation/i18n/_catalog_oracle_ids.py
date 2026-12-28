@@ -198,6 +198,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "rollback.conversation_advanced",
     "rollback.conversation_changed",
     "rollback.detection_incomplete",
+    "rollback.preview_changed",
     "rollback.restore_unknown",
     "rollback.backup_removed",
     "rollback.exclusion.backup_removed",

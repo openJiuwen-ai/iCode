@@ -705,6 +705,17 @@ class RollbackPlan:
                     pending.extend(self.move_sources.get(node, ()))
             yield group
 
+    def without_matched(self, matched: set[str]) -> RollbackPlan:
+        """Hide no-ops unless a pending restore still depends on them through a move."""
+        retained = self.paths - matched
+        pending = list(retained)
+        while pending:
+            for source in self.move_sources.get(pending.pop(), ()):
+                if source in matched and source not in retained:
+                    retained.add(source)
+                    pending.append(source)
+        return replace(self, entries=[row for row in self.entries if row[0] in retained])
+
     def exclude_blocked_moves(self) -> RollbackPlan:
         """Apply source exclusions to the preview, including later peer claims."""
         if not self.move_sources:

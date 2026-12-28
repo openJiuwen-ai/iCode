@@ -60,7 +60,7 @@ async def test_set_workspace_rejects_nonexistent_dir(tmp_path) -> None:
     await bus.subscribe(WorkspaceChange, _capture)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -77,7 +77,7 @@ async def test_switch_agent_rejects_unknown_profile(tmp_path) -> None:
     manager = _manager(str(tmp_path), _StaticListStore([]))
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_CloseHost(),
     )
 
@@ -116,7 +116,7 @@ async def test_switch_agent_same_profile_is_noop(tmp_path) -> None:
     await host.event_bus.subscribe(AgentProfileSwitch, _unexpected_backend_switch)  # type: ignore[attr-defined]
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=host,
     )
 
@@ -149,7 +149,7 @@ async def test_switch_agent_surfaces_rebuild_failure(tmp_path) -> None:
     await bus.subscribe(AgentProfileSwitch, _fail_rebuild)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=False),  # type: ignore[arg-type]
     )
 
@@ -162,7 +162,7 @@ async def test_inject_rejects_when_no_active_turn(tmp_path) -> None:
     manager = _manager(str(tmp_path), _StaticListStore([]))
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(EventBus(), is_turn_active=False),  # type: ignore[arg-type]
     )
 
@@ -187,7 +187,7 @@ async def test_inject_publishes_user_inject_when_active(tmp_path) -> None:
     await bus.subscribe(UserMessage, _capture_message)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -221,7 +221,7 @@ async def test_rollback_ignores_non_fatal_restore_warnings(tmp_path) -> None:
     await bus.subscribe(UserRollback, _on_rollback)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=False),  # type: ignore[arg-type]
     )
 
@@ -254,7 +254,7 @@ async def test_rollback_refusal_warning_fails_request(
     await bus.subscribe(UserRollback, _on_rollback)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=False),  # type: ignore[arg-type]
     )
 
@@ -276,7 +276,7 @@ async def test_set_approval_mode_publishes_session_scoped_event(tmp_path) -> Non
     await bus.subscribe(SetApprovalMode, _echo)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -436,7 +436,7 @@ async def test_concurrent_approval_mode_updates_resolve_independently(tmp_path) 
     await bus.subscribe(SetApprovalMode, _echo)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -460,7 +460,7 @@ async def test_set_model_profile_surfaces_rebuild_failure(tmp_path) -> None:
     await bus.subscribe(SetModelProfile, _fail)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -482,53 +482,12 @@ async def test_set_workspace_surfaces_rebuild_failure(tmp_path) -> None:
     await bus.subscribe(WorkspaceChange, _fail)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
     with pytest.raises(AcpSessionError, match="workspace boom"):
         await manager.set_workspace("s1", str(tmp_path))
-
-
-@pytest.mark.asyncio
-async def test_reload_settings_keeps_the_shared_registry_until_a_renamed_child_is_readable(tmp_path) -> None:
-    from chrys.service.profiles.agents.schema import AgentProfile, SubAgentRef, SubAgentsConfig
-    from chrys.service.profiles.agents.serializer import save_profile
-
-    manager = _manager(str(tmp_path), _StaticListStore([]))
-    registry = manager._agent_registry
-    directory = registry.directory
-
-    def write_parent(target: str) -> None:
-        agents = SubAgentsConfig(agents=[SubAgentRef(profile=target, tool_name="delegate")])
-        save_profile(AgentProfile(name="Alpha", id="c0ffee000001", sub_agents=agents), target_dir=directory)
-
-    write_parent("Child")
-    path = save_profile(AgentProfile(name="Child", id="c0ffee000002"), target_dir=directory)
-    registry.load_user_profiles(directory)
-    before = registry.snapshot()
-    bus = EventBus()
-    manager._sessions["s1"] = ManagedSession(
-        session_id="s1", cwd=str(tmp_path), host=_InjectHost(bus, is_turn_active=True)
-    )
-    builds = []
-
-    async def capture(_event: SettingsReload) -> None:
-        builds.append(registry.get("Alpha").sub_agents.agents[0].profile)
-        await bus.publish(SettingsReloaded(session_id="s1"))
-
-    await bus.subscribe(SettingsReload, capture)
-    path.unlink()
-    write_parent("Helper")
-    (directory / "Helper.yaml").write_text("name: [", encoding="utf-8")
-    with pytest.raises(AcpSessionError, match=r"Helper\.yaml"):
-        await manager.reload_settings("s1")
-    assert registry.snapshot() == before and not builds
-
-    save_profile(AgentProfile(name="Helper", id="c0ffee000002"), target_dir=directory)
-    await manager.reload_settings("s1")
-    assert builds == ["Helper"]
-    assert registry.get("Child") is None and registry.get("Helper").id == "c0ffee000002"
 
 
 @pytest.mark.asyncio
@@ -545,7 +504,7 @@ async def test_reload_settings_surfaces_rebuild_failure(tmp_path) -> None:
     await bus.subscribe(SettingsReload, _fail)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -568,7 +527,7 @@ async def test_reload_settings_surfaces_handler_error(tmp_path) -> None:
     await bus.subscribe(SettingsReload, _fail)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -592,7 +551,7 @@ async def test_reload_settings_awaits_completion_event(monkeypatch: pytest.Monke
     await bus.subscribe(SettingsReload, _succeed)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
 
@@ -623,7 +582,7 @@ async def test_concurrent_model_switches_resolve_independently(tmp_path) -> None
     await bus.subscribe(SetModelProfile, _echo)
     manager._sessions["s1"] = ManagedSession(  # type: ignore[assignment]
         session_id="s1",
-        cwd=str(tmp_path),
+        initial_cwd=str(tmp_path),
         host=_InjectHost(bus, is_turn_active=True),  # type: ignore[arg-type]
     )
     manager._model_registry.register(ModelProfile(id="a", name="A"))
@@ -645,7 +604,7 @@ async def test_rollback_error_contains_readable_files_and_syncs_only_a_reached_t
 
     manager = _manager(str(tmp_path), _StaticListStore([]))
     bus = EventBus()
-    session = ManagedSession(session_id="s1", cwd=str(tmp_path), host=_InjectHost(bus, is_turn_active=False))
+    session = ManagedSession(session_id="s1", initial_cwd=str(tmp_path), host=_InjectHost(bus, is_turn_active=False))
     manager._sessions["s1"] = session
     synchronized = []
 
@@ -687,3 +646,28 @@ async def test_rollback_error_contains_readable_files_and_syncs_only_a_reached_t
     assert "/kept.txt: left unchanged" in detail
     assert "/peer.txt: excluded —" in detail and "peer_modified_since" not in detail
     assert len(synchronized) == int(reached)
+
+
+async def test_a_background_error_cannot_settle_a_model_change_in_the_same_session(tmp_path):
+    manager = _manager(str(tmp_path), _StaticListStore([]))
+    bus = EventBus()
+    manager._sessions["s1"] = ManagedSession(
+        session_id="s1", initial_cwd=str(tmp_path), host=_InjectHost(bus, is_turn_active=False)
+    )
+    manager._model_registry.register(ModelProfile(id="chosen", name="Chosen"))
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def rebuild(event: SetModelProfile) -> None:
+        entered.set()
+        await resume.wait()
+        await bus.publish(ModelProfileSwitched(session_id="s1", model_profile_id=event.profile_id))
+
+    await bus.subscribe(SetModelProfile, rebuild)
+    async with asyncio.TaskGroup() as tasks:
+        switch = tasks.create_task(manager.set_model_profile("s1", "chosen"))
+        await entered.wait()
+        try:
+            await bus.publish(Error(session_id="s1", message="unrelated background failure"))
+        finally:
+            resume.set()
+    assert switch.result().model_profile_id == "chosen"

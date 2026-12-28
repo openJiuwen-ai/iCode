@@ -10,7 +10,6 @@ import pytest
 
 from chrys.app.tui.screens.diff.rollback_modal import (
     _build_cumulative_entries,
-    _build_preview_state,
     _exclusion_note_text,
 )
 from chrys.app.tui.screens.diff.screen import _build_period_entries, _build_session_entries
@@ -19,6 +18,7 @@ from chrys.app.tui.util.diff_labels import is_within_cwd
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
+from tests.app.tui.screens._rollback_preview import build_preview_state
 
 
 @pytest.mark.parametrize("deleted", [False, True])
@@ -73,7 +73,7 @@ def test_cumulative_rollback_previews_the_last_alias_edit(tmp_path: Path, ending
         assert row is not None
         path.write_bytes(content)
         tracker.record_after(row)
-    entries, plan = _build_preview_state(tracker, 0, str(tmp_path))
+    entries, plan = build_preview_state(tracker, 0, str(tmp_path))
     assert plan is not None and plan.paths == {str(target)}
     assert [(e.before_text, e.after_text) for e in entries] == (
         [] if ending == b"original" else [("final", "original")]

@@ -46,6 +46,7 @@ from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import RestoreOutcome, RestoreResult
 from chrys.service.state.folds import FoldItem
+from tests.app.tui.screens._rollback_preview import project_files
 from tests.support.async_tasks import running_task
 from tests.support.event_capture import capture_events, collect_events
 from tests.support.rollback_spec import ask
@@ -78,6 +79,14 @@ class _FirstTurnEngine(ShutdownOnlyEngine):
         self.mutation_tracker = MutationTracker(SnapshotStore(root))
         self.mutation_tracker.start_turn(1)
         self.fenced = False
+
+    @property
+    def rollback(self):
+        return self
+
+    async def project_files(self, target_turn: int):
+        assert self.fenced
+        return project_files(self.mutation_tracker, target_turn, self.workspace_primary_cwd)
 
     def available_rollback_turns(self) -> list[int]:
         return [0]
@@ -202,6 +211,7 @@ async def test_main_screen_mouse_rollback_needs_no_model_and_restores_first_prom
             pilot=pilot,
             description="first-turn rollback restores the welcome composer",
         )
+        assert requests[0].preview_id == "latest-preview"
         assert requests[0].expected_conversation_revision == 7
         assert requests[0].relative_turns == (1 if entry == "interrupted" else None)
         assert requests[0].target_turn == 0

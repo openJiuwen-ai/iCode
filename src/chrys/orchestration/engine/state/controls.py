@@ -82,6 +82,7 @@ from chrys.service.profiles.agents.registry import (
     is_managed_agent_selector,
     resolve_launch_profile,
 )
+from chrys.service.profiles.agents.serializer import async_profile_directory_lock
 from chrys.service.profiles.models.resolver import (
     active_model_profile_fields,
     is_managed_model_id,
@@ -397,8 +398,25 @@ class RuntimeControls:
             if not is_managed_agent_name(ref.profile)
         )
 
+    async def _reject_stale_settings(self, event: AgentProfileSwitch | SetModelProfile | SettingsReload) -> bool:
+        manual = isinstance(event, SettingsReload) and event.manual
+        if event.session_id == self._session.session_id or (event.session_id is None and not manual):
+            return False
+        message = (RELOAD_SESSION_CHANGED if isinstance(event, SettingsReload) else _WORKSPACE_SESSION_CHANGED).bind()
+        await self._bus.publish(
+            Error(
+                code="manual_settings_reload_denied" if manual else "runtime_mutation_session_changed",
+                message=format_message(message),
+                display_message=message,
+                session_id=event.session_id,
+            )
+        )
+        return True
+
     async def on_profile_switch(self, event: AgentProfileSwitch) -> None:
         """Handle agent profile switch — preserves conversation history."""
+        if await self._reject_stale_settings(event):
+            return
         token = self._permits.capture_control_token()
         if self._agent_registry is None:
             await self._bus.publish(
@@ -489,16 +507,9 @@ class RuntimeControls:
                 return
         model: ModelProfile | None = None
         if event.model_profile:
-            model = self._model_registry.get(event.model_profile) if self._model_registry is not None else None
-            if model is None or not is_model_profile_selectable(model):
-                await self._bus.publish(
-                    Error(
-                        code="model_profile_not_found",
-                        message=f"Model profile '{event.model_profile}' not found",
-                        display_message=_CONTROLS_MODEL_PROFILE_NOT_FOUND.bind(profile_id=event.model_profile),
-                        session_id=self._session.session_id,
-                    )
-                )
+            model = self._selectable_model(event.model_profile)
+            if model is None:
+                await self._publish_missing_model(event.model_profile)
                 return
         current = self._session.agent_profile
         target = agent or current
@@ -680,6 +691,16 @@ class RuntimeControls:
             for warning in settings_warning_events(staged_loaded):
                 await self._bus.publish(dataclasses.replace(warning, session_id=self._session.session_id))
 
+    async def _publish_missing_model(self, profile_id: str) -> None:
+        await self._bus.publish(
+            Error(
+                code="model_profile_not_found",
+                message=f"Model profile '{profile_id}' not found",
+                display_message=_CONTROLS_MODEL_PROFILE_NOT_FOUND.bind(profile_id=profile_id),
+                session_id=self._session.session_id,
+            )
+        )
+
     async def on_set_model_profile(self, event: SetModelProfile) -> None:
         """Switch the active model profile for this session, preserving the saved default.
 
@@ -687,6 +708,8 @@ class RuntimeControls:
         the build path resolves the model from ``settings`` against the registry,
         and credentials come from the profile itself, so sessions stay isolated.
         """
+        if await self._reject_stale_settings(event):
+            return
         if self._session.agent_profile is None:
             await self._bus.publish(
                 Error(
@@ -708,6 +731,11 @@ class RuntimeControls:
         old_runtime = self._current.loaded
 
         try:
+            # Recheck after waiting for the turn. An explicit choice must not
+            # fall back to the placeholder used when loading old settings.
+            if self._model_registry is not None and self._selectable_model(event.profile_id) is None:
+                await self._publish_missing_model(event.profile_id)
+                return
             try:
                 self._pin_session_model_profile(event.profile_id)
                 # The pin is the session's model: a model of the session's own would outrank it.
@@ -755,16 +783,7 @@ class RuntimeControls:
         pick) or its profile no longer exists: the rebuild then commits the
         session without it.
         """
-        if event.manual and event.session_id != self._session.session_id:
-            message = RELOAD_SESSION_CHANGED.bind()
-            await self._bus.publish(
-                Error(
-                    code="manual_settings_reload_denied",
-                    message=format_message(message),
-                    display_message=message,
-                    session_id=event.session_id,
-                )
-            )
+        if await self._reject_stale_settings(event):
             return
         token = self._permits.capture_control_token()
         # Taken even with nothing built yet. A host that has not built — startup
@@ -786,13 +805,21 @@ class RuntimeControls:
         release_pin = False
         old_effective = self._settings_handle.loaded
         old_loaded = self._settings_handle.base
-        session = (
-            self._settings_handle.session_values
-            if event.manual
-            else self._session_choice_after_reload(model_chosen=event.model_chosen)
-        )
         try:
             try:
+                if event.bound_profiles and not event.manual:
+                    # An embedded host may supply only in-memory profiles.
+                    agents, models = self._agent_registry, self._model_registry
+                    if agents is not None and agents.user_directory is not None:
+                        async with async_profile_directory_lock(agents.user_directory):
+                            agents.reload_user_profiles_locked()
+                    if models is not None and models.user_directory is not None:
+                        models.load_all(models.user_directory)
+                session = (
+                    self._settings_handle.session_values
+                    if event.manual
+                    else self._session_choice_after_reload(model_chosen=event.model_chosen)
+                )
                 # Re-read settings from env (matches TUI behavior, which persists
                 # changes before triggering reload), for this session's workspace
                 # root — the working directory trust domain is root-derived, so the reload
@@ -826,7 +853,7 @@ class RuntimeControls:
                 if event.manual:
                     candidate = dataclasses.replace(candidate, confirmed_overrides=confirmed)
                     profiles = ProfileReload(self._agent_registry, self._model_registry)
-                    await asyncio.to_thread(profiles.scan)
+                    await asyncio.to_thread(profiles.scan, bound_only=event.bound_profiles)
                     profiles.check_versions()
                     report.extend(profiles.report)
                     own_model = self._settings_handle.session_model
@@ -1167,24 +1194,37 @@ class RuntimeControls:
         old = self._settings_handle.base
         previous = old.settings.model_profile
         key = "model.profile.active"
+        edit = candidate.model_edit
         if candidate.session_scoped_model and requested == previous:
             # Decided afresh every time, but only a different answer is an edit to judge.
             candidate = dataclasses.replace(candidate, model_edit=None)
-        old_model = resolve_selectable_profile(self._model_registry, previous)
+
+        # A display name can move between models. Prefer the ID this session
+        # installed, since another session may already have refreshed the registry.
         selected = resolve_selectable_profile(profiles.models, requested)
-        # A saved selector may be a display name. Renaming or reusing that
-        # name must keep the same model when the user hasn't changed selection.
-        if not candidate.model_edit and requested == previous and old_model and profiles.models:
-            same_id = profiles.models.get(old_model.id)
-            if same_id is not None and is_model_profile_selectable(same_id) and same_id is not selected:
+        settled = candidate.session_default_model
+        old_id = ""
+        if requested and settled and settled.selector == requested and edit and settled.origin == edit.origin:
+            old_id = settled.value
+        elif previous and not candidate.model_edit and requested == previous:
+            active = self._current.manifest.runtime_details.model
+            if active.profile_id and active.selection_source == "active" and not self._settings_handle.session_model:
+                old_id = active.profile_id
+            elif old_model := resolve_selectable_profile(self._model_registry, previous):
+                old_id = old_model.id
+        same_id = profiles.models.get(old_id) if old_id and profiles.models else None
+        choice = selected if candidate.session_scoped_model and edit else None
+        if same_id and is_model_profile_selectable(same_id) and same_id is not selected:
+            choice = same_id
+        if choice and choice.id != requested:
+            if not candidate.session_scoped_model:
                 revision = candidate.manual_model_revision
                 if revision is None:
                     raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=requested))
-                return dataclasses.replace(
-                    candidate,
-                    model_edit=ModelFileChange(candidate.file_model, same_id.id, candidate.source_for(key), revision),
-                    settings=dataclasses.replace(candidate.settings, model_profile=same_id.id),
-                ), False
+                edit = ModelFileChange(candidate.file_model, choice.id, candidate.source_for(key), revision)
+            return dataclasses.replace(
+                candidate, model_edit=edit, settings=dataclasses.replace(candidate.settings, model_profile=choice.id)
+            ), False
         # A source-pinned default may be masked by the current agent. Keep it
         # until the user chooses again, even if its source is no longer installed.
         if not requested or selected is not None or (not candidate.model_edit and is_managed_model_id(requested)):
@@ -1234,14 +1274,16 @@ class RuntimeControls:
         """The session's own choices a reload commits: without its model once the user chose one or it is gone."""
         session = self._settings_handle.session_values
         model_id = self._settings_handle.session_model
-        if model_id and (model_chosen or (not is_managed_model_id(model_id) and not self._model_selectable(model_id))):
+        if model_id and (
+            model_chosen or (not is_managed_model_id(model_id) and self._selectable_model(model_id) is None)
+        ):
             return {}
         return session
 
-    def _model_selectable(self, profile_id: str) -> bool:
+    def _selectable_model(self, profile_id: str) -> ModelProfile | None:
         registry = self._model_registry
         profile = registry.get(profile_id) if registry is not None else None
-        return profile is not None and is_model_profile_selectable(profile)
+        return profile if profile is not None and is_model_profile_selectable(profile) else None
 
     async def _publish_settings_reloaded(self, report: tuple[MessageRef, ...] = (), *, manual: bool = False) -> None:
         await self._bus.publish(

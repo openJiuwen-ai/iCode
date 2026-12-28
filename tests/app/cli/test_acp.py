@@ -284,6 +284,9 @@ async def test_serve_agent_speaks_the_unstable_protocol_and_always_closes(
 
     assert calls == ["listen", "close"]
     assert isinstance(captured.pop("state_store"), ServerMessageStore)
+    sender_factory = captured.pop("sender_factory")
+    assert sender_factory.func is AbortableMessageSender
+    assert callable(sender_factory.keywords["on_failure"])
     assert captured == {
         "limit": acp_cli.DEFAULT_STDIO_BUFFER_LIMIT_BYTES,
         "agent": server,
@@ -291,7 +294,6 @@ async def test_serve_agent_speaks_the_unstable_protocol_and_always_closes(
         "output_stream": reader,
         "listening": False,
         "use_unstable_protocol": True,
-        "sender_factory": AbortableMessageSender,
     }
 
 

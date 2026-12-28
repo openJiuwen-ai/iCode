@@ -22,9 +22,11 @@ from chrys.app.tui.screens.diff.screen import (
 )
 from chrys.app.tui.widgets.checkbox import Checkbox
 from chrys.foundation.config.settings import Settings
+from chrys.foundation.events.types import UserRollback
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource
+from tests.app.tui.screens._rollback_preview import build_preview_state, plan_loader
 from tests.app.tui.screens.test_rollback_modal import (
     _make_tracker_with_two_changes,
     _ModalHostApp,
@@ -32,8 +34,10 @@ from tests.app.tui.screens.test_rollback_modal import (
     _wait_for_content_ready,
 )
 from tests.support.pilot_barrier import screen_is_settled
+from tests.support.rollback_spec import ask
 from tests.support.tui_helpers import click_when_settled
 from tests.support.waiting import wait_for
+from tests.support.workspace_engine import workspace_case as workspace_case
 
 
 @pytest.mark.parametrize("size", [(60, 18), (90, 20), (100, 30)])
@@ -45,7 +49,12 @@ async def test_recovery_without_in_place_targets(
     tracker = _make_tracker_with_two_changes(tmp_path)
     tracker.protect_unbacked_moves(lambda path: True)
     modal = RollbackModal(
-        tracker, [0, 1], str(tmp_path), initial_selection=0, locale_controller=LocaleController(Settings(locale=locale))
+        tracker,
+        [0, 1],
+        str(tmp_path),
+        initial_selection=0,
+        locale_controller=LocaleController(Settings(locale=locale)),
+        load_plan=plan_loader(tracker, str(tmp_path)),
     )
     host = _ModalHostApp(modal)
     zh = locale == "zh-Hans"
@@ -172,7 +181,6 @@ async def test_preview_with_changed_copy_offers_only_recovery(tmp_path: Path, mo
 
 
 async def test_preview_omits_an_already_restored_shell_output(tmp_path: Path) -> None:
-    from chrys.app.tui.screens.diff.rollback_modal import _build_preview_state
     from chrys.foundation.platform import get_platform
     from tests.service.mutations.shell_capture import run_and_reopen
 
@@ -184,7 +192,7 @@ async def test_preview_omits_an_already_restored_shell_output(tmp_path: Path) ->
     target.write_bytes(b"prior")
     tracker = await run_and_reopen(root, ("printf mine > target", "printf new > extra"))
     target.write_bytes(b"prior")
-    entries, plan = _build_preview_state(tracker, 0, str(root))
+    entries, plan = build_preview_state(tracker, 0, str(root))
     assert [entry.path for entry in entries] == [str(root / "extra")]
     assert plan and not plan.exclusions and not plan.recovery_snapshots
     assert target.read_bytes() == b"prior"
@@ -192,7 +200,6 @@ async def test_preview_omits_an_already_restored_shell_output(tmp_path: Path) ->
 
 @pytest.mark.parametrize("fully_restored", [False, True])
 async def test_move_preview_keeps_only_required_sources(tmp_path: Path, fully_restored: bool) -> None:
-    from chrys.app.tui.screens.diff.rollback_modal import _build_preview_state
     from chrys.foundation.platform import get_platform
     from tests.service.mutations.shell_capture import run_and_reopen
 
@@ -208,7 +215,7 @@ async def test_move_preview_keeps_only_required_sources(tmp_path: Path, fully_re
     if fully_restored:
         target.write_bytes(b"prior")
 
-    entries, plan = _build_preview_state(tracker, 0, str(root))
+    entries, plan = build_preview_state(tracker, 0, str(root))
     assert plan and not plan.exclusions
     if fully_restored:
         assert not entries and not plan.entries
@@ -243,10 +250,18 @@ async def _copy_then_edit_source(root: Path) -> MutationTracker:
     return tracker
 
 
-async def test_blocked_copy_stays_backup_only_when_source_returns_before_confirmation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("with_preview", [False, True])
+async def test_blocked_copy_stays_backup_only_when_confirmed(
+    tmp_path: Path, workspace_case, with_preview: bool
+) -> None:
     root = tmp_path / "work"
     tracker = await _copy_then_edit_source(root)
     source, target = root / "source", root / "target"
+    if with_preview:
+        engine = await workspace_case(tmp_path)
+        await ask(engine, "first")
+        engine.session.mutation_tracker = tracker
+        preview = await engine.rollback.preview(0)
     modal, host = _session_start_preview(tracker, root)
     async with host.run_test() as pilot:
         await _wait_for_content_ready(modal, pilot)
@@ -256,36 +271,50 @@ async def test_blocked_copy_stays_backup_only_when_source_returns_before_confirm
         cb = modal.query_one("#revert-checkbox", Checkbox)
         await wait_for(lambda: "Save file copies" in str(cb.label), pilot=pilot, description="copy is blocked")
         assert cb.value and "files stay as they are" in modal.query_one("#rollback-range-note", _RangeNote)._full.plain
-        source.write_bytes(b"original")
+        if not with_preview:
+            # A legacy confirmation must keep the choice even if the source returns.
+            source.write_bytes(b"original")
         modal.query_one("#btn-rollback", Button).press()
         await pilot.pause()
     choice = host.dismiss_result
     assert isinstance(choice, tuple) and choice[1]
-    selected = set(choice[2])
-    local = tracker.get_rollback_plan()
-    assert not local.blocked_selection({str(target)})
-    confirmed = local.for_confirmation(selected, choice[3] if len(choice) == 4 else (), before_peer_check=local)
-    recovery: list[str] = []
-    tracker.rollback_turns({1}, selected, plan=confirmed, recovery_paths=recovery)
-    assert target.read_bytes() == b"original"
     assert choice == (0, True, [], (str(target),))
+    if with_preview:
+        command = UserRollback(
+            session_id=engine.session_id,
+            preview_id=preview.preview_id,
+            target_turn=choice[0],
+            revert_changes=choice[1],
+            selected_paths=choice[2],
+            recovery_only=choice[3],
+        )
+        await engine.event_bus.publish(command)
+        assert command.result.committed and command.result.rollback.recovery_path
+        recovery = [command.result.rollback.recovery_path]
+    else:
+        selected = set(choice[2])
+        local = tracker.get_rollback_plan()
+        assert not local.blocked_selection({str(target)})
+        confirmed = local.for_confirmation(selected, choice[3], before_peer_check=local)
+        recovery = []
+        tracker.rollback_turns({1}, selected, plan=confirmed, recovery_paths=recovery)
+    assert target.read_bytes() == b"original"
     assert any(p.read_bytes() == b"prior" for folder in recovery for p in Path(folder).glob("[0-9]*"))
 
 
 @pytest.mark.parametrize("changed_after_preview", [False, True])
 async def test_already_restored_file_tool_copy_source_is_read_only(tmp_path: Path, changed_after_preview: bool) -> None:
-    from chrys.app.tui.screens.diff.rollback_modal import _build_preview_state
 
     root = tmp_path / "work"
     tracker = await _copy_then_edit_source(root)
     source, target = root / "source", root / "target"
     selected = {str(target)}
-    entries, plan = _build_preview_state(tracker, 0, str(root))
+    entries, plan = build_preview_state(tracker, 0, str(root))
     assert {entry.path for entry in entries} == {str(source), str(target)}
     assert plan and plan.blocked_selection(selected) == selected
 
     source.write_bytes(b"original")
-    entries, plan = _build_preview_state(tracker, 0, str(root))
+    entries, plan = build_preview_state(tracker, 0, str(root))
     assert [entry.path for entry in entries] == [str(target)]
     assert plan and not plan.blocked_selection(selected)
     local = tracker.get_rollback_plan()

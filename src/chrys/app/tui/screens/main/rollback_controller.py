@@ -16,7 +16,6 @@ from chrys.app.tui.screens.diff.rollback_modal import (
     ROLLBACK_TITLE,
     RollbackChoice,
     RollbackLoadCancelled,
-    plan_for_target,
 )
 from chrys.app.tui.screens.main.engine_read_model import EngineReadModel, EngineSnapshotSource, RollbackReadState
 from chrys.app.tui.screens.main.state import MainScreenServices
@@ -239,7 +238,19 @@ class RollbackController:
                 if state is None or target not in state.available_turns:
                     self._view.notify(_UNAVAILABLE.bind(), title=ROLLBACK_TITLE.bind(), severity="warning", timeout=3)
                     return
-                plan = await self._load_entry_plan(read_model, owner, revision, state, target)
+                projection = await self._acquire_picker_projection(
+                    read_model,
+                    owner,
+                    expected_revision=revision,
+                    expected_turn=state.current_turn,
+                    expected_build_generation=state.build_generation,
+                    expected_workspace_cwd=state.workspace_cwd,
+                )
+                try:
+                    preview, plan = await read_model.project_files(target)
+                finally:
+                    read_model.finish_rollback_projection(projection)
+                plan = plan or RollbackPlan(entries=[])
                 # An empty blocked plan still needs the conversation-only option.
                 if (
                     target == state.current_turn - 1
@@ -256,7 +267,13 @@ class RollbackController:
                     async def _perform() -> None:
                         try:
                             await self._publish_direct_rollback(
-                                command, owner, target, read_model, lifecycle_task, revision
+                                command,
+                                owner,
+                                target,
+                                read_model,
+                                lifecycle_task,
+                                revision,
+                                preview_id=preview.preview_id,
                             )
                         finally:
                             _finish()
@@ -298,50 +315,6 @@ class RollbackController:
                     _finish()
 
         return _prepare()
-
-    async def _load_entry_plan(
-        self,
-        read_model: EngineReadModel,
-        request_owner: _RollbackRequestOwner,
-        revision: int,
-        state: RollbackReadState,
-        target: int,
-    ) -> RollbackPlan:
-        projection_owner = await self._acquire_picker_projection(
-            read_model,
-            request_owner,
-            expected_revision=revision,
-        )
-        release_deferred = False
-        try:
-            if state.attribution_refresh is not None:
-                await state.attribution_refresh()
-
-            def _build_plan() -> RollbackPlan:
-                plan = plan_for_target(state.tracker, target) or RollbackPlan(entries=[])
-                return state.plan_augment(plan, state.workspace_cwd) if state.plan_augment is not None else plan
-
-            task = asyncio.create_task(asyncio.to_thread(_build_plan))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                release_deferred = True
-
-                def _finish_projection(finished: asyncio.Task[RollbackPlan]) -> None:
-                    try:
-                        finished.result()
-                    except asyncio.CancelledError:
-                        pass
-                    except Exception:
-                        logger.debug("Cancelled rollback plan projection failed", exc_info=True)
-                    finally:
-                        read_model.finish_rollback_projection(projection_owner)
-
-                task.add_done_callback(_finish_projection)
-                raise
-        finally:
-            if not release_deferred:
-                read_model.finish_rollback_projection(projection_owner)
 
     def reset_pending(self) -> None:
         """Release a request whose session is being cleared or replaced."""
@@ -411,6 +384,14 @@ class RollbackController:
         projected_build_generation: int | None = None
         projected_workspace_cwd: str | None = None
 
+        preview_id: str | None = None
+
+        async def _load_plan(target_turn: int) -> RollbackPlan | None:
+            nonlocal preview_id
+            preview, plan = await read_model.project_files(target_turn)
+            preview_id = preview.preview_id
+            return plan
+
         async def _load_state() -> RollbackReadState | None:
             nonlocal projected_build_generation, projected_conversation_revision
             nonlocal projected_current_turn, projected_workspace_cwd
@@ -433,7 +414,7 @@ class RollbackController:
             projected_conversation_revision = state.conversation_revision if state is not None else None
             projected_build_generation = state.build_generation if state is not None else None
             projected_workspace_cwd = state.workspace_cwd if state is not None else None
-            return state
+            return replace(state, load_plan=_load_plan) if state is not None else None
 
         def _on_dismiss(choice: RollbackChoice | None) -> None:
             if choice is None:
@@ -450,6 +431,7 @@ class RollbackController:
                 return
             target_turn, revert_changes, selected_paths = choice[:3]
             event = UserRollback(
+                preview_id=preview_id,
                 target_turn=target_turn,
                 expected_current_turn=projected_current_turn,
                 expected_conversation_revision=projected_conversation_revision,
@@ -539,6 +521,8 @@ class RollbackController:
         read_model: EngineReadModel,
         captured_lifecycle_task: asyncio.Task[None] | None,
         expected_revision: int,
+        *,
+        preview_id: str | None = None,
     ) -> None:
         """Dispatch a direct selector so the backend can fence and validate it."""
         if not await self._may_stop_background_tasks(target_turn):
@@ -547,6 +531,7 @@ class RollbackController:
             return
         await self._publish(
             UserRollback(
+                preview_id=preview_id,
                 target_turn=command.target_turn or 0,
                 relative_turns=command.relative_turns,
                 expected_conversation_revision=expected_revision,
