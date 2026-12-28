@@ -15,6 +15,7 @@ from acp import schema as acp_schema
 from chrys.app.acp.session_manager import AcpSessionManager
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings
+from chrys.foundation.config.spec import Source
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ProfileSwitched
 from chrys.service.approval.policy import ApprovalMode
@@ -158,10 +159,13 @@ def _registries() -> tuple[AgentProfileRegistry, ModelProfileRegistry]:
     return agent_registry, model_registry
 
 
-def _manager(process_cwd: str | None, store: StateStore, *, profile_name: str = "Code") -> AcpSessionManager:
+def _manager(
+    process_cwd: str | None, store: StateStore, *, profile_name: str = "Code", settings: Settings | None = None
+) -> AcpSessionManager:
     agent_registry, model_registry = _registries()
+    loaded = LoadedSettings(settings=settings or Settings(), provenance={})
     return AcpSessionManager(
-        loaded_settings=LoadedSettings(settings=Settings(), provenance={}),
+        loaded_settings=loaded.overlay(Source.CLI, ask_user_timeout_seconds=None),
         profile_name=profile_name,
         approval_mode=ApprovalMode.MANUAL,
         process_cwd=process_cwd,

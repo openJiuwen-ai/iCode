@@ -115,10 +115,13 @@ def test_delete_model_profile_after_edit_save_removes_all_sources(
     # mirroring the "load .yml → edit save" flow that produced two files.
     monkeypatch.setenv("CHRYS_MODEL_PROFILE", "model")
     env_bridge.set_global_default_profile_id("other")
-    manager.write_model_profile({"id": "model", "name": "Mock"})
+    manager.write_model_profile({"id": "model", "name": "Updated"})
     assert yml_path.exists()
     assert yaml_path.exists()
     assert set(model_registry.source_paths("model")) == {yml_path, yaml_path}
+    model_registry.load_all()
+    edited = model_registry.get("model")
+    assert edited is not None and edited.name == "Updated"
 
     result = manager.delete_model_profile("model")
 

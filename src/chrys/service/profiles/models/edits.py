@@ -12,7 +12,11 @@ from chrys.foundation.config.runtime_pointer import set_model_pointer
 from chrys.foundation.config.spec import SettingOrigin, Source
 from chrys.foundation.text.reading_order import reading_order
 from chrys.service.profiles.models import env_bridge, serializer
-from chrys.service.profiles.models.resolver import resolve_profile_selector, resolve_selectable_profile
+from chrys.service.profiles.models.resolver import (
+    canonical_model_id,
+    resolve_profile_selector,
+    resolve_selectable_profile,
+)
 from chrys.service.profiles.models.schema import is_model_profile_selectable
 
 if TYPE_CHECKING:
@@ -53,7 +57,7 @@ class ModelProfileEdits:
 
     def save(self, profile: ModelProfile) -> Path:
         path = serializer.save_profile(profile)
-        self._registry.register(profile)
+        self._registry.register(profile, source=path if self._registry.user_directory is not None else None)
         return path
 
     def delete(self, profile_id: str) -> ModelDeletion:
@@ -71,6 +75,7 @@ class ModelProfileEdits:
 
     def save_edit(self, profile: ModelProfile, default_id: str) -> ModelEditResult:
         """Preserve a selection by name across a rename. A first save claims a missing default."""
+        default_id = canonical_model_id(self._registry, default_id)
         selector = env_bridge.get_active_profile_id()
         active = resolve_profile_selector(self._registry, selector)
         self.save(profile)
@@ -86,6 +91,7 @@ class ModelProfileEdits:
 
     def delete_edit(self, profile_id: str, default_id: str, *, seed: ModelProfile | None = None) -> ModelEditResult:
         """Repair each pointer only if it referred to the deleted profile."""
+        default_id = canonical_model_id(self._registry, default_id)
         active = resolve_profile_selector(self._registry, env_bridge.get_active_profile_id())
         removal = self.delete(profile_id)
         profiles = self.editable_profiles()
@@ -116,7 +122,7 @@ def _write_default(previous: str, selected: str) -> ModelEditResult:
 async def refresh_edited_models(registry: ModelProfileRegistry | None) -> None:
     """Refresh files on editor close and adopt the saved default only without a usable selection."""
     if registry is not None:
-        directory, profiles = await asyncio.to_thread(registry.read_profiles)
+        directory, profiles = await asyncio.to_thread(registry.read_profiles, registry.user_directory)
         registry.install_profiles(directory, profiles)
     active_id = env_bridge.get_active_profile_id()
     if active_id and (registry is None or resolve_selectable_profile(registry, active_id) is not None):

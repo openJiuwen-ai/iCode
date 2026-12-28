@@ -376,7 +376,7 @@ async def test_configuration_matches_local_sdk_over_real_stdio(tmp_path: Path, m
         assert {"api_key", "http_headers", "chat_options", "base_url"}.isdisjoint(summary)
         assert summary in (await agent.ext_method("profiles/models/list", {}))["models"]
 
-        data = {"id": "second", "name": "Second", "model": {"profile_id": model.id}, "instructions": "private"}
+        data = {"id": "second", "name": "Second", "model": {"profile_id": model.id}, "instructions": "private  \nnotes"}
         local = profiles.write(data)
         saved = await agent.ext_method("profiles/agents/write", {"profile": data})
         assert saved["profile"] == {**agent_profile_summary(local.profile), "builtin": False}

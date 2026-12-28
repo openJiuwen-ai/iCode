@@ -88,6 +88,7 @@ class ProfileReload:
             if files.directory_error is not None:
                 raise ConfigError(_DIRECTORY_FAILED.bind(path=DisplayPath(self.models.directory)))
             loaded = dict(files.loaded)
+            sources = []
             for path in files.fingerprints:
                 model = loaded.get(path)
                 if model is None:
@@ -97,7 +98,8 @@ class ProfileReload:
                         skipped.append(location)
                         continue
                     kept.append(location)
-                self.models.register(model, source=path)
+                sources.append((path, model))
+            self.models.register_sources(sources)
         if self.agents is not None and (not bound_only or self.agents.user_directory is not None):
             scan = scan_agents(self.agents.directory)
             self._agent_files = scan

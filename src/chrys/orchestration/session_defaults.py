@@ -21,6 +21,8 @@ from chrys.foundation.config.settings_store import LoadedSettings, load_settings
 from chrys.foundation.config.spec import SettingOrigin, Source
 from chrys.foundation.config.user_settings import flatten_user_doc, user_settings_path
 from chrys.foundation.config.yaml_store import read_yaml_doc
+from chrys.service.profiles.models.registry import ModelProfileRegistry
+from chrys.service.profiles.models.resolver import is_managed_model_route, stable_model_selector
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -46,12 +48,19 @@ class SessionDefaults:
         # process pointer and the base for future sessions have caught up too.
         self._lock = threading.RLock()
 
-    def write(self, key: str, value: object | None) -> object:
+    def write(self, key: str, value: object | None, *, models: ModelProfileRegistry | None = None) -> object:
         """Set a host default by document key, or remove it with None.
 
         A host-wide model choice also sets the process pointer. Merely editing
         a model profile or choosing a model for one session does not come here.
         """
+        if key == MODEL_POINTER_KEY and isinstance(value, str) and value and not is_managed_model_route(value):
+            # Bind the name before writing either pointer. A running host can
+            # supply its own view, including profiles outside the user directory.
+            if models is None:
+                models = ModelProfileRegistry()
+                models.load_all()
+            value = stable_model_selector(models, value)
         with self._lock:
             result = persist({key: value}) if value is not None else persist({}, remove=(key,))
             result.require_saved()
@@ -82,27 +91,28 @@ class SessionDefaults:
     def for_workspace(self, cwd: str) -> LoadedSettings:
         """Apply only this workspace's project layer, preserving process and CLI choices."""
         with self._lock:
-            base = self._base
-            candidate = load_settings(
-                workdir=Path(cwd),
-                eval_context=EvalContext(
-                    frontend_default_max_transient_retries=base.settings.frontend_default_max_transient_retries
-                ),
-            )
-            candidate = _past_stale_seeded_pointer(candidate)
-            loaded, _deferred = route_restart_settings(reattribute_command_line(candidate, base), base)
-            return loaded.overlay(Source.CLI, ask_user_timeout_seconds=base.settings.ask_user_timeout_seconds)
+            return self._load(Path(cwd))
 
     def refresh(self, *, strict: bool = False) -> None:
         """Refresh future sessions without replacing process startup or CLI values."""
         with self._lock:
-            timeout = self._base.settings.ask_user_timeout_seconds
             # A full reload must report an unreadable file before publishing a new base.
             if strict:
                 load_settings(manual_reload=True, session_scoped_model=True)
-            fresh = _past_stale_seeded_pointer(load_settings())
-            loaded, _deferred = route_restart_settings(fresh, self._base)
-            self._base = loaded.overlay(Source.CLI, ask_user_timeout_seconds=timeout)
+            self._base = self._load()
+
+    def _load(self, workdir: Path | None = None) -> LoadedSettings:
+        base = self._base
+        context = EvalContext(
+            frontend_default_max_transient_retries=base.settings.frontend_default_max_transient_retries
+        )
+        fresh = _past_stale_seeded_pointer(load_settings(workdir=workdir, eval_context=context))
+        loaded, _ = route_restart_settings(reattribute_command_line(fresh, base), base)
+        # ACP owns the question lifetime, including an explicit no-timeout choice.
+        # Other hosts can take a new timeout from the settings document.
+        if base.source_for("tools.ask_user.timeout_seconds").layer is Source.CLI:
+            return loaded.overlay(Source.CLI, ask_user_timeout_seconds=base.settings.ask_user_timeout_seconds)
+        return loaded
 
 
 def _past_stale_seeded_pointer(loaded: LoadedSettings) -> LoadedSettings:

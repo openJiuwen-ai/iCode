@@ -2357,13 +2357,13 @@ class ModelConfigScreen(BaseDialog[str]):
         result = await asyncio.to_thread(self._edits.save_edit, profile, self._global_default_profile_id)
         self._saved_anything = True
         self._global_default_profile_id = result.default_id
-        if result.default_error is not None:
-            raise result.default_error
         # Refresh sidebar so a renamed profile's label reflects the new name.
         self._populate_sidebar()
         ol = self.query_one("#mc-list", OptionList)
         with contextlib.suppress(OptionDoesNotExist):
             ol.highlighted = ol.get_option_index(self._selected_profile_id)
+        if result.default_error is not None:
+            raise result.default_error
         return profile
 
     def _notify_unsupported_options(self, profile: ModelProfile | None) -> None:

@@ -16,6 +16,7 @@ from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState
 from chrys.foundation.config.errors import config_error_display
 from chrys.foundation.i18n import msg
 from chrys.sdk import AgentProfileSwitch, ApprovalMode, ApprovalModes, SessionSettings, SettingsReload
+from chrys.service.profiles.models.resolver import canonical_model_id
 
 _BUSY_TITLE = msg("tui.config.title.busy", fallback="Busy")
 _MODEL_LOCKED_TITLE = msg("tui.config.title.model_locked", fallback="Model Locked")
@@ -66,7 +67,6 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.main.settings_coordinator import SettingsCoordinator
     from chrys.sdk import InputReceipt
     from chrys.service.profiles.agents.schema import AgentProfile
-    from chrys.service.profiles.models.registry import ModelProfileRegistry
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,21 +99,6 @@ def resolve_approval_mode(arg: str, current: ApprovalMode) -> ApprovalMode:
         ApprovalMode.AUTO: ApprovalMode.BYPASS,
         ApprovalMode.BYPASS: ApprovalMode.MANUAL,
     }[current]
-
-
-def _canonical_active_model_profile_id(
-    model_registry: ModelProfileRegistry | None,
-    profile_selector: str = "",
-) -> str:
-    """Canonicalize an explicit model-profile selector without consulting other state."""
-    from chrys.service.profiles.models.resolver import resolve_profile_selector
-
-    if not profile_selector or model_registry is None:
-        return profile_selector
-    profile = resolve_profile_selector(model_registry, profile_selector)
-    if profile is None:
-        return profile_selector
-    return profile.id
 
 
 class RuntimeConfigController:
@@ -319,7 +304,7 @@ class RuntimeConfigController:
             self._view.push_screen(
                 ModelConfigScreen(
                     registry,
-                    _canonical_active_model_profile_id(registry, global_default_profile_id),
+                    canonical_model_id(registry, global_default_profile_id),
                     read_only=self._config_read_only(),
                 ),
                 _on_result,
@@ -434,7 +419,7 @@ class RuntimeConfigController:
                 plugin_context=self.plugin_tool_context(),
                 active_profile_name=active_name,
                 model_registry=self._services.model_registry,
-                active_model_profile_id=_canonical_active_model_profile_id(
+                active_model_profile_id=canonical_model_id(
                     self._services.model_registry,
                     self._services.active_model_profile_id,
                 ),

@@ -434,6 +434,7 @@ async def test_model_save_requests_reload_after_default_write_failure(monkeypatc
         with pytest.raises(PermissionError, match="read-only settings"):
             await screen._save_only()
         assert screen._cancel_result() == "updated"
+        assert screen.query_one("#mc-list", OptionList).get_option(original.id).prompt.plain == "Updated"
 
     reloaded = ModelProfileRegistry()
     reloaded.load_all()

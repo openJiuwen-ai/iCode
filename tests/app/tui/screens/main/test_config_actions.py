@@ -22,7 +22,6 @@ from chrys.app.tui.screens.dialogs.runtime_details import RuntimeDetailsDialog
 from chrys.app.tui.screens.main.config_actions import (
     RuntimeConfigCallbacks,
     RuntimeConfigController,
-    _canonical_active_model_profile_id,
 )
 from chrys.app.tui.screens.main.model_indicator import compute_model_indicator_state
 from chrys.app.tui.screens.main.session_handlers import SessionCallbacks, SessionHandler
@@ -41,6 +40,7 @@ from chrys.foundation.events.types import (
 from chrys.foundation.i18n import Localizer
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.models.registry import ModelProfileRegistry
+from chrys.service.profiles.models.resolver import canonical_model_id
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 from tests.app.tui.screens._model_config_support import _model_config_result_events
 from tests.support.event_capture import capture_event_sequence
@@ -842,7 +842,7 @@ def test_canonical_model_profile_id_does_not_fall_back_to_process_env(
     file_selector = get_global_default_profile_id()
 
     assert file_selector == ""
-    assert _canonical_active_model_profile_id(registry, file_selector) == ""
+    assert canonical_model_id(registry, file_selector) == ""
 
 
 def test_tui_canonical_active_model_profile_id_resolves_explicit_profile_name() -> None:
@@ -852,7 +852,7 @@ def test_tui_canonical_active_model_profile_id_resolves_explicit_profile_name() 
     registry = ModelProfileRegistry()
     registry.register(ModelProfile(id="model-id", name="Friendly Model"))
 
-    assert _canonical_active_model_profile_id(registry, "friendly model") == "model-id"
+    assert canonical_model_id(registry, "friendly model") == "model-id"
 
 
 def test_tui_canonical_active_model_profile_id_prefers_explicit_active_profile(
@@ -866,7 +866,7 @@ def test_tui_canonical_active_model_profile_id_prefers_explicit_active_profile(
     registry.register(ModelProfile(id="active-model", name="Active Model"))
     monkeypatch.setenv("CHRYS_MODEL_PROFILE", "env-model")
 
-    assert _canonical_active_model_profile_id(registry, "active-model") == "active-model"
+    assert canonical_model_id(registry, "active-model") == "active-model"
 
 
 def test_select_model_tag_ignores_unconfirmed_runtime_profile() -> None:

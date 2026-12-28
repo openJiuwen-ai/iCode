@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from chrys.service.profiles.agents import serializer
 from chrys.service.profiles.agents.edits import AgentProfileEdits, ProfileEditConflict
-from chrys.service.profiles.agents.loader import AgentProfileLoadError, parse_agent_mapping
+from chrys.service.profiles.agents.loader import AgentProfileLoadError, _parse_profile, parse_agent_mapping
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -56,6 +56,8 @@ class UserAgentProfiles:
     """Operate on the user directory even when the registry was loaded elsewhere."""
 
     def __init__(self, registry: AgentProfileRegistry) -> None:
+        if not registry.list_names():
+            registry.load_all(registry.user_directory)
         self._registry = registry
 
     def write(
@@ -73,7 +75,11 @@ class UserAgentProfiles:
             fields.setdefault("id", uuid.uuid4().hex[:12])
             if restore_masked is not None:
                 restore_masked(fields)
-            profile = parse_agent_mapping(fields, directory / f"{fields.get('name', 'profile')}.yaml")
+            target = directory / f"{fields.get('name', 'profile')}.yaml"
+            profile = parse_agent_mapping(fields, target)
+            # The loader joins instruction lists before YAML trims line endings.
+            # Compare later edits against the same form as the file on disk.
+            profile = _parse_profile(target, serializer.profile_yaml(profile))
             name = profile.name
             _require_owner(name, _stored_owner(name))
             instructions = profile.instructions

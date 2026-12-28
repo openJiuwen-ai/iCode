@@ -11,7 +11,6 @@ import pytest
 from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionError, ManagedSession
 from chrys.foundation.config.settings import Settings
-from chrys.foundation.config.settings_store import LoadedSettings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
     AgentLoadFailed,
@@ -537,11 +536,7 @@ async def test_reload_settings_surfaces_handler_error(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_reload_settings_awaits_completion_event(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    manager = _manager(str(tmp_path), _StaticListStore([]))
-    manager._defaults._base = LoadedSettings(
-        settings=Settings(model_profile="old-model", ask_user_timeout_seconds=None),
-        provenance={},
-    )
+    manager = _manager(str(tmp_path), _StaticListStore([]), settings=Settings(model_profile="old-model"))
     monkeypatch.setenv("CHRYS_MODEL_PROFILE", "new-model")
     bus = EventBus()
 

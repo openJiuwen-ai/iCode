@@ -56,3 +56,21 @@ def test_builtin_override_and_reset_preserve_integrations(registry: AgentProfile
     assert changed
     assert reset.model == template.model
     assert load_profile_from_yaml(saved.path).skills.paths == ["private"]
+
+
+@pytest.mark.parametrize("instructions", ["search  \nreview", ["search  ", "review"]])
+def test_multiline_agent_can_be_deleted_in_the_same_editor(
+    registry: AgentProfileRegistry, instructions: str | list[str]
+) -> None:
+    profiles = UserAgentProfiles(registry)
+    saved = profiles.write({"name": "Notes", "instructions": instructions})
+    assert registry.get("Notes") == load_profile_from_yaml(saved.path)
+    assert profiles.delete("Notes")
+    assert not saved.path.exists()
+
+
+def test_first_sdk_write_keeps_builtin_prompts() -> None:
+    registry = AgentProfileRegistry()
+    saved = UserAgentProfiles(registry).write({"name": "Code", "instructions": "Custom"})
+    assert saved.ignored_fields == ("instructions",)
+    assert saved.profile.instructions != "Custom"

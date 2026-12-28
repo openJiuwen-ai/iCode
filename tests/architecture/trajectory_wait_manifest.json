@@ -6229,7 +6229,7 @@
     },
     "chrys.service.profiles.models.edits": {
       "refresh_edited_models": [
-        ["thread_pool", "await asyncio.to_thread(registry.read_profiles)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(registry.read_profiles, registry.user_directory)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(env_bridge.get_global_default_profile_id)", "unresolved"]
       ]
     },

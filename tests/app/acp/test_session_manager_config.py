@@ -529,11 +529,7 @@ async def test_set_config_option_refreshes_settings_for_future_sessions(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     _StartedHost.instances.clear()
-    manager = _manager(str(tmp_path), _StaticListStore([]))
-    manager._defaults._base = LoadedSettings(
-        settings=Settings(model_profile="old-model", ask_user_timeout_seconds=None),
-        provenance={},
-    )
+    manager = _manager(str(tmp_path), _StaticListStore([]), settings=Settings(model_profile="old-model"))
     monkeypatch.setenv("CHRYS_MODEL_PROFILE", "old-model")
     _redirect_config_dir(monkeypatch, tmp_path)
     monkeypatch.setattr(session_manager_module, "ChrysSessionHost", _StartedHost)
