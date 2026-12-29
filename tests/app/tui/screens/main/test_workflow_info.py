@@ -8,7 +8,7 @@ import asyncio
 import json
 from pathlib import Path
 from threading import Event
-from unittest.mock import create_autospec
+from unittest.mock import call, create_autospec
 from uuid import uuid4
 
 import pytest
@@ -18,9 +18,9 @@ from textual.widgets import Collapsible, Static, TabbedContent, TabPane
 
 from chrys.app.tui import i18n as tui_i18n
 from chrys.app.tui.screens.dialogs.workflow_confirm import WorkflowConfirmDialog
-from chrys.app.tui.screens.main import workflow_content
 from chrys.app.tui.widgets.workflow.info import WorkflowInfo
 from chrys.foundation.config.settings import Settings
+from chrys.sdk import WorkflowRunFiles
 from chrys.service.workflows.layout import SPEC_FILE
 from tests.orchestration.workflows._hosting import make_workdir, write_workflow
 from tests.support.tui_app_harness import make_chrys_app
@@ -166,16 +166,17 @@ async def test_info_uses_selected_runs_saved_environment_and_discards_late_reads
         rendered = asyncio.Event()
         main.call_after_refresh(rendered.set)
         await wait_for(rendered.is_set, pilot=pilot)
-        original = workflow_content.read_run_spec
+        files = [WorkflowRunFiles.for_run(directory, run_id) for run_id in run_ids]
+        original = WorkflowRunFiles.info
 
-        def delayed_read(path: Path) -> dict:
-            if path.name == run_ids[0]:
+        def delayed_read(reader: WorkflowRunFiles) -> dict:
+            if reader == files[0]:
                 entered.set()
                 assert release.wait(10), "test did not release the first Info read"
-            return original(path)
+            return original(reader)
 
         read = create_autospec(original, side_effect=delayed_read)
-        monkeypatch.setattr(workflow_content, "read_run_spec", read)
+        monkeypatch.setattr(WorkflowRunFiles, "info", read)
         preview = create_autospec(main._workflow.browser.catalog.preview)
         monkeypatch.setattr(main._workflow.browser.catalog, "preview", preview)
         try:
@@ -205,7 +206,8 @@ async def test_info_uses_selected_runs_saved_environment_and_discards_late_reads
             assert info.query_one(Collapsible).collapsed
             await select_workflow_view(main, pilot, "code")
             await select_workflow_view(main, pilot, "info")
-            assert read.call_count == 2  # Successful reads are reused when switching tabs.
+            # History replay also reads the spec. Only Info reads belong to this cache.
+            assert read.call_args_list == [call(reader) for reader in files]
             assert preview.call_count == 0  # The original file is absent; history still needs no trust or execution.
             app.save_screenshot("workflow-info-history.svg", path=str(tmp_path))
         finally:

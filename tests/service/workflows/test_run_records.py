@@ -21,6 +21,7 @@ from chrys.foundation.events.workflow import WORKFLOW_RUN_EVENTS
 from chrys.foundation.models.ask_user import AskUserAnswer, AskUserOption, AskUserQuestion
 from chrys.foundation.platform.files import atomic_write_basename_budget
 from chrys.service.workflows import store as store_module
+from chrys.service.workflows.artifacts import WorkflowRunRecord
 from chrys.service.workflows.journal import WorkflowJournal
 from chrys.service.workflows.layout import OUTPUT_INDEX_FILE
 from chrys.service.workflows.orphans import read_run_terminal, reconcile_orphaned_runs
@@ -90,8 +91,7 @@ async def test_codec_preserves_attempt_iteration_notice_question_and_answer_iden
             await journal.loop_iteration(ref, 5, "exit")
             await journal.run_notice(ref.node_id, ref.activation_id, "notice", "Visible")
             await journal.finish(RunOutcome.NODE_FAILED, node_id=ref.node_id, error="failure", reason="reason")
-        replay = [decode_run_event(record, directory=tmp_path) for record in read_run_events(tmp_path).events]
-        replay = [event for event in replay if event is not None]
+        replay = list(WorkflowRunRecord(tmp_path, read_run_header(tmp_path)).replay())
         assert len(replay) == len(live)
         for observed, restored in zip(live, replay, strict=True):
             assert replace(restored, timestamp=observed.timestamp, event_id=observed.event_id) == observed

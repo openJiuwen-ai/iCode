@@ -17,19 +17,17 @@ from chrys.app.tui.binding_display import CLOSE_BINDING, localized_binding
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.app.tui.widgets.workflow import text
-from chrys.app.tui.widgets.workflow.records import stored_output_value
 from chrys.app.tui.widgets.workflow.values import ShownValue, ValueDocument, WorkflowValueView, shown_value
 from chrys.foundation.i18n.formatting import sanitize_legacy_block, sanitize_legacy_scalar
-from chrys.service.workflows.artifacts import read_node_output
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-    from pathlib import Path
 
     from textual.app import ComposeResult
 
     from chrys.app.tui.i18n import LocaleController
     from chrys.foundation.events.types import WorkflowOutputSummary
+    from chrys.sdk import WorkflowRunFiles
 
 
 class WorkflowResultDialog(BaseDialog[None]):
@@ -46,7 +44,7 @@ class WorkflowResultDialog(BaseDialog[None]):
         outputs: tuple[WorkflowOutputSummary, ...],
         *,
         kinds: Mapping[str, str],
-        directory: Path | None,
+        files: WorkflowRunFiles | None,
         outcome: str,
         locale_controller: LocaleController | None = None,
     ) -> None:
@@ -55,7 +53,7 @@ class WorkflowResultDialog(BaseDialog[None]):
         super().__init__()
         self.outputs = outputs
         self.kinds = dict(kinds)
-        self.directory = directory
+        self.files = files
         self.outcome = outcome
         self.locale_controller = locale_controller
 
@@ -95,17 +93,7 @@ class WorkflowResultDialog(BaseDialog[None]):
         for output in self.outputs:
             summary = (ShownValue(output.summary_text),) if output.summary_text else ()
             try:
-                record = (
-                    read_node_output(
-                        self.directory,
-                        output.activation_id,
-                        output.attempt,
-                        node_kind=self.kinds.get(output.node_id, ""),
-                    )
-                    if self.directory is not None
-                    else None
-                )
-                value = None if record is None else stored_output_value(record)
+                value = self.files.output(output, node_kind=self.kinds.get(output.node_id, "")) if self.files else None
             except (OSError, ValueError) as exc:
                 # A damaged result must not hide the other outputs; the live summary still shows under the error.
                 error = sanitize_legacy_block(str(exc))

@@ -72,15 +72,27 @@ def child_permission_identity(
     event: ApprovalRequest | HookConfirmationRequest, aliases: dict[str, str] | None
 ) -> tuple[str, dict[str, str]]:
     """The hook run and a nested tool id are not delegation identities."""
-    if event.origin is None or event.origin.kind != "sub_agent":
+    origin = event.origin
+    if origin is None:
         return "", {}
-    run_id = event.origin.invocation_id
+    root = origin.root
+    owner = (
+        {"workflowSessionId": root.session_id, "invocationId": root.invocation_id}
+        if root.kind == "workflow_node"
+        else {}
+    )
+    if origin.kind == "workflow_node":
+        label = event.caller_name or "Workflow node"
+        return f"{label} — ", owner
+    if origin.kind != "sub_agent":
+        return "", {}
+    run_id = origin.invocation_id
     aliases = aliases or {}
     alias = aliases.get(run_id) or event.caller_name or "Sub-agent"
     short = run_id[:6]
     if any(other != run_id and other.startswith(short) for other in aliases):
         short = run_id
-    return f"{alias} · {short} — ", {"runId": run_id, "profile": alias}
+    return f"{alias} · {short} — ", {**owner, "runId": run_id, "profile": alias}
 
 
 async def settle_permission_card(
@@ -230,8 +242,16 @@ class _Question:
 class AcpSessionHookConfirmations:
     """One ACP session's hook confirmations: claims its questions, asks the client, settles the cards."""
 
-    def __init__(self, session_id: str, events: SessionEvents, client: Callable[[], Client]) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        events: SessionEvents,
+        client: Callable[[], Client],
+        *,
+        owns_event: Callable[[str | None], bool] | None = None,
+    ) -> None:
         self._session_id = session_id
+        self._owns_event = owns_event or (lambda sid: sid == session_id)
         self._events = events
         self._client = client
         self.aliases: dict[str, str] = {}
@@ -271,15 +291,15 @@ class AcpSessionHookConfirmations:
                 await self._answer(question, "frontend_unavailable")
 
     async def _on_start(self, event: InvocationStarted) -> None:
-        if event.asynchronous and event.origin.session_id == self._session_id:
+        if event.asynchronous and self._owns_event(event.origin.session_id):
             self.aliases[event.origin.invocation_id] = event.tool_name
 
     async def _on_settlement(self, event: InvocationSettled) -> None:
-        if event.origin.session_id == self._session_id:
+        if self._owns_event(event.origin.session_id):
             self.aliases.pop(event.origin.invocation_id, None)
 
     async def _on_request(self, event: HookConfirmationRequest) -> None:
-        if self._closed or event.session_id != self._session_id or not event.claim.try_claim():
+        if self._closed or not self._owns_event(event.session_id) or not event.claim.try_claim():
             return
         # Recorded with its task before the handler returns: a withdrawal published next finds both.
         question = _Question(event)
@@ -288,7 +308,7 @@ class AcpSessionHookConfirmations:
         question.task.add_done_callback(lambda _task: self._questions.pop(event.request_id, None))
 
     async def _on_withdrawn(self, event: HookConfirmationWithdrawn) -> None:
-        if event.session_id != self._session_id:
+        if not self._owns_event(event.session_id):
             return
         question = self._questions.get(event.request_id)
         if question is not None and question.task is not None:
@@ -329,7 +349,7 @@ class AcpSessionHookConfirmations:
         with contextlib.suppress(Exception):
             await self._events.respond(
                 HookConfirmationResponse(
-                    session_id=self._session_id, request_id=question.event.request_id, answer=answer
+                    session_id=question.event.session_id, request_id=question.event.request_id, answer=answer
                 )
             )
 

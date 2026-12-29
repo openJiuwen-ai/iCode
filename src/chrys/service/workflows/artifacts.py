@@ -4,16 +4,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from chrys.foundation.events import types as events
+from chrys.foundation.events.workflow import WorkflowRunEvent
 from chrys.foundation.platform.files import read_owner_verified_bounded
 from chrys.service.workflows.discovery import MAX_SOURCE_BYTES
-from chrys.service.workflows.layout import SOURCE_FILE, iter_run_dirs
+from chrys.service.workflows.layout import SOURCE_FILE, iter_run_dirs, run_dir
 from chrys.service.workflows.orphans import read_run_terminal
-from chrys.service.workflows.records import RunRecord, decode_run_event
+from chrys.service.workflows.records import RunRecord, decode_run_event, run_started_event
 from chrys.service.workflows.store import (
     NODE_RECORD_INPUT,
     NODE_RECORD_OUTPUT,
@@ -24,6 +26,9 @@ from chrys.service.workflows.store import (
     read_node_value,
     read_run_events,
     read_run_header,
+    read_run_input,
+    read_run_output,
+    read_run_spec,
 )
 
 
@@ -43,6 +48,85 @@ class WorkflowRunRecord:
     directory: Path
     header: dict[str, Any]
     terminal: RunTerminal | None = None
+
+    def replay(self) -> Iterator[WorkflowRunEvent]:
+        """Read the start snapshot once, even for a run interrupted before its first journal entry."""
+        records = read_run_events(self.directory).events
+        sequence = next((r.sequence for r in records if r.event_type == RunRecord.RUN_STARTED), 0)
+        yield run_started_event(
+            self.header, read_run_spec(self.directory), read_run_input(self.directory), seq=sequence
+        )
+        for record in records:
+            if record.event_type != RunRecord.RUN_STARTED:
+                event = decode_run_event(record, directory=self.directory)
+                if event is not None:
+                    yield event
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowRunFiles:
+    """Read a saved run on demand, without opening its node sessions or replaying events."""
+
+    _directory: Path
+
+    @classmethod
+    def for_run(cls, session_dir: Path, run_id: str) -> WorkflowRunFiles:
+        return cls(run_dir(session_dir, run_id))
+
+    def source(self) -> bytes:
+        return read_run_source(self._directory)
+
+    def info(self) -> dict[str, Any]:
+        directory = self._directory
+        header, spec = read_run_header(directory), read_run_spec(directory)
+        environment = spec.get("environment", {})
+        if not isinstance(environment, dict):
+            raise ValueError("Invalid workflow environment record.")
+        fields: dict[str, Any] = {
+            "source_digest": header.get("entry_digest", ""),
+            "python_version": environment.get("python_version", ""),
+            "environment_mode": environment.get("mode", ""),
+            "interpreter": environment.get("executable", ""),
+        }
+        if not all(isinstance(value, str) for value in fields.values()):
+            raise ValueError("Invalid workflow environment or source digest record.")
+        bindings = spec.get("plugin_bindings")
+        if bindings is not None:
+            if not isinstance(bindings, dict) or not isinstance(bindings.get("workspace"), str):
+                raise ValueError("Invalid workflow binding record.")
+            root, components = bindings.get("root"), bindings.get("components")
+            if root is not None:
+                if not isinstance(root, dict) or not isinstance(root.get("origin"), str):
+                    raise ValueError("Invalid workflow plugin origin.")
+                fields["plugin_origin"] = root["origin"]
+            if not isinstance(components, dict) or not all(
+                isinstance(refs, list) and all(isinstance(ref, str) for ref in refs) for refs in components.values()
+            ):
+                raise ValueError("Invalid workflow component list.")
+        return {**fields, "plugin_bindings": bindings}
+
+    def output(self, output: events.WorkflowOutputSummary, *, node_kind: str) -> dict[str, Any] | None:
+        record = read_node_output(self._directory, output.activation_id, output.attempt, node_kind=node_kind)
+        if record is None:
+            return None
+        value = record.get("value")
+        if not isinstance(value, dict) or not isinstance(value.get("text"), str):
+            raise ValueError("Invalid workflow output record: expected a text value.")
+        return value
+
+    def diagnostics(self) -> dict[str, Any] | None:
+        try:
+            result = read_run_output(self._directory)
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
+        if result is not None:
+            if not isinstance(result.get("error", ""), str):
+                return {"error": "Invalid workflow diagnostic message."}
+            for key in ("load", "native"):
+                capture = result.get(key, {})
+                if not isinstance(capture, dict) or not isinstance(capture.get("text", ""), str):
+                    return {"error": f"Invalid workflow {key} output record."}
+        return result
 
 
 def read_node_records(directory: Path, activation_id: str, attempt: int, *, node_kind: str = "") -> NodeRecords:

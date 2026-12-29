@@ -63,6 +63,7 @@ METHOD_CANCEL = "cancel"
 METHOD_NATIVE_OUTPUT = "native_output"
 METHOD_SHUTDOWN = "shutdown"
 METHOD_ASK = "ask"
+METHOD_WITHDRAW_ASK = "withdraw_ask"
 METHOD_EMIT = "emit"
 
 ERROR_USER_EXCEPTION = "user_exception"
@@ -1236,6 +1237,9 @@ class Host:
             reply = await future
         finally:
             self.pending_asks.pop(request_id, None)
+            if future.cancelled() and not attempt.terminal:
+                # Terminal attempts already withdraw all their questions together.
+                self.send({"method": METHOD_WITHDRAW_ASK, "params": {"request_id": request_id}})
         error = reply.get("error")
         if isinstance(error, dict):
             raise _AskError(str(error.get("code", ERROR_ASK_UNAVAILABLE)), str(error.get("message", "")))

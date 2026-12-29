@@ -50,6 +50,7 @@ class Method(StrEnum):
     SHUTDOWN = "shutdown"
     # worker → main during an attempt
     ASK = "ask"
+    WITHDRAW_ASK = "withdraw_ask"
     EMIT = "emit"
 
 

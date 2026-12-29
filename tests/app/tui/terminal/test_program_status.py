@@ -729,7 +729,16 @@ async def test_workflow_node_retry_blocks_and_resumes(monkeypatch: pytest.Monkey
     assert writes[-1] == _WORKING
 
 
-async def test_workflow_ask_is_retired_when_the_attempt_settles(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "retire",
+    [
+        WorkflowNodeStateChanged(run_id="r1", node_id="n1", activation_id="act1", attempt=1, state="failed"),
+        AskUserTimedOut(request_id="q1"),
+    ],
+)
+async def test_workflow_ask_is_retired_without_an_answer(
+    monkeypatch: pytest.MonkeyPatch, retire: WorkflowNodeStateChanged | AskUserTimedOut
+) -> None:
     bus, writes = await _make_reporter(monkeypatch)
 
     await _publish_all(
@@ -744,8 +753,7 @@ async def test_workflow_ask_is_retired_when_the_attempt_settles(monkeypatch: pyt
                 request_id="q1",
                 questions=(AskUserQuestion(question="Pick a region"),),
             ),
-            # The ask times out with the attempt: no WorkflowNodeAnswered.
-            WorkflowNodeStateChanged(run_id="r1", node_id="n1", activation_id="act1", attempt=1, state="failed"),
+            retire,
         ),
     )
 

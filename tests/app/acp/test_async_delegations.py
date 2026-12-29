@@ -15,6 +15,7 @@ from acp.helpers import text_block
 
 from chrys.app.acp.bridge import AcpEventBridge
 from chrys.app.acp.history import replay_session_history, session_history_payload
+from chrys.app.acp.hook_confirmations import confirmation_tool_call
 from chrys.app.acp.server import ChrysAcpServer
 from chrys.foundation.errors.display import DISPLAY_WITH_HINT
 from chrys.foundation.events.bus import EventBus
@@ -234,6 +235,34 @@ async def test_parallel_child_decisions_never_block_sibling_or_resume_parent(jud
     assert not any(call == "collision" for call, _ in statuses())
     assert not server._pending_permission_tasks and not server._pending_input_cancels
     await manager._session.close_hook_confirmations()
+
+
+async def test_workflow_child_permissions_identify_both_node_and_delegation() -> None:
+    server = ChrysAcpServer(_FakeManager(_FakeHost(event_bus=EventBus())), initial_vision=False)
+    client = _FakeClient()
+    server.on_connect(client)
+    for node_id in ("left", "right"):
+        node = InvocationOrigin("workflow_node", "workflow", node_id, None)
+        child = InvocationOrigin("sub_agent", "workflow", f"child-{node_id}", node)
+        tool = ApprovalRequest(
+            session_id="workflow", origin=child, request_id=node_id, tool_name="read", caller_name="Checker"
+        )
+        hook = HookConfirmationRequest(
+            session_id="workflow",
+            origin=child,
+            request_id=node_id,
+            operation_id="op",
+            revision=1,
+            run_id="hook-run",
+            hook_id="policy",
+            subject="tool",
+            caller_name="Checker",
+        )
+        await server._request_permission("s1", tool)
+        for card in (client.permission_requests[-1].tool_call, confirmation_tool_call(hook)):
+            owner = card.field_meta["chrys"]
+            assert (owner["workflowSessionId"], owner["invocationId"]) == ("workflow", node_id)
+            assert (owner["runId"], owner["profile"]) == (child.invocation_id, "Checker")
 
 
 async def test_hook_identity_uses_child_not_hook_run() -> None:

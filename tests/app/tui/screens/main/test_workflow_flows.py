@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -254,7 +255,7 @@ async def test_historical_run_source_and_unavailable_agent_transcript(
         assert "Transcript not available" in " ".join(str(widget.content) for widget in dialog.query(Static))
 
 
-@pytest.mark.parametrize("end", ["answer", "before", "open", "covered"])
+@pytest.mark.parametrize("end", ["answer", "before", "open", "covered", "withdraw"])
 async def test_workflow_question_answers_and_run_terminal_owns_dialog(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -297,7 +298,23 @@ async def test_workflow_question_answers_and_run_terminal_owns_dialog(
         dialog = app.screen
         assert isinstance(dialog, AskUserDialog)
         assert not dialog._allow_inline
-        if end == "answer":
+        if end == "withdraw":
+            new = replace(question, request_id="new", questions=(AskUserQuestion("Next?"),))
+            await bus.publish(new)
+            await bus.publish(events.AskUserTimedOut(request_id=question.request_id))
+            await wait_for(
+                lambda: isinstance(app.screen, AskUserDialog) and app.screen is not dialog and app.screen.is_mounted,
+                pilot=pilot,
+                description="the next question opens without answering the withdrawn one",
+            )
+            run = main._workflow.session_view.projector.current
+            assert run is not None and run.questions == {"new": new}
+            assert run.question_states == {"question": "abandoned", "new": "pending"}
+            assert not main._workflow.run_control._pending_answers and not answers
+            await bus.publish(events.AskUserTimedOut(request_id=new.request_id))
+            await wait_for(lambda: app.screen is main, pilot=pilot)
+            assert not run.questions and not answers
+        elif end == "answer":
             area = dialog.query_one("#askuser-input", EnhancedTextArea)
             area.load_text("a precise answer")
             await click_when_settled(pilot, dialog.query_one("#askuser-submit", Button))

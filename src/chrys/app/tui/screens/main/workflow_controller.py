@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Callable, Coroutine
 from typing import TYPE_CHECKING, Any
 
 from chrys.app.tui.screens.main.workflow_browser import WorkflowBrowser
@@ -18,6 +18,7 @@ from chrys.foundation.events import types as events
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.models.workflow_session import WorkflowDraft, WorkspaceSnapshot
 from chrys.foundation.models.workspace import Workspace
+from chrys.sdk import EventSubscription, SessionEvents
 
 if TYPE_CHECKING:
     from chrys.app.tui.i18n import LocaleController
@@ -53,6 +54,7 @@ class WorkflowController:
         # refresh() found the panel displayed but not yet placed on the screen.
         self._refresh_after_layout = False
         self._tasks: set[asyncio.Task] = set()
+        self.events = SessionEvents(services.bus)
         self.feedback = WorkflowFeedback(
             panel=panel,
             refresh=self.request_refresh,
@@ -62,14 +64,6 @@ class WorkflowController:
         self.browser = WorkflowBrowser(self)
         self.run_control = WorkflowRunControl(self)
         self.session_view = WorkflowSessionView(self)
-
-        self._subscriptions: tuple[tuple[type[events.Event], Callable[..., Awaitable[None]]], ...] = (
-            (events.WorkflowModelChangeResult, self.run_control.on_model_result),
-            (events.WorkspaceUpdated, self.browser.on_workspace_updated),
-            (events.WorkflowPreviewProgress, self.browser.on_preview_progress),
-            *((event_type, self.run_control.on_workflow_event) for event_type in WORKFLOW_EVENTS),
-            *((event_type, self.session_view.on_invocation) for event_type in INVOCATION_EVENTS),
-        )
 
     @property
     def session_id(self) -> str:
@@ -115,15 +109,19 @@ class WorkflowController:
     async def subscribe(self) -> None:
         handle = self.services.settings_handle
         self.browser.startup_settings = handle.loaded if handle is not None else None
-        for event_type, handler in self._subscriptions:
-            await self.services.bus.subscribe(event_type, handler)
+        await self.events.observe(
+            EventSubscription(events.WorkflowModelChangeResult, self.run_control.on_model_result),
+            EventSubscription(events.WorkspaceUpdated, self.browser.on_workspace_updated),
+            EventSubscription(events.WorkflowPreviewProgress, self.browser.on_preview_progress),
+            *(EventSubscription(kind, self.run_control.on_workflow_event) for kind in WORKFLOW_EVENTS),
+            *(EventSubscription(kind, self.session_view.on_invocation) for kind in INVOCATION_EVENTS),
+        )
 
     async def close(self) -> None:
         self.closed = True
         self.leave()
         self.session_view.content.close()
-        for event_type, handler in self._subscriptions:
-            await self.services.bus.unsubscribe(event_type, handler)
+        await self.events.close()
         # Sent requests belong to the engine. Drain their publishers, as well as
         # cancelled browsing tasks, before releasing the screen's resources.
         if self._tasks:

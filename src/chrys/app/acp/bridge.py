@@ -296,6 +296,7 @@ class AcpEventBridge:
         # parent-card note until the final parent update: all notes share one
         # parent card, so any note that omits them wipes them.
         self._sub_agent_hosted_blocks: dict[str, dict[str, list[Any]]] = {}
+        self.workflow_run_id: str | None = None
         # The turn every update this bridge emits is labelled with. Set by
         # ``begin_turn`` from the first ``TurnStarted``; None until then, so
         # updates that precede any turn carry no turn context.

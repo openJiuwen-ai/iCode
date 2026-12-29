@@ -30,15 +30,13 @@ from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.util.once_close import finish_close
-from chrys.orchestration.workflows.catalog import WorkflowCatalog, WorkflowNotFoundError
+from chrys.orchestration.workflows.catalog import LoadedPreview, WorkflowCatalog, WorkflowNotFoundError
 from chrys.orchestration.workflows.preview import (
     WorkflowInspection,
     WorkflowPreview,
     WorkflowPreviewError,
     WorkflowTrustDeclined,
-    bind_preview,
 )
-from chrys.service.profiles.models.resolver import is_managed_model_id
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -56,21 +54,6 @@ class DraftSettings:
     workspace: WorkspaceSnapshot
     model: WorkflowModelSelection | None = None
     follows_workspace: bool = True
-
-
-@dataclass(frozen=True)
-class LoadedPreview:
-    preview: WorkflowPreview
-    catalog: WorkflowCatalog
-    model: WorkflowModelSelection | None = None
-    managed_models: tuple[WorkflowModelSelection, ...] = ()
-    model_error: str = ""
-
-    def needs_binding_review(self, model: WorkflowModelSelection | None) -> bool:
-        return self.model != model and (
-            bool(self.model_error or self.preview.binding_digest)
-            or any(choice and is_managed_model_id(choice.profile_id) for choice in (self.model, model))
-        )
 
 
 class WorkflowBrowser:
@@ -137,13 +120,9 @@ class WorkflowBrowser:
         startup = self.startup_settings or handle.loaded
 
         async def resolve(token: FlowToken) -> None:
-            from chrys.orchestration.workflows.settings import preview_bindings
-            from chrys.service.workflows.admission import AdmissionError
-
             try:
-                admitted = await preview_bindings(
-                    loaded.preview.manifest,
-                    workflow=loaded.preview.source.route,
+                resolved = await loaded.catalog.resolve_preview(
+                    loaded.preview,
                     workspace=workspace,
                     selected=model,
                     agent_registry=registry,
@@ -151,8 +130,8 @@ class WorkflowBrowser:
                     settings_handle=handle,
                     startup=startup,
                 )
-                nodes = admitted.resolved_nodes()
-            except AdmissionError:
+                nodes = list(resolved.preview.resolved_nodes)
+            except WorkflowPreviewError:
                 nodes = []
             if (
                 self.models_flow.current(token)
@@ -527,50 +506,22 @@ class WorkflowBrowser:
         candidate = LoadedPreview(preview, catalog, self.host.model)
         handle = self.host.services.settings_handle
         registry = self.host.services.agent_registry
-        if (
-            handle is not None
-            and registry is not None
-            and (preview.source.plugin or await asyncio.to_thread(catalog.has_plugins))
-        ):
-            from chrys.orchestration.workflows.settings import preview_bindings
-            from chrys.service.plugins.runtime import profile_catalog
-            from chrys.service.profiles.models.schema import is_model_profile_selectable
-            from chrys.service.workflows.admission import REJECT_MODEL_UNRESOLVABLE, AdmissionError
-
-            try:
-                admitted = await preview_bindings(
-                    preview.manifest,
-                    workspace=WorkspaceSnapshot(str(catalog.workdir)),
-                    selected=self.host.model,
-                    agent_registry=registry,
-                    model_registry=self.host.services.model_registry,
-                    settings_handle=handle,
-                    startup=self.startup_settings or handle.loaded,
-                    workflow=preview.source.route,
-                )
-            except AdmissionError as exc:
-                if exc.code != REJECT_MODEL_UNRESOLVABLE or self.host.session_id:
-                    raise WorkflowPreviewError(exc.code, exc.message) from exc
-                # Let the draft picker repair a missing default. No graph can be approved until it resolves.
-                candidate = replace(candidate, model_error=exc.message)
-                plugins = await asyncio.to_thread(profile_catalog, catalog.workdir)
-            else:
-                preview = bind_preview(preview, admitted)
-                plugins = admitted.catalog
-            if plugins and not self.host.session_id:
-                candidate = replace(
-                    candidate,
-                    managed_models=tuple(
-                        WorkflowModelSelection(model.id, model.name, model.model_id)
-                        for model in plugins.models.values()
-                        if is_model_profile_selectable(model)
-                    ),
-                )
+        if handle is not None and registry is not None and await catalog.needs_bindings(preview):
+            candidate = await catalog.resolve_preview(
+                preview,
+                workspace=WorkspaceSnapshot(str(catalog.workdir)),
+                selected=candidate.model,
+                agent_registry=registry,
+                model_registry=self.host.services.model_registry,
+                settings_handle=handle,
+                startup=self.startup_settings or handle.loaded,
+                draft_picker=not self.host.session_id,
+            )
         if not current():
             raise WorkflowTrustDeclined
         if candidate.model_error:
             return candidate
-        candidate = replace(candidate, preview=preview)
+        preview = candidate.preview
         if preview.source.source_kind == "builtin" and not preview.binding_digest:
             return candidate
         if not source_approved or preview.binding_digest:

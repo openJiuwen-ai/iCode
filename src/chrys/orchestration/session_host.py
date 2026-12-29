@@ -7,7 +7,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection
+import time
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -71,7 +72,7 @@ from chrys.foundation.events.types import (
     UserMessage,
     UserRetry,
     Warning,
-    WorkflowCancelRequest,
+    WorkflowNodeAskUser,
     WorkflowNodeStateChanged,
     WorkflowRunAccepted,
     WorkflowRunFinished,
@@ -122,10 +123,9 @@ from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import bind_saved_model_name
 from chrys.service.state.store import AmbiguousSessionIdError as AmbiguousSessionIdError
 from chrys.service.state.store import JsonFileStateStore, SessionTranscript, StartupSessionInUseError, StateStore
+from chrys.service.workflows.artifacts import WorkflowRunFiles
 from chrys.service.workflows.discovery import Discovery
-from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED
-from chrys.service.workflows.store import read_run_output
 from chrys.service.workspaces.registry import RegistrySnapshot
 
 _AGENT_PROFILE_NOT_FOUND = msg(
@@ -306,6 +306,14 @@ class WorkflowRunRejectedError(RuntimeError):
     def __init__(self, event: WorkflowRunRejected) -> None:
         super().__init__(f"{event.error}: {event.message}")
         self.event = event
+
+
+class WorkflowBindingReviewRequired(ValueError):
+    """Local trust does not authorize newly resolved plugin bindings."""
+
+    def __init__(self, prepared: PreparedWorkflow) -> None:
+        super().__init__("Review workflow plugin bindings before running.")
+        self.prepared = prepared
 
 
 class WorkflowRunTimeoutError(TimeoutError):
@@ -731,6 +739,9 @@ class ChrysSessionHost:
 
     async def cancel_current_turn(self) -> None:
         """Interrupt the active turn without waiting for the admission lock."""
+        if self._engine.workflows.active_run_id is not None:
+            self._engine.workflows.cancel_active()
+            return
         if self._active_input is not None:
             self._active_input.cancel_requested = True
             if not self._started and self._turn_stream is not None:
@@ -934,28 +945,40 @@ class ChrysSessionHost:
             trust=trust,
             expected_identity=target.identity if isinstance(target, WorkflowSessionSelection) else None,
         )
-        if not preview.source.plugin and not await asyncio.to_thread(catalog.has_plugins):
-            return PreparedWorkflow(target, preview)
-
-        from chrys.orchestration.workflows.preview import WorkflowPreviewError, bind_preview
-        from chrys.orchestration.workflows.settings import preview_bindings
-        from chrys.service.workflows.admission import AdmissionError
-
-        self._load_registries_if_needed()
-        try:
-            admitted = await preview_bindings(
-                preview.manifest,
+        if await catalog.needs_bindings(preview):
+            self._load_registries_if_needed()
+            loaded = await catalog.resolve_preview(
+                preview,
                 workspace=target.workspace,
                 selected=target.model,
                 agent_registry=self._agent_registry,
                 model_registry=self._model_registry,
                 settings_handle=self._engine.settings_handle,
-                startup=self._engine.loaded_settings,
-                workflow=preview.source.route,
+                startup=self._engine.workflows.startup_settings,
             )
-        except AdmissionError as exc:
-            raise WorkflowPreviewError(exc.code, exc.message) from exc
-        return PreparedWorkflow(target, bind_preview(preview, admitted))
+            preview = loaded.preview
+        return PreparedWorkflow(target, preview)
+
+    async def prepare_workflow_run(
+        self, target: WorkflowTarget, *, trust: bool, binding_digest: str | None, timeout: float
+    ) -> tuple[PreparedWorkflow, float]:
+        """Apply explicit local approvals and return the remaining run budget."""
+        started = time.monotonic()
+        deadline = asyncio.timeout(timeout or None)
+        try:
+            async with deadline:
+                prepared = await self.preview_workflow(target, trust=trust)
+        except TimeoutError as exc:
+            if not deadline.expired():
+                raise
+            raise WorkflowRunTimeoutError("Workflow run timed out during preview.") from exc
+        if not self.workflow_catalog.confirm_prepared(prepared.preview, trust=trust, binding_digest=binding_digest):
+            raise WorkflowBindingReviewRequired(prepared)
+        if timeout:
+            timeout -= time.monotonic() - started
+            if timeout <= 0:
+                raise WorkflowRunTimeoutError("Workflow run timed out during preview.")
+        return prepared, timeout
 
     def confirm_workflow(self, prepared: PreparedWorkflow) -> None:
         """Confirm a prepared definition independently of the current browsing selection."""
@@ -971,6 +994,7 @@ class ChrysSessionHost:
         input_text: str = "",
         timeout: float = 0.0,
         include_node_activity: bool = False,
+        standalone: bool = False,
     ) -> AsyncGenerator[Event]:
         """Run one workflow and yield backend events until its ``WorkflowRunFinished``.
 
@@ -985,6 +1009,9 @@ class ChrysSessionHost:
         raises :class:`WorkflowRunTimeoutError`; an accepted run finishes as
         cancelled with reason ``deadline_exceeded``. Both paths await cleanup.
 
+        A standalone command neither changes the browsing selection nor waits for manual retries.
+        It can still ask questions and must follow the host's approval policy.
+
         With ``include_node_activity`` the stream also carries this run's agent-node activity
         (:func:`allows_workflow_node_event`), admitted only for invocations one of this run's
         ``WorkflowNodeStateChanged`` events announced: the runner binds an activation's invocation id before
@@ -993,7 +1020,10 @@ class ChrysSessionHost:
         if self._run_lock.locked():
             error_message = "Concurrent runs are not supported for a ChrysSessionHost."
             raise RuntimeError(error_message)
-        async with self._run_lock, self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES) as stream:
+        async with (
+            self._run_lock,
+            self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY) as stream,
+        ):
             self._load_registries_if_needed()
             await self._engine.prepare()
             request_id = new_analytics_id()
@@ -1002,9 +1032,11 @@ class ChrysSessionHost:
                 if isinstance(target, PreparedWorkflow)
                 else WorkflowRunRequest(target=target, input_text=input_text, request_id=request_id, timeout=timeout)
             )
+            request.standalone = standalone
             run_id: str | None = None
             execution_session_id: str | None = None
             owned_invocations: set[str] = set()
+            admission_warnings: list[Warning] = []
             rejected = False
             finished = False
             timed_out = False
@@ -1016,33 +1048,51 @@ class ChrysSessionHost:
                 if workflows.active_request_id == request_id:
                     timed_out = workflows.cancel_active(reason=REASON_DEADLINE_EXCEEDED)
 
+            async def publish_request() -> None:
+                try:
+                    await self._bus.publish(request)
+                except Exception, asyncio.CancelledError:
+                    # Publication can stop before the coordinator sends an admission reply.
+                    stream.finish(discard=True)
+                    raise
+
             # Own a timer independently of iterator consumption: never put a timeout context across yield.
             deadline_task = (
                 asyncio.create_task(enforce_deadline(), name=f"chrys.workflow.deadline.{request_id}")
                 if timeout > 0
                 else None
             )
+            # A request listener may wait for the run to finish. Drain its bounded stream concurrently.
+            publisher = asyncio.create_task(publish_request(), eager_start=True)
             try:
-                # Published inside the try: a subscriber behind the coordinator can hold the publish open after
-                # the run was admitted, and a cancellation landing there must still give the run up below.
-                await self._bus.publish(request)
                 async for event in stream:
                     node_activity = include_node_activity and allows_workflow_node_event(event)
                     if not node_activity and not allows_headless_event(event):
                         continue
-                    if isinstance(event, WorkflowRunAccepted | WorkflowRunRejected) and event.request_id != request_id:
-                        continue  # the reply to someone else's request, a replayed acceptance included
-                    if isinstance(event, WorkflowRunRejected):
-                        rejected = True
-                        if timed_out:
-                            raise WorkflowRunTimeoutError("Workflow run timed out during admission.")
-                        raise WorkflowRunRejectedError(event)
-                    if isinstance(event, WorkflowRunAccepted):
+                    if isinstance(event, WorkflowRunAccepted | WorkflowRunRejected):
+                        if event.request_id != request_id:
+                            continue
+                        # Own the reply before yielding to a slow renderer. Shutdown can now
+                        # discard buffered output without losing an acceptance or rejection.
+                        self._turn_stream = stream
+                        with stream_control(stream.reader):
+                            for warning in admission_warnings:
+                                yield warning
+                        admission_warnings.clear()
+                        if isinstance(event, WorkflowRunRejected):
+                            rejected = True
+                            if timed_out:
+                                raise WorkflowRunTimeoutError("Workflow run timed out during admission.")
+                            raise WorkflowRunRejectedError(event)
                         run_id = event.run_id
                         execution_session_id = event.session_id
-                        self._workflow_selection = event.selection
+                        if not standalone:
+                            self._workflow_selection = event.selection
                     elif isinstance(event, Warning) and event.request_id:
                         if event.request_id != request_id:
+                            continue
+                        if run_id is None:
+                            admission_warnings.append(event)
                             continue
                     elif run_id is None or event.session_id != execution_session_id:
                         continue
@@ -1054,6 +1104,10 @@ class ChrysSessionHost:
                         and event.run_id != run_id
                     ):
                         continue
+                    if isinstance(
+                        event, WorkflowNodeAskUser | QuestionToUser | ApprovalRequest
+                    ) and not self._engine.workflows.accepts_input(run_id):
+                        continue
                     if isinstance(event, WorkflowNodeStateChanged) and event.invocation_id:
                         owned_invocations.add(event.invocation_id)
                     if (
@@ -1062,11 +1116,17 @@ class ChrysSessionHost:
                         and event.origin.root.invocation_id not in owned_invocations
                     ):
                         continue
-                    yield event
+                    with stream_control(stream.reader):
+                        yield event
                     if isinstance(event, WorkflowRunFinished):
                         finished = True
                         return
             finally:
+                self._turn_stream = None
+                # Let a backpressured producer finish before we wait for it.
+                stream.finish(discard=True)
+                abandoned = not finished and not rejected
+                cancelled_publisher = abandoned and publisher.cancel()
                 if deadline_task is not None:
                     deadline_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -1074,9 +1134,14 @@ class ChrysSessionHost:
                 # Only this request's run is ours to give up; a refused request leaves the active run alone.
                 workflows = self._engine.workflows
                 if workflows.active_request_id == request_id:
-                    if not finished and not rejected:
+                    if abandoned:
                         await asyncio.shield(workflows.abandon_active())
                     await asyncio.shield(workflows.wait_idle())
+                if cancelled_publisher:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await publisher
+                else:
+                    await publisher
 
     async def run_workflow_until_final(
         self,
@@ -1084,20 +1149,27 @@ class ChrysSessionHost:
         *,
         input_text: str = "",
         timeout: float = 0.0,
-        on_event: Callable[[Event], None] | None = None,
+        on_event: Callable[[Event], Awaitable[None] | None] | None = None,
         include_node_activity: bool = False,
+        standalone: bool = False,
     ) -> WorkflowRunResult:
         """Return this run's terminal result, optionally rendering its correlated events."""
         run_id = ""
         events = self.iter_workflow_events(
-            target, input_text=input_text, timeout=timeout, include_node_activity=include_node_activity
+            target,
+            input_text=input_text,
+            timeout=timeout,
+            include_node_activity=include_node_activity,
+            standalone=standalone,
         )
         async with aclosing(events):
             async for event in events:
                 if isinstance(event, WorkflowRunAccepted):
                     run_id = event.run_id
                 if on_event is not None:
-                    on_event(event)
+                    delivery = on_event(event)
+                    if delivery is not None:
+                        await delivery
         result = self._engine.workflows.result(run_id)
         if result is None:
             error_message = "Workflow run ended without a recorded result."
@@ -1111,16 +1183,19 @@ class ChrysSessionHost:
         directory = self._state_store.session_dir(result.session_id) if result.session_id else self.workflow_session_dir
         if directory is None:
             return None
-        try:
-            return await asyncio.to_thread(read_run_output, run_dir(directory, result.run_id))
-        except (OSError, ValueError) as exc:
-            return {"error": str(exc)}
+        files = WorkflowRunFiles.for_run(directory, result.run_id)
+        return await asyncio.to_thread(files.diagnostics)
 
-    async def cancel_workflow(self) -> None:
-        """Request cancellation of the active workflow run, if any."""
-        run_id = self._engine.workflows.active_run_id
-        if run_id is not None:
-            await self._bus.publish(WorkflowCancelRequest(run_id=run_id, session_id=self.workflow_session_id or None))
+    @property
+    def active_workflow_session_id(self) -> str | None:
+        return self._engine.workflows.active_session_id
+
+    async def cancel_workflow(self, run_id: str | None = None) -> bool:
+        """Stop only the named run, including during admission. A late stop is a no-op."""
+        workflows = self._engine.workflows
+        if run_id is not None and run_id != workflows.active_run_id:
+            return False
+        return workflows.cancel_active()
 
     async def shutdown(self) -> None:
         """Shutdown the owned engine and release session resources."""
@@ -1136,7 +1211,11 @@ class ChrysSessionHost:
                 # after release, then let the producer close its stream.
                 raise asyncio.CancelledError
             if self._turn_stream is not None:
-                self._turn_stream.finish(discard=True)
+                if self._active_input is not None:
+                    self._turn_stream.finish(discard=True)
+                else:
+                    # A workflow still owes its reader the paired start and finish events.
+                    self._turn_stream.release_backpressure()
             await self._cancel_startup()
         finally:
             await self._local.close()

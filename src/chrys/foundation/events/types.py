@@ -2081,6 +2081,8 @@ class WorkflowRunRequest(Event):
     pins: WorkflowPins | None = None
     input_text: str = ""
     request_id: str = ""
+    # Standalone runs do not pause for manual retries or keep a new session attached.
+    standalone: bool = False
     timeout: float = 0.0
 
     def __post_init__(self) -> None:
@@ -2149,6 +2151,7 @@ class WorkflowNodeAnswer(Event):
     activation_id: str = ""
     request_id: str = ""
     answers: tuple[AskUserAnswer, ...] = ()
+    cancelled: bool = False
 
 
 @dataclass

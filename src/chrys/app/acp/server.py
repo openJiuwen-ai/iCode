@@ -10,9 +10,10 @@ import functools
 import json
 import logging
 import re
+import time
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from math import isfinite
@@ -106,6 +107,12 @@ from chrys.foundation.events.types import (
     UsageUpdate,
     UserInjectResult,
     Warning,
+    WorkflowLoopIteration,
+    WorkflowNodeAnswer,
+    WorkflowNodeAskUser,
+    WorkflowNodeStateChanged,
+    WorkflowRunAccepted,
+    WorkflowRunNotice,
     WorkspaceUpdated,
 )
 from chrys.foundation.guard import status_report as sandbox_status_report
@@ -115,6 +122,7 @@ from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.ask_user import AskUserQuestion, validate_request_input_response
 from chrys.foundation.platform.files import surrogate_safe_text
 from chrys.foundation.util.once_close import finish_close
+from chrys.orchestration.session_host import WorkflowRunRejectedError, WorkflowRunTimeoutError
 from chrys.sdk import (
     ApprovalMode,
     Cancelled,
@@ -127,6 +135,7 @@ from chrys.sdk import (
     TurnObserver,
     TurnOutcome,
     list_workflows,
+    workflow_result_payload,
 )
 from chrys.service.mutations.diff import net_operation, visible_summary
 from chrys.service.mutations.diff_entries import DiffFileEntry
@@ -181,6 +190,8 @@ ACP_EXTENSION_METHODS: tuple[str, ...] = (
     "session/set_workspace",
     "session/history",
     "workflows/list",
+    "workflows/run",
+    "workflows/cancel",
     "session/turns",
     "session/retry",
     "profiles/agents/list",
@@ -210,6 +221,7 @@ ACP_EXTENSION_NOTIFICATIONS: tuple[str, ...] = (
     "chrys/session_restored",
     "chrys/profile_switched",
     "chrys/workspace_updated",
+    "chrys/workflow_event",
     "chrys/turn_started",
     "chrys/user_messages_dropped",
     "chrys/retry_attempt",
@@ -321,6 +333,25 @@ def _shell_snapshot_summary(path: str, snapshot: FileMutationTextSnapshot) -> di
     )
 
 
+def _workflow_progress(
+    session_id: str, event: WorkflowRunAccepted | WorkflowNodeStateChanged | WorkflowLoopIteration | WorkflowRunNotice
+) -> dict[str, Any]:
+    """Route the workflow under the ACP session without sending its source or node prose."""
+    payload: dict[str, Any] = {"sessionId": session_id, "workflowSessionId": event.session_id, "runId": event.run_id}
+    if isinstance(event, WorkflowRunAccepted):
+        return {**payload, "kind": "accepted"}
+    payload.update(seq=event.seq, activationId=event.activation_id, attempt=event.attempt)
+    if isinstance(event, WorkflowNodeStateChanged):
+        payload.update(kind="node", nodeId=event.node_id, state=event.state, iteration=event.iteration)
+        if event.invocation_id:
+            payload["invocationId"] = event.invocation_id
+    elif isinstance(event, WorkflowLoopIteration):
+        payload.update(kind="loop", loopId=event.loop_id, iteration=event.iteration, verdict=event.verdict)
+    else:
+        payload.update(kind="notice", nodeId=event.node_id, code=event.code, message=event.message)
+    return payload
+
+
 def _request_input_question_payload(question: AskUserQuestion) -> dict[str, object]:
     return {
         "question": question.question,
@@ -369,18 +400,6 @@ def _refusal_meta(turn: _TurnExecution, error: Error) -> dict[str, Any]:
 
 class _CancelledBeforeTurn(Exception):
     """The prompt was cancelled while it was prepared, so no turn starts."""
-
-
-class _TurnInFlight(Exception):
-    """A turn is already admitted for this session, so this request is refused.
-
-    Carries the error data instead of a ``RequestError`` so the request path
-    that raises it stays free of protocol types.
-    """
-
-    def __init__(self, data: dict[str, Any]) -> None:
-        super().__init__(data.get("details", ""))
-        self.data = data
 
 
 logger = logging.getLogger(__name__)
@@ -560,7 +579,7 @@ class ChrysAcpServer:
         session_id = session.session_id
 
         async def _on_approval_cancelled(event: ApprovalCancelled) -> None:
-            if event.session_id != session_id:
+            if not session.owns_event(event.session_id):
                 return
             if (active_pending := self._session_pending_approvals.get(session_id)) is not None:
                 active_pending.pop(event.request_id, None)
@@ -571,7 +590,7 @@ class ChrysAcpServer:
             )
 
         async def _on_ask_user_cleared(event: AskUserTimedOut) -> None:
-            if event.session_id != session_id:
+            if not session.owns_event(event.session_id):
                 return
             self._deliver_or_record_cancellation(
                 self._pending_input_cancels,
@@ -585,7 +604,9 @@ class ChrysAcpServer:
         )
         # Hook confirmations travel the same way: out of band, for every entry alike. The session owns
         # them before they subscribe, so every way it closes (a failed setup's included) closes them.
-        confirmations = AcpSessionHookConfirmations(session_id, session.new_observer(), self._client_or_error)
+        confirmations = AcpSessionHookConfirmations(
+            session_id, session.new_observer(), self._client_or_error, owns_event=session.owns_event
+        )
         session.hook_confirmations = confirmations
         await confirmations.subscribe()
 
@@ -931,6 +952,33 @@ class ChrysAcpServer:
         }
         return payload
 
+    @contextlib.asynccontextmanager
+    async def _execution_slot(
+        self, session_id: str, pending: dict[str, ApprovalRequest], waits: set[asyncio.Task[None]]
+    ) -> AsyncGenerator[tuple[ManagedSession, bool]]:
+        """Reserve before waiting. Close interrupts any questions before joining this lock."""
+        session = self._manager.get(session_id)
+        if not session.reserve_turn():
+            raise AcpSessionError(f"Session {session_id} is running a turn.")
+        cancels = session.cancels_requested
+        try:
+            async with session.prompt_lock:
+                if self._manager.get(session_id) is not session:
+                    raise AcpSessionError(f"ACP session is not active: {session_id}")
+                self._session_pending_approvals[session_id] = pending
+                try:
+                    yield session, session.cancels_requested != cancels
+                finally:
+                    try:
+                        if waits:
+                            self._cancel_interaction_waits(session_id)
+                            await finish_close(asyncio.gather(*waits, return_exceptions=True))
+                    finally:
+                        self._session_pending_approvals.pop(session_id, None)
+                        self._drop_session_tombstones(session_id)
+        finally:
+            session.release_turn()
+
     async def _run_turn(
         self,
         session_id: str,
@@ -973,74 +1021,44 @@ class ChrysAcpServer:
                 await self._retract_answer(session_id, session, bridge, turn_id, event.segment_ids)
 
         try:
-            session = self._manager.get(session_id)
-            if not session.reserve_turn():
-                raise _TurnInFlight({"details": f"Session {session_id} is running a turn."})
-            cancels = session.cancels_requested
-            try:
-                async with session.prompt_lock:
+            async with self._execution_slot(session_id, pending_approvals, waits) as (session, cancelled):
+                try:
+                    # Cumulative usage before the turn: the response reports the
+                    # turn's own spend, and only this snapshot says where it began.
+                    baseline_usage = self._cumulative_usage(session_id)
+                    execution_started = True
                     try:
-                        # A close/delete may have started while this prompt waited for
-                        # the per-session lock. Re-resolve before touching the host so
-                        # a queued prompt cannot run against a closing session.
-                        if self._manager.get(session_id) is not session:
-                            raise AcpSessionError(f"ACP session is not active: {session_id}")
-                        # Cumulative usage before the turn: the response reports the
-                        # turn's own spend, and only this snapshot says where it began.
-                        baseline_usage = self._cumulative_usage(session_id)
-                        execution_started = True
-                        self._session_pending_approvals[session_id] = pending_approvals
-                        try:
-                            if session.cancels_requested != cancels:
-                                raise _CancelledBeforeTurn
-                            outcome = await start(session, observe)
-                        except RetryUnavailable as exc:
-                            execution_started = False
-                            raise invalid_params(
-                                {"details": f"Session {session_id} has no turn that can be retried."}
-                            ) from exc
-                        except _CancelledBeforeTurn:
-                            outcome = Cancelled(reason="Cancelled before the turn started.")
-                        else:
-                            if isinstance(outcome, Refused):
-                                await self._show_refusal(session_id, outcome.error)
-                        finally:
-                            try:
-                                if waits:
-                                    self._resolve_pending_cancels(self._pending_permission_cancels, session_id)
-                                    self._resolve_pending_cancels(self._pending_input_cancels, session_id)
-                                    await finish_close(asyncio.gather(*waits, return_exceptions=True))
-                            finally:
-                                if self._session_pending_approvals.get(session_id) is pending_approvals:
-                                    self._session_pending_approvals.pop(session_id, None)
-                    finally:
-                        if turn_id is not None:
-                            # What a later bare retry may withdraw: the answer segments this turn sent.
-                            for segment, message_id in bridge.answer_message_ids.items():
-                                session.answer_message_ids[segment] = (
-                                    *session.answer_message_ids.get(segment, ()),
-                                    message_id,
-                                )
-                        # This snapshot stays under prompt_lock: a queued turn must
-                        # not mutate cumulative session usage before this response
-                        # (or error) captures the completed turn's total.
-                        if execution_started:
-                            usage_payload = _prompt_usage_payload(
-                                session.host.engine.usage_publisher.make_usage_event(session_id=session_id)
+                        if cancelled:
+                            raise _CancelledBeforeTurn
+                        outcome = await start(session, observe)
+                    except RetryUnavailable as exc:
+                        execution_started = False
+                        raise invalid_params(
+                            {"details": f"Session {session_id} has no turn that can be retried."}
+                        ) from exc
+                    except _CancelledBeforeTurn:
+                        outcome = Cancelled(reason="Cancelled before the turn started.")
+                    else:
+                        if isinstance(outcome, Refused):
+                            await self._show_refusal(session_id, outcome.error)
+                finally:
+                    if turn_id is not None:
+                        # What a later bare retry may withdraw: the answer segments this turn sent.
+                        for segment, message_id in bridge.answer_message_ids.items():
+                            session.answer_message_ids[segment] = (
+                                *session.answer_message_ids.get(segment, ()),
+                                message_id,
                             )
-                        # A cancellation tombstone only bridges to a request event
-                        # still queued in THIS turn's per-turn stream. Judge-aborted
-                        # approvals and requests dropped by cancellation never send
-                        # that event, so whatever survives the stream is dead —
-                        # sweep it or a long-lived session accumulates tombstones.
-                        self._drop_session_tombstones(session_id)
-            finally:
-                session.release_turn()
+                    # This snapshot stays under prompt_lock: a queued turn must
+                    # not mutate cumulative session usage before this response
+                    # (or error) captures the completed turn's total.
+                    if execution_started:
+                        usage_payload = _prompt_usage_payload(
+                            session.host.engine.usage_publisher.make_usage_event(session_id=session_id)
+                        )
         except AcpContentError as exc:
             raise invalid_params({"details": str(exc)}) from exc
         except Exception as exc:
-            if isinstance(exc, _TurnInFlight):
-                raise invalid_params(exc.data) from exc
             raise _request_error(
                 exc,
                 usage=_turn_usage(baseline_usage, usage_payload),
@@ -1210,6 +1228,56 @@ class ChrysAcpServer:
         # Claim before yielding so two clients cannot start the same test.
         del pending[handle]
         return await entry.confirm(config_dir)
+
+    async def _run_workflow(self, params: dict[str, Any]) -> dict[str, Any]:
+        session_id = _string_param(params, "sessionId")
+        workflow_id = _string_param(params, "workflowId")
+        text = params.get("input", "")
+        timeout = params.get("timeout", 0)
+        if not workflow_id or not isinstance(text, str):
+            raise invalid_params({"details": "Expected a workflowId and text input."})
+        if isinstance(timeout, bool) or not isinstance(timeout, int | float) or not isfinite(timeout) or timeout < 0:
+            raise invalid_params({"details": "Expected a non-negative workflow timeout in seconds."})
+        if "trust" in params or "confirmBindings" in params:
+            raise invalid_params({"details": "Confirm workflow definitions on the host before running."})
+
+        pending: dict[str, ApprovalRequest] = {}
+        waits: set[asyncio.Task[None]] = set()
+        bridge = AcpEventBridge()
+
+        async def observe(event: Event) -> None:
+            if isinstance(event, ApprovalRequest | ApprovalReviewed | QuestionToUser | WorkflowNodeAskUser):
+                await self._handle_event(session_id, event, bridge, pending, waits)
+            elif isinstance(event, Warning):
+                await self._send_warning(session_id, event)
+            elif isinstance(
+                event, WorkflowRunAccepted | WorkflowNodeStateChanged | WorkflowLoopIteration | WorkflowRunNotice
+            ):
+                if isinstance(event, WorkflowRunAccepted):
+                    bridge.workflow_run_id = event.run_id
+                await self._client_or_error().ext_notification(
+                    "chrys/workflow_event", _workflow_progress(session_id, event)
+                )
+
+        async with self._execution_slot(session_id, pending, waits) as (session, cancelled):
+            if cancelled:
+                raise AcpSessionError("Workflow cancelled before admission.")
+            host = session.host
+            started = time.monotonic()
+            try:
+                result = await host.run_workflow_until_final(
+                    host.workflow_target(workflow_id, new_session=True),
+                    input_text=text,
+                    timeout=timeout,
+                    on_event=observe,
+                    standalone=True,
+                )
+            except WorkflowRunRejectedError as exc:
+                raise invalid_params({"code": exc.event.error, "details": exc.event.message}) from exc
+            except WorkflowRunTimeoutError as exc:
+                raise invalid_params({"code": "deadline_exceeded", "details": str(exc)}) from exc
+            diagnostics = await host.workflow_diagnostics(result)
+            return workflow_result_payload(result, diagnostics, duration=time.monotonic() - started)
 
     async def _dispatch_ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "session/delete":
@@ -1442,6 +1510,17 @@ class ChrysAcpServer:
             if transcript is None:
                 return {"sessionId": canonical_id, "turns": [], "messages": [], "compressedBlocks": []}
             return session_history_payload(canonical_id, transcript)
+        if method == "workflows/run":
+            return await self._run_workflow(params)
+        if method == "workflows/cancel":
+            session = self._manager.get(_string_param(params, "sessionId"))
+            run_id = _string_param(params, "runId")
+            if not run_id:
+                raise invalid_params({"details": "A workflow runId is required."})
+            cancelled = await session.host.cancel_workflow(run_id)
+            if cancelled:
+                self._cancel_interaction_waits(session.session_id)
+            return {"cancelled": cancelled}
         if method == "workflows/list":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             session = self._manager.get(session_id)
@@ -1597,8 +1676,10 @@ class ChrysAcpServer:
                     waits, self._request_permission(session_id, request, reason=event.reason, bridge=bridge)
                 )
             return
-        if isinstance(event, QuestionToUser):
-            await _ask_during_turn(waits, self._request_input(session_id, event))
+        if isinstance(event, QuestionToUser | WorkflowNodeAskUser):
+            await _ask_during_turn(
+                waits, self._request_input(session_id, event, workflow_run_id=bridge.workflow_run_id)
+            )
             return
         # The turn context is established before the notification announces it:
         # the notification is itself a labeled update in this session's stream,
@@ -2424,29 +2505,21 @@ class ChrysAcpServer:
             ],
         }
 
-    async def _request_input(self, session_id: str, event: QuestionToUser) -> None:
+    async def _request_input(
+        self, session_id: str, event: QuestionToUser | WorkflowNodeAskUser, *, workflow_run_id: str | None = None
+    ) -> None:
         client = self._client_or_error()
-        events = self._manager.get(session_id).events
+        session = self._manager.get(session_id)
+        events = session.events
         loop = asyncio.get_running_loop()
         cancel_future: asyncio.Future[None] = loop.create_future()
         cancel_key = (session_id, event.request_id)
-        already_cancelled = self._install_pending_cancel(
+        self._install_pending_cancel(
             self._pending_input_cancels,
             self._input_cancel_tombstones,
             cancel_key,
             cancel_future,
         )
-        if already_cancelled:
-            # The wait died before we could ask: sending the request anyway
-            # would render a stale dialog on the client (nothing revokes it).
-            await events.respond(
-                AskUserResponse(
-                    request_id=event.request_id,
-                    cancelled=True,
-                    session_id=event.session_id or session_id,
-                )
-            )
-            return
 
         async def _request(params: dict[str, Any]) -> object | None:
             if cancel_future.done():
@@ -2458,6 +2531,18 @@ class ChrysAcpServer:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if cancel_future in done:
+                    # Cancelling a local RPC task cannot dismiss a remote question.
+                    if workflow_run_id and not request_task.done():
+                        await client.ext_notification(
+                            "chrys/workflow_event",
+                            {
+                                "kind": "input_withdrawn",
+                                "sessionId": session_id,
+                                "workflowSessionId": event.session_id,
+                                "runId": workflow_run_id,
+                                "requestId": event.request_id,
+                            },
+                        )
                     return None
                 try:
                     return request_task.result()
@@ -2483,16 +2568,27 @@ class ChrysAcpServer:
                     "sessionId": session_id,
                     "requestId": event.request_id,
                     "questions": [_request_input_question_payload(item) for item in event.questions],
-                    "callerName": event.caller_name,
+                    "callerName": event.node_id if isinstance(event, WorkflowNodeAskUser) else event.caller_name,
                 }
             )
         finally:
             self._pending_input_cancels.pop(cancel_key, None)
         outcome = validate_request_input_response(response, questions=event.questions)
-        if cancel_future.done() or not isinstance(outcome, tuple):
-            response_event = AskUserResponse(request_id=event.request_id, cancelled=True)
-        else:
-            response_event = AskUserResponse(request_id=event.request_id, answers=outcome)
+        answers = outcome if not cancel_future.done() and isinstance(outcome, tuple) else None
+        if isinstance(event, WorkflowNodeAskUser):
+            await events.respond(
+                WorkflowNodeAnswer(
+                    session_id=event.session_id,
+                    run_id=event.run_id,
+                    node_id=event.node_id,
+                    activation_id=event.activation_id,
+                    request_id=event.request_id,
+                    answers=answers or (),
+                    cancelled=answers is None,
+                )
+            )
+            return
+        response_event = AskUserResponse(request_id=event.request_id, answers=answers, cancelled=answers is None)
         response_event.session_id = event.session_id or session_id
         await events.respond(response_event)
 
@@ -2745,6 +2841,9 @@ class ChrysAcpServer:
 
     def _cancel_pending_waits(self, session_id: str) -> None:
         self._plugin_previews.pop(session_id, None)
+        self._cancel_interaction_waits(session_id)
+
+    def _cancel_interaction_waits(self, session_id: str) -> None:
         self._resolve_pending_cancels(self._pending_input_cancels, session_id)
         self._resolve_pending_cancels(self._pending_permission_cancels, session_id)
 
@@ -2927,6 +3026,8 @@ async def _ask_during_turn(waits: set[asyncio.Task[None]] | None, request: Corou
 def _permission_id(event: ApprovalRequest) -> str:
     if event.origin and event.origin.kind == "sub_agent":
         return f"subagent-permission-{event.request_id}"
+    if event.origin and event.origin.kind == "workflow_node":
+        return f"workflow-permission-{event.request_id}"
     return event.call_id or event.request_id
 
 

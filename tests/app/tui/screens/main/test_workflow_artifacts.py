@@ -15,11 +15,11 @@ from rich.syntax import Syntax
 from textual.widgets import Button, Static, TabbedContent
 
 from chrys.app.tui.screens.dialogs.workflow_node import WorkflowNodeDialog
-from chrys.app.tui.screens.main import workflow_content
 from chrys.app.tui.widgets.workflow import graph as graph_module
 from chrys.app.tui.widgets.workflow.graph import WorkflowGraph
 from chrys.app.tui.widgets.workflow.values import WorkflowValueView
 from chrys.foundation.events.bus import EventBus
+from chrys.service.workflows import artifacts
 from chrys.service.workflows.layout import SOURCE_FILE
 from chrys.service.workflows.store import node_value_path, read_run_header
 from tests.app.tui.screens.main._workflow_support import select_archived_run, workflow_notice_text, workflow_selecting
@@ -174,7 +174,7 @@ async def test_source_read_cannot_cross_session_restore_with_same_run_id(
         await select_archived_run(main, pilot, run_id)
         await wait_for(lambda: app.screen is main and main._workflow_panel.run_id == run_id, pilot=pilot)
         started, release = Event(), Event()
-        original_source = workflow_content.read_run_source
+        original_source = artifacts.read_run_source
 
         def delayed_source(directory: Path) -> bytes:
             if directory.parent.parent == first_directory:
@@ -182,7 +182,7 @@ async def test_source_read_cannot_cross_session_restore_with_same_run_id(
                 assert release.wait(10), "old session's source read was not released"
             return original_source(directory)
 
-        monkeypatch.setattr(workflow_content, "read_run_source", delayed_source)
+        monkeypatch.setattr(artifacts, "read_run_source", delayed_source)
         try:
             tabs = main._workflow_panel.query_one("#workflow-run", TabbedContent)
             await click_when_settled(pilot, tabs.get_tab("workflow-code-tab"))

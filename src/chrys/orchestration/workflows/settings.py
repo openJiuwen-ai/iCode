@@ -43,6 +43,7 @@ async def load_workflow_settings(workdir: Path, *, startup: LoadedSettings, hand
         candidate = await asyncio.to_thread(
             load_settings,
             workdir=workdir,
+            session_default_model=handle.base.session_default_model,
             eval_context=EvalContext(
                 frontend_default_max_transient_retries=startup.settings.frontend_default_max_transient_retries
             ),

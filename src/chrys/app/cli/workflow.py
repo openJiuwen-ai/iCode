@@ -38,6 +38,7 @@ from chrys.orchestration.session_host import (
     AmbiguousSessionIdError,
     ChrysSessionHost,
     SessionNotFoundError,
+    WorkflowBindingReviewRequired,
     WorkflowRunRejectedError,
     WorkflowRunTimeoutError,
 )
@@ -47,7 +48,7 @@ from chrys.orchestration.workflows.coordinator import REJECT_NOT_CONFIRMED
 from chrys.orchestration.workflows.preview import PreparedWorkflow, WorkflowPreviewError
 from chrys.orchestration.workflows.runner import WorkflowRunResult
 from chrys.orchestration.workflows.validation import Diagnostic, ValidationReport, validate_workflow_path
-from chrys.sdk import ApprovalMode, WorkflowSummary, list_workflows
+from chrys.sdk import ApprovalMode, WorkflowSummary, list_workflows, workflow_result_payload
 from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED, RunOutcome
 
 logger = logging.getLogger(__name__)
@@ -326,13 +327,11 @@ def _workflow_progress(args: argparse.Namespace, runtime: PreparedRuntime) -> Wo
     return WorkflowProgress(writer, render=runtime.localizer.render)
 
 
-def _confirm_preview(host: ChrysSessionHost, prepared: PreparedWorkflow, args: argparse.Namespace) -> None:
+def _binding_review_error(prepared: PreparedWorkflow, args: argparse.Namespace) -> ValueError:
     preview = prepared.preview
-    if host.workflow_catalog.confirm_prepared(preview, trust=args.trust, binding_digest=args.confirm_bindings):
-        return
     bindings = preview.plugin_bindings
     if bindings is None:
-        raise ValueError("Workflow bindings are unavailable. Preview the workflow again.")
+        return ValueError("Workflow bindings are unavailable. Preview the workflow again.")
     if args.json:
         details = json.dumps(bindings, sort_keys=True)
     else:
@@ -343,7 +342,7 @@ def _confirm_preview(host: ChrysSessionHost, prepared: PreparedWorkflow, args: a
                 rows.append(root["interpreter"])
         rows.extend(f"{key}: {', '.join(refs)}" for key, refs in bindings["components"].items())
         details = sanitize_legacy_scalar(" · ".join(rows))
-    raise ValueError(
+    return ValueError(
         f"Review workflow plugin bindings {details} and pass --confirm-bindings {preview.binding_digest} to approve."
     )
 
@@ -381,25 +380,17 @@ async def _run_command(args: argparse.Namespace) -> int:
         if progress is not None:
             progress.starting(args.workflow_id, checking=args.trust)
         if args.trust or args.confirm_bindings is not None:
-            preview_started = time.monotonic()
-            preview_deadline = asyncio.timeout(timeout or None)
             try:
-                async with preview_deadline:
-                    prepared = await host.preview_workflow(target, trust=args.trust)
-            except TimeoutError as exc:
-                if not preview_deadline.expired():
-                    raise
-                raise WorkflowRunTimeoutError("Workflow run timed out during preview.") from exc
-            _confirm_preview(host, prepared, args)
+                prepared, timeout = await host.prepare_workflow_run(
+                    target, trust=args.trust, binding_digest=args.confirm_bindings, timeout=timeout
+                )
+            except WorkflowBindingReviewRequired as exc:
+                raise _binding_review_error(exc.prepared, args) from exc
             for warning in prepared.preview.warnings:
                 headless.write_warning(warning.message, as_json=args.json, code=warning.code)
                 if progress is not None:
                     progress.reported(warning.code, warning.message)
             target = prepared
-            if timeout:
-                timeout -= time.monotonic() - preview_started
-                if timeout <= 0:
-                    raise WorkflowRunTimeoutError("Workflow run timed out during preview.")
         render = None if progress is None else guarded(progress.handle)
 
         def on_event(event: Event) -> None:
@@ -451,27 +442,7 @@ def _report(
     """
     outcome = result.outcome.value
     if as_json:
-        headless.write_json(
-            {
-                "session_id": session_id,
-                "run_id": result.run_id,
-                "outcome": outcome,
-                "reason": result.reason,
-                "node_id": result.node_id,
-                "error": result.error,
-                "duration": round(duration, 3),
-                "diagnostics": diagnostics,
-                "outputs": [
-                    {
-                        "node_id": output.node_id,
-                        "activation_id": output.activation_id,
-                        "text": output.value.text,
-                        "data": output.value.data,
-                    }
-                    for output in result.outputs
-                ],
-            }
-        )
+        headless.write_json(workflow_result_payload(result, diagnostics, session_id=session_id, duration=duration))
     else:
         text = "\n\n".join(output.value.text for output in result.outputs)
         # Node output can carry model text: neutralize terminal control
