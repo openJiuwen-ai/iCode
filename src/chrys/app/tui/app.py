@@ -15,6 +15,7 @@ import contextlib
 import inspect
 import logging
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from importlib import import_module
@@ -73,6 +74,7 @@ from chrys.app.tui.support.gc_freeze import (
     GcReclaimReason,
     GcReclaimRequested,
 )
+from chrys.app.tui.terminal.posix_driver import write_after_run
 from chrys.app.tui.terminal.program_status import ProgramStatusReporter
 from chrys.app.tui.terminal.title import (
     running_under_textual_web_driver,
@@ -262,21 +264,18 @@ def _restore_terminal_after_run(app: ChrysApp) -> None:
     if running_under_textual_web_driver():
         return
 
-    import sys
-
     reset = _TERMINAL_MODE_RESET
     # Include alt-screen exit only when Textual exited normally. On error exit,
     # Textual already sent \x1b[?1049l in stop_application_mode() before
     # printing the traceback to stderr.
     if app._return_code == 0:
         reset += "\x1b[?1049l"  # Exit alt screen
-    sys.stderr.write(reset)
-    sys.stderr.flush()
+    write_after_run(reset)
 
 
 def _reset_terminal_title_after_run() -> None:
     """Leave the host shell with a cwd title instead of the last prompt preview."""
-    set_terminal_title_for_current_cwd()
+    set_terminal_title_for_current_cwd(writer=write_after_run)
 
 
 def _print_settings_save_failure(app: ChrysApp) -> None:
@@ -284,12 +283,8 @@ def _print_settings_save_failure(app: ChrysApp) -> None:
     if app.settings_save_failure is None:
         return
 
-    import sys
-
     message = render_str(app.localizer, _SETTINGS_SAVE_FAILED.bind(reason=app.settings_save_failure))
-    with contextlib.suppress(OSError, ValueError):  # A closed terminal, or a closed stderr, shows nothing.
-        sys.stderr.write(f"{message}\n")
-        sys.stderr.flush()
+    write_after_run(f"{message}\n")
 
 
 class ChrysApp(TuiVariableDefaultsMixin, App):
@@ -593,6 +588,17 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
     def _web_host(self) -> bool:
         """Honor both a running web driver and one selected before startup."""
         return self.is_web or running_under_textual_web_driver()
+
+    def get_driver_class(self) -> type[Driver]:
+        driver = super().get_driver_class()
+        if TEXTUAL_VERSION == "8.2.7" and sys.platform != "win32":
+            from textual.drivers.linux_driver import LinuxDriver
+
+            if driver is LinuxDriver:
+                from chrys.app.tui.terminal.posix_driver import PosixDriver
+
+                return PosixDriver
+        return driver
 
     def _build_driver(self, headless: bool, inline: bool, mouse: bool, size: tuple[int, int] | None) -> Driver:
         driver = super()._build_driver(headless, inline, mouse, size)
