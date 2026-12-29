@@ -14,6 +14,8 @@ an interactive login. Run this command on your own machine, replacing
 icode remote -C /srv/project -- ssh -T -o BatchMode=yes dev icode acp
 ```
 
+If the host returns an incompatible ACP protocol version, the terminal stops before creating or restoring a session.
+
 To request a sandbox on the host, append `--sandbox` to `icode acp` after the separator. The status line shows the sandbox state reported at connection time.
 
 Everything after `--` is a command you trust. Its standard input and output
@@ -26,20 +28,25 @@ Press Enter to send. Further typing stays in the next draft. Shift+Enter adds
 a line break, including before the input to `/workflow ID` or `/retry`.
 When idle, Ctrl+C copies selected text. During a turn or workflow, Ctrl+C
 cancels it, including while an approval or question is open. If you cancel
-before sending or while iCode asks for confirmation to submit your message,
-the message stays out of the conversation. It returns to the editor unless
-you've started a new draft. `/retry` still targets the previous interrupted
-or failed turn. Press Ctrl+Q to exit.
+before a turn starts or a retry resumes, or if iCode rejects your input,
+the message or retry note stays out of the conversation. It returns to the
+editor unless you've started a new draft. `/retry` still targets the
+previous interrupted or failed turn. Press Ctrl+Q to exit.
 
 Type `/help` for supported commands. Leading spaces are ignored when checking
 commands. Unknown commands stay local. Use `//` at the start of a message
 to send a literal slash.
 
 - `/approval` lists modes. `/approval manual` changes this session only.
-- `/retry` resumes an interrupted or failed turn, optionally with a note.
+- `/retry` resumes an interrupted or failed turn, optionally with a note. If the note references an image, the host rejects it without resuming the turn. Remove the image reference and retry.
 - `/workflows` lists workflows. `/workflow ID [input]` runs a built-in or a
   workflow already confirmed on the host.
 
+A completed sub-agent card marked as not included in the reply means the main model did not receive that report.
+
+While restoring history, the terminal pauses reading when its display buffer
+fills. During a live turn, a full buffer causes the terminal to disconnect
+to avoid showing an incomplete result as final.
 If disconnected, check the result on the host before repeating any action.
 Nothing is resent automatically. To restore a session, insert `-s FULL_UUID`
 before `--`, using the ID shown in the status line. File attachments, profile

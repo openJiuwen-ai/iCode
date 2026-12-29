@@ -402,7 +402,8 @@ async def test_settings_reload_can_finish_an_ordinary_edit_after_the_first_rebui
 
     await bus.subscribe(SettingsReload, respond)
     await controller.on_agent_config_result("updated")
-    await controller.reload_settings(SettingsReload())
+    receipt = await controller.reload_settings(SettingsReload())
+    assert receipt.applied and receipt.refreshed_agent == ("Alpha", "0123456789ab")
     await controller.on_agent_config_result("")
     assert len(calls) == 2
 

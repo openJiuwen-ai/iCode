@@ -2835,6 +2835,11 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         )
         self._sync_waiting_row()
 
+    def mark_report_unsent(self, call_id: str, run_id: str) -> None:
+        """Apply a remote delivery update to the original tool group."""
+        if group := self._tool_groups_by_call_id.get(call_id):
+            group.mark_report_unsent(call_id, run_id)
+
     def update_tool_progress(
         self,
         call_id: str,

@@ -78,7 +78,12 @@ from .errors import (
     classify_acp_error,
     is_best_effort_option_rejection,
 )
-from .protocol import _validate_payload_caps, _validate_request_payload_caps, sdk_field_values
+from .protocol import (
+    _validate_payload_caps,
+    _validate_request_payload_caps,
+    sdk_field_values,
+    supports_protocol_version,
+)
 from .protocol import encode_protocol_json as encode_protocol_json
 from .protocol import parse_protocol_json as parse_protocol_json
 from .protocol import validate_json_rpc_envelope as validate_json_rpc_envelope
@@ -246,8 +251,7 @@ class AcpAgentClient:
                     client_info=self._spec.client_info,
                 )
                 raw_result = self._require_store().latest_raw_result(_INITIALIZE_METHOD)
-                raw_version = raw_result.get("protocolVersion") if raw_result is not None else None
-                if type(raw_version) is not int or raw_version != PROTOCOL_VERSION:
+                if not supports_protocol_version(raw_result):
                     raise AcpConfigError("The ACP agent returned an unsupported protocol version.")
                 self._agent_info = initialize.agent_info
                 self._auth_methods = tuple(initialize.auth_methods or ())

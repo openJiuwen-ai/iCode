@@ -16,12 +16,14 @@ from textual.widgets import Static
 
 from chrys.app.tui.remote import RemoteApp, _Permission
 from chrys.app.tui.screens.dialogs.ask_user import AskUserDialog
-from chrys.app.tui.widgets.chat.messages import AgentMessage, InterruptedMessage, UserMessage
+from chrys.app.tui.widgets.chat.messages import AgentMessage, InterruptedMessage, SystemMessage, UserMessage
 from tests.app.acp.test_chrys_in_chrys import _ScriptedOpenAiServer, _workflow_workspace
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
 
 
-async def _cancel_during_mount(app: RemoteApp, pilot: Pilot, monkeypatch: pytest.MonkeyPatch) -> None:
+async def _cancel_during_mount(
+    app: RemoteApp, pilot: Pilot, monkeypatch: pytest.MonkeyPatch, *, disconnect: bool = False
+) -> None:
     mounting = asyncio.Event()
     release = asyncio.Event()
     mount = app.chat.mount_transcript_widget
@@ -40,8 +42,12 @@ async def _cancel_during_mount(app: RemoteApp, pilot: Pilot, monkeypatch: pytest
         patch.setattr(app.chat, "mount_transcript_widget", delayed_mount)
         await pilot.press("enter")
         await wait_for(mounting.is_set)
-        await pilot.press("ctrl+c")
+        if not disconnect:
+            await pilot.press("ctrl+c")
         release.set()
+        if disconnect:
+            # Resume the worker ahead of the UI's disconnect handler.
+            app.remote._state.reject_all_outgoing(ConnectionError("EOF"))
         await wait_for(lambda: not app._busy)
     assert app.entry.text == draft
     assert app.chat.toc_items == toc
@@ -93,26 +99,49 @@ async def test_terminal_approves_asks_cancels_and_retries(tmp_path: Path, monkey
             assert isinstance(app.chat.failed_turn_status(), InterruptedMessage)
             app.entry.text = "never sent"
             await _cancel_during_mount(app, pilot, monkeypatch)
-            # The next message reaches the host but is cancelled before it opens a turn.
+            # Neither a new prompt nor a retry note can replace the previous
+            # interruption until the host actually accepts it.
             previous = app.chat.failed_turn_status()
             toc = app.chat.toc_items
             requests = len(server.main_requests)
-            app.entry.text = "needs confirmation"
+            for draft, key in (
+                ("needs confirmation", "ctrl+c"),
+                ("needs confirmation", "enter"),
+                ("/retry needs confirmation", "ctrl+c"),
+                ("/retry needs confirmation", "enter"),
+            ):
+                app.entry.text = draft
+                await pilot.press("enter")
+                await wait_for(
+                    lambda: isinstance(app.screen, _Permission) and app.screen.is_mounted,
+                    timeout=ENGINE_TURN_TIMEOUT,
+                    description="submit hook",
+                )
+                assert app.screen.call.tool_call_id.startswith("hook-confirm-")
+                await pilot.press(key)
+                await wait_for(lambda: not app._busy, timeout=ENGINE_TURN_TIMEOUT)
+                assert len(server.main_requests) == requests
+                assert app.entry.text == draft
+                assert app.chat.toc_items == toc
+                assert app.chat.failed_turn_status() is previous and previous.display
+                assert [m.text for m in app.chat.query(UserMessage)] == ["write and ask"]
+            (workspace / "shot.png").write_bytes(b"image")
+            app.entry.text = "look @shot.png"
             await pilot.press("enter")
-            await wait_for(
-                lambda: isinstance(app.screen, _Permission) and app.screen.is_mounted,
-                timeout=ENGINE_TURN_TIMEOUT,
-                description="submit hook",
-            )
-            assert app.screen.call.tool_call_id.startswith("hook-confirm-")
-            await pilot.press("ctrl+c")
             await wait_for(lambda: not app._busy, timeout=ENGINE_TURN_TIMEOUT)
-            assert len(server.main_requests) == requests
-            assert app.entry.text == "needs confirmation"
-            assert app.chat.toc_items == toc
-            assert app.chat.failed_turn_status() is previous
-            assert previous.display
+            assert app.entry.text == "look @shot.png"
             assert [m.text for m in app.chat.query(UserMessage)] == ["write and ask"]
+            assert app.chat.failed_turn_status() is previous and previous.display
+            assert sum("shot.png" in str(m.content) for m in app.chat.query(SystemMessage)) == 1
+            draft = "/retry review @shot.png"
+            app.entry.text = draft
+            await pilot.press("enter")
+            await wait_for(lambda: not app._busy, timeout=ENGINE_TURN_TIMEOUT)
+            assert app.entry.text == draft
+            assert app.chat.failed_turn_status() is previous and previous.display
+            assert len(server.main_requests) == requests
+            assert sum("shot.png" in str(m.content) for m in app.chat.query(SystemMessage)) == 2
+            assert not any("shot.png" in m.text for m in app.chat.query(AgentMessage))
             app.entry.text = "/retry"
             await pilot.press("enter")
             await wait_for(
@@ -295,9 +324,89 @@ reply(read(), sessionId=str(os.getpid()))
 """
 
 
+@pytest.mark.parametrize(
+    ("replay", "status", "label"),
+    [
+        (False, "completed", "Completed"),
+        (True, "failed", "Failed"),
+        (False, "cancelled", "Interrupted"),
+        (True, "unknown", "Status unavailable"),
+    ],
+)
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_cancellation_without_turn_metadata_on_a_standard_peer_keeps_the_prompt() -> None:
-    peer = _PEER + 'reply(read(), stopReason="cancelled")\nreply(read())'
+async def test_remote_report_unsent_survives_card_remount(replay: bool, status: str, label: str) -> None:
+    from acp import schema, start_tool_call
+
+    from chrys.app.acp.bridge import delegation_terminal_update
+    from chrys.app.tui.widgets.chat.tool_call import ToolCall, ToolCardHeader, ToolGroup
+    from tests.support.tui_helpers import open_process_for
+
+    app = RemoteApp([sys.executable, "-u", "-c", _PEER + "reply(read())"], "/remote")
+    async with app.run_test(size=(110, 36)) as pilot:
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        for call_id in ("one", "two"):
+            await app.update_session(start_tool_call(call_id, "Review", kind="other", status="in_progress"))
+        await app.update_session(delegation_terminal_update("one", "r1", "Review", "completed", "First", ""))
+        await app.update_session(
+            delegation_terminal_update("two", "r2", "Review", status, "Second", "parent", unsent=replay)
+        )
+        group = app.chat.query_one(ToolGroup)
+        open_process_for(group)
+        group.collapsed = False
+        await group.wait_for_replay_content()
+
+        def check_cards(*, marked: bool) -> None:
+            first, second = group.query(ToolCall)
+            assert first.is_mounted and second.is_mounted
+            assert first.status == "complete"
+            assert second.canonical_status == ("interrupted" if status in {"cancelled", "unknown"} else status)
+            assert str(first.query_one("#tc-body", Static).content) == "First"
+            assert str(second.query_one("#tc-body", Static).content) == "Second"
+            assert "Not included in reply" not in str(first.query_one(ToolCardHeader).content)
+            header = str(second.query_one(ToolCardHeader).content)
+            assert label in header
+            assert header.count("Not included in reply") == int(marked)
+
+        if not replay:
+
+            def patch(call_id: str) -> schema.ToolCallProgress:
+                return schema.ToolCallProgress(
+                    sessionUpdate="tool_call_update",
+                    toolCallId=call_id,
+                    field_meta={"chrys": {"runId": "r2", "reportUnsent": True}},
+                )
+
+            await app.update_session(patch("one"))
+            check_cards(marked=False)
+            await app.update_session(patch("two"))
+            await app.update_session(patch("two"))
+        check_cards(marked=True)
+        group.collapsed = True
+        await wait_for(lambda: not group.query(ToolCall), pilot=pilot)
+        group.collapsed = False
+        await group.wait_for_replay_content()
+        check_cards(marked=True)
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_peer_without_turn_metadata_keeps_cancelled_prompt_and_separates_retries() -> None:
+    peer = (
+        _PEER
+        + """
+reply(read(), stopReason="cancelled")
+retry = read()
+params = {"sessionId": str(os.getpid()), "code":"hook_blocked", "message":"Not permitted"}
+print(json.dumps(dict(jsonrpc="2.0", method="_chrys/warning", params=params)), flush=True)
+reply(retry, stopReason="refusal")
+for text, reason in (("Refused.", "refusal"), ("Second answer.", "end_turn")):
+    retry = read()
+    chunk = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
+    params = {"sessionId": str(os.getpid()), "update": chunk}
+    print(json.dumps(dict(jsonrpc="2.0", method="session/update", params=params)), flush=True)
+    reply(retry, stopReason=reason)
+reply(read())
+"""
+    )
     app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
     async with app.run_test() as pilot:
         await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
@@ -306,7 +415,20 @@ async def test_cancellation_without_turn_metadata_on_a_standard_peer_keeps_the_p
         await wait_for(lambda: not app._busy)
         assert app.entry.text == ""
         assert app.chat.query_one(UserMessage).text == "in progress"
-        assert isinstance(app.chat.failed_turn_status(), InterruptedMessage)
+        interrupted = app.chat.failed_turn_status()
+        assert isinstance(interrupted, InterruptedMessage)
+
+        app.entry.text = "/retry blocked"
+        await pilot.press("enter")
+        await wait_for(lambda: not app._busy)
+        assert app.chat.failed_turn_status() is interrupted
+        assert app.entry.text == "/retry blocked"
+
+        for text in ("/retry with a note", "/retry"):
+            app.entry.text = text
+            await pilot.press("enter")
+            await wait_for(lambda: not app._busy)
+        assert [m.format_agent_response_copy() for m in app.chat.query(AgentMessage)] == ["Refused.", "Second answer."]
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
@@ -465,3 +587,137 @@ async def test_withdrawal_under_command_palette_leaves_only_the_chat(permission:
             assert isinstance(app.screen, CommandPalette)
             await pilot.press("escape")
             await wait_for(lambda: app.screen is chat, pilot=pilot)
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_permission_and_expiry_in_one_read_do_not_leave_a_dialog() -> None:
+    peer = (
+        _PEER
+        + r"""
+prompt = read()
+sid = prompt["params"]["sessionId"]
+tool = {"toolCallId":"write1", "title":"Write"}
+request = dict(id=8, method="session/request_permission", params={"sessionId":sid,"toolCall":tool,
+    "options":[{"optionId":"deny","kind":"reject_once","name":"Deny"}]})
+expired = dict(method="session/update", params={"sessionId":sid,"update":{
+    "sessionUpdate":"tool_call_update","toolCallId":"write1","status":"failed"}})
+print("\n".join(json.dumps(dict(jsonrpc="2.0", **row)) for row in [request, expired]), flush=True)
+assert read()["result"]["outcome"]["outcome"] == "cancelled"
+reply(prompt, stopReason="end_turn")
+reply(read())
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online)
+        app.entry.text = "write"
+        await pilot.press("enter")
+        await wait_for(lambda: not app._busy)
+        assert app._online and not app._dialogs and not isinstance(app.screen, _Permission)
+
+
+@pytest.mark.parametrize("draft", ["not sent yet", "/retry with a note"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_disconnect_before_dispatch_restores_draft(monkeypatch: pytest.MonkeyPatch, draft: str) -> None:
+    app = RemoteApp([sys.executable, "-u", "-c", _PEER + "sys.stdin.readline()"], "/remote")
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        app.entry.text = draft
+        if draft.startswith("/retry"):
+            app.action_submit()
+            app.remote._state.reject_all_outgoing(ConnectionError("EOF"))
+            await wait_for(lambda: not app._busy)
+            assert app.entry.text == draft
+        else:
+            await _cancel_during_mount(app, pilot, monkeypatch, disconnect=True)
+
+
+@pytest.mark.parametrize("draft", ["next question", "/retry with a note"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_disconnect_stops_submission_while_last_notice_renders(monkeypatch, draft: str) -> None:
+    peer = (
+        _PEER
+        + """
+reply(read(), stopReason="end_turn")
+params = {"sessionId": str(os.getpid()), "code":"other", "message":"Last update"}
+print(json.dumps(dict(jsonrpc="2.0", method="_chrys/warning", params=params)), flush=True)
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+    rendering, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_notice(text):
+        rendering.set()
+        await release.wait()
+
+    async with app.run_test():
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        monkeypatch.setattr(app.chat, "add_system", slow_notice)
+        app.entry.text = "first"
+        app.action_submit()
+        app.entry.text = draft
+        await rendering.wait()
+        await app.remote._agent._conn._recv_task
+        await wait_for(lambda: not app._busy)
+        app.action_submit()
+        assert app.entry.text == draft
+        assert app.entry.disabled
+        release.set()
+        await app._connection
+        assert [m.text for m in app.chat.query(UserMessage)] == ["first"]
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_remote_refused_retry_keeps_draft_if_peer_exits_during_render(monkeypatch) -> None:
+    peer = (
+        _PEER
+        + """
+retry = read()
+params = {"sessionId": str(os.getpid()), "code":"hook_blocked", "message":"Not permitted"}
+print(json.dumps(dict(jsonrpc="2.0", method="_chrys/warning", params=params)), flush=True)
+reply(retry, stopReason="refusal")
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+
+    async def slow_warning(text):
+        await asyncio.Event().wait()
+
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        monkeypatch.setattr(app.chat, "add_system", slow_warning)
+        app.entry.text = "/retry change it"
+        await pilot.press("enter")
+        await wait_for(lambda: not app._online and not app._busy)
+        assert app.entry.text == "/retry change it"
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_display_failure_ends_running_tools(monkeypatch) -> None:
+    from chrys.app.tui.widgets.chat.tool_call import ToolGroup
+
+    peer = (
+        _PEER
+        + """
+prompt = read()
+def update(kind, **fields):
+    params = {"sessionId":prompt["params"]["sessionId"], "update":{"sessionUpdate":kind,"toolCallId":"t", **fields}}
+    print(json.dumps(dict(jsonrpc="2.0", method="session/update", params=params)), flush=True)
+update("tool_call", title="Read", status="in_progress")
+update("tool_call_update", status="completed")
+reply(prompt, stopReason="end_turn")
+sys.stdin.read()
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+
+    async def broken_result(*args, **kwargs):
+        raise ValueError("cannot render tool result")
+
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        monkeypatch.setattr(app.chat, "add_tool_result", broken_result)
+        app.entry.text = "read"
+        await pilot.press("enter")
+        await wait_for(lambda: not app._online and not app._busy and app.chat.failed_turn_status() is not None)
+        assert app.chat.query_one(ToolGroup).all_complete

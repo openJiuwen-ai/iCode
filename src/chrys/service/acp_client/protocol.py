@@ -10,6 +10,8 @@ import json
 import math
 from typing import Any, Literal
 
+from acp import PROTOCOL_VERSION
+
 from chrys.foundation.text.images import MAX_ACP_IMAGE_BYTES
 from chrys.foundation.util.unicode_scalars import find_unpaired_surrogate
 
@@ -39,6 +41,12 @@ _TOOL_UPDATE_KINDS = ("tool_call", "tool_call_update")
 
 _PERMISSION_METHOD = "session/request_permission"
 _ASK_USER_METHOD = "_chrys/request_input"
+
+
+def supports_protocol_version(result: object) -> bool:
+    """Check the raw initialize result before the SDK can coerce true or 1.0 to 1."""
+    version = result.get("protocolVersion") if isinstance(result, dict) else None
+    return type(version) is int and version == PROTOCOL_VERSION
 
 
 def validate_json_scalar_tree(value: Any) -> None:

@@ -34,6 +34,7 @@ if TYPE_CHECKING:
         SettingsHandle,
     )
     from chrys.foundation.i18n import MessageRef
+    from chrys.sdk import SettingsReceipt
     from chrys.service.state.session_migration import MigrationPlan, MigrationReport
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,7 @@ class SettingsCoordinatorCallbacks:
     list_themes: Callable[[], Sequence[str]]
     save_notifications: Callable[[NotificationSettings], None]
     notification_service: Callable[[], NotificationService]
-    reload_settings: Callable[[SettingsReload], Awaitable[None]]
+    reload_settings: Callable[[SettingsReload], Awaitable[SettingsReceipt]]
     turn_lifecycle_task: Callable[[], asyncio.Task[None] | None]
     turn_in_progress: Callable[[], bool]
     apply_approval_defer_while_judging: Callable[[bool], None]
@@ -127,7 +128,6 @@ class SettingsCoordinator:
         self._locale_controller = locale_controller
         self._edits = SettingsEdits(settings_handle)
         self._close_epoch = 0
-        self._ack = False
         self._finalize_task: asyncio.Task[None] | None = None
         self.finalize_failures = 0
         self._last_finalize_error: str | MessageRef | None = None
@@ -143,7 +143,6 @@ class SettingsCoordinator:
         """Remember the open dialog (weakly) so writes and reloads reproject it."""
         self._dialog = weakref.ref(dialog)
         self._dialog_open = True
-        self._edits.prune()
 
     def _reproject_dialog(self) -> None:
         if not self._dialog_open:
@@ -318,9 +317,7 @@ class SettingsCoordinator:
         self._reproject_dialog()
 
     def on_reloaded(self) -> None:
-        """``SettingsReloaded`` arrived, from our finalize task or elsewhere."""
-        if self._finalize_task is not None and asyncio.current_task() is self._finalize_task:
-            self._ack = True
+        """Refresh the view for any reload. Only the command receipt settles edits."""
         missed_sandbox_edit = self._edits.on_reloaded()
         self._reproject_dialog()
         if missed_sandbox_edit and not self._dialog_open:
@@ -354,13 +351,15 @@ class SettingsCoordinator:
                 return
             if not self._edits.begin_reload():
                 return
-            self._ack = False
+            applied = False
             try:
-                await self._callbacks.reload_settings(SettingsReload())
+                receipt = await self._callbacks.reload_settings(SettingsReload())
+                applied = receipt.applied
             finally:
-                if not self._ack:
-                    self._edits.reload_failed()
-            if not self._ack or self._close_epoch == epoch:
+                self._edits.finish_reload(applied)
+            self._reproject_dialog()
+            # A second close owns a new flush even when the first reload was rejected.
+            if self._close_epoch == epoch:
                 return
 
     async def _flush(self) -> None:

@@ -84,6 +84,16 @@ class PromptContentResult:
     contents: list[Any]
 
 
+def _attachment_refusal(errors: list[str], session_id: str | None) -> Error:
+    return Error(
+        code="image_attachment_error",
+        message=format_attachment_error_message(errors),
+        display_message=attachment_error_display(errors),
+        session_id=session_id,
+        refused_input="prompt",
+    )
+
+
 class PromptContentPreparer:
     """Prepare fresh prompt contents and reject unsupported image usage."""
 
@@ -141,14 +151,7 @@ class PromptContentPreparer:
             discovered = self.inspect_image_mentions(text)
         if discovered.errors:
             if self._should_publish(should_publish):
-                await self._bus.publish(
-                    Error(
-                        code="image_attachment_error",
-                        message=format_attachment_error_message(discovered.errors),
-                        display_message=attachment_error_display(discovered.errors),
-                        session_id=event_session_id,
-                    )
-                )
+                await self._bus.publish(_attachment_refusal(discovered.errors, event_session_id))
             return None
         if not discovered.mentions:
             return PromptContentResult(contents=build_user_contents(text, []))
@@ -182,27 +185,13 @@ class PromptContentPreparer:
                 )
         if timeout_errors:
             if self._should_publish(should_publish):
-                await self._bus.publish(
-                    Error(
-                        code="image_attachment_error",
-                        message=format_attachment_error_message(timeout_errors),
-                        display_message=attachment_error_display(timeout_errors),
-                        session_id=event_session_id,
-                    )
-                )
+                await self._bus.publish(_attachment_refusal(timeout_errors, event_session_id))
             return None
         if loaded is None:
             raise RuntimeError("Image attachment loading did not produce a result.")
         if loaded.errors:
             if self._should_publish(should_publish):
-                await self._bus.publish(
-                    Error(
-                        code="image_attachment_error",
-                        message=format_attachment_error_message(loaded.errors),
-                        display_message=attachment_error_display(loaded.errors),
-                        session_id=event_session_id,
-                    )
-                )
+                await self._bus.publish(_attachment_refusal(loaded.errors, event_session_id))
             return None
         return PromptContentResult(contents=build_user_contents(text, loaded.attachments))
 
@@ -280,6 +269,7 @@ class PromptContentPreparer:
         await self._bus.publish(
             Error(
                 code="vision_unsupported",
+                refused_input="prompt",
                 message=format_vision_unsupported_message(self._current.manifest.runtime_details.model.name, images),
                 display_message=vision_unsupported_display(self._current.manifest.runtime_details.model.name, images),
                 session_id=self._session.session_id if session_id is None else session_id,
