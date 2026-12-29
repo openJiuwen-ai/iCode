@@ -16,6 +16,7 @@ from chrys.service.profiles.coercion import coerce_bool
 from chrys.service.profiles.file_scan import (
     ProfileDirScan,
     ProfileLoadError,
+    ProfileParseCache,
     is_filename_safe_profile_name,
     read_profile_bytes,
     read_profile_mapping,
@@ -333,9 +334,11 @@ def read_profile_dir(directory: Path) -> ProfileDirScan[ModelProfile]:
         return scan_profile_dir(directory)
 
 
-def scan_profile_dir(directory: Path | None, *, tracked_paths: Iterable[Path] = ()) -> ProfileDirScan[ModelProfile]:
+def scan_profile_dir(
+    directory: Path | None, *, tracked_paths: Iterable[Path] = (), cache: ProfileParseCache[ModelProfile] | None = None
+) -> ProfileDirScan[ModelProfile]:
     scan = scan_profiles(
-        directory, _parse_profile, ModelProfileLoadError, skip_hidden=False, tracked_paths=tracked_paths
+        directory, _parse_profile, ModelProfileLoadError, skip_hidden=False, tracked_paths=tracked_paths, cache=cache
     )
     for path, issue in scan.invalid.items():
         logger.warning("Skipping invalid model profile %s: %s", path, issue.reason)

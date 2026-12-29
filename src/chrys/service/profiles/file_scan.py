@@ -37,6 +37,11 @@ def profile_file_view(files: RollbackFiles | None) -> Generator[None]:
         yield
 
 
+def is_projected_profile_view() -> bool:
+    """Whether profile reads currently include a pending rollback."""
+    return _PROFILE_FILES.get() is not None
+
+
 # A diagnostic re-read — "why did this selector miss?" — must not repeat the
 # WARNING/ERROR the first read already emitted.  One filter per logger, shared
 # by agents and models, keyed off a ContextVar so the normal listing still speaks.
@@ -177,6 +182,11 @@ def profile_fingerprint(path: Path) -> str | None:
         return None
 
 
+# The exact spelling matters when the filename supplies the model ID, even
+# on a case-insensitive filesystem. Only successful parses can be reused.
+type ProfileParseCache[P] = dict[str, tuple[str, P]]
+
+
 def scan_profiles[P](
     directory: Path | None,
     parse: Callable[[Path, str], P],
@@ -184,11 +194,14 @@ def scan_profiles[P](
     *,
     skip_hidden: bool,
     tracked_paths: Iterable[Path] = (),
+    cache: ProfileParseCache[P] | None = None,
 ) -> ProfileDirScan[P]:
     """Keep the fingerprint of the bytes parsed, including malformed documents.
 
     A genuinely absent directory is empty. A listing failure cannot establish
     deletion, including a failure after the filesystem returned some entries.
+    An optional caller-owned cache is specific to one parser. Always read the
+    current bytes (including rollback projections) before consulting it.
     """
     scan = ProfileDirScan[P](directory=directory)
     files = _PROFILE_FILES.get()
@@ -218,8 +231,15 @@ def scan_profiles[P](
             scan.fingerprints[path] = None
             try:
                 raw = files.read_bytes(path, read_profile_bytes) if files else read_profile_bytes(path)
-                scan.fingerprints[path] = digest_bytes(raw)
-                profile = parse(path, decode_bytes(raw, errors="strict"))
+                fingerprint = digest_bytes(raw)
+                scan.fingerprints[path] = fingerprint
+                cached = cache.get(str(path)) if cache is not None else None
+                if cached is not None and cached[0] == fingerprint:
+                    profile = cached[1]
+                else:
+                    profile = parse(path, decode_bytes(raw, errors="strict"))
+                    if cache is not None and fingerprint is not None:
+                        cache[str(path)] = (fingerprint, profile)
             except (OSError, UnicodeError, RecursionError, OverflowError, load_error) as exc:
                 if isinstance(exc, FileNotFoundError) and path.parent != directory:
                     # A tracked file, unlike a listed one, may already have been removed.

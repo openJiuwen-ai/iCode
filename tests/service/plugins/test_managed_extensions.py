@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -16,11 +17,12 @@ from chrys.foundation.models.session_env import SessionEnvironment
 from chrys.foundation.platform import get_platform
 from chrys.foundation.tool_call_context import get_tool_context
 from chrys.service.extension_runtime import current_extension_scope
+from chrys.service.plugins import bindings
 from chrys.service.plugins.bindings import BindingEdit
 from chrys.service.plugins.managed_extensions import check_loaded_extensions, prepare_extensions, prepared_extension
 from chrys.service.plugins.plan import apply_plan, plan_configure, plan_disable, plan_install
 from chrys.service.plugins.resolver import resolve_effective_view, verify_managed_admission
-from chrys.service.plugins.runtime import read_catalog
+from chrys.service.plugins.runtime import Selection, read_catalog
 from chrys.service.profiles.agents.schema import ToolsConfig
 from chrys.service.tools.packs import ToolBuild, assemble_extensions
 from tests.service.plugins._extensions import attach_conflicting_tools
@@ -71,6 +73,37 @@ def _install(tmp_path: Path, *, module: str = _MODULE, manifest: str = _MANIFEST
     attach = plan_configure(directory, "acme/check", scope="user", bindings=edit)
     apply_plan(directory, attach, confirm_digest=attach.plan_digest)
     return directory
+
+
+def test_admission_detects_consumer_change_between_plugins(tmp_path: Path) -> None:
+    directory = _install(tmp_path)
+    other = tmp_path / "other"
+    other.mkdir()
+    attach_conflicting_tools(other, "second_check", consumer="QA")
+    catalog = read_catalog(tmp_path)
+    assert set(catalog.extensions) == {"chat:Code", "chat:QA"}
+    admission = catalog.admission(Selection("QA", (), ()))
+
+    def verify() -> bool:
+        return verify_managed_admission(
+            directory, str(tmp_path), skill_pins=None, shortcut_pin=None, admission=admission
+        )
+
+    assert verify()
+    read = bindings.native_consumers
+
+    def change_after_read():
+        result = read()
+        agents = directory / "agents"
+        agents.mkdir(parents=True, exist_ok=True)
+        (agents / "QA.yaml").write_text("name: QA\nid: replacement\n", encoding="utf-8")
+        return result
+
+    with patch.object(bindings, "native_consumers", change_after_read):
+        assert not verify()
+    updated = read_catalog(tmp_path)
+    assert set(updated.extensions) == {"chat:Code"}
+    assert "chat:QA" in updated.blocked
 
 
 def test_attached_extensions_keep_order_across_configure(tmp_path: Path) -> None:
