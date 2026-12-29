@@ -499,6 +499,8 @@ source and plugin bindings on the host. A remote request cannot grant trust.
   `requestId`. Close only that pending question and return `{"cancelled": true}`
   to its callback. A retry has a new request ID. Agent node approvals use independent
   permission cards with `workflowSessionId` and `invocationId` in `_meta.chrys`.
+  For delegated tools and hook confirmations, these fields identify the parent
+  node while `runId` and `profile` identify the sub-agent.
   A card settles when the decision is made, independently of tool execution.
 
 Admission failures are RPC errors. After acceptance, the terminal response

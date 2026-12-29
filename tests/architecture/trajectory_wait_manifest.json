@@ -3002,14 +3002,18 @@
         ["sync_primitive", "async with self._run_lock", "unresolved"],
         ["async_context", "async with self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY)", "unresolved"],
         ["awaitable", "await self._engine.prepare()", "unresolved"],
-        ["awaitable", "await self._bus.publish(request)", "unresolved"],
         ["async_iteration", "async for event in stream", "unresolved"],
         ["future", "await deadline_task", "unresolved"],
         ["shield", "await asyncio.shield(workflows.abandon_active())", "unresolved"],
-        ["shield", "await asyncio.shield(workflows.wait_idle())", "unresolved"]
+        ["shield", "await asyncio.shield(workflows.wait_idle())", "unresolved"],
+        ["awaitable", "await publisher", "unresolved"],
+        ["awaitable", "await publisher", "unresolved"]
       ],
       "ChrysSessionHost.iter_workflow_events.enforce_deadline": [
         ["sleep", "await asyncio.sleep(timeout)", "unresolved"]
+      ],
+      "ChrysSessionHost.iter_workflow_events.publish_request": [
+        ["awaitable", "await self._bus.publish(request)", "unresolved"]
       ],
       "ChrysSessionHost.load_workflow_session": [
         ["awaitable", "await self._state_store.resolve_startup_session(session_id)", "unresolved"],

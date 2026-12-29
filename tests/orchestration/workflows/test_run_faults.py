@@ -1462,6 +1462,29 @@ async def test_a_replayed_acceptance_for_an_earlier_request_is_not_narrated_as_t
         await host.shutdown()
 
 
+async def test_workflow_drains_progress_while_a_request_subscriber_waits_for_completion(tmp_path: Path) -> None:
+    project = make_workdir(tmp_path)
+    burst = python_workflow(
+        "async def emit(value, ctx):\n    for i in range(100):\n        ctx.emit(str(i))\n    return 'ok'\n", "emit"
+    )
+    write_workflow(project, "burst", burst)
+    host = make_host(tmp_path, project=project)
+
+    async def wait_for_run(_request: WorkflowRunRequest) -> None:
+        await host.engine.workflows.wait_idle()
+
+    try:
+        await host.engine.prepare()
+        await confirm(host, "burst")
+        await host.event_bus.subscribe(WorkflowRunRequest, wait_for_run)
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+            result, events = await run(host, "burst")
+        assert result.outcome.value == "completed"
+        assert [e.ordinal for e in of_type(events, WorkflowNodeOutput) if e.kind == "emit"] == list(range(1, 101))
+    finally:
+        await host.shutdown()
+
+
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_a_caller_cancelled_while_its_request_is_still_being_published_gives_up_its_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1500,6 +1523,11 @@ async def test_a_caller_cancelled_while_its_request_is_still_being_published_giv
                 description="the node is running",
                 timeout=ENGINE_TEST_WAIT_TIMEOUT,
             )
+            await wait_for(
+                lambda: host.workflow_session_id,
+                description="the host consumes acceptance while publication is held",
+                timeout=ENGINE_TEST_WAIT_TIMEOUT,
+            )
             run_id = host.engine.workflows.active_run_id
             assert run_id is not None
             caller.cancel()
@@ -1511,7 +1539,7 @@ async def test_a_caller_cancelled_while_its_request_is_still_being_published_giv
                 (run_id, "cancelled", "shutdown")
             ]
         release.set()
-        result, _events = await run(host, "chain", input_text="next")
+        result, _events = await run(host, "chain", input_text="next", new_session=True)
         assert result.outcome.value == "completed"
     finally:
         release.set()

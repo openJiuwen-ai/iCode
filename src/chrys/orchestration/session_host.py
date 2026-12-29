@@ -1048,16 +1048,23 @@ class ChrysSessionHost:
                 if workflows.active_request_id == request_id:
                     timed_out = workflows.cancel_active(reason=REASON_DEADLINE_EXCEEDED)
 
+            async def publish_request() -> None:
+                try:
+                    await self._bus.publish(request)
+                except Exception, asyncio.CancelledError:
+                    # Publication can stop before the coordinator sends an admission reply.
+                    stream.finish(discard=True)
+                    raise
+
             # Own a timer independently of iterator consumption: never put a timeout context across yield.
             deadline_task = (
                 asyncio.create_task(enforce_deadline(), name=f"chrys.workflow.deadline.{request_id}")
                 if timeout > 0
                 else None
             )
+            # A request listener may wait for the run to finish. Drain its bounded stream concurrently.
+            publisher = asyncio.create_task(publish_request(), eager_start=True)
             try:
-                # Published inside the try: a subscriber behind the coordinator can hold the publish open after
-                # the run was admitted, and a cancellation landing there must still give the run up below.
-                await self._bus.publish(request)
                 async for event in stream:
                     node_activity = include_node_activity and allows_workflow_node_event(event)
                     if not node_activity and not allows_headless_event(event):
@@ -1118,6 +1125,8 @@ class ChrysSessionHost:
                 self._turn_stream = None
                 # Let a backpressured producer finish before we wait for it.
                 stream.finish(discard=True)
+                abandoned = not finished and not rejected
+                cancelled_publisher = abandoned and publisher.cancel()
                 if deadline_task is not None:
                     deadline_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -1125,9 +1134,14 @@ class ChrysSessionHost:
                 # Only this request's run is ours to give up; a refused request leaves the active run alone.
                 workflows = self._engine.workflows
                 if workflows.active_request_id == request_id:
-                    if not finished and not rejected:
+                    if abandoned:
                         await asyncio.shield(workflows.abandon_active())
                     await asyncio.shield(workflows.wait_idle())
+                if cancelled_publisher:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await publisher
+                else:
+                    await publisher
 
     async def run_workflow_until_final(
         self,

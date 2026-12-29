@@ -72,20 +72,27 @@ def child_permission_identity(
     event: ApprovalRequest | HookConfirmationRequest, aliases: dict[str, str] | None
 ) -> tuple[str, dict[str, str]]:
     """The hook run and a nested tool id are not delegation identities."""
-    if event.origin is None:
+    origin = event.origin
+    if origin is None:
         return "", {}
-    if event.origin.kind == "workflow_node":
+    root = origin.root
+    owner = (
+        {"workflowSessionId": root.session_id, "invocationId": root.invocation_id}
+        if root.kind == "workflow_node"
+        else {}
+    )
+    if origin.kind == "workflow_node":
         label = event.caller_name or "Workflow node"
-        return f"{label} — ", {"workflowSessionId": event.origin.session_id, "invocationId": event.origin.invocation_id}
-    if event.origin.kind != "sub_agent":
+        return f"{label} — ", owner
+    if origin.kind != "sub_agent":
         return "", {}
-    run_id = event.origin.invocation_id
+    run_id = origin.invocation_id
     aliases = aliases or {}
     alias = aliases.get(run_id) or event.caller_name or "Sub-agent"
     short = run_id[:6]
     if any(other != run_id and other.startswith(short) for other in aliases):
         short = run_id
-    return f"{alias} · {short} — ", {"runId": run_id, "profile": alias}
+    return f"{alias} · {short} — ", {**owner, "runId": run_id, "profile": alias}
 
 
 async def settle_permission_card(
