@@ -739,9 +739,11 @@ async def test_pasting_a_whole_call_refreshes_the_template_before_direct_send(
         assert published.described() == [("UserMessage", ("New " + argument).rstrip())]
 
 
-@pytest.mark.parametrize("query", ["/zzone", "/zz"], ids=["exact", "partial"])
-async def test_paste_and_enter_in_one_burst_use_the_updated_shortcut(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str
+@pytest.mark.parametrize(
+    ("source", "query"), [("paste", "/zzone"), ("paste", "/zz"), ("keys", "/zzone"), ("history", "/zzone")]
+)
+async def test_enter_uses_the_updated_shortcut_before_the_list_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, query: str
 ) -> None:
     _global_shortcut("zzone", "Old")
     app, published = await _app_with_bus(tmp_path, direct_send=True)
@@ -751,7 +753,14 @@ async def test_paste_and_enter_in_one_burst_use_the_updated_shortcut(
             lambda: main._suggestions._shortcuts() is not None, pilot=pilot, description="initial shortcut cached"
         )
         _global_shortcut("zzone", "New")
-        app.post_message(events.Paste(query))
+        if source == "history":
+            chat.add_to_history(query)
+            await pilot.press("up")
+        elif source == "keys":
+            for char in query:
+                app.post_message(events.Key("slash" if char == "/" else char, char))
+        else:
+            app.post_message(events.Paste(query))
         app.post_message(events.Key("enter", None))
         await pilot.pause()
         if query == "/zzone":

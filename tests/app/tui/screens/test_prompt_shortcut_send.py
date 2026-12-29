@@ -54,7 +54,6 @@ from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events import types as ev
 from chrys.foundation.events.bus import EventBus
-from chrys.foundation.models.plugins import BindingRef, ComponentRef, ConsumerPath, ManagedComponentPin
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.platform import get_platform
@@ -535,26 +534,6 @@ def set_input_unavailable(bar: InputBar, availability: str) -> None:
         bar.retry_pending = True
     else:
         bar.display = False
-
-
-def install_managed_shortcut(main: MainScreen, name: str) -> None:
-    """Give the loaded shortcut *name* a managed plugin pin, as a plugin-provided shortcut has."""
-    shortcuts = main._suggestions._shortcuts()
-    assert shortcuts is not None
-    pin = ManagedComponentPin(
-        "user",
-        "user",
-        ComponentRef("acme/docs", "local", f"shortcut/{name}"),
-        BindingRef("user", ConsumerPath(f"discovery:acme/docs:shortcut/{name}")),
-        "v1",
-        "a" * 64,
-        "gr_example",
-        1,
-        "generation",
-    )
-    main._suggestions._prompt_shortcuts = tuple(
-        replace(shortcut, plugin_pin=pin) if shortcut.name == name else shortcut for shortcut in shortcuts
-    )
 
 
 def loaded_shortcut_path(name: str) -> str:

@@ -37,7 +37,6 @@ from chrys.foundation.events.types import (
     SetModelProfile,
     UserMessage,
 )
-from chrys.foundation.models.plugins import BindingRef, ComponentRef, ConsumerPath, ManagedComponentPin
 from chrys.foundation.platform import get_platform
 from chrys.foundation.text.draft_references import iter_reference_labels
 from chrys.foundation.text.mentions import format_file_mention
@@ -51,8 +50,10 @@ from tests.app.tui.screens._prompt_flow_helpers import (
     _memory_clipboard,
     _ready,
     _Sent,
+    _shortcut_pin,
     _two_agent_registry,
     _type,
+    install_managed_shortcut,
 )
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.toasts import shown_toasts
@@ -1180,28 +1181,6 @@ _IMAGE_1 = "[Image #1]"
 _ENCODED_IMAGE = "[Image\ue000#1]"
 
 
-def _shortcut_pin(name: str) -> ManagedComponentPin:
-    return ManagedComponentPin(
-        "user",
-        "user",
-        ComponentRef("acme/docs", "local", f"shortcut/{name}"),
-        BindingRef("user", ConsumerPath(f"discovery:acme/docs:shortcut/{name}")),
-        "v1",
-        "a" * 64,
-        "gr_example",
-        1,
-        "generation",
-    )
-
-
-def _install_plugin_shortcut(main: MainScreen, name: str, pin: ManagedComponentPin) -> None:
-    shortcuts = main._suggestions._shortcuts()
-    assert shortcuts is not None
-    main._suggestions._prompt_shortcuts = tuple(
-        replace(shortcut, plugin_pin=pin) if shortcut.name == name else shortcut for shortcut in shortcuts
-    )
-
-
 @pytest.mark.asyncio
 async def test_tab_and_enter_take_the_same_shortcut_source_with_leading_space_and_fullwidth_slash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1454,7 +1433,7 @@ async def test_empty_shortcut_expansion_with_dormant_reference_table_is_undoable
 async def test_managed_empty_expansion_redo_does_not_route_new_input_as_managed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_input: str
 ) -> None:
-    pin = _shortcut_pin("s")
+    install_managed_shortcut(monkeypatch, "s")
     async with _quote_shortcut_flow(tmp_path, monkeypatch, "$2") as (_app, pilot, main, chat, sent, _text, _hw, _tw):
         dispatched: list[str] = []
         original_dispatch = main._suggestions.dispatch_slash_command
@@ -1472,7 +1451,6 @@ async def test_managed_empty_expansion_redo_does_not_route_new_input_as_managed(
             pilot=pilot,
             description="shortcut refresh finished",
         )
-        _install_plugin_shortcut(main, "s", pin)
         await pilot.press("tab")
         await wait_for(lambda: chat.text == "", pilot=pilot, description="empty managed expansion")
         assert chat.draft_owner is None
@@ -1592,11 +1570,10 @@ async def test_materialized_folded_command_on_enter_records_plugin_typed_text_wi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _global_shortcut("p", "$1|$2")
-    pin = _shortcut_pin("p")
+    pin = install_managed_shortcut(monkeypatch, "p")
     app = make_chrys_app(tmp_path / "state", engine=SessionGenerationEngine())
     async with app.run_test(size=(120, 40)) as pilot:
-        main, chat, sent = await _ready(pilot, monkeypatch)
-        _install_plugin_shortcut(main, "p", pin)
+        _main, chat, sent = await _ready(pilot, monkeypatch)
         await chat._on_paste(events.Paste("/p" + " " * 801))
         await wait_for(lambda: chat.text == "[Pasted text #1]", pilot=pilot, description="first paste folded")
         await chat._on_paste(events.Paste("[Pasted text #2]" + " " * 801))
@@ -1627,7 +1604,7 @@ async def test_a_ready_managed_shortcut_sends_directly_when_the_setting_is_enabl
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _global_shortcut("p", "Review ready")
-    pin = _shortcut_pin("p")
+    pin = install_managed_shortcut(monkeypatch, "p")
     registry = ModelProfileRegistry()
     registry.register(ModelProfile(id="model-p", name="Model P", model_id="pointer-wire"))
     app = make_chrys_app(tmp_path / "state", model_registry=registry)
@@ -1646,7 +1623,6 @@ async def test_a_ready_managed_shortcut_sends_directly_when_the_setting_is_enabl
             pilot=pilot,
             description="shortcut refresh finished",
         )
-        _install_plugin_shortcut(main, "p", pin)
 
         await pilot.press("enter")
 
@@ -1667,7 +1643,7 @@ async def test_raw_plugin_shortcut_records_expanded_typed_text_and_field_edits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _global_shortcut("p", "Review $1 $2")
-    pin = _shortcut_pin("p")
+    pin = install_managed_shortcut(monkeypatch, "p")
     app = make_chrys_app(tmp_path / "state", agent_registry=_two_agent_registry(tmp_path))
     async with app.run_test(size=(120, 40)) as pilot:
         main, chat, sent = await _ready(pilot, monkeypatch)
@@ -1681,7 +1657,6 @@ async def test_raw_plugin_shortcut_records_expanded_typed_text_and_field_edits(
             pilot=pilot,
             description="shortcut refresh finished",
         )
-        _install_plugin_shortcut(main, "p", pin)
 
         await pilot.press("tab")
         expanded = f"Review {_TAG} argument 2"

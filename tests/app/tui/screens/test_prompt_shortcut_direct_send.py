@@ -31,6 +31,7 @@ from chrys.foundation.platform import get_platform
 from chrys.orchestration.engine.run.runtime_skills import RuntimeSkillRefresher
 from chrys.service.llm.mock import MockResponse
 from chrys.service.state.store import JsonFileStateStore
+from tests.app.tui.screens._prompt_flow_helpers import install_managed_shortcut
 from tests.app.tui.screens.test_prompt_shortcut_send import (
     ALPHA,
     BETA,
@@ -52,7 +53,6 @@ from tests.app.tui.screens.test_prompt_shortcut_send import (
     held_command,
     highlight_shortcut,
     hold_next,
-    install_managed_shortcut,
     loaded_shortcut_path,
     make_agent,
     model_tag,
@@ -913,12 +913,12 @@ async def test_shortcut_requiring_a_new_turn_stays_in_the_composer_while_busy(
         "managed": "Review",
     }
     write_shortcut("zzbusy", body[kind])
+    if kind == "managed":
+        install_managed_shortcut(monkeypatch, "zzbusy")
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
         answer = await hold_turn(session)
         await open_shortcut(session, "zzbusy")
-        if kind == "managed":
-            install_managed_shortcut(session.main, "zzbusy")
         before = len(notices(session.app))
         await session.pilot.press("enter")
         assert any("starts a new turn" in message for _, message in notices(session.app)[before:])
@@ -1366,6 +1366,8 @@ async def test_direct_send_checks_the_stripped_sent_text_for_commands(
     expect_sent: bool,
 ) -> None:
     write_shortcut("zzpath", template)
+    if not pasted:
+        install_managed_shortcut(monkeypatch, "zzpath")
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
         main, pilot, chat, seen = session.main, session.pilot, session.chat, session.seen
@@ -1375,7 +1377,6 @@ async def test_direct_send_checks_the_stripped_sent_text_for_commands(
                 lambda: not suggestions_open(main) and main._suggestions._prompt_shortcuts_loading is None,
                 pilot=pilot,
             )
-            install_managed_shortcut(main, "zzpath")
 
             async def verify_managed_pins(_refresher: RuntimeSkillRefresher, _pin: object = None) -> bool:
                 return True

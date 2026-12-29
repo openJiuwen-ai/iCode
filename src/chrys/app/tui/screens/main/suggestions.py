@@ -259,7 +259,7 @@ class SuggestionHandler:
         self._prompt_shortcuts: list[PromptShortcut] = []
         self._prompt_shortcuts_folders: dict[str, Any] | None = None
         """The folders and switches ``_prompt_shortcuts`` was read under; None before the first read."""
-        self._pasted_shortcut: tuple[str, asyncio.Event] | None = None
+        self._refreshing_call: tuple[str, asyncio.Event] | None = None
         self._prompt_shortcuts_loading: dict[str, Any] | None = None
         """The folders and switches the read in flight is reading under; None when none is out."""
         self._prompt_shortcuts_generation = 0
@@ -806,13 +806,13 @@ class SuggestionHandler:
     # Prompt shortcuts
     # -------------------------------------------------------------- #
 
-    def refresh_pasted_shortcut(self, name: str) -> asyncio.Event | None:
-        """Refresh before a pasted call can send an outdated template or switch to the wrong target."""
+    def refresh_shortcut_call(self, name: str) -> asyncio.Event | None:
+        """Refresh before a call can send an outdated template or switch to the wrong target."""
         if self._command_for_token(name) or name in self._skill_routes():
             return None
         self.refresh_prompt_shortcuts()
         ready = asyncio.Event()
-        self._pasted_shortcut = name.casefold(), ready
+        self._refreshing_call = name.casefold(), ready
         return ready
 
     def refresh_prompt_shortcuts(self) -> None:
@@ -911,7 +911,7 @@ class SuggestionHandler:
         shortcut = next((c for c in shortcuts if c.name.casefold() == key), None)
         if (
             self._prompt_shortcuts_loading is not None
-            and (shortcut is None or (self._pasted_shortcut is not None and key == self._pasted_shortcut[0]))
+            and (shortcut is None or (self._refreshing_call is not None and key == self._refreshing_call[0]))
             and not expanded
             and isinstance(text, CommandSource)
             and self.prompt_shortcut_direct_send_enabled()
@@ -961,9 +961,9 @@ class SuggestionHandler:
             # Read, and none found: a /name waiting on this read must not wait forever.
             commands = []
         finally:
-            if generation == self._prompt_shortcuts_generation and self._pasted_shortcut is not None:
-                self._pasted_shortcut[1].set()
-                self._pasted_shortcut = None
+            if generation == self._prompt_shortcuts_generation and self._refreshing_call is not None:
+                self._refreshing_call[1].set()
+                self._refreshing_call = None
         if generation != self._prompt_shortcuts_generation:
             return
         self._prompt_shortcuts_loading = None

@@ -308,8 +308,8 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
         **kwargs,
     ) -> None:
         self.command_key: Callable[[str], bool] | None = None
-        self.shortcut_pasted: Callable[[], asyncio.Event | None] | None = None
-        self._paste_ready: asyncio.Event | None = None
+        self.prepare_shortcut: Callable[[], asyncio.Event | None] | None = None
+        self._shortcut_ready: asyncio.Event | None = None
         self._capture_submit = capture_submit
         self._request_shell_mode = request_shell_mode
         self._enter_actions: WeakKeyDictionary[events.Key, _InputButtonAction] = WeakKeyDictionary()
@@ -341,14 +341,19 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
         # Advance ownership when the document changes, before Changed travels
         # through either message pump. Editing and undoing back to the same
         # text must invalidate a submitted draft even before notification dispatch.
-        if isinstance(message, TextArea.Changed | DraftTextArea.DraftOwnerChanged) and self._draft_changed is not None:
-            self._draft_changed()
+        if isinstance(message, TextArea.Changed | DraftTextArea.DraftOwnerChanged):
+            self._shortcut_ready = None
+            if self._draft_changed is not None:
+                self._draft_changed()
         return super().post_message(message)
 
     def _finish_paste_attempt(self) -> None:
         super()._finish_paste_attempt()
-        if self.shortcut_pasted and self.draft_owner is None:
-            self._paste_ready = self.shortcut_pasted()
+        self._prepare_shortcut_call()
+
+    def _prepare_shortcut_call(self) -> None:
+        if self.prepare_shortcut and self.draft_owner is None and not self.read_only:
+            self._shortcut_ready = self.prepare_shortcut()
 
     def set_right_placeholder(self, text: str) -> None:
         """Set literal placeholder text rendered against the input's right edge."""
@@ -465,8 +470,17 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
             event.stop()
             event.prevent_default()
             return
-        if self._paste_ready is not None and event.key in ("enter", "tab"):
-            ready, self._paste_ready = self._paste_ready, None
+        # History skips the command list, and a burst of keys can beat its opening.
+        # Reuse the read on retry if the first Enter timed out without editing the draft.
+        if (
+            event.key == "enter"
+            and not self._suggestions_active
+            and self._shortcut_ready is None
+            and parse_slash_draft(self.text.lstrip()) is not None
+        ):
+            self._prepare_shortcut_call()
+        if self._shortcut_ready is not None and event.key in ("enter", "tab"):
+            ready = self._shortcut_ready
             if not ready.is_set():
                 # Let an immediate key use the refreshed shortcut. Slow reads
                 # keep the usual loading notice instead of stalling input.
@@ -909,7 +923,7 @@ class InputBar(Widget):
         self._inject_placeholder = _build_inject_placeholder(self._localizer())
         self._history_search_placeholder = _build_history_search_placeholder(self._localizer())
         self.command_key: Callable[[str], bool] | None = None
-        self.shortcut_pasted: Callable[[], asyncio.Event | None] | None = None
+        self.prepare_shortcut: Callable[[], asyncio.Event | None] | None = None
         self.submit_router: SubmitRouter | None = None
         """Where a submit goes (:class:`SubmitRequest`); the screen installs its own, else :func:`default_submit_route`."""
         self.draft_place: Callable[[], object] | None = None
@@ -1020,7 +1034,7 @@ class InputBar(Widget):
         ta.set_clipboard_image_dir(self._clipboard_image_dir)
         ta.draft_place = self._draft_place_now
         ta.command_key = self.command_key
-        ta.shortcut_pasted = self.shortcut_pasted
+        ta.prepare_shortcut = self.prepare_shortcut
         self._apply_placeholders(ta)
         self.focus_input()
         # Pin the group to the current visible button widths. Subsequent state

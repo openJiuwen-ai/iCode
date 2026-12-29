@@ -1575,7 +1575,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         input_bar = InputBar(locale_controller=self._locale_controller)
         input_bar.submit_router = self._route_submit
         input_bar.command_key = self._command_key
-        input_bar.shortcut_pasted = self._shortcut_pasted
+        input_bar.prepare_shortcut = self._prepare_shortcut
         input_bar.draft_place = self._input_flow.place
         yield input_bar.data_bind(
             agent_running=MainScreen.agent_running_state,
@@ -2647,7 +2647,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _on_suggestion_navigate(self, event: InputBar.SuggestionNavigate) -> None:
         self._suggestions.on_suggestion_navigate(event.direction)
 
-    def _shortcut_pasted(self) -> asyncio.Event | None:
+    def _prepare_shortcut(self) -> asyncio.Event | None:
         """Read the same draft as Enter, including the contents of a folded paste."""
         if self._workflow.workflow_mode or not self._suggestions.prompt_shortcut_direct_send_enabled():
             return None
@@ -2657,7 +2657,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         slash = bar.draft().command_source().slash
         if not slash or not slash.name:
             return None
-        ready = self._suggestions.refresh_pasted_shortcut(slash.name)
+        ready = self._suggestions.refresh_shortcut_call(slash.name)
         if ready is not None and slash.bare and bar.pending_slash_query:
             # A following Enter can arrive before SlashQueryChanged opens the list.
             self._suggestions.on_slash_query_changed(bar.value, refresh=False)
