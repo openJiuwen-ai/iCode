@@ -18,6 +18,7 @@ pytestmark = CI_LINUX_ONLY
 _AGENTS_BOOTSTRAP_SECTION = 'AGENTS.md "Architecture & control flow" section'
 
 _ENTRYPOINT_BOOTSTRAP_EXEMPT = {
+    Path("src/chrys/app/cli/remote.py"): "only the ACP peer owns the workspace and runtime",
     Path("src/chrys/app/cli/serve.py"): "spawns the TUI child, which performs bootstrap_runtime itself",
     Path("src/chrys/app/installer.py"): (
         "copies the PyApp binary and edits PATH without touching sessions, config, or the agent runtime; "

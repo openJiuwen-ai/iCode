@@ -1,0 +1,398 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Text-only remote terminal. The ACP peer owns profiles, files, and execution."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import suppress
+from typing import TYPE_CHECKING, Any, ClassVar
+
+from acp import schema
+from rich.text import Text
+from textual import events, on
+from textual.app import App, ComposeResult
+from textual.containers import Vertical, VerticalScroll
+from textual.message import Message
+from textual.screen import ModalScreen
+from textual.widgets import OptionList, Static
+
+from chrys.app.acp.remote import RemoteSession
+from chrys.app.tui.binding_display import CANCEL_BINDING, QUIT_BINDING, localized_binding
+from chrys.app.tui.i18n import LocaleController, render_str, widget_localizer
+from chrys.app.tui.screens.dialogs.ask_user import AskUserDialog
+from chrys.app.tui.theme import TuiVariableDefaultsMixin
+from chrys.app.tui.widgets.chat.panel import ChatPanel
+from chrys.app.tui.widgets.chrome.sandbox_indicator import sandbox_label
+from chrys.app.tui.widgets.text_area import EnhancedTextArea
+from chrys.foundation.i18n import msg
+from chrys.foundation.i18n.formatting import sanitize_legacy_scalar, sanitize_terminal_block
+
+if TYPE_CHECKING:
+    from chrys.foundation.models.ask_user import AskUserAnswer, AskUserQuestion
+
+_CONNECTING = msg("tui.remote.connecting", fallback="Connecting to remote agent…")
+_DISCONNECTED = msg(
+    "tui.remote.disconnected", fallback="Disconnected. Messages will not be resent. Press Ctrl+Q to exit."
+)
+_HINT = msg("tui.remote.hint", fallback="Message or /help · Ctrl+C to cancel · Ctrl+Q to exit")
+_REMOTE = msg("tui.remote.title", fallback="Remote")
+_BUSY = msg("tui.remote.busy", fallback="Running")
+_UNKNOWN = msg("tui.remote.unknown", fallback="Unknown command. Use /help or type // to send a leading slash.")
+
+
+def _text_content(call: schema.ToolCallUpdate | schema.ToolCall) -> str:
+    return "\n".join(
+        item.content.text
+        for item in call.content or ()
+        if isinstance(item, schema.ContentToolCallContent) and isinstance(item.content, schema.TextContentBlock)
+    )
+
+
+class _Composer(EnhancedTextArea):
+    """Keep paste and Shift+Enter multiline, without the local attachment pipeline."""
+
+    class Send(Message):
+        pass
+
+    async def _on_key(self, event: events.Key) -> None:
+        if event.key == "enter":
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.Send())
+
+
+class _Permission(ModalScreen[str]):
+    """Present the peer's options verbatim. Escape never selects an option."""
+
+    BINDINGS: ClassVar[list] = [localized_binding("escape", "dismiss", CANCEL_BINDING, show=False, priority=True)]
+    DEFAULT_CSS = """
+    _Permission { align: center middle; background: $background 50%; }
+    _Permission > Vertical { width: 90%; height: 80%; border: round $accent; padding: 1; background: $surface; }
+    _Permission OptionList { height: auto; max-height: 50%; }
+    """
+
+    def __init__(self, call: schema.ToolCallUpdate, options: list[schema.PermissionOption]) -> None:
+        super().__init__()
+        self.call = call
+        self.options = options
+
+    def compose(self) -> ComposeResult:
+        call = self.call
+        meta = (call.field_meta or {}).get("chrys", {})
+        tool = meta.get("toolName") or call.kind
+        reason = call.raw_output if isinstance(call.raw_output, str) else ""
+        details = [call.title or call.tool_call_id, tool, reason, _text_content(call)]
+        if call.raw_input:
+            details.append(json.dumps(call.raw_input, ensure_ascii=False, indent=2))
+        with Vertical():
+            with VerticalScroll():
+                yield Static(Text(sanitize_terminal_block("\n".join(filter(None, details)))))
+            yield OptionList(*(Text(sanitize_legacy_scalar(o.name)) for o in self.options))
+
+    def on_mount(self) -> None:
+        choices = self.query_one(OptionList)
+        choices.highlighted = next((i for i, o in enumerate(self.options) if o.kind == "reject_once"), None)
+        choices.focus()
+
+    @on(OptionList.OptionSelected)
+    def selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self.options[event.option_index].option_id)
+
+
+class RemoteApp(TuiVariableDefaultsMixin, App[int]):
+    """One terminal, one connection. Session operations never run on the UI message pump."""
+
+    BINDINGS: ClassVar[list] = [
+        localized_binding("ctrl+q", "quit", QUIT_BINDING, show=False, priority=True),
+        localized_binding("ctrl+c", "stop", CANCEL_BINDING, show=False, priority=True),
+        localized_binding("escape", "stop", CANCEL_BINDING, show=False),
+    ]
+    CSS = """
+    #remote-status { height: auto; color: $accent; padding: 0 1; }
+    ChatPanel { height: 1fr; }
+    #remote-input { height: auto; min-height: 3; max-height: 30%; border: round $accent; }
+    """
+
+    def __init__(self, command: list[str], cwd: str, session_id: str | None = None) -> None:
+        super().__init__()
+        self.command = command
+        self.remote = RemoteSession(self, cwd, session_id)
+        self.locale_controller = LocaleController()
+        self.chat = ChatPanel(locale_controller=self.locale_controller)
+        self.status = Static(id="remote-status", markup=False)
+        self.entry = _Composer(id="remote-input", disabled=True)
+        self._connection: asyncio.Task[None] | None = None
+        self._online = False
+        self._busy = False
+        self._mode = ""
+        self._replay_turn_id: str | None = None
+        self._dialogs: dict[str, asyncio.Future[Any]] = {}
+        self._modal = asyncio.Lock()
+        self._tools: dict[str, str] = {}
+        self._stopping: asyncio.Task[None] | None = None
+        self._retry_note = ""
+
+    def compose(self) -> ComposeResult:
+        yield self.status
+        yield self.chat
+        yield self.entry
+
+    async def on_mount(self) -> None:
+        self.chat.set_rollback_targets(set())
+        await self.chat.dismiss_welcome_for_content()
+        self.status.update(render_str(widget_localizer(self), _CONNECTING.bind()))
+        self.entry.placeholder = render_str(widget_localizer(self), _HINT.bind())
+        self._connection = asyncio.create_task(self._connect())
+
+    async def on_unmount(self) -> None:
+        if self._connection is not None:
+            self._connection.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._connection
+
+    async def _connect(self) -> None:
+        try:
+            async with self.remote.connect(self.command) as closed:
+                if self.remote.modes:
+                    self._mode = self.remote.modes.current_mode_id
+                await self.chat.add_agent_message("")
+                self._online = True
+                self._refresh_status()
+                self.entry.disabled = False
+                self.entry.focus()
+                await closed.wait()
+                self._disconnected()
+        except Exception as exc:
+            self._disconnected()
+            await self._error(exc)
+        if self.remote.stderr_tail:
+            await self.chat.add_error_notice(sanitize_terminal_block(self.remote.stderr_tail))
+
+    def _disconnected(self) -> None:
+        self._online = False
+        self._withdraw_all()
+        self.entry.disabled = True
+        disconnected = render_str(widget_localizer(self), _DISCONNECTED.bind())
+        self.status.update(sanitize_legacy_scalar(f"{disconnected} {self.remote.session_id}"))
+
+    def _refresh_status(self) -> None:
+        if self._online:
+            localizer = widget_localizer(self)
+            fields = [render_str(localizer, _REMOTE.bind()), self.remote.cwd, self.remote.session_id, self._mode]
+            if label := sandbox_label(self.remote.extensions.sandbox):
+                fields.insert(1, render_str(localizer, label.bind()))
+            if self._busy:
+                fields.append(render_str(localizer, _BUSY.bind()))
+            self.status.update(sanitize_legacy_scalar(" · ".join(filter(None, fields))))
+
+    async def _error(self, exc: Exception) -> None:
+        await self.chat.add_error_notice(sanitize_terminal_block(str(exc) or type(exc).__name__))
+
+    @on(_Composer.Send)
+    def submit(self) -> None:
+        text = self.entry.text
+        if self._busy or not self._online or not text.strip():
+            return
+        self.entry.clear()
+        if text.strip() == "/quit":
+            self.exit()
+            return
+        self._busy = True
+        self._refresh_status()
+        self.run_worker(self._execute(text))
+
+    async def _execute(self, text: str) -> None:
+        try:
+            await self._dispatch(text)
+        except Exception as exc:
+            await self.remote.drain()
+            await self.chat.add_error(sanitize_terminal_block(str(exc) or type(exc).__name__), action_label=None)
+        finally:
+            if self._stopping is not None:
+                self._stopping.cancel()
+                self._stopping = None
+            self._retry_note = ""
+            self._tools.clear()
+            # Older peers only report expired questions inside workflows.
+            if not self.remote.extensions.input_withdrawal:
+                self._withdraw_all()
+            self._busy = False
+            self._refresh_status()
+
+    async def _dispatch(self, text: str) -> None:
+        ext = self.remote.extensions
+        command, _, arg = text.strip().partition(" ")
+        if command == "/help":
+            commands = ["/help", "/quit"]
+            if self.remote.modes:
+                commands.append("/approval [mode]")
+            if "session/retry" in ext.methods:
+                commands.append("/retry [text]")
+            if "workflows/list" in ext.methods:
+                commands.append("/workflows")
+            if "workflows/run" in ext.methods:
+                commands.append("/workflow ID [input]")
+            await self.chat.add_system(" · ".join(commands))
+        elif command == "/approval" and self.remote.modes:
+            if arg:
+                receipt = await ext.set_mode(arg.strip())
+                if receipt:
+                    self._mode = receipt.mode
+            else:
+                await self.chat.add_system(
+                    " · ".join(sanitize_legacy_scalar(m.id) for m in self.remote.modes.available_modes)
+                )
+        elif command == "/workflows":
+            workflows, skipped = await ext.list_workflows()
+            rows = [f"{w.id}  {w.title}" for w in workflows] + [s.reason for s in skipped]
+            await self.chat.add_system(sanitize_terminal_block("\n".join(rows) or "—"))
+        elif command == "/workflow":
+            workflow, _, value = arg.strip().partition(" ")
+            result = await self.remote.run_workflow(workflow, value)
+            lines = [result["outcome"], result.get("reason"), result.get("error")]
+            lines.extend(item["text"] for item in result["outputs"])
+            await self.chat.add_system(sanitize_terminal_block("\n".join(filter(None, lines))))
+        elif command == "/retry":
+            self._retry_note = arg
+            result = await ext.retry(arg or None)
+            await self._finish_turn(result["stopReason"], text)
+        elif text.startswith("/") and not text.startswith("//"):
+            await self.chat.add_system(render_str(widget_localizer(self), _UNKNOWN.bind()))
+        else:
+            prompt = text.removeprefix("/") if text.startswith("//") else text
+            await self.chat.add_user_message(sanitize_terminal_block(prompt))
+            await self._finish_turn(await self.remote.prompt(prompt), text)
+
+    async def _finish_turn(self, reason: str, draft: str) -> None:
+        await self.remote.drain()
+        if reason == "cancelled":
+            await self.chat.add_interrupted(show_action=False)
+        else:
+            await self.chat.add_agent_message("")
+            if reason == "refusal" and not self.entry.text:
+                self.entry.load_text(draft)
+
+    async def action_quit(self) -> None:
+        self.exit(0 if self._online else 1)
+
+    def action_stop(self) -> None:
+        if self._online and self._busy and self._stopping is None:
+            self._stopping = asyncio.create_task(self._cancel())
+
+    async def _cancel(self) -> None:
+        try:
+            async with asyncio.timeout(5):
+                await self.remote.cancel()
+            self._withdraw_all()
+        except Exception as exc:
+            await self._error(exc)
+        finally:
+            self._stopping = None
+
+    async def update_session(self, update: object) -> None:
+        if isinstance(update, schema.CurrentModeUpdate):
+            self._mode = update.current_mode_id
+            self._refresh_status()
+        elif isinstance(update, schema.UserMessageChunk | schema.AgentMessageChunk | schema.AgentThoughtChunk):
+            if not isinstance(update.content, schema.TextContentBlock):
+                return
+            text = sanitize_terminal_block(update.content.text)
+            if isinstance(update, schema.UserMessageChunk):
+                meta = (update.field_meta or {}).get("chrys", {})
+                turn_id = meta.get("turnId")
+                injection = turn_id is not None and turn_id == self._replay_turn_id
+                if not injection:
+                    await self.chat.add_agent_message("")
+                self._replay_turn_id = turn_id
+                await self.chat.add_user_message(text, is_injection=injection, item_id=meta.get("itemId"))
+            elif isinstance(update, schema.AgentThoughtChunk):
+                await self.chat.add_thinking_delta(update.message_id or "thought", "reasoning", text)
+            else:
+                await self.chat.add_answer_delta(update.message_id or "answer", text)
+        elif isinstance(update, schema.ToolCallStart):
+            title = sanitize_legacy_scalar(update.title)
+            self._tools[update.tool_call_id] = title
+            await self.chat.add_tool_start(update.tool_call_id, title, update.kind or "other")
+        elif isinstance(update, schema.ToolCallProgress) and update.status in {"completed", "failed"}:
+            self._withdraw(update.tool_call_id)
+            name = self._tools.pop(update.tool_call_id, None)
+            if name is not None:
+                await self.chat.add_tool_result(
+                    update.tool_call_id,
+                    name,
+                    sanitize_terminal_block(_text_content(update)),
+                    canonical_status=update.status,
+                )
+
+    async def notice(self, method: str, params: dict[str, Any]) -> None:
+        if method == "chrys/runtime_update":
+            runtime = params["runtime"]
+            self.chat.profile_name = sanitize_legacy_scalar(runtime.get("displayName") or runtime["agentProfile"])
+        elif method == "chrys/turn_started":
+            if not params["isRetry"]:
+                self.chat.apply_turn_started(params["turnNumber"], opening_item_id=params.get("openingItemId"))
+            elif self._retry_note:
+                await self.chat.add_user_message(
+                    sanitize_terminal_block(self._retry_note), is_injection=True, item_id=params.get("openingItemId")
+                )
+        elif method == "chrys/user_messages_dropped":
+            await self.chat.apply_fresh_turn_cleanup(
+                retired_previous_turn=params["retiredTurnId"] is not None, removed_item_ids=tuple(params["itemIds"])
+            )
+        elif method == "chrys/messages_retracted":
+            await self.chat.withdraw_answer(tuple(params["messageIds"]))
+        elif method == "chrys/input_withdrawn":
+            self._withdraw(params["requestId"])
+        elif method == "chrys/workflow_event":
+            kind = params["kind"]
+            if kind == "input_withdrawn":
+                self._withdraw(params["requestId"])
+            elif kind == "node":
+                await self.chat.add_system(sanitize_legacy_scalar(f"{params['nodeId']} · {params['state']}"))
+            elif kind == "notice":
+                await self.chat.add_system(sanitize_terminal_block(params["message"]))
+        elif method == "chrys/warning":
+            await self.chat.add_system(sanitize_terminal_block(params.get("message") or params.get("code", method)))
+
+    async def _show[T](self, key: str, dialog: ModalScreen[T]) -> T | None:
+        # Register before waiting so a queued question can expire behind another dialog.
+        future = asyncio.get_running_loop().create_future()
+        self._dialogs[key] = future
+        try:
+            async with self._modal:
+                if future.done():
+                    return None
+
+                def complete(result: T | None) -> None:
+                    if not future.done():
+                        future.set_result(result)
+
+                await self.push_screen(dialog, complete)
+                try:
+                    return await future
+                finally:
+                    # Textual clears the screen stack before unmount cancels pending RPCs.
+                    if self.is_running and self.screen is dialog:
+                        self.pop_screen()
+        finally:
+            self._dialogs.pop(key, None)
+
+    def _withdraw(self, key: str) -> None:
+        future = self._dialogs.get(key)
+        if future is not None and not future.done():
+            future.set_result(None)
+
+    def _withdraw_all(self) -> None:
+        for key in self._dialogs:
+            self._withdraw(key)
+
+    async def approve(self, call: schema.ToolCallUpdate, options: list[schema.PermissionOption]) -> str | None:
+        return await self._show(call.tool_call_id, _Permission(call, options))
+
+    async def ask(
+        self, request_id: str, questions: tuple[AskUserQuestion, ...], caller: str
+    ) -> tuple[AskUserAnswer, ...] | None:
+        result = await self._show(request_id, AskUserDialog(request_id, questions, caller, allow_inline=False))
+        return result[1] if isinstance(result, tuple) else None

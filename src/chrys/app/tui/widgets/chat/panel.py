@@ -3200,11 +3200,13 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         await self._live_renderer.remove_system(key)
         self._sync_waiting_row()
 
-    async def add_interrupted(self, reason: MessageRef | str | None = None, source: str = "user") -> None:
+    async def add_interrupted(
+        self, reason: MessageRef | str | None = None, source: str = "user", *, show_action: bool = True
+    ) -> None:
         """Display an interruption notice, replacing any trailing error/interrupted widget."""
         async with self._turn_completion_lock:
             with self.app.batch_update():
-                await self._live_renderer.add_interrupted(reason, source)
+                await self._live_renderer.add_interrupted(reason, source, show_action=show_action)
                 preserved_folds = self._process_controller.section_fold_states() if source == "user" else None
                 await self._end_live_process(preserved_folds)
 

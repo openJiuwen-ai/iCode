@@ -141,6 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  workspace   List, create, edit or delete workspaces\n"
             "  trajectory  Export recorded trajectory analytics (perfetto/json/csv)\n"
             "  rsi         Experimental RSI eval and profile optimize\n"
+            "  remote      Open a terminal chat over a trusted ACP stdio command\n"
             "  acp         Run an Agent Client Protocol stdio server\n"
             f"  serve       Host the {APP_DISPLAY_NAME} TUI in a browser\n"
             f"  install     Install {APP_DISPLAY_NAME} to PATH\n"
@@ -200,7 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
 _SANDBOXED_COMMANDS: Final = frozenset({"run", "acp", "workflow", "workflows", _TUI_SUBPROCESS_COMMAND})
 _UNSANDBOXED_COMMANDS: Final = frozenset(
     {"agent", "agents", "model", "models", "approval", "approvals", "hook", "hooks", "install", "uninstall"}
-    | {"serve", "trajectory", "trajectories", "sandbox", "workspace", "workspaces"}
+    | {"remote", "serve", "trajectory", "trajectories", "sandbox", "workspace", "workspaces"}
 )
 
 
@@ -296,9 +297,9 @@ def _enable_sandbox(argv: list[str]) -> list[str]:
         argv = restore_fork_selection(argv)
     rest, wanted, policy = parse_flags(argv)
     command = rest[0] if rest else ""
-    if command == "serve":
-        # The HTTP server stays unconfined; every browser session decides at startup.
-        return ["serve", *startup_flags(wanted, policy), *rest[1:]]
+    if command in {"serve", "remote"}:
+        # Serve applies flags per session. Remote rejects misplaced flags before "--".
+        return [command, *startup_flags(wanted, policy), *rest[1:]]
     # Workflow and plugin subparsers start a fresh option list after the command
     # name, even in "workflow -- run". Keep any separator inside that list.
     if (
@@ -346,6 +347,10 @@ def main() -> int:
         parser.parse_args(argv[1:])
     if argv and argv[0] in _PLURAL_ALIASES:
         argv = [_PLURAL_ALIASES[argv[0]], *argv[1:]]
+    if argv and argv[0] == "remote":
+        from chrys.app.cli.remote import main as remote_main
+
+        return remote_main(argv[1:])
     if argv and argv[0] == "run":
         from chrys.app.cli.run import main as run_main
 

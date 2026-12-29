@@ -4,6 +4,26 @@
 
 开始前请先安装 iCode 并至少配置一个模型，详见[开始使用 iCode](../../start/getting-started.md)和[配置模型](../configuration/models.md)。
 
+## 在终端连接远程智能体
+
+先在远端配置模型，确认 SSH 无需交互登录即可运行 `icode acp`。在本机运行下面的命令，将 `dev` 和 `/srv/project` 换成 SSH 目标和远端工作区的绝对路径。
+
+```sh
+icode remote -C /srv/project -- ssh -T -o BatchMode=yes dev icode acp
+```
+
+如需启用远端沙箱，在分隔符 `--` 后的 `icode acp` 末尾添加 `--sandbox`。状态栏显示连接时远端报告的沙箱状态。
+
+只在 `--` 后指定你信任的命令。它的标准输入和输出用于传输 ACP 消息。远端负责执行工具、应用沙箱策略和保存会话。终端仅发送文本，粘贴本地路径只会发送路径文字，不会上传文件。也可以用 `icode remote -C "$PWD" -- icode acp` 在同一台机器上体验双进程运行。
+
+按 Enter 发送，Shift+Enter 换行。按 Ctrl+C 取消当前操作，审批和提问期间也可使用。按 Ctrl+Q 退出。输入 `/help` 查看对端支持的命令，用 `//` 发送以斜杠开头的消息。
+
+- `/approval` 列出可用模式，`/approval manual` 只修改当前会话的审批模式。
+- `/retry` 继续中断或失败的轮次，可在命令后附加说明。
+- `/workflows` 列出工作流，`/workflow ID [输入]` 运行内置或已在远端确认的工作流。
+
+断线后不会自动重发消息。重复操作前，请先确认远端执行结果。要恢复会话，请在 `--` 前加上 `-s 完整会话ID`，使用状态栏显示的完整 UUID。文件附件、配置编辑和回滚请使用本地 TUI。
+
 ## 连接 iCode
 
 在 ACP 客户端的“添加智能体”或类似设置中填写：

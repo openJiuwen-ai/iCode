@@ -15,7 +15,7 @@ from rich.text import Text
 from chrys.app.tui.i18n import render_str, widget_locale_controller, widget_localizer
 from chrys.app.tui.widgets.selection import NonSelectableStatic
 from chrys.foundation import guard
-from chrys.foundation.i18n import msg
+from chrys.foundation.i18n import MessageDef, msg
 
 # Use one glyph for active protection so the footer keys keep their room.
 # Trouble states spell themselves out.
@@ -28,6 +28,11 @@ _LABELS = {
     "degraded": (_DEGRADED, "sandbox-indicator--degraded"),
     "requested-not-active": (_OFF, "sandbox-indicator--off"),
 }
+
+
+def sandbox_label(status: guard.GuardStatus) -> MessageDef | None:
+    entry = _LABELS.get(status.label())
+    return entry[0] if entry else None
 
 
 class SandboxIndicator(NonSelectableStatic):
