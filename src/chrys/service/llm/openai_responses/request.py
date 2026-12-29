@@ -17,6 +17,7 @@ import hashlib
 from collections.abc import Mapping, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
+from openai import NotGiven
 from openai.types.responses.function_tool_param import FunctionToolParam
 from pydantic import BaseModel
 
@@ -104,12 +105,26 @@ def build_request(
         request.pop("include", None)
 
     tools = encode_tools(options.get("tools"))
+    wire_tools = tools
+    require_user_first = False
+    if variant.user_first_tools:
+        # The SDK merges extra_body last, including an explicit empty list.
+        # NotGiven drops the key before merging, unlike omit which removes the top-level tools.
+        if isinstance(extra, Mapping) and "tools" in extra and not isinstance(extra["tools"], NotGiven):
+            wire_tools = _serialize_tool_models(extra["tools"], extra_body=True)
+            request["extra_body"] = {**extra, "tools": wire_tools}
+        else:
+            tools = wire_tools = _serialize_tool_models(tools)
+        require_user_first = isinstance(wire_tools, Sequence) and any(
+            isinstance(tool, Mapping) and tool.get("type") in variant.user_first_tools for tool in wire_tools
+        )
     request_input = encode_input(
         messages,
         service_side=service_side,
         variant=variant,
         origin=origin,
-        request_has_tools=bool(tools),
+        request_has_tools=bool(wire_tools),
+        require_user_first=require_user_first,
     )
     if not request_input:
         raise ChatClientInvalidRequestException("Messages are required for chat completions")
@@ -124,6 +139,7 @@ def build_request(
 
     if tools:
         request["tools"] = tools
+    if wire_tools:
         if (choice := options.get("tool_choice")) and (mode := validate_tool_mode(choice)) is not None:
             request["tool_choice"] = _tool_choice(mode)
     else:
@@ -201,6 +217,31 @@ def reject_stateful_options(options: Mapping[str, Any]) -> None:
         raise ChatClientInvalidRequestException(
             "DeepSeek Responses does not support background responses because the dialect is stateless"
         )
+
+
+def _serialize_tool_models(tools: Any, *, extra_body: bool = False) -> Any:
+    """Inspect and send the same payload. Dumping a model twice can exhaust iterable schema fields.
+
+    The SDK forces aliases only for extra_body. Top-level tools keep their model defaults.
+    """
+
+    def dump(model: BaseModel) -> Any:
+        if extra_body:
+            return model.model_dump(mode="json", exclude_unset=True, by_alias=True)
+        return model.model_dump(mode="json", exclude_unset=True)
+
+    if isinstance(tools, BaseModel):
+        return dump(tools)
+    if not isinstance(tools, (list, tuple)):
+        return tools
+    serialized = []
+    for tool in tools:
+        if isinstance(tool, BaseModel):
+            tool = dump(tool)
+        elif isinstance(tool, Mapping) and isinstance(kind := tool.get("type"), BaseModel):
+            tool = {**tool, "type": dump(kind)}
+        serialized.append(tool)
+    return serialized
 
 
 def encode_tools(tools: Any) -> list[Any]:

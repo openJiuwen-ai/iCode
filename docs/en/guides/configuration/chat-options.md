@@ -155,11 +155,14 @@ Provider "DeepSeek (OpenAI)", API style "Chat Completions", default base URL `ht
 
 Thinking is enabled by default and accepts `low`, `high`, or `max` effort. In thinking mode, `temperature`, `presence_penalty`, and `frequency_penalty` are ignored, and `top_p` applies only between 0.95 and 1.0.
 
-For server-side `web_search`, switch API style to `Responses` and add:
+For server-side web tools, switch the API style to `Responses` and choose one of the following configurations. Remove the Chat Completions field `reasoning_effort` when switching. To keep high reasoning effort, set `reasoning` to `{"effort": "high"}`.
 
 | What you want | Key | Value |
 | --- | --- | --- |
-| Server-side web search (Responses) | `tools` | `[{"type": "web_search"}]` |
+| DeepSeek web search and URL reading | `tools` | `[{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}]` |
+| Web search on `deepseek-v4-pro` | `tools` | `[{"type": "web_search"}]` |
+
+You can enable either DeepSeek tool on its own or use both together. Keep them separate from `web_search`. They remain available after you compress the conversation or resume a compressed session. See [DeepSeek web tools](https://api-docs.deepseek.com/guides/web_tools/).
 
 Server-side search bypasses iCode's approval and network settings. To use local `web_search` with DeepSeek's Search API instead, see [Configure web tools](./web-tools.md#deepseek-search-api).
 

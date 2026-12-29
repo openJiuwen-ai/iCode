@@ -4,14 +4,18 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Iterable
 from types import SimpleNamespace
 
 import pytest
+from openai import NOT_GIVEN, omit
+from pydantic import BaseModel, Field, RootModel
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.trajectory.usage import normalized_usage
-from chrys.kernel import ChatResponse, Content, Message
+from chrys.kernel import ChatResponse, Content, Message, ResponseStream
 from chrys.kernel.compaction import APPENDED_INSTRUCTION_KEY
 from chrys.kernel.exceptions import ChatClientInvalidRequestException
 from chrys.service.llm.openai_responses import DeepSeekResponsesApiClient
@@ -20,6 +24,8 @@ from chrys.service.llm.openai_responses.decode import decode_response, decode_us
 from chrys.service.llm.openai_responses.replay import encode_input
 from chrys.service.llm.openai_responses.request import build_request
 from chrys.service.llm.openai_responses.stream import StreamState
+from tests.service.llm._responses_wire import Script, blocking, responses_client
+from tests.support.wire_cases._kit import resp_message
 
 
 class _FakeAsyncOpenAI:
@@ -617,6 +623,244 @@ def _call_with_id(call_id: str) -> Content:
 
 def _result_with_id(call_id: str, output: str = "ok") -> Content:
     return Content.from_function_result(call_id, result=output)
+
+
+class _NativeTool(BaseModel):
+    type: str = "deepseek_read_url"
+
+
+class _AliasedTool(BaseModel):
+    kind: str = Field(alias="type")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("options", "expected_tools", "first_role"),
+    [
+        (
+            {"tools": [{"type": "deepseek_web_search"}], "extra_body": {"tools": NOT_GIVEN}},
+            [{"type": "deepseek_web_search"}],
+            "user",
+        ),
+        (
+            {"tools": [{"type": "function", "name": "lookup"}], "extra_body": {"tools": NOT_GIVEN}},
+            [{"type": "function", "name": "lookup"}],
+            "assistant",
+        ),
+        ({"tools": [{"type": "deepseek_web_search"}], "extra_body": {"tools": omit}}, None, "assistant"),
+        ({"tools": [{"type": RootModel("deepseek_read_url")}]}, [{"type": "deepseek_read_url"}], "user"),
+        ({"tools": [_NativeTool(type="deepseek_web_search")]}, [{"type": "deepseek_web_search"}], "user"),
+        (
+            {"extra_body": {"tools": [_AliasedTool(type="deepseek_read_url")]}},
+            [{"type": "deepseek_read_url"}],
+            "user",
+        ),
+        (
+            {"extra_body": {"tools": RootModel([{"type": "deepseek_web_search"}])}},
+            [{"type": "deepseek_web_search"}],
+            "user",
+        ),
+        # The SDK omits unset model fields, even if they have a default.
+        ({"tools": [_NativeTool()]}, [{}], "assistant"),
+        ({"tools": [{"type": "deepseek_web_search"}], "extra_body": {"tools": []}}, [], "assistant"),
+        ({"extra_body": {"tools": [{"type": "deepseek_read_url"}]}}, [{"type": "deepseek_read_url"}], "user"),
+        (
+            {
+                "tools": [{"type": "deepseek_web_search"}],
+                "extra_body": {"tools": [{"type": "function", "name": "lookup"}]},
+            },
+            [{"type": "function", "name": "lookup"}],
+            "assistant",
+        ),
+    ],
+)
+async def test_deepseek_opener_uses_tools_on_the_wire(
+    stream: bool, options: dict[str, object], expected_tools: list[dict[str, str]] | None, first_role: str
+) -> None:
+    message = resp_message("msg_1", "ok")
+    reply = Script().started().text(0, "msg_1", "ok").finished(message).reply() if stream else blocking(message)
+    history = [Message("assistant", ["Summary"]), Message("user", ["Continue"]), Message("assistant", ["Partial"])]
+    options = {**options, "tool_choice": "none", "allow_multiple_tool_calls": False}
+    async with responses_client(reply, client_type=DeepSeekResponsesApiClient) as (client, wire):
+        result = client.get_response(history, stream=stream, options=options)
+        if isinstance(result, ResponseStream):
+            await result.get_final_response()
+        else:
+            await result
+        body = json.loads(wire.requests[0].content)
+    if expected_tools is None:
+        assert "tools" not in body
+    else:
+        assert body["tools"] == expected_tools
+    assert body["input"][0]["role"] == first_role
+    assert (_PADDED_REASONING in body["input"]) == bool(expected_tools)
+    if expected_tools:
+        assert body["tool_choice"] == "none"
+        assert body["parallel_tool_calls"] is False
+    else:
+        assert "tool_choice" not in body
+        assert "parallel_tool_calls" not in body
+
+
+@pytest.mark.parametrize("override", [False, True])
+async def test_deepseek_preserves_single_pass_tool_schema(override: bool) -> None:
+    class Parameters(BaseModel):
+        type: str
+        required: Iterable[str]
+
+    class Tool(BaseModel):
+        type: str
+        name: str
+        parameters: Parameters
+
+    # Pydantic wraps Iterable fields in single-use iterators, even for list inputs.
+    tool = Tool(type="function", name="lookup", parameters=Parameters(type="object", required=["city"]))
+    options = {"tools": [tool, {"type": "deepseek_web_search"}]}
+    async with responses_client(blocking(resp_message("msg_1", "ok")), client_type=DeepSeekResponsesApiClient) as (
+        client,
+        wire,
+    ):
+        await client.get_response(
+            [Message("assistant", ["Summary"]), Message("user", ["Continue"])],
+            options={"extra_body": options} if override else options,
+            stream=False,
+        )
+        body = json.loads(wire.requests[0].content)
+    assert body["tools"][0]["parameters"]["required"] == ["city"]
+    assert body["input"][0]["role"] == "user"
+    assert options["tools"][0] is tool
+
+
+@pytest.mark.parametrize("web_tool", ["deepseek_web_search", "deepseek_read_url"])
+def test_deepseek_web_tools_accept_compacted_history(web_tool: str) -> None:
+    markers = {HistoryMarkerKind.KEY: HistoryMarkerKind.SUMMARY}
+    history = [
+        Message("assistant", ["First summary"], additional_properties=markers),
+        Message("assistant", ["Second summary"], additional_properties=markers),
+        Message("user", ["Continue"]),
+        Message("assistant", [_call_with_id("call_1")]),
+        Message("tool", [_result_with_id("call_1")]),
+    ]
+    options = {"tools": [{"type": web_tool}, {"type": "function", "name": "lookup"}]}
+    original = encode_input(history, service_side=False, variant=DEEPSEEK_RESPONSES, request_has_tools=True)
+    request = build_request(history, options, model=_MODEL, variant=DEEPSEEK_RESPONSES)
+
+    assert request["input"][0] == {"type": "message", "role": "user", "content": "Prior conversation context."}
+    assert request["input"][1:] == original
+    assert request["tools"] == options["tools"]
+    assert history[0].role == "assistant"
+    assert build_request(history, options, model=_MODEL, variant=DEEPSEEK_RESPONSES) == request
+
+
+@pytest.mark.parametrize("role", ["system", "developer"])
+def test_deepseek_web_tools_preserve_initial_instructions_and_existing_user(role: str) -> None:
+    instruction = Message(role, ["Instructions"])
+    summary = Message(
+        "assistant", ["Earlier context"], additional_properties={HistoryMarkerKind.KEY: HistoryMarkerKind.SUMMARY}
+    )
+    user = Message("user", ["Continue"])
+    options = {"tools": [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}]}
+    items = build_request([instruction, summary, user], options, model=_MODEL, variant=DEEPSEEK_RESPONSES)["input"]
+    assert [item["role"] for item in items] == [role, "user", "assistant", "user"]
+
+    history = [instruction, Message("user", ["Start"]), summary, user]
+    assert build_request(history, options, model=_MODEL, variant=DEEPSEEK_RESPONSES)["input"] == encode_input(
+        history, service_side=False, variant=DEEPSEEK_RESPONSES, request_has_tools=True
+    )
+
+
+@pytest.mark.parametrize("with_reasoning", [True, False])
+def test_deepseek_web_tools_keep_first_call_and_reasoning_together(with_reasoning: bool) -> None:
+    step = [_reasoning(reasoning_text=True)] if with_reasoning else []
+    step.append(_call_with_id("first"))
+    history = [
+        Message("assistant", step),
+        Message("tool", [_result_with_id("first")]),
+        Message("user", ["Continue"]),
+    ]
+    options = {"tools": [{"type": "deepseek_web_search"}, {"type": "function", "name": "lookup"}]}
+    items = build_request(history, options, model=_MODEL, variant=DEEPSEEK_RESPONSES)["input"]
+    assert items[0]["role"] == "user"
+    assert _item_types(items[1:]) == [
+        *(["reasoning"] if with_reasoning else []),
+        "function_call",
+        "function_call_output",
+        "message",
+    ]
+
+
+@pytest.mark.parametrize("with_summary", [True, False])
+@pytest.mark.parametrize("with_reasoning", [True, False])
+def test_deepseek_web_tools_replay_tool_result_without_a_user_opener(with_summary: bool, with_reasoning: bool) -> None:
+    history = []
+    if with_summary:
+        history.append(
+            Message(
+                "assistant",
+                ["Earlier context"],
+                additional_properties={HistoryMarkerKind.KEY: HistoryMarkerKind.SUMMARY},
+            )
+        )
+    step = [_reasoning(reasoning_text=True, text="count")] if with_reasoning else []
+    step.append(_call_with_id("first"))
+    history.extend([Message("assistant", step), Message("tool", [_result_with_id("first")])])
+    options = {"tools": [{"type": "deepseek_read_url"}, {"type": "function", "name": "lookup"}]}
+    items = build_request(history, options, model=_MODEL, variant=DEEPSEEK_RESPONSES)["input"]
+
+    assert items[0]["role"] == "user"
+    assert _item_types(items[-2:]) == ["function_call", "function_call_output"]
+    if with_reasoning:
+        assert items[-3]["content"] == [{"type": "reasoning_text", "text": "count"}]
+    else:
+        assert items[1] == _PADDED_REASONING
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        HistoryMarkerKind.INJECTED_KEY,
+        HistoryMarkerKind.CONTINUATION_KEY,
+        HistoryMarkerKind.SUB_AGENT_NOTICE_KEY,
+        APPENDED_INSTRUCTION_KEY,
+    ],
+)
+def test_deepseek_web_tools_keep_synthetic_opener_until_a_new_turn(marker: str) -> None:
+    # The partial answer starts another assistant step after the tool output.
+    # Only the mid-turn input can separate it from the following call.
+    history = [
+        Message("assistant", [_call_with_id("first")]),
+        Message("tool", [_result_with_id("first")]),
+        Message("assistant", ["Partial answer"]),
+    ]
+    options = {"tools": [{"type": "deepseek_web_search"}, {"type": "function", "name": "lookup"}]}
+    prefix = build_request(history, options, model=_MODEL, variant=DEEPSEEK_RESPONSES)["input"]
+    history.append(Message("user", ["More"], additional_properties={marker: True}))
+    history.append(Message("assistant", ["Another partial answer"]))
+    history.append(Message("user", ["More again"], additional_properties={marker: True}))
+    history.extend([Message("assistant", [_call_with_id("second")]), Message("tool", [_result_with_id("second")])])
+    extended = build_request(history, options, model=_MODEL, variant=DEEPSEEK_RESPONSES)["input"]
+    assert extended[: len(prefix)] == prefix
+    assert extended[len(prefix)]["role"] == "user"
+    assert extended[len(prefix) + 1] == _PADDED_REASONING
+    assert extended[len(prefix) + 3]["role"] == "user"
+    assert extended[len(prefix) + 4] == _PADDED_REASONING
+    history.append(Message("user", ["New turn"]))
+    next_turn = build_request(history, options, model=_MODEL, variant=DEEPSEEK_RESPONSES)["input"]
+    assert _PADDED_REASONING not in next_turn
+
+
+def test_other_tools_and_dialects_preserve_leading_summary() -> None:
+    summary = Message(
+        "assistant", ["Earlier context"], additional_properties={HistoryMarkerKind.KEY: HistoryMarkerKind.SUMMARY}
+    )
+    history = [summary, Message("user", ["Continue"])]
+    for variant, tools in (
+        (DEEPSEEK_RESPONSES, []),
+        (DEEPSEEK_RESPONSES, [{"type": "function", "name": "deepseek_web_search"}]),
+        (OPENAI_RESPONSES, [{"type": "deepseek_web_search"}]),
+    ):
+        items = build_request(history, {"tools": tools}, model=_MODEL, variant=variant)["input"]
+        assert [item["role"] for item in items] == ["assistant", "user"]
 
 
 def test_deepseek_pads_missing_reasoning_on_trailing_tool_call() -> None:
