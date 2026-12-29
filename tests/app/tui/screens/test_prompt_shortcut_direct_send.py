@@ -902,10 +902,18 @@ async def test_a_withdrawn_or_failed_direct_switch_and_command_keeps_the_switch(
         assert model_tag(main) == MODEL_NAMES[MAIN_MODEL]
 
 
-@pytest.mark.parametrize("kind", [pytest.param("command", marks=POSIX_ONLY), "managed", "switch"])
+@pytest.mark.parametrize(
+    ("kind", "arguments"),
+    [
+        pytest.param("command", "", marks=POSIX_ONLY, id="command"),
+        pytest.param("command", "one\ntwo\nthree\nfour\nfive\nsix", marks=POSIX_ONLY, id="folded"),
+        ("managed", ""),
+        ("switch", ""),
+    ],
+)
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_shortcut_requiring_a_new_turn_stays_in_the_composer_while_busy(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, arguments: str
 ) -> None:
     body = {
         "command": "Status: !`echo clean > ran.txt`",
@@ -918,11 +926,17 @@ async def test_shortcut_requiring_a_new_turn_stays_in_the_composer_while_busy(
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
         answer = await hold_turn(session)
-        await open_shortcut(session, "zzbusy")
+        if arguments:
+            await session.chat._on_paste(events.Paste(f"/zzbusy {arguments}"))
+            await wait_for(lambda: session.chat.text.startswith("[Pasted text #"), pilot=session.pilot)
+        else:
+            await open_shortcut(session, "zzbusy")
+        original = session.bar.draft()
         before = len(notices(session.app))
         await session.pilot.press("enter")
         assert any("starts a new turn" in message for _, message in notices(session.app)[before:])
-        assert session.bar.draft() == ChatDraft("/zzbusy ")
+        assert session.bar.draft().same_identity(original)
+        assert original.sent_text() == f"/zzbusy {arguments}".rstrip()
         assert [event.text for event in session.seen.of(ev.UserMessage)] == ["hello"]
         assert not session.seen.of(ev.SessionOnlySwitch) and not session.seen.of(ev.PromptCommandsRunning)
         assert not Path("ran.txt").exists() and profile_tag(session.main) == ALPHA
@@ -940,7 +954,8 @@ async def test_shortcut_requiring_a_new_turn_stays_in_the_composer_while_busy(
             await session.pilot.press("enter")
             sent = await await_shortcut_sent(session)
             await turn_finished(session, opener=sent)
-            assert sent.text == "Updated review" and not Path("ran.txt").exists()
+            assert not Path("ran.txt").exists()
+            assert sent.text == f"Updated review\n\n{arguments}".rstrip()
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)

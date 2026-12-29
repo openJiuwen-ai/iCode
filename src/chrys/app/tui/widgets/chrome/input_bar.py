@@ -472,12 +472,7 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
             return
         # History skips the command list, and a burst of keys can beat its opening.
         # Reuse the read on retry if the first Enter timed out without editing the draft.
-        if (
-            event.key == "enter"
-            and not self._suggestions_active
-            and self._shortcut_ready is None
-            and parse_slash_draft(self.text.lstrip()) is not None
-        ):
+        if event.key == "enter" and not self._suggestions_active and self._shortcut_ready is None:
             self._prepare_shortcut_call()
         if self._shortcut_ready is not None and event.key in ("enter", "tab"):
             ready = self._shortcut_ready
