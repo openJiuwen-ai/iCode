@@ -1476,11 +1476,11 @@ class InputBar(Widget):
             and not self.locked
             and not self.shell_mode
             and not chat_input._history_browsing
-            and (slash := parse_slash_draft(query := text.lstrip())) is not None
+            and (slash := parse_slash_draft(text.lstrip())) is not None
             and slash.bare
         ):
             # Deleting back from "/name args" (or after the list closed) brings the list back, as in opencode.
-            self.post_message(self.SlashQueryChanged(query))
+            self.post_message(self.SlashQueryChanged(text))
         self._refresh_interaction_state()
 
     def on_key(self, event) -> None:

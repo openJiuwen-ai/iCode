@@ -682,7 +682,7 @@ class SuggestionHandler:
         # Filter the current draft even when its Changed messages preceded the popup.
         text = self._view.input_value()
         self.command_query = text
-        if text not in ("/", "\uff0f"):
+        if text.lstrip() not in ("/", "\uff0f"):
             self.on_text_changed(text)
         if refresh:
             self.refresh_prompt_shortcuts()
@@ -695,6 +695,7 @@ class SuggestionHandler:
         """
         if self._suggestion_mode is not None or self._view.suggestions_active:
             return
+        text = text.lstrip()
         if (
             text not in ("/", "\uff0f")
             and not is_slash_command_candidate(text)
@@ -1722,8 +1723,9 @@ class SuggestionHandler:
 
         elif self._suggestion_mode == "subcommands":
             cmd = self._active_command
-            slash = parse_slash_draft(text)
-            if not cmd or not cmd.subcommands or slash is None or not is_slash_command_candidate(text):
+            query = text.lstrip()
+            slash = parse_slash_draft(query)
+            if not cmd or not cmd.subcommands or slash is None or not is_slash_command_candidate(query):
                 self.dismiss_suggestions()
                 return
             if (slash.name != cmd.name and slash.name not in cmd.aliases) or slash.bare:
@@ -1807,7 +1809,7 @@ class SuggestionHandler:
         if self._view.chosen_suggestion() is not None:
             return False
         draft = self._view.input_draft()
-        slash = parse_slash_draft(draft.text)
+        slash = parse_slash_draft(draft.text.lstrip())
         if not slash or not slash.bare:
             return False
         if draft.owner is not None:
@@ -1903,7 +1905,7 @@ class SuggestionHandler:
             if (action := self._active_subcommand) is not None:
                 spec = cmd.subcommand_arguments.get(action)
                 if execute and spec is not None and spec.exact:
-                    draft = parse_slash_draft(self._view.input_value())
+                    draft = parse_slash_draft(self._view.input_value().lstrip())
                     if draft is None or draft.name != cmd.name:
                         execute = False
                     elif (matches := spec.matches) is not None:

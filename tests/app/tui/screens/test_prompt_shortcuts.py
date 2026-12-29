@@ -354,6 +354,23 @@ async def test_a_completion_replaces_the_token_the_list_filtered_on(
             assert chat.cursor_location == chat.document.end
 
 
+async def test_slash_completion_preserves_leading_space_and_filters_subcommands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = make_chrys_app(tmp_path / "state")
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat, sent = await _ready(pilot, monkeypatch)
+        await _type(pilot, " /sett")
+        await wait_for(
+            lambda: main._suggestions._prompt_shortcuts_loading is None, pilot=pilot, description="list ready"
+        )
+        await pilot.press("tab")
+        assert chat.text == " /settings "
+        await _type(pilot, "saf")
+        assert _list_open(main) and "safety" in _list(main)._values
+        assert not sent.texts
+
+
 async def test_a_slash_pick_with_the_cursor_inside_the_token_replaces_all_of_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

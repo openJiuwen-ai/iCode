@@ -77,9 +77,8 @@ def completion_token_start(text: str, trigger: str) -> int | None:
     The token runs from there to the end of the text: a list opens on a
     trigger typed at the end of the draft and filters on everything after it,
     so a pick replaces exactly what the list matched. A slash token (``/`` or
-    ``/name `` for a second-level list) is the draft's leading one, since a
-    slash list stays open only while the draft starts with it and a shortcut
-    name may itself hold ``/``. An ``@`` starts at its last occurrence at a
+    ``/name `` for a second-level list) starts after any leading whitespace.
+    A shortcut name may itself hold ``/``. An ``@`` starts at its last occurrence at a
     mention boundary, so one inside a file name (``logo@2x``) stays in the
     query. The fullwidth form of the first character (U+FF0F, U+FF20) counts
     as the trigger.
@@ -89,7 +88,8 @@ def completion_token_start(text: str, trigger: str) -> int | None:
     head = trigger[0]
     variants = (trigger, chr(ord(head) + 0xFEE0) + trigger[1:]) if 0x21 <= ord(head) <= 0x7E else (trigger,)
     if head == "/":
-        return 0 if text.startswith(variants) else None
+        token = text.lstrip()
+        return len(text) - len(token) if token.startswith(variants) else None
     marks = {variant[0] for variant in variants}
     # One backward pass: the list is open, so the mark sits near the end in practice.
     for start in range(len(text) - 1, -1, -1):
