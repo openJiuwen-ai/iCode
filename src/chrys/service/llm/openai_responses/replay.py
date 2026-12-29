@@ -141,6 +141,7 @@ def encode_input(
     variant: ResponsesVariant,
     origin: ReasoningOrigin | None = None,
     request_has_tools: bool = False,
+    require_user_first: bool = False,
 ) -> list[dict[str, Any]]:
     """Encode history as input items for the endpoint *origin*.
 
@@ -156,6 +157,7 @@ def encode_input(
     items: list[dict[str, Any]] = []
     pad_trailing = variant.pad_trailing_reasoning and not service_side
     user_starts: list[int] = []
+    has_turn_opener = False
     for _, batch_iter in groupby(plans, key=_batch_key):
         batch = list(batch_iter)
         batch_items = [
@@ -181,12 +183,21 @@ def encode_input(
                 if item.get("type") != "message" or item.get("role") != "user":
                     continue
                 if opens_turn(first) and not first.additional_properties.get(APPENDED_INSTRUCTION_KEY):
+                    has_turn_opener = True
                     user_starts.clear()
                 user_starts.append(index)
         items.extend(encoded)
         if isinstance(messages, ContextMessages) and batch_items:
             # Neutral slots do not change which user input governs native reasoning replay.
             items.extend(messages.slots.get(id(batch[-1].group.messages[-1]), ()))
+    if require_user_first and not service_side:
+        inserted = _insert_user_before_assistant(items)
+        if inserted is not None and pad_trailing:
+            # Shift the existing boundaries. Only a real new turn supersedes
+            # the synthetic opener, so mid-turn guidance preserves its padding.
+            user_starts = [start + 1 for start in user_starts]
+            if not has_turn_opener:
+                user_starts.insert(0, inserted)
     if user_starts:
         # Replay each input in the live turn with its original step boundaries.
         # Later guidance must neither remove earlier padding nor introduce it.
@@ -196,6 +207,20 @@ def encode_input(
             padded.extend(_pad_reasoning_segment(items[start:end], request_has_tools=request_has_tools))
         items[user_starts[0] :] = padded
     return items
+
+
+def _insert_user_before_assistant(items: list[dict[str, Any]]) -> int | None:
+    """DeepSeek web tools reject leading assistant steps, including compressed summaries."""
+    for index, item in enumerate(items):
+        role = item.get("role")
+        if role in ("system", "developer"):
+            continue
+        kind = item.get("type")
+        if role == "assistant" or kind == "reasoning" or (isinstance(kind, str) and kind.endswith("_call")):
+            items.insert(index, {"type": "message", "role": "user", "content": "Prior conversation context."})
+            return index
+        break
+    return None
 
 
 def _pad_reasoning_segment(items: list[dict[str, Any]], *, request_has_tools: bool) -> Iterator[dict[str, Any]]:

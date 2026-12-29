@@ -80,6 +80,8 @@ class ResponsesVariant:
     # item when tools are in play (DeepSeek thinking mode rejects missing
     # or empty ``reasoning_text`` with HTTP 400).
     pad_trailing_reasoning: bool = False
+    # Declaring any of these hosted tools requires a user input before the first assistant step.
+    user_first_tools: tuple[str, ...] = ()
 
 
 OPENAI_RESPONSES = ResponsesVariant(
@@ -94,6 +96,7 @@ DEEPSEEK_RESPONSES = ResponsesVariant(
     encrypted_reasoning=False,
     reports_prompt_cache_hits=True,
     pad_trailing_reasoning=True,
+    user_first_tools=("deepseek_web_search", "deepseek_read_url"),
 )
 
 

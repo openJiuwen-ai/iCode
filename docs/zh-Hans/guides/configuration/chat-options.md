@@ -155,11 +155,14 @@ GPT-5.6 及之后模型使用 `prompt_cache_options`（保持 `mode: "implicit"`
 
 当前接口默认开启思考，推理强度支持 `low`、`high`、`max`。思考模式下 `temperature`、`presence_penalty`、`frequency_penalty` 不生效，`top_p` 仅在 0.95–1.0 间生效。
 
-使用服务端 `web_search` 时需切换 API 样式为 `Responses` 并添加下表选项：
+使用服务端联网工具时，将 API 样式切换为 `Responses`，从下表选择一种配置。切换时请移除 Chat Completions 的 `reasoning_effort` 字段。如需保留高推理强度，将 `reasoning` 设为 `{"effort": "high"}`。
 
 | 用途 | 字段名 | 值 |
 | --- | --- | --- |
-| 服务端联网搜索（Responses） | `tools` | `[{"type": "web_search"}]` |
+| DeepSeek 联网搜索和网页读取 | `tools` | `[{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}]` |
+| `deepseek-v4-pro` 联网搜索 | `tools` | `[{"type": "web_search"}]` |
+
+第一行的两个工具可单独启用或同时启用，均不能与 `web_search` 混用。压缩对话或恢复已压缩的会话后，仍可继续使用这两个工具。详见 [DeepSeek 联网工具](https://api-docs.deepseek.com/zh-cn/guides/web_tools/)。
 
 服务端搜索不受 iCode 审批与网络策略约束；如需使用本地 `web_search` 调用 DeepSeek Search API，参见[配置网络工具](./web-tools.md#deepseek-search-api)。
 
