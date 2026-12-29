@@ -26,6 +26,7 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import SettingsReload, SettingsReloaded
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.formatting import format_message
+from chrys.sdk import SessionSettings
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
 
@@ -144,7 +145,7 @@ class _Harness:
                 list_themes=lambda: ["textual-dark", "chrys", "chrys-legacy"],
                 save_notifications=self.saved_notifications.append,
                 notification_service=lambda: self.notification_service,
-                reload_settings=self.bus.publish,
+                reload_settings=SessionSettings(self.bus).apply,
                 turn_lifecycle_task=lambda: self.turn_task,
                 turn_in_progress=lambda: self.turn_running,
             ),
@@ -161,12 +162,13 @@ class _Harness:
     async def install_engine(self, *, reject: bool = False, reinstall: Settings | None = None) -> None:
         """A stand-in for the engine: reload inline, then echo ``SettingsReloaded``."""
 
-        async def _on_reload(_event: SettingsReload) -> None:
+        async def _on_reload(event: SettingsReload) -> None:
             self.reloads += 1
             if reject:
                 return
             if reinstall is not None:
                 self.handle.install(LoadedSettings(settings=reinstall, provenance={}))
+            event.applied = True
             await self.bus.publish(SettingsReloaded())
 
         async def _on_reloaded(_event: SettingsReloaded) -> None:
@@ -381,6 +383,86 @@ async def test_a_rejected_reload_keeps_the_dirty_flag_for_the_next_close(monkeyp
     assert h.reloads == 2
 
 
+async def test_unrelated_event_during_a_rejected_reload_cannot_confirm_saved_edits(monkeypatch) -> None:
+    h = _Harness(monkeypatch)
+    await h.install_engine(reject=True)
+
+    async def unrelated(_event: SettingsReload) -> None:
+        await h.bus.publish(SettingsReloaded())
+
+    await h.bus.subscribe(SettingsReload, unrelated)
+    h.coordinator.schedule_persist({_RELOAD_KEY: False})
+    await h.close_and_settle()
+    h.coordinator.attach_dialog(h.dialog)
+    assert h.coordinator.reload_dirty()
+    assert h.coordinator.projected_value(_RELOAD_KEY) is False
+    await h.close_and_settle()
+    assert h.reloads == 2
+
+
+async def test_applied_receipt_settles_without_inline_ui_notification(monkeypatch) -> None:
+    h = _Harness(monkeypatch)
+
+    async def apply(event: SettingsReload) -> None:
+        event.applied = True
+
+    await h.bus.subscribe(SettingsReload, apply)
+    h.coordinator.schedule_persist({_RELOAD_KEY: False})
+    await h.close_and_settle()
+    assert not h.coordinator.reload_dirty()
+
+
+@pytest.mark.parametrize("failure", [asyncio.CancelledError, RuntimeError])
+async def test_reload_without_a_receipt_remains_pending(monkeypatch, failure) -> None:
+    async def interrupt(self, _command: SettingsReload) -> None:
+        raise failure()
+
+    monkeypatch.setattr(SessionSettings, "apply", interrupt)
+    h = _Harness(monkeypatch)
+    h.coordinator.on_written(_written(**{_RELOAD_KEY: False}))
+    with pytest.raises(failure):
+        await h.close_and_settle()
+    assert h.coordinator.reload_dirty()
+    assert h.coordinator.projected_value(_RELOAD_KEY) is False
+
+
+@pytest.mark.parametrize("first_applied", [True, False])
+async def test_reopening_and_undoing_a_change_while_reload_is_pending(monkeypatch, first_applied) -> None:
+    h = _Harness(monkeypatch)
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def reload(event: SettingsReload) -> None:
+        h.reloads += 1
+        if h.reloads == 1:
+            started.set()
+            await resume.wait()
+            if not first_applied:
+                return
+        h.handle.install(LoadedSettings(settings=Settings(session_title_auto=h.reloads == 2), provenance={}))
+        event.applied = True
+        h.coordinator.on_reloaded()
+
+    await h.bus.subscribe(SettingsReload, reload)
+    h.coordinator.on_written(_written(**{_RELOAD_KEY: False}))
+    h.coordinator.on_dialog_closed()
+    task = h.coordinator._finalize_task
+    assert task is not None
+    await started.wait()
+    h.coordinator.attach_dialog(h.dialog)
+    h.coordinator.on_written(_written(**{_RELOAD_KEY: True}))
+    assert h.coordinator.projected_value(_RELOAD_KEY) is True
+    if not first_applied:
+        h.coordinator.on_dialog_closed()
+    resume.set()
+    await task
+    assert h.coordinator.projected_value(_RELOAD_KEY) is True
+    if first_applied:
+        await h.close_and_settle()
+    assert h.reloads == 2
+    assert not h.coordinator.reload_dirty()
+
+
 async def test_finalize_waits_for_the_running_turn_before_reloading(monkeypatch: pytest.MonkeyPatch) -> None:
     h = _Harness(monkeypatch)
     await h.install_engine(reinstall=Settings(session_title_auto=False))
@@ -433,6 +515,20 @@ async def test_a_reclose_during_finalize_reloads_again_when_more_edits_landed(mo
     # Both edits were flushed before the reload, so one reload covered them.
     assert h.reloads == 1
     assert h.coordinator.reload_dirty() is False
+
+
+async def test_undoing_default_agent_does_not_mask_a_later_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = _Harness(monkeypatch, Settings(default_agent="Code"))
+    key = "agent.default_profile"
+    h.coordinator.schedule_persist({key: "Reviewer"})
+    await h.queue.flush()
+    h.coordinator.schedule_persist({key: "Code"})
+    await h.close_and_settle()
+
+    h.handle.install(LoadedSettings(settings=Settings(default_agent="Planner"), provenance={}))
+    h.coordinator.on_reloaded()
+    h.coordinator.attach_dialog(h.dialog)
+    assert h.coordinator.projected_value(key) == "Planner"
 
 
 async def test_startup_only_keys_are_written_but_never_trigger_a_reload(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -25,7 +25,9 @@ _TRACKED = {
     if spec.persist and spec.apply is not Apply.LIVE and key != "approval.default_mode"
 }
 _RELOAD_KEYS = frozenset(
-    key for key, apply in _TRACKED.items() if apply is Apply.RELOAD and key != "agent.default_profile"
+    key
+    for key, apply in _TRACKED.items()
+    if apply is Apply.RELOAD and key != "agent.default_profile" and key not in SANDBOX_KEYS
 )
 
 
@@ -45,7 +47,7 @@ class SettingsEdits:
         for key, value in result.written.items():
             if key in _TRACKED:
                 self._desired[key] = value
-            if key in _RELOAD_KEYS and key not in SANDBOX_KEYS:
+            if key in _RELOAD_KEYS:
                 self._reload_dirty = True
         if self._handle.loaded.sandbox_needs_repair and not result.written.keys().isdisjoint(SANDBOX_KEYS):
             # Repair may leave the effective value unchanged. Retire the rejection too.
@@ -59,8 +61,7 @@ class SettingsEdits:
         if is_user_setting_overridden(loaded.next_source_for(key)):
             self._desired.pop(key, None)
             return current
-        if key not in SANDBOX_KEYS and key in self._desired and self._desired[key] == current:
-            del self._desired[key]
+        # An older reload can still replace the current value. Reconcile on installation, not on paint.
         if pending is not None and key in pending:
             return pending[key]
         return self._desired.get(key, current)
@@ -105,12 +106,19 @@ class SettingsEdits:
     def begin_reload(self) -> bool:
         """Consume the current request so newer writes can request another reload."""
         if not self.reload_dirty():
+            # A saved undo needs no reload, so no installation will prune it.
+            self.prune()
             return False
         self._reload_dirty = False
         return True
 
-    def reload_failed(self) -> None:
-        self._reload_dirty = True
+    def finish_reload(self, applied: bool) -> None:
+        """Only this request can retire a saved choice that differs from the effective value."""
+        if not applied:
+            self._reload_dirty = True
+        elif not self._reload_dirty:
+            for key in self._desired.keys() & _RELOAD_KEYS:
+                del self._desired[key]
 
     def on_reloaded(self) -> bool:
         """Reconcile a reload and report whether it missed a newer sandbox choice."""
@@ -130,7 +138,6 @@ class SettingsEdits:
         loaded = self._handle.loaded
         for key in list(self._desired):
             if is_user_setting_overridden(loaded.next_source_for(key)) or (
-                key not in SANDBOX_KEYS
-                and (loaded.value_for(key) == self._desired[key] or (key in _RELOAD_KEYS and not self._reload_dirty))
+                key not in SANDBOX_KEYS and loaded.value_for(key) == self._desired[key]
             ):
                 del self._desired[key]
