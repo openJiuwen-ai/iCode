@@ -136,7 +136,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         self.status = Static(id="remote-status", markup=False)
         self.entry = _Composer(id="remote-input", disabled=True)
         self._connection: asyncio.Task[None] | None = None
-        self._online = False
+        self._disconnect: asyncio.Event | None = None
         self._phase: Literal["idle", "pending", "command", "running", "not_started"] = "idle"
         self._mode = ""
         self._replay_turn_id: str | None = None
@@ -167,15 +167,15 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
 
     async def _connect(self) -> None:
         try:
-            async with self.remote.connect(self.command) as closed:
+            async with self.remote.connect(self.command) as disconnected:
                 if self.remote.modes:
                     self._mode = self.remote.modes.current_mode_id
                 await self.chat.add_agent_message("")
-                self._online = True
+                self._disconnect = disconnected
                 self._refresh_status()
                 self.entry.disabled = False
                 self.entry.focus()
-                await closed.wait()
+                await disconnected.wait()
                 self._disconnected()
         except Exception as exc:
             self._disconnected()
@@ -184,7 +184,9 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             await self.chat.add_error_notice(sanitize_terminal_block(self.remote.stderr_tail))
 
     def _disconnected(self) -> None:
-        self._online = False
+        self._disconnect = None
+        if self._phase == "pending":
+            self._phase = "not_started"
         self._withdraw_all()
         self.entry.disabled = True
         disconnected = render_str(widget_localizer(self), _DISCONNECTED.bind())
@@ -203,6 +205,10 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
     async def _error(self, exc: Exception, *, notice_only: bool = False) -> None:
         show = self.chat.add_error_notice if notice_only else self.chat.add_error
         await show(sanitize_terminal_block(str(exc) or type(exc).__name__), action_label=None)
+
+    @property
+    def _online(self) -> bool:
+        return self._disconnect is not None and not self._disconnect.is_set()
 
     @property
     def _busy(self) -> bool:
@@ -315,7 +321,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                 self.entry.load_text(draft)
         if reason == "cancelled":
             await self.chat.add_interrupted(show_action=False)
-        elif reason is not None:
+        elif reason is not None and (reason != "refusal" or self.chat.failed_turn_status() is None):
+            # A streamed answer replaces the retry status. A warning alone must leave it intact.
             await self.chat.add_agent_message("")
 
     async def action_quit(self) -> None:

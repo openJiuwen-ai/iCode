@@ -21,7 +21,9 @@ from tests.app.acp.test_chrys_in_chrys import _ScriptedOpenAiServer, _workflow_w
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
 
 
-async def _cancel_during_mount(app: RemoteApp, pilot: Pilot, monkeypatch: pytest.MonkeyPatch) -> None:
+async def _cancel_during_mount(
+    app: RemoteApp, pilot: Pilot, monkeypatch: pytest.MonkeyPatch, *, disconnect: bool = False
+) -> None:
     mounting = asyncio.Event()
     release = asyncio.Event()
     mount = app.chat.mount_transcript_widget
@@ -40,7 +42,11 @@ async def _cancel_during_mount(app: RemoteApp, pilot: Pilot, monkeypatch: pytest
         patch.setattr(app.chat, "mount_transcript_widget", delayed_mount)
         await pilot.press("enter")
         await wait_for(mounting.is_set)
-        await pilot.press("ctrl+c")
+        if disconnect:
+            app.remote._agent._conn._writer.close()
+            await wait_for(lambda: not app._online)
+        else:
+            await pilot.press("ctrl+c")
         release.set()
         await wait_for(lambda: not app._busy)
     assert app.entry.text == draft
@@ -388,6 +394,10 @@ async def test_peer_without_turn_metadata_keeps_cancelled_prompt_and_separates_r
         _PEER
         + """
 reply(read(), stopReason="cancelled")
+retry = read()
+params = {"sessionId": str(os.getpid()), "code":"hook_blocked", "message":"Not permitted"}
+print(json.dumps(dict(jsonrpc="2.0", method="_chrys/warning", params=params)), flush=True)
+reply(retry, stopReason="refusal")
 for text, reason in (("Refused.", "refusal"), ("Second answer.", "end_turn")):
     retry = read()
     chunk = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
@@ -405,7 +415,14 @@ reply(read())
         await wait_for(lambda: not app._busy)
         assert app.entry.text == ""
         assert app.chat.query_one(UserMessage).text == "in progress"
-        assert isinstance(app.chat.failed_turn_status(), InterruptedMessage)
+        interrupted = app.chat.failed_turn_status()
+        assert isinstance(interrupted, InterruptedMessage)
+
+        app.entry.text = "/retry blocked"
+        await pilot.press("enter")
+        await wait_for(lambda: not app._busy)
+        assert app.chat.failed_turn_status() is interrupted
+        assert app.entry.text == "/retry blocked"
 
         for text in ("/retry with a note", "/retry"):
             app.entry.text = text
@@ -597,6 +614,50 @@ reply(read())
         await pilot.press("enter")
         await wait_for(lambda: not app._busy)
         assert app._online and not app._dialogs and not isinstance(app.screen, _Permission)
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_disconnect_while_mounting_restores_unsent_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = RemoteApp([sys.executable, "-u", "-c", _PEER + "sys.stdin.read()"], "/remote")
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        app.entry.text = "not sent yet"
+        await _cancel_during_mount(app, pilot, monkeypatch, disconnect=True)
+
+
+@pytest.mark.parametrize("draft", ["next question", "/retry with a note"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_disconnect_stops_submission_while_last_notice_renders(monkeypatch, draft: str) -> None:
+    peer = (
+        _PEER
+        + """
+reply(read(), stopReason="end_turn")
+params = {"sessionId": str(os.getpid()), "code":"other", "message":"Last update"}
+print(json.dumps(dict(jsonrpc="2.0", method="_chrys/warning", params=params)), flush=True)
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+    rendering, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_notice(text):
+        rendering.set()
+        await release.wait()
+
+    async with app.run_test():
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        monkeypatch.setattr(app.chat, "add_system", slow_notice)
+        app.entry.text = "first"
+        app.action_submit()
+        app.entry.text = draft
+        await rendering.wait()
+        await app.remote._agent._conn._recv_task
+        await wait_for(lambda: not app._busy)
+        app.action_submit()
+        assert app.entry.text == draft
+        assert app.entry.disabled
+        release.set()
+        await app._connection
+        assert [m.text for m in app.chat.query(UserMessage)] == ["first"]
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)

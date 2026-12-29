@@ -293,18 +293,21 @@ chunk(1)
     release = [asyncio.Event(), asyncio.Event()]
     view = Slow()
     session = RemoteSession(view, "/workspace")
-    async with asyncio.timeout(ENGINE_TEST_WAIT_TIMEOUT), session.connect([sys.executable, "-u", "-c", peer]) as closed:
+    async with (
+        asyncio.timeout(ENGINE_TEST_WAIT_TIMEOUT),
+        session.connect([sys.executable, "-u", "-c", peer]) as disconnected,
+    ):
         assert await session.prompt("go") == "refusal"
         reader = session._agent._conn._recv_task
         assert reader is not None
         await reader
+        assert disconnected.is_set()
         release[0].set()
         await session.drain()
         # The reply is complete, but EOF must also drain the later notification.
-        assert not closed.is_set()
+        assert view.updates == ["0"]
         release[1].set()
-        await closed.wait()
-        assert view.updates == ["0", "1"]
+    assert view.updates == ["0", "1"]
 
 
 async def test_broken_sender_stops_render_before_discarding_updates(monkeypatch) -> None:

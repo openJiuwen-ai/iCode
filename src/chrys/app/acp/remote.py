@@ -48,6 +48,7 @@ class _ConnectionState(ConnectionMessageStore):
 
     def __init__(self) -> None:
         super().__init__()
+        self.disconnected = asyncio.Event()
         self.closed = asyncio.Event()
         self.failure = ""
         self.received = self.rendered = self.reply_boundary = 0
@@ -92,6 +93,8 @@ class _ConnectionState(ConnectionMessageStore):
         super().reject_outgoing(request_id, error)
 
     def reject_all_outgoing(self, error: Any) -> None:
+        # Stop input immediately, even while the display drains the last notifications.
+        self.disconnected.set()
         # If the command never got a reply, render its updates before reporting the disconnect.
         self._finish_command()
         super().reject_all_outgoing(error)
@@ -307,11 +310,13 @@ class RemoteSession:
                 await self.drain()
                 self._queue.replaying = False
                 self.extensions = SessionExtensions(agent, hello, self.session_id)
-                yield self._state.closed
+                yield self._state.disconnected
+                if self._state.disconnected.is_set():
+                    await self._state.closed.wait()
                 if self._state.failure:
                     raise ConnectionError(self._state.failure)
             finally:
-                if not self._state.closed.is_set():
+                if not self._state.disconnected.is_set():
                     with suppress(Exception):
                         async with asyncio.timeout(2):
                             await agent.close_session(session_id=self.session_id)
