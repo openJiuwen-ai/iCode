@@ -42,12 +42,12 @@ async def _cancel_during_mount(
         patch.setattr(app.chat, "mount_transcript_widget", delayed_mount)
         await pilot.press("enter")
         await wait_for(mounting.is_set)
-        if disconnect:
-            app.remote._agent._conn._writer.close()
-            await wait_for(lambda: not app._online)
-        else:
+        if not disconnect:
             await pilot.press("ctrl+c")
         release.set()
+        if disconnect:
+            # Resume the worker ahead of the UI's disconnect handler.
+            app.remote._state.reject_all_outgoing(ConnectionError("EOF"))
         await wait_for(lambda: not app._busy)
     assert app.entry.text == draft
     assert app.chat.toc_items == toc
@@ -616,13 +616,20 @@ reply(read())
         assert app._online and not app._dialogs and not isinstance(app.screen, _Permission)
 
 
+@pytest.mark.parametrize("draft", ["not sent yet", "/retry with a note"])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_disconnect_while_mounting_restores_unsent_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
-    app = RemoteApp([sys.executable, "-u", "-c", _PEER + "sys.stdin.read()"], "/remote")
+async def test_disconnect_before_dispatch_restores_draft(monkeypatch: pytest.MonkeyPatch, draft: str) -> None:
+    app = RemoteApp([sys.executable, "-u", "-c", _PEER + "sys.stdin.readline()"], "/remote")
     async with app.run_test() as pilot:
         await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
-        app.entry.text = "not sent yet"
-        await _cancel_during_mount(app, pilot, monkeypatch, disconnect=True)
+        app.entry.text = draft
+        if draft.startswith("/retry"):
+            app.action_submit()
+            app.remote._state.reject_all_outgoing(ConnectionError("EOF"))
+            await wait_for(lambda: not app._busy)
+            assert app.entry.text == draft
+        else:
+            await _cancel_during_mount(app, pilot, monkeypatch, disconnect=True)
 
 
 @pytest.mark.parametrize("draft", ["next question", "/retry with a note"])

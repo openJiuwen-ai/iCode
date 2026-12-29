@@ -185,8 +185,6 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
 
     def _disconnected(self) -> None:
         self._disconnect = None
-        if self._phase == "pending":
-            self._phase = "not_started"
         self._withdraw_all()
         self.entry.disabled = True
         disconnected = render_str(widget_localizer(self), _DISCONNECTED.bind())
@@ -231,10 +229,15 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         self._refresh_status()
         self.run_worker(self._execute(text))
 
+    def _not_started(self) -> bool:
+        # EOF can precede the UI disconnect handler. Only unsent work is safe to restore.
+        return self._phase == "not_started" or (self._phase == "pending" and not self._online)
+
     async def _execute(self, text: str) -> None:
         try:
-            if self._phase != "not_started":
-                await self._dispatch(text)
+            if self._not_started():
+                return
+            await self._dispatch(text)
         except Exception as exc:
             try:
                 await self.remote.drain()
@@ -252,7 +255,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             # Older peers only report expired questions inside workflows.
             if not self.remote.extensions.input_withdrawal:
                 self._withdraw_all()
-            if self._phase == "not_started" and not self.entry.text:
+            if self._not_started() and not self.entry.text:
                 self.entry.load_text(text)
             self._phase = "idle"
             self._refresh_status()
@@ -262,10 +265,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         stripped = text.lstrip()
         if not stripped.startswith("/") or stripped.startswith(("//", "/*")):
             prompt = text.removeprefix("/") if text.startswith("//") else text
-            async with self.chat.pending_prompt(
-                sanitize_terminal_block(prompt), cancelled=lambda: self._phase == "not_started"
-            ):
-                if self._phase == "not_started":
+            async with self.chat.pending_prompt(sanitize_terminal_block(prompt), cancelled=self._not_started):
+                if self._not_started():
                     return
                 self._phase = "running"
                 await self._finish_turn(await self.remote.prompt(prompt), text)
