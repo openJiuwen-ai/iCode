@@ -377,23 +377,15 @@ async def test_prompt_shortcut_direct_send_confirms_when_enabling_and_applies_li
         checkbox = row.query_one(Checkbox)
         assert checkbox.value is False
         assert str(checkbox.label) == "Send directly"
-        assert _hint(row) == (
-            "When you type an exact ready shortcut name, Enter sends without previewing; "
-            "choosing from suggestions, Tab, or missing arguments still previews. "
-            "!`command` runs immediately without tool approval (including working-directory/workspace shortcuts "
-            "and arguments/pastes), and agent/model switches apply right away."
-        )
+        assert "Enter to send or Tab to preview" in _hint(row)
 
         checkbox.value = True
         await pilot.pause()
         assert len(ports.confirms) == 1
         confirm = format_message(ports.confirms[0])
-        assert "without previewing" in confirm
-        assert "Any !`command` shell commands" in confirm
-        assert "Working-directory and workspace shortcuts load without a separate trust toggle" in confirm
-        assert "arguments, or pasted text) run immediately without tool approval" in confirm
-        assert "Prompt hooks still check input before commands run" in confirm
-        assert "tool approval still applies to the model's own tool calls" in confirm
+        assert "run shell commands without approval" in confirm
+        assert "switch agents or models" in confirm
+        assert "workspace shortcuts, arguments, or pasted text" in confirm
         assert ports.live == []
         assert ports.persisted == []
         assert checkbox.value is False

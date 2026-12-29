@@ -151,12 +151,7 @@ _HINT_WORKDIR_CONFIG_ENABLED = msg(
 )
 _HINT_UI_PROMPT_SHORTCUTS_DIRECT_SEND = msg(
     "tui.settings.hint.ui.prompt_shortcuts.direct_send",
-    fallback=(
-        "When you type an exact ready shortcut name, Enter sends without previewing; "
-        "choosing from suggestions, Tab, or missing arguments still previews. "
-        "!`command` runs immediately without tool approval (including working-directory/workspace shortcuts "
-        "and arguments/pastes), and agent/model switches apply right away."
-    ),
+    fallback="Type /name and any required arguments. Press Enter to send or Tab to preview.",
 )
 _HINT_WORKDIR_HOOKS_ENABLED = msg(
     "tui.settings.hint.workdir.hooks_enabled",

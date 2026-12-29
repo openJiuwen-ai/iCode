@@ -106,13 +106,10 @@ _CONFIRM_DANGEROUS = msg("tui.settings.confirm.dangerous", fallback="This lowers
 _CONFIRM_PROMPT_SHORTCUTS_DIRECT_SEND = msg(
     "tui.settings.confirm.prompt_shortcuts_direct_send",
     fallback=(
-        "Typing an exact, ready shortcut name and pressing Enter will send immediately without previewing "
-        "(choosing a suggestion or pressing Tab still previews). Working-directory and workspace shortcuts "
-        "load without a separate trust toggle. Any !`command` shell commands (including from those shortcuts, "
-        "arguments, or pasted text) run immediately without tool approval, and session agent or model switches "
-        "apply immediately. Prompt hooks still check input before commands run, and tool approval still applies "
-        "to the model's own tool calls. Continue?"
+        "Shortcuts can switch agents or models and run shell commands without approval.\n"
+        "Commands can come from workspace shortcuts, arguments, or pasted text. Enable direct send?"
     ),
+    multiline=True,
 )
 _CONFIRM_MUTATIONS_IDLE_CLEANUP_DURATION = msg(
     "tui.settings.confirm.mutations_idle_cleanup_duration",

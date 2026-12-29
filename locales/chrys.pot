@@ -13934,15 +13934,10 @@ msgstr ""
 msgid "tui.settings.confirm.otel_sensitive_data"
 msgstr ""
 
-#. English: Typing an exact, ready shortcut name and pressing Enter will send
-#. immediately without previewing (choosing a suggestion or pressing Tab still
-#. previews). Working-directory and workspace shortcuts load without a separate
-#. trust toggle. Any !`command` shell commands (including from those shortcuts,
-#. arguments, or pasted text) run immediately without tool approval, and
-#. session agent or model switches apply immediately. Prompt hooks still check
-#. input before commands run, and tool approval still applies to the model's
-#. own tool calls. Continue?
-#. chrys-meta={"fingerprint":"1517942fe2c982e88b5a1e3e68bd088eb6526af109b7143ff3cfe073984840fa","multiline":false,"placeholders":[]}
+#. English: Shortcuts can switch agents or models and run shell commands
+#. without approval. Commands can come from workspace shortcuts, arguments, or
+#. pasted text. Enable direct send?
+#. chrys-meta={"fingerprint":"211e0135c86421e08f260e22fb04eaec0362d07a8a743e3163a4ec0286083f89","multiline":true,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/rows.py
 msgid "tui.settings.confirm.prompt_shortcuts_direct_send"
 msgstr ""
@@ -14308,12 +14303,9 @@ msgstr ""
 msgid "tui.settings.hint.ui.locale"
 msgstr ""
 
-#. English: When you type an exact ready shortcut name, Enter sends without
-#. previewing; choosing from suggestions, Tab, or missing arguments still
-#. previews. !`command` runs immediately without tool approval (including
-#. working-directory/workspace shortcuts and arguments/pastes), and agent/model
-#. switches apply right away.
-#. chrys-meta={"fingerprint":"ed2f379c67112863a80c60ce0ee65d9e833d602983a63c47fcfad21403e2c327","multiline":false,"placeholders":[]}
+#. English: Type /name and any required arguments. Press Enter to send or Tab
+#. to preview.
+#. chrys-meta={"fingerprint":"dada505e7d232c626c8dc5bbd70dbf763612e7bb5a97759ff507f72b04507958","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.hint.ui.prompt_shortcuts.direct_send"
 msgstr ""
