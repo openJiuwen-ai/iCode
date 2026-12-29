@@ -1208,8 +1208,8 @@ async def test_a_candidate_direct_send_does_not_overwrite_an_unavailable_compose
 async def test_busy_candidate_keeps_selected_shortcut_for_second_enter(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str
 ) -> None:
-    write_shortcut("zz", "Wrong: !`echo wrong > wrong.txt; echo wrong`")
-    body = "Check: !`echo check > check.txt; echo check`"
+    write_shortcut("zz", "Wrong: !`echo wrong > wrong.txt`")
+    body = "Check: !`echo check > check.txt`"
     write_shortcut("zzcheck", body)
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
