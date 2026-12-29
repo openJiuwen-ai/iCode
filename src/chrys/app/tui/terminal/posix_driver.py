@@ -113,25 +113,49 @@ if sys.platform != "win32":
     class PosixDriver(LinuxDriver):
         """Use the normal app shutdown for either half of a terminal hangup."""
 
+        _starting = False
+
+        def _writer_alive(self) -> bool:
+            return self._writer_thread is not None and self._writer_thread.is_alive()
+
+        def _in_background(self) -> bool:
+            try:
+                return os.tcgetpgrp(self.fileno) != os.getpgrp()
+            except OSError:  # No controlling terminal or a lost PTY.
+                return False
+
         def start_application_mode(self) -> None:
-            # Textual uses only write, flush and fileno on this borrowed stream.
-            if isinstance(self._file, _TerminalOutput):
-                self._file.stopping.clear()
-            elif self._file is not None:
-                self._file = _TerminalOutput(self._file, self._request_exit)
-            super().start_application_mode()
-            # tcsetattr may fail before Textual creates a writer, including
-            # on resume when the old writer is still referenced but stopped.
-            if self._writer_thread is None or not self._writer_thread.is_alive():
-                # A foreground SIGCONT may complete a nested startup first.
-                self._loop.call_soon(self._check_startup)
+            self._resume_pending = self._suspend_pending = False
+            self._starting = True
+            try:
+                # Textual uses only write, flush and fileno on this borrowed stream.
+                if isinstance(self._file, _TerminalOutput):
+                    self._file.stopping.clear()
+                elif self._file is not None:
+                    self._file = _TerminalOutput(self._file, self._request_exit)
+                retried_in_foreground = False
+                while True:
+                    super().start_application_mode()
+                    if self._writer_alive() or not self._resume_pending or retried_in_foreground:
+                        break
+                    # Each bg can stop tcsetattr again until fg. Require a fresh
+                    # SIGCONT each time and allow just one foreground retry.
+                    self._resume_pending = False
+                    retried_in_foreground = not self._in_background()
+            finally:
+                self._starting = False
+
+            if self._suspend_pending or not self._writer_alive():
+                self._loop.call_soon_threadsafe(self._check_startup)
 
         def _check_startup(self) -> None:
-            if self._writer_thread is None or not self._writer_thread.is_alive():
+            if not self._writer_alive():
                 self._exit_if_running()
+            elif self._suspend_pending:
+                self._sigtstp_application()
 
         def write(self, data: str) -> None:
-            if self._writer_thread is not None and self._writer_thread.is_alive():
+            if self._writer_alive():
                 super().write(data)
 
         def stop_application_mode(self) -> None:
@@ -140,7 +164,13 @@ if sys.platform != "win32":
             super().stop_application_mode()
 
         def _sigtstp_application(self, *args: object) -> None:
-            if self._app.is_running and self._app.return_code is None:
+            if self._starting:
+                # Suspending a partial startup would stop the new writer before
+                # SIGCONT can distinguish it from a failed foreground check.
+                self._suspend_pending = True
+            elif self._app.is_running and self._app.return_code is None:
+                # A direct stop also consumes any request awaiting _check_startup.
+                self._suspend_pending = False
                 super()._sigtstp_application(*args)
 
         def _sigcont_application(self, *args: object) -> None:
@@ -148,12 +178,14 @@ if sys.platform != "win32":
             # reader/writer pair and overwrite the cooked terminal attributes.
             if not self._app.is_running or self._app.return_code is not None:
                 return
-            starting = isinstance(self._file, _TerminalOutput) and self._writer_thread is None
-            if self._must_signal_resume or starting:
+            if self._starting:
+                # Never re-enter Textual while it is setting up terminal state and threads.
+                self._resume_pending = True
+            elif self._must_signal_resume:
                 super()._sigcont_application(*args)
 
         def close(self) -> None:
-            if self._writer_thread is not None and self._writer_thread.is_alive():
+            if self._writer_alive():
                 super().close()
             # Textual prints exit messages directly to stderr after closing the driver.
             output = self._file

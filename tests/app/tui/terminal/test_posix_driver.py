@@ -52,10 +52,56 @@ def _run_pty_case(case: str) -> None:
     driver_class = ChrysApp.get_driver_class(ChrysApp.__new__(ChrysApp))
     assert driver_class is PosixDriver
 
+    def io_threads() -> list[str]:
+        return sorted(t.name for t in threading.enumerate() if t.name in ("textual-input", "textual-output"))
+
+    checks = {
+        "start-cont": ["success"],
+        "start-retry": ["interrupted", "success"],
+        "start-suspend": ["interrupted", "success"],
+        "start-bg": ["bg", "interrupted", "success"],
+        "start-failure": ["interrupted", "interrupted"],
+    }.get(case)
+    if checks is not None:
+        # Inject SIGCONT at the foreground check, before Textual assigns the writer.
+        tcsetattr = termios.tcsetattr
+
+        if case == "start-suspend":
+            from textual.drivers.linux_driver import LinuxDriver
+
+            def suspend(driver, *_: object) -> None:
+                # Observe the handoff without actually stopping the test process.
+                assert io_threads() == ["textual-input", "textual-output"]
+                driver._app.exit()
+
+            LinuxDriver._sigtstp_application = suspend
+
+        def check_foreground(*args) -> None:
+            assert checks, "unexpected startup retry"
+            step = checks.pop(0)
+            if step == "success":
+                termios.tcsetattr = tcsetattr
+                tcsetattr(*args)
+                if case == "start-suspend":
+                    signal.raise_signal(signal.SIGTSTP)
+            else:
+                os.tcgetpgrp = lambda fd: os.getpgrp() + (step == "bg")
+            signal.raise_signal(signal.SIGCONT)
+            assert not io_threads()
+            if step != "success":
+                raise termios.error(5, "interrupted foreground check")
+
+        termios.tcsetattr = check_foreground
+
     class Probe(App):
         unmounted = False
 
         def on_mount(self) -> None:
+            if case in ("start-failure", "start-suspend"):
+                return  # Wait for the deferred exit or suspend callback.
+            if checks is not None:
+                assert io_threads() == ["textual-input", "textual-output"]
+                assert not local_mode() & termios.ICANON
             if case == "input":
                 os.close(input_master)
             elif case == "healthy-error":
@@ -100,8 +146,8 @@ def _run_pty_case(case: str) -> None:
         app.run(size=(20, 5))
         assert not errors, errors
         assert app.unmounted and app.return_code == (1 if case in ("error", "healthy-error") else 0)
-        assert not app._driver._writer_thread.is_alive()
-        assert not app._driver._key_thread.is_alive()
+        assert not io_threads()
+        assert not checks, "expected another foreground check"
         if case != "input":
             assert local_mode() == cooked
             os.close(input_master)
@@ -115,7 +161,22 @@ def _run_pty_case(case: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "case", ["input", "write", "normal", "error", "healthy-error", "late", "resume", "resume-failure"]
+    "case",
+    [
+        "input",
+        "write",
+        "normal",
+        "error",
+        "healthy-error",
+        "late",
+        "resume",
+        "resume-failure",
+        "start-cont",
+        "start-retry",
+        "start-suspend",
+        "start-bg",
+        "start-failure",
+    ],
 )
 def test_terminal_shutdown(case: str) -> None:
     result = subprocess.run(
@@ -136,7 +197,16 @@ def test_terminal_shutdown(case: str) -> None:
     if case == "healthy-error":
         assert "workspace failed" in result.stderr
         assert result.stderr.count("\x1b[?1049l") == 1
-    if case in ("input", "normal", "resume", "resume-failure"):
+    if case in (
+        "input",
+        "normal",
+        "resume",
+        "resume-failure",
+        "start-cont",
+        "start-retry",
+        "start-suspend",
+        "start-bg",
+    ):
         count = 2 if case == "resume" else 1
         assert result.stderr.count("\x1b[?1049h") == result.stderr.count("\x1b[?1049l") == count
         assert result.stderr.endswith("after\n")
