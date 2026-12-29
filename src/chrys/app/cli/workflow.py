@@ -49,6 +49,7 @@ from chrys.orchestration.workflows.preview import PreparedWorkflow, WorkflowPrev
 from chrys.orchestration.workflows.runner import WorkflowRunResult
 from chrys.orchestration.workflows.validation import Diagnostic, ValidationReport, validate_workflow_path
 from chrys.sdk import ApprovalMode, WorkflowSummary, list_workflows, workflow_result_payload
+from chrys.service.workflows.graph import ManifestWarning
 from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED, RunOutcome
 
 logger = logging.getLogger(__name__)
@@ -380,16 +381,22 @@ async def _run_command(args: argparse.Namespace) -> int:
         if progress is not None:
             progress.starting(args.workflow_id, checking=args.trust)
         if args.trust or args.confirm_bindings is not None:
-            try:
-                prepared, timeout = await host.prepare_workflow_run(
-                    target, trust=args.trust, binding_digest=args.confirm_bindings, timeout=timeout
-                )
-            except WorkflowBindingReviewRequired as exc:
-                raise _binding_review_error(exc.prepared, args) from exc
-            for warning in prepared.preview.warnings:
+
+            def report_warning(warning: ManifestWarning) -> None:
                 headless.write_warning(warning.message, as_json=args.json, code=warning.code)
                 if progress is not None:
                     progress.reported(warning.code, warning.message)
+
+            try:
+                prepared, timeout = await host.prepare_workflow_run(
+                    target,
+                    trust=args.trust,
+                    binding_digest=args.confirm_bindings,
+                    timeout=timeout,
+                    on_warning=report_warning,
+                )
+            except WorkflowBindingReviewRequired as exc:
+                raise _binding_review_error(exc.prepared, args) from exc
             target = prepared
         render = None if progress is None else guarded(progress.handle)
 

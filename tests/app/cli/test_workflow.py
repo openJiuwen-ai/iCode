@@ -1139,6 +1139,23 @@ async def test_trust_preview_timeout_kills_a_blocked_worker_without_confirming(
         await host.shutdown()
 
 
+def test_warning_output_can_exhaust_the_preview_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_runtime(monkeypatch, [MockChatClient(responses=[])])
+    project = make_workdir(tmp_path)
+    write_workflow(project, "conditional", CONDITIONAL_LOOP_WORKFLOW)
+    monkeypatch.chdir(project)
+    _real_hosts(tmp_path, project, monkeypatch)
+    clock = create_autospec(time, spec_set=True)
+    clock.monotonic.return_value = 0.0
+    monkeypatch.setattr("chrys.orchestration.session_host.time", clock)
+
+    def slow_warning(*args: object, **kwargs: object) -> None:
+        clock.monotonic.return_value = 26.0
+
+    monkeypatch.setattr(headless, "write_warning", slow_warning)
+    assert workflow_cli.main(["run", "conditional", "--trust", "--timeout", "25"]) == 124
+
+
 async def test_trust_preview_consumes_the_same_deadline_budget_as_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
