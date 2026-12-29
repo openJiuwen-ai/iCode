@@ -206,6 +206,7 @@ class LiveTranscriptRenderer:
         contents: list[Any] | None = None,
         item_id: str | None = None,
         client_message_id: str | None = None,
+        preserve_status: bool = False,
     ) -> None:
         """Display a live user or injection message.
 
@@ -219,7 +220,7 @@ class LiveTranscriptRenderer:
             self._ui.on_live_user_turn_started()
             if self._cleanup_failed_input:
                 await self._remove_nested_failed_input()
-            else:
+            elif not preserve_status:
                 status = self._status.failed_turn_status()
                 if isinstance(status, (ErrorMessage, InterruptedMessage, RetryMessage)):
                     await remove_shielded(status)
@@ -256,6 +257,17 @@ class LiveTranscriptRenderer:
             self._pending_user_message = widget
         await self._mount_segment_start(widget)
         self._ui.scroll_user_message_to_top(widget)
+
+    async def discard_pending_prompt(self) -> None:
+        """Remove a provisional opener that was never bound to a turn."""
+        message = self._pending_user_message
+        if message is None:
+            return
+        self._pending_user_message = None
+        self._toc.remove_failed_prompt(message.id)
+        if self._process is not None:
+            await self._process.end_live()
+        await self._mount.remove_transcript_widget(message)
 
     async def _remove_nested_failed_input(self) -> None:
         """Preserve nested journals' local cleanup: they have no backend turn-boundary stream."""

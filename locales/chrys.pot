@@ -12653,6 +12653,42 @@ msgstr ""
 msgid "tui.reference_preview.unreadable"
 msgstr ""
 
+#. English: Running
+#. chrys-meta={"fingerprint":"61a2aeda80d59437168b4b7bc658041f325ac68b5be1b7051f26c611fddf50af","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.busy"
+msgstr ""
+
+#. English: Connecting to remote agent…
+#. chrys-meta={"fingerprint":"fbd1dabede4a0b07fdc53b998ddb6d3d81227a6a36424227cab58460f982774e","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.connecting"
+msgstr ""
+
+#. English: Disconnected. Messages will not be resent. Press Ctrl+Q to exit.
+#. chrys-meta={"fingerprint":"29d722fbebc7ea0d05ccd7b5949cc9b5c48063f35e9b34d6d4fe9c2a95685067","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.disconnected"
+msgstr ""
+
+#. English: Message or /help · Ctrl+C to cancel · Ctrl+Q to exit
+#. chrys-meta={"fingerprint":"2311002706cc0a59ce992d33638509a8619ade9e623caf2d085c60f597745e3b","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.hint"
+msgstr ""
+
+#. English: Remote
+#. chrys-meta={"fingerprint":"1b171394061a7b54933fd33705362132c426e5cef072d5c13365ba6d8abfb03a","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.title"
+msgstr ""
+
+#. English: Unknown command. Use /help or type // to send a leading slash.
+#. chrys-meta={"fingerprint":"4ea39d5a8c08bd294e8c5ec315fe3c0082d04817f2a16234a9a2d66452c07de4","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.unknown"
+msgstr ""
+
 #. English: Retry not started
 #. chrys-meta={"fingerprint":"7db136937dd3eb95b5c20273a433b782ffdd84353028e636f4d66a547f509d8b","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/event_handlers.py

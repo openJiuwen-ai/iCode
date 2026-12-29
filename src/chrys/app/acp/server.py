@@ -222,6 +222,7 @@ ACP_EXTENSION_NOTIFICATIONS: tuple[str, ...] = (
     "chrys/profile_switched",
     "chrys/workspace_updated",
     "chrys/workflow_event",
+    "chrys/input_withdrawn",
     "chrys/turn_started",
     "chrys/user_messages_dropped",
     "chrys/retry_attempt",
@@ -2532,7 +2533,9 @@ class ChrysAcpServer:
                 )
                 if cancel_future in done:
                     # Cancelling a local RPC task cannot dismiss a remote question.
-                    if workflow_run_id and not request_task.done():
+                    if request_task.done():
+                        return None
+                    if workflow_run_id:
                         await client.ext_notification(
                             "chrys/workflow_event",
                             {
@@ -2542,6 +2545,10 @@ class ChrysAcpServer:
                                 "runId": workflow_run_id,
                                 "requestId": event.request_id,
                             },
+                        )
+                    else:
+                        await client.ext_notification(
+                            "chrys/input_withdrawn", {"sessionId": session_id, "requestId": event.request_id}
                         )
                     return None
                 try:

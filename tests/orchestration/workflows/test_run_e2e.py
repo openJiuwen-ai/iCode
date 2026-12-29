@@ -579,7 +579,8 @@ async def fn(value, ctx):
         await host.event_bus.subscribe(WorkflowNodeAskUser, on_question)
         await host.event_bus.subscribe(AskUserTimedOut, on_withdraw)
         async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
-            result, _ = await run(host, "ask")
+            result, events = await run(host, "ask")
+        assert [e.request_id for e in of_type(events, AskUserTimedOut)] == withdrawn
         assert withdrawn == [questions["old"].request_id]
         assert result.outcome.value == "completed"
         assert result.outputs[0].value.text == "kept"

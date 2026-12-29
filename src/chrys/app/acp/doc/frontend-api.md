@@ -740,6 +740,11 @@ array, `cancelled: true`, a response without `answers`, or a failed callback
 all mean no response; the model receives the retryable `ask_user_no_response`
 tool error. There is no fabricated answer-text sentinel.
 
+When a live chat or sub-agent question expires, `chrys/input_withdrawn`
+identifies its `sessionId` and `requestId`. Dismiss only that question, even
+if queued, and reply with `{"cancelled": true}`. Workflows use the existing
+`chrys/workflow_event` with kind `input_withdrawn`.
+
 `ask_user` waits for the client reply with **no backend timeout** by default under
 ACP (`chrys acp` sets `ask_user_timeout_seconds=None`), so the client owns the
 interaction lifetime — keep the prompt open until the user answers, or send

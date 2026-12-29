@@ -234,6 +234,20 @@ def _apply_runtime_patches(runtime_patches: tuple[tuple[str, Callable[[], None]]
             logger.warning("Runtime patch error: %s — %s", name, exc, exc_info=True)
 
 
+def _keyboard_patches() -> tuple[tuple[str, Callable[[], None]], ...]:
+    from chrys.foundation.patches import textual_extended_keys, textual_kitty_keyboard
+
+    return (
+        ("textual_kitty_keyboard", textual_kitty_keyboard.apply_runtime_patch),
+        ("textual_extended_keys", textual_extended_keys.apply_runtime_patch),
+    )
+
+
+def apply_keyboard_patches() -> None:
+    """Enable terminal key negotiation and decoding without writing to site-packages."""
+    _apply_runtime_patches(_keyboard_patches())
+
+
 def apply_all() -> list[PatchResult]:
     """Apply all registered patches. Returns results for each."""
     # Import patch definition modules so they call ``register()``.
@@ -245,9 +259,7 @@ def apply_all() -> list[PatchResult]:
     import chrys.foundation.patches.textual_callback_dispatch as textual_callback_dispatch
     import chrys.foundation.patches.textual_compositor_cjk as textual_compositor_cjk
     import chrys.foundation.patches.textual_dispatch_cache as textual_dispatch_cache
-    import chrys.foundation.patches.textual_extended_keys as textual_extended_keys
     import chrys.foundation.patches.textual_ime_cursor_anchor as textual_ime_cursor_anchor
-    import chrys.foundation.patches.textual_kitty_keyboard as textual_kitty_keyboard
     import chrys.foundation.patches.textual_lru_acyclic as textual_lru_acyclic
     import chrys.foundation.patches.textual_message_pump as textual_message_pump
     import chrys.foundation.patches.textual_node_diet as textual_node_diet
@@ -268,6 +280,7 @@ def apply_all() -> list[PatchResult]:
     import chrys.foundation.patches.watchdog_fsevents as watchdog_fsevents
     import chrys.foundation.patches.watchdog_windows as watchdog_windows
 
+    keyboard_patches = _keyboard_patches()  # Import Kitty before collecting its file patches.
     grouped: dict[tuple[str, str], list[FilePatch]] = defaultdict(list)
     for patch in _patches:
         grouped[(patch.package, patch.module_file)].append(patch)
@@ -315,8 +328,7 @@ def apply_all() -> list[PatchResult]:
             ("textual_selection_extract", textual_selection_extract.apply_runtime_patch),
             ("textual_tab_selection", textual_tab_selection.apply_runtime_patch),
             ("textual_ime_cursor_anchor", textual_ime_cursor_anchor.apply_runtime_patch),
-            ("textual_kitty_keyboard", textual_kitty_keyboard.apply_runtime_patch),
-            ("textual_extended_keys", textual_extended_keys.apply_runtime_patch),
+            *keyboard_patches,
             ("textual_utf8_decoder", textual_utf8_decoder.apply_runtime_patch),
         )
     )

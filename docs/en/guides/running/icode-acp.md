@@ -4,6 +4,47 @@ Editors and development tools that support the Agent Client Protocol (ACP) can c
 
 Install iCode and configure at least one model before connecting. See [Getting started with iCode](../../start/getting-started.md) and [Configure models](../configuration/models.md).
 
+## Open a remote terminal chat
+
+Configure a model on the host and check that SSH can run `icode acp` without
+an interactive login. Run this command on your own machine, replacing
+`dev` and `/srv/project` with the SSH destination and the absolute path on that host.
+
+```sh
+icode remote -C /srv/project -- ssh -T -o BatchMode=yes dev icode acp
+```
+
+To request a sandbox on the host, append `--sandbox` to `icode acp` after the separator. The status line shows the sandbox state reported at connection time.
+
+Everything after `--` is a command you trust. Its standard input and output
+carry ACP. The host runs tools, applies its sandbox policy, and stores the
+session. The terminal sends text only. Pasting a local path sends its name,
+without uploading the file. To try two processes on the same machine, use
+`icode remote -C "$PWD" -- icode acp`.
+
+Press Enter to send. Further typing stays in the next draft. Shift+Enter adds
+a line break, including before the input to `/workflow ID` or `/retry`.
+When idle, Ctrl+C copies selected text. During a turn or workflow, Ctrl+C
+cancels it, including while an approval or question is open. If you cancel
+before sending or while iCode asks for confirmation to submit your message,
+the message stays out of the conversation. It returns to the editor unless
+you've started a new draft. `/retry` still targets the previous interrupted
+or failed turn. Press Ctrl+Q to exit.
+
+Type `/help` for supported commands. Leading spaces are ignored when checking
+commands. Unknown commands stay local. Use `//` at the start of a message
+to send a literal slash.
+
+- `/approval` lists modes. `/approval manual` changes this session only.
+- `/retry` resumes an interrupted or failed turn, optionally with a note.
+- `/workflows` lists workflows. `/workflow ID [input]` runs a built-in or a
+  workflow already confirmed on the host.
+
+If disconnected, check the result on the host before repeating any action.
+Nothing is resent automatically. To restore a session, insert `-s FULL_UUID`
+before `--`, using the ID shown in the status line. File attachments, profile
+editing and rollback are available in the local TUI only.
+
 ## Connect to iCode
 
 In your ACP client's "Add agent" settings, enter:
