@@ -69,6 +69,12 @@ async def test_refused_shortcut_undo_keeps_unused_arguments_and_references(
         await session.pilot.press("enter")
         error = await await_error(session, "hook_blocked")
         assert "blocked by guard" in error.message
+        # The error is published before the submit worker hands the draft back.
+        await wait_for(
+            lambda: not session.main._state.submit.active,
+            pilot=session.pilot,
+            description="blocked shortcut submission finished",
+        )
         assert session.bar.draft_owner.name == "pick"
         assert session.bar.draft().sent_text().startswith("处理 目标")
         assert not session.seen.of(ev.TurnStarted) and not session.model.call_count
