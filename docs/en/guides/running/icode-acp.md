@@ -26,8 +26,10 @@ Press Enter to send. Further typing stays in the next draft. Shift+Enter adds
 a line break, including before the input to `/workflow ID` or `/retry`.
 When idle, Ctrl+C copies selected text. During a turn or workflow, Ctrl+C
 cancels it, including while an approval or question is open. If you cancel
-before sending, the message returns to the editor unless you've started a
-new draft. It stays out of the conversation. Press Ctrl+Q to exit.
+before sending or while iCode asks for confirmation to submit your message,
+the message stays out of the conversation. It returns to the editor unless
+you've started a new draft. `/retry` still targets the previous interrupted
+or failed turn. Press Ctrl+Q to exit.
 
 Type `/help` for supported commands. Leading spaces are ignored when checking
 commands. Unknown commands stay local. Use `//` at the start of a message

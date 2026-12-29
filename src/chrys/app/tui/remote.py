@@ -248,10 +248,11 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         stripped = text.lstrip()
         if not stripped.startswith("/") or stripped.startswith(("//", "/*")):
             prompt = text.removeprefix("/") if text.startswith("//") else text
-            await self.chat.add_user_message(
+            async with self.chat.pending_prompt(
                 sanitize_terminal_block(prompt), cancelled=lambda: self._phase == "cancelled"
-            )
-            if self._phase != "cancelled":
+            ):
+                if self._phase == "cancelled":
+                    return
                 self._phase = "running"
                 await self._finish_turn(await self.remote.prompt(prompt), text)
             return
@@ -296,9 +297,11 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         else:
             await self.chat.add_system(render_str(widget_localizer(self), _UNKNOWN.bind()))
 
-    async def _finish_turn(self, reason: str, draft: str) -> None:
+    async def _finish_turn(self, reason: str | None, draft: str) -> None:
         await self.remote.drain()
-        if reason == "cancelled":
+        if reason is None:
+            self._phase = "cancelled"
+        elif reason == "cancelled":
             await self.chat.add_interrupted(show_action=False)
         else:
             await self.chat.add_agent_message("")

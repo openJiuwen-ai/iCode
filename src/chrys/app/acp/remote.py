@@ -145,13 +145,19 @@ class RemoteSession:
         async with self._render:
             pass
 
-    async def prompt(self, text: str) -> str:
+    async def prompt(self, text: str) -> str | None:
+        """Return the stop reason, or None for a cancellation before any turn opened."""
         # ACP reserves single-block workspace commands. Multiple blocks are literal
         # input, and the host discards the empty block before calling the model.
         result = await self._agent.prompt(
             session_id=self.session_id,
             prompt=[text_block(text), text_block("")] if parse_workspace_command(text) else [text_block(text)],
         )
+        # Plain ACP peers can omit turn identity even after execution started.
+        if result.stop_reason == "cancelled" and self.extensions.turn_started:
+            meta = (result.field_meta or {}).get("chrys")
+            if isinstance(meta, dict) and not meta.get("turnId"):
+                return None
         return result.stop_reason
 
     async def run_workflow(self, workflow_id: str, text: str) -> dict[str, Any]:

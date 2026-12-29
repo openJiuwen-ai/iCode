@@ -51,6 +51,9 @@ async def _cancel_during_mount(app: RemoteApp, pilot: Pilot, monkeypatch: pytest
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_terminal_approves_asks_cancels_and_retries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from chrys.foundation.platform.files import atomic_write_owner_only_text
+    from tests.orchestration.test_session_host_hook_ask import _gate_on
+
     target = tmp_path / "workspace" / "result.txt"
     server = _ScriptedOpenAiServer(write_path=target)
     await server.start()
@@ -58,6 +61,8 @@ async def test_terminal_approves_asks_cancels_and_retries(tmp_path: Path, monkey
         home, workspace, config, _ = await asyncio.to_thread(
             _workflow_workspace, tmp_path, "remote", base_url=server.base_url
         )
+        hooks = {"version": 1, "hooks": [_gate_on("needs confirmation", "ask")]}
+        await asyncio.to_thread(atomic_write_owner_only_text, config / "hooks" / "hooks.json", json.dumps(hooks))
         monkeypatch.setenv("HOME", str(home))
         monkeypatch.setenv("USERPROFILE", str(home))
         monkeypatch.setenv("APPDATA", str(home / "appdata"))
@@ -88,6 +93,26 @@ async def test_terminal_approves_asks_cancels_and_retries(tmp_path: Path, monkey
             assert isinstance(app.chat.failed_turn_status(), InterruptedMessage)
             app.entry.text = "never sent"
             await _cancel_during_mount(app, pilot, monkeypatch)
+            # The next message reaches the host but is cancelled before it opens a turn.
+            previous = app.chat.failed_turn_status()
+            toc = app.chat.toc_items
+            requests = len(server.main_requests)
+            app.entry.text = "needs confirmation"
+            await pilot.press("enter")
+            await wait_for(
+                lambda: isinstance(app.screen, _Permission) and app.screen.is_mounted,
+                timeout=ENGINE_TURN_TIMEOUT,
+                description="submit hook",
+            )
+            assert app.screen.call.tool_call_id.startswith("hook-confirm-")
+            await pilot.press("ctrl+c")
+            await wait_for(lambda: not app._busy, timeout=ENGINE_TURN_TIMEOUT)
+            assert len(server.main_requests) == requests
+            assert app.entry.text == "needs confirmation"
+            assert app.chat.toc_items == toc
+            assert app.chat.failed_turn_status() is previous
+            assert previous.display
+            assert [m.text for m in app.chat.query(UserMessage)] == ["write and ask"]
             app.entry.text = "/retry"
             await pilot.press("enter")
             await wait_for(
@@ -98,6 +123,8 @@ async def test_terminal_approves_asks_cancels_and_retries(tmp_path: Path, monkey
             assert [m.text for m in app.chat.query(UserMessage)] == ["write and ask"]
             await wait_for(lambda: not app._busy)
             assert not list(app.chat.query(InterruptedMessage))
+            messages = json.dumps(server.main_requests[-1]["messages"])
+            assert "write and ask" in messages and "needs confirmation" not in messages
             # Escaping a slash sends literal text, even if ACP recognizes a workspace command.
             requests = len(server.main_requests)
             app.entry.text = "//workspace new demo"
@@ -266,6 +293,20 @@ caps = {"_meta": {"chrys": {"apiVersion": 2, "methods": ["workflows/run", "sessi
 reply(hello, protocolVersion=hello["params"]["protocolVersion"], agentCapabilities=caps)
 reply(read(), sessionId=str(os.getpid()))
 """
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_cancellation_without_turn_metadata_on_a_standard_peer_keeps_the_prompt() -> None:
+    peer = _PEER + 'reply(read(), stopReason="cancelled")\nreply(read())'
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        app.entry.text = "in progress"
+        await pilot.press("enter")
+        await wait_for(lambda: not app._busy)
+        assert app.entry.text == ""
+        assert app.chat.query_one(UserMessage).text == "in progress"
+        assert isinstance(app.chat.failed_turn_status(), InterruptedMessage)
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
