@@ -62,6 +62,7 @@ async def test_remote_session_round_trip(tmp_path: Path, monkeypatch: pytest.Mon
                 assert await session.prompt("write and ask") == "end_turn"
                 await session.drain()
                 assert len(view.questions) == 1
+                assert not session._state._incoming
                 assert await asyncio.to_thread(target.read_text) == "nested permission bridge"
                 assert any(isinstance(u, schema.AgentMessageChunk) for u in view.updates)
             replay = _View()
@@ -100,3 +101,209 @@ if line:
         async with session.connect(command):
             pytest.fail("incompatible peer opened a session")
     assert not attempted.exists()
+
+
+_PEER = """
+import json, sys
+def read():
+    return json.loads(sys.stdin.readline())
+def send(**message):
+    print(json.dumps({"jsonrpc":"2.0", **message}), flush=True)
+def chunk(index):
+    update = {"sessionUpdate":"agent_message_chunk", "content":{"type":"text","text":str(index)}}
+    send(method="session/update", params={"sessionId":"slow","update":update})
+hello = read()
+send(id=hello["id"], result={"protocolVersion":hello["params"]["protocolVersion"],"agentCapabilities":{"loadSession":True}})
+opening = read()
+"""
+
+
+async def test_slow_display_preserves_order_without_delaying_withdrawal_or_cancel() -> None:
+    peer = (
+        _PEER
+        + """
+send(id=opening["id"], result={"sessionId":"slow"})
+prompt = read()
+for i in range(512):
+    chunk(i)
+send(method="_chrys/input_withdrawn", params={"sessionId":"slow","requestId":"q"})
+assert read()["method"] == "session/cancel"
+send(id=prompt["id"], result={"stopReason":"cancelled"})
+chunk(512)
+send(id=read()["id"], result={})
+"""
+    )
+    release = asyncio.Event()
+    withdrawn = asyncio.Event()
+    report = asyncio.Event()
+    finish = asyncio.Event()
+
+    class Slow(_View):
+        async def notice(self, method, params):
+            assert method == "chrys/input_withdrawn" and params["requestId"] == "q"
+            withdrawn.set()
+
+        async def update_session(self, update):
+            if update.content.text == "512":
+                report.set()
+                await finish.wait()
+            else:
+                await release.wait()
+            self.updates.append(int(update.content.text))
+
+    view = Slow()
+    session = RemoteSession(view, "/workspace")
+    async with asyncio.timeout(ENGINE_TEST_WAIT_TIMEOUT), session.connect([sys.executable, "-u", "-c", peer]):
+        prompt = asyncio.create_task(session.prompt("go"))
+        await withdrawn.wait()
+        assert not view.updates
+        await session.cancel()
+        assert await prompt == "cancelled"
+        drain = asyncio.create_task(session.drain())
+        await asyncio.sleep(0)
+        assert not drain.done()
+        release.set()
+        await report.wait()
+        await drain
+        assert view.updates == list(range(512))
+        finish.set()
+    assert not session._queue.sizes
+
+
+async def test_history_replay_waits_for_last_chunk(monkeypatch) -> None:
+    # Loading a long session must work even when the first render yields to the reader.
+    monkeypatch.setattr("chrys.app.acp.remote._MAX_PENDING", 8)
+
+    class Replay(_View):
+        async def update_session(self, update):
+            await asyncio.sleep(0)
+            await super().update_session(update)
+
+    peer = (
+        _PEER
+        + """
+for i in range(2048):
+    chunk(i)
+send(id=opening["id"], result={})
+send(id=read()["id"], result={"stopReason":"end_turn"})
+send(id=read()["id"], result={})
+"""
+    )
+    view = Replay()
+    session = RemoteSession(view, "/workspace", "slow")
+    async with asyncio.timeout(ENGINE_TEST_WAIT_TIMEOUT), session.connect([sys.executable, "-u", "-c", peer]):
+        assert [int(u.content.text) for u in view.updates if isinstance(u, schema.AgentMessageChunk)] == list(
+            range(2048)
+        )
+        assert session._queue.pending_bytes == 0
+        assert await session.prompt("continue") == "end_turn"
+
+
+@pytest.mark.parametrize(("limit", "value"), [("_MAX_PENDING", 3), ("DEFAULT_STDIO_BUFFER_LIMIT_BYTES", 480)])
+async def test_display_overload_disconnects_without_waiting_for_render(monkeypatch, limit, value) -> None:
+    peer = (
+        _PEER
+        + """
+send(id=opening["id"], result={"sessionId":"slow"})
+read()
+for i in range(4):
+    chunk(i)
+sys.stdin.read()
+"""
+    )
+
+    class Blocked(_View):
+        async def update_session(self, update):
+            await asyncio.Event().wait()
+
+    session = RemoteSession(Blocked(), "/workspace")
+    async with asyncio.timeout(ENGINE_TEST_WAIT_TIMEOUT):
+        with pytest.raises(ConnectionError, match="exceeded the display buffer"):
+            async with session.connect([sys.executable, "-u", "-c", peer]):
+                monkeypatch.setattr("chrys.app.acp.remote." + limit, value)
+                await session.prompt("go")
+    assert not session._queue.sizes
+
+
+async def test_display_failure_stops_the_replay() -> None:
+    class Broken(_View):
+        async def update_session(self, update):
+            self.updates.append(update)
+            raise ValueError("cannot mount")
+
+    view = Broken()
+    peer = (
+        _PEER
+        + """
+chunk(0)
+chunk(1)
+send(id=opening["id"], result={})
+sys.stdin.read()
+"""
+    )
+    async with asyncio.timeout(ENGINE_TEST_WAIT_TIMEOUT):
+        with pytest.raises(ConnectionError, match="cannot mount"):
+            async with RemoteSession(view, "/workspace", "slow").connect([sys.executable, "-u", "-c", peer]):
+                pytest.fail("incomplete replay accepted")
+    assert len(view.updates) == 1
+
+
+async def test_completed_reply_survives_peer_exit() -> None:
+    peer = (
+        _PEER
+        + """
+send(id=opening["id"], result={"sessionId":"slow"})
+prompt = read()
+chunk(0)
+send(id=prompt["id"], result={"stopReason":"refusal"})
+"""
+    )
+
+    class Slow(_View):
+        async def update_session(self, update):
+            await release.wait()
+            await super().update_session(update)
+
+    release = asyncio.Event()
+    view = Slow()
+    session = RemoteSession(view, "/workspace")
+    async with asyncio.timeout(ENGINE_TEST_WAIT_TIMEOUT), session.connect([sys.executable, "-u", "-c", peer]) as closed:
+        assert await session.prompt("go") == "refusal"
+        await session._agent._conn._recv_task
+        release.set()
+        await session.drain()
+        await closed.wait()
+        assert len(view.updates) == 1
+
+
+async def test_broken_sender_stops_render_before_discarding_updates(monkeypatch) -> None:
+    from acp.task import MessageSender
+
+    async def broken_close(self):
+        raise BrokenPipeError
+
+    monkeypatch.setattr(MessageSender, "close", broken_close)
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class Slow(_View):
+        async def update_session(self, update):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+    peer = (
+        _PEER
+        + """
+send(id=opening["id"], result={"sessionId":"slow"})
+chunk(0)
+send(id=read()["id"], result={})
+sys.stdin.read()
+"""
+    )
+    session = RemoteSession(Slow(), "/workspace")
+    async with asyncio.timeout(ENGINE_TEST_WAIT_TIMEOUT), session.connect([sys.executable, "-u", "-c", peer]):
+        await started.wait()
+    assert stopped.is_set()

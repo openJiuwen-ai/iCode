@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""ACP server transport lifetime and output teardown."""
+"""ACP connection lifetime and server output teardown."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from acp.task.state import IncomingMessage
 from acp.task.supervisor import TaskSupervisor
 
 
-class ServerMessageStore(InMemoryMessageStateStore):
+class ConnectionMessageStore(InMemoryMessageStateStore):
     """Keep the SDK's outgoing correlation without its unbounded incoming history."""
 
     def register_outgoing(self, request_id: int, method: str) -> asyncio.Future[Any]:

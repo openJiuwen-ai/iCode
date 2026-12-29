@@ -858,6 +858,11 @@ turn it was sent into ends as it would have, and the request that started that
 turn answers with that turn's own outcome. Any other failed turn is still a
 JSON-RPC error.
 
+A text prompt that references an image on the host can be refused before
+execution with `vision_unsupported` or `image_attachment_error`. The refusal
+belongs to the new prompt. Errors validating ACP content blocks or loading
+images from prior turns keep their existing error handling.
+
 A retry note that references an image is refused before execution. Its
 `refusal` response carries the attachment diagnostic in `_meta.chrys`.
 A client rendering both `chrys/warning` and the standard refusal notice

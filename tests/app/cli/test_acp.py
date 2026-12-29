@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from chrys.app.acp.transport import AbortableMessageSender, ServerMessageStore
+from chrys.app.acp.transport import AbortableMessageSender, ConnectionMessageStore
 from chrys.app.cli import acp as acp_cli
 from chrys.foundation.config.process_env import freeze_process_env
 from chrys.foundation.config.settings import Settings
@@ -283,7 +283,7 @@ async def test_serve_agent_speaks_the_unstable_protocol_and_always_closes(
         await acp_cli._serve_agent(server)
 
     assert calls == ["listen", "close"]
-    assert isinstance(captured.pop("state_store"), ServerMessageStore)
+    assert isinstance(captured.pop("state_store"), ConnectionMessageStore)
     sender_factory = captured.pop("sender_factory")
     assert sender_factory.func is AbortableMessageSender
     assert callable(sender_factory.keywords["on_failure"])
@@ -301,7 +301,7 @@ async def test_acp_releases_incoming_payloads_while_waiting_for_permission() -> 
     class Payload:
         pass
 
-    store = ServerMessageStore()
+    store = ConnectionMessageStore()
     permission = store.register_outgoing(1, "session/request_permission")
     for finish in (store.complete_incoming, store.fail_incoming):
         payload = Payload()

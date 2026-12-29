@@ -642,6 +642,7 @@ async def test_run_and_save_rejects_image_when_model_profile_is_text_only(
     errors = [event for event in host._bus.events if isinstance(event, Error)]
     assert len(errors) == 1
     error = errors[0]
+    assert error.refused_input == "prompt"
     image_path = tmp_path / "shot.png"
     assert (error.code, error.message, error.session_id) == (
         "vision_unsupported",
@@ -1336,6 +1337,7 @@ async def test_run_and_save_rejects_unreadable_image_before_run_setup(
     errors = [event for event in host._bus.events if isinstance(event, Error)]
     assert len(errors) == 1
     error = errors[0]
+    assert error.refused_input == "prompt"
     items = DisplayBlock("\n".join(f"- {item}" for item in discovered.errors))
     assert (error.code, error.message, error.session_id) == (
         "image_attachment_error",

@@ -1266,7 +1266,7 @@ async def test_cancelled_reverse_request_releases_its_correlation(monkeypatch, p
             await release.wait()
 
     monkeypatch.setattr(transport, "_MAX_SENDERS", 1 if phase == "waiting" else 2)
-    store = transport.ServerMessageStore()
+    store = transport.ConnectionMessageStore()
     connection = Connection(
         None,
         Writer(),
