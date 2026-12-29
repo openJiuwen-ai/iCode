@@ -280,7 +280,7 @@ def test_the_host_fails_an_ask_whose_reply_does_not_fit_as_unavailable(host: Mod
 
 
 def test_host_serves_every_forward_method(host: ModuleType) -> None:
-    assert set(host.Host._handlers) == set(Method) - {Method.HELLO, Method.EMIT, Method.ASK}
+    assert set(host.Host._handlers) == set(Method) - {Method.HELLO, Method.EMIT, Method.ASK, Method.WITHDRAW_ASK}
 
 
 # --------------------------------------------------------------------------- completion ordering

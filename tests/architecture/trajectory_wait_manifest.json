@@ -4051,7 +4051,7 @@
       "WorkflowRunner.on_ask": [
         ["wrapper", "await self._record(self._journal.node_ask(ref, request_id, questions))", "unresolved", "chrys.orchestration.workflows.runner.WorkflowRunner._record"],
         ["future", "await pending.future", "unresolved"],
-        ["wrapper", "await finish_close(asyncio.create_task(self._resources.bus.publish(withdrawn)))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
+        ["wrapper", "await finish_close(task)", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "WorkflowRunner.on_emit": [
         ["wrapper", "await self._write_emit(ref, ordinal, text)", "workflow-blocking", "chrys.orchestration.workflows.runner.WorkflowRunner._write_emit"],

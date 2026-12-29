@@ -23,6 +23,7 @@ import chrys.service.workflows.environment as environment_module
 import chrys.service.workflows.store as store_module
 from chrys.foundation.errors.provider import ProviderResponseError
 from chrys.foundation.events.types import (
+    AskUserTimedOut,
     Error,
     Event,
     InvocationProgress,
@@ -1747,6 +1748,7 @@ def _any(event: Event) -> bool:
         ),
         pytest.param(EMITTER_SECOND, WorkflowNodeOutput, _output("emit"), False, id="emit: by the worker's task"),
         pytest.param(ASKER, WorkflowNodeAskUser, _any, True, id="ask: by the worker's ask task"),
+        pytest.param(ASKER, AskUserTimedOut, _any, True, id="withdrawal: by the ask cleanup task"),
     ],
 )
 async def test_a_shutdown_awaited_inside_a_run_event_handler_does_not_deadlock_the_run(
@@ -1759,8 +1761,7 @@ async def test_a_shutdown_awaited_inside_a_run_event_handler_does_not_deadlock_t
 ) -> None:
     """The engine cannot wait the run out from inside the run's own event: the shutdown returns, the queued cancel ends it.
 
-    Every run event is published under a lock the cancel needs: scheduler events under the runner's, outputs
-    and asks under the journal's alone; the second node of each source is still to run when the cancel lands.
+    The run waits for scheduler and journal publishers as well as pending question withdrawals.
     """
     patch_runtime(monkeypatch, [MockChatClient(responses=[])])
     workers = _track_workers(monkeypatch)
@@ -1774,6 +1775,12 @@ async def test_a_shutdown_awaited_inside_a_run_event_handler_does_not_deadlock_t
             await host.shutdown()  # waited on from within, this run could never end
             shut_down.set()
 
+    if event_type is AskUserTimedOut:
+
+        async def abandon_on_ask(_event: WorkflowNodeAskUser) -> None:
+            await host.engine.workflows.abandon_active()
+
+        await host.event_bus.subscribe(WorkflowNodeAskUser, abandon_on_ask)
     await host.event_bus.subscribe(event_type, _shutdown_inline)
     try:
         await confirm(host, "sleeper")

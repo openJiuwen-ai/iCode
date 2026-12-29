@@ -258,7 +258,7 @@ class WorkflowRunner:
         self._agent_slots = asyncio.BoundedSemaphore(MAX_CONCURRENT_AGENT_ATTEMPTS)
         self._lock_holder: asyncio.Task[Any] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
-        self._aborts: set[asyncio.Task[None]] = set()
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
         self._invocations: dict[str, str] = {}
         self._shells: dict[str, WorkflowAgentShell] = {}
         self._loops: dict[str, _LoopState] = {}
@@ -310,7 +310,7 @@ class WorkflowRunner:
         return (
             task is self._lock_holder
             or task in self._tasks
-            or task in self._aborts
+            or task in self._cleanup_tasks
             or task.get_context().get(_RUNNER_ROLLBACK) is self
             or any(state.rollback_task is task for state in self._loops.values())
             or self._journal.holds(task)
@@ -504,7 +504,9 @@ class WorkflowRunner:
             if not pending.future.done() or pending.future.cancelled():
                 # A slow frontend may still have the question queued behind node progress.
                 withdrawn = AskUserTimedOut(request_id=request_id, session_id=self._resources.session_id)
-                await finish_close(asyncio.create_task(self._resources.bus.publish(withdrawn)))
+                task = asyncio.create_task(self._resources.bus.publish(withdrawn))
+                self._track_cleanup(task)
+                await finish_close(task)
 
     async def on_emit(self, ref: AttemptRef, ordinal: int, text: str) -> None:
         if not await self._write_emit(ref, ordinal, text):
@@ -649,8 +651,12 @@ class WorkflowRunner:
         if shell is not None:
             cause = self._cause or AbortCause.RUN_TERMINAL
             task = asyncio.create_task(shell.abort(cause), name=f"chrys.workflow.abort.{ref.activation_id}")
-            self._aborts.add(task)
-            task.add_done_callback(self._aborts.discard)
+            self._track_cleanup(task)
+
+    def _track_cleanup(self, task: asyncio.Task[None]) -> None:
+        """Teardown waits for these publishers, so inline subscribers must not wait for the run."""
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
 
     # -- attempts --------------------------------------------------------------------
 
@@ -1289,7 +1295,7 @@ class WorkflowRunner:
         for watch in (self._deadline_task, self._worker_watch):
             if watch is not None:
                 watch.cancel()  # the terminal is settled: nothing waits out the timer, and the close below is no fault
-        live = [task for task in [*self._tasks, *self._aborts] if task is not current]
+        live = [task for task in [*self._tasks, *self._cleanup_tasks] if task is not current]
         if live:
             await asyncio.gather(*live, return_exceptions=True)
         # Every shell, opened or interrupted while opening: close() tolerates both.

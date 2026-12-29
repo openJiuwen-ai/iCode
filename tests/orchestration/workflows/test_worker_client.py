@@ -630,7 +630,7 @@ async def test_an_ask_from_a_worker_just_marked_lost_starts_no_handler(
         await client.run_python(ref("ask"), text(), blocking=False)
     closing = asyncio.create_task(client.close(grace=0.1))
     done, _ = await asyncio.wait({closing}, timeout=5.0)
-    for task in list(client._asks):
+    for task in list(client._asks.values()):
         task.cancel()  # a red run must not also hang the fixture's close on that handler
     assert done, "close waited for an ask handler that should never have started"
     assert not entered.is_set()

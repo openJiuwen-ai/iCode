@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -14,6 +15,7 @@ from chrys.foundation.events.types import (
     WORKFLOW_NOTICE_DATA_DROPPED,
     ApprovalRequest,
     ApprovalResponse,
+    AskUserTimedOut,
     Event,
     InvocationContentDelta,
     InvocationMessage,
@@ -62,6 +64,7 @@ from tests.orchestration.workflows._hosting import (
     run,
     write_workflow,
 )
+from tests.support.waiting import ENGINE_TURN_TIMEOUT
 from tests.support.workflow_workers import create_venv, python_workflow
 
 pytestmark = pytest.mark.asyncio
@@ -539,6 +542,49 @@ def _answer(run_id: str, ask: WorkflowNodeAskUser, answers: tuple[AskUserAnswer,
         request_id=ask.request_id,
         answers=answers,
     )
+
+
+async def test_dismissing_a_withdrawn_question_leaves_its_sibling_open(tmp_path: Path) -> None:
+    source = python_workflow(
+        """import asyncio
+async def fn(value, ctx):
+    old = asyncio.create_task(ctx.ask("old"))
+    live = asyncio.create_task(ctx.ask("live"))
+    await ctx.ask("ready")
+    old.cancel()
+    await asyncio.gather(old, return_exceptions=True)
+    return await live
+""",
+        "fn",
+    )
+    project = make_workdir(tmp_path)
+    write_workflow(project, "ask", source)
+    host = make_host(tmp_path, project=project, allow_user_interaction=True)
+    questions: dict[str, WorkflowNodeAskUser] = {}
+    withdrawn: list[str] = []
+
+    async def on_question(event: WorkflowNodeAskUser) -> None:
+        questions[event.questions[0].question] = event
+        if len(questions) == 3:
+            await host.event_bus.publish(_answer(event.run_id, questions["ready"], (AskUserAnswer(values=("go",)),)))
+
+    async def on_withdraw(event: AskUserTimedOut) -> None:
+        withdrawn.append(event.request_id)
+        old, live = questions["old"], questions["live"]
+        await host.event_bus.publish(replace(_answer(old.run_id, old, ()), cancelled=True))
+        await host.event_bus.publish(_answer(live.run_id, live, (AskUserAnswer(values=("kept",)),)))
+
+    try:
+        await confirm(host, "ask")
+        await host.event_bus.subscribe(WorkflowNodeAskUser, on_question)
+        await host.event_bus.subscribe(AskUserTimedOut, on_withdraw)
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+            result, _ = await run(host, "ask")
+        assert withdrawn == [questions["old"].request_id]
+        assert result.outcome.value == "completed"
+        assert result.outputs[0].value.text == "kept"
+    finally:
+        await host.shutdown()
 
 
 async def test_an_interactive_ask_round_trips_through_the_bus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
