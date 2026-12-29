@@ -259,6 +259,7 @@ class SuggestionHandler:
         self._prompt_shortcuts: list[PromptShortcut] = []
         self._prompt_shortcuts_folders: dict[str, Any] | None = None
         """The folders and switches ``_prompt_shortcuts`` was read under; None before the first read."""
+        self._pasted_shortcut: tuple[str, asyncio.Event] | None = None
         self._prompt_shortcuts_loading: dict[str, Any] | None = None
         """The folders and switches the read in flight is reading under; None when none is out."""
         self._prompt_shortcuts_generation = 0
@@ -804,6 +805,15 @@ class SuggestionHandler:
     # Prompt shortcuts
     # -------------------------------------------------------------- #
 
+    def refresh_pasted_shortcut(self, name: str) -> asyncio.Event | None:
+        """Refresh before a pasted call can send an outdated template or switch to the wrong target."""
+        if self._command_for_token(name) or name in self._skill_routes():
+            return None
+        self.refresh_prompt_shortcuts()
+        ready = asyncio.Event()
+        self._pasted_shortcut = name.casefold(), ready
+        return ready
+
     def refresh_prompt_shortcuts(self) -> None:
         """Reread prompt shortcut files off the event loop for the current workspace; the newest read wins."""
         if not self._view.is_attached:
@@ -881,7 +891,8 @@ class SuggestionHandler:
 
         Only composer sources carry argument offsets and reference identities.
         An already expanded body checks for actions in the current table, even
-        during a same-folder refresh. Only a new invocation waits on a miss.
+        during a same-folder refresh. New invocations wait on a miss, and a
+        whole pasted invocation also waits for its own refresh on a hit.
         """
         source = text if isinstance(text, CommandSource) else CommandSource(text, None, parse_slash_draft(text.strip()))
         slash = source.slash
@@ -897,15 +908,15 @@ class SuggestionHandler:
             return TypedName("pending")
         key = name.casefold()
         shortcut = next((c for c in shortcuts if c.name.casefold() == key), None)
+        if (
+            self._prompt_shortcuts_loading is not None
+            and (shortcut is None or (self._pasted_shortcut is not None and key == self._pasted_shortcut[0]))
+            and not expanded
+            and isinstance(text, CommandSource)
+            and self.prompt_shortcut_direct_send_enabled()
+        ):
+            return TypedName("pending")
         if shortcut is None:
-            # A cached hit is usable, but a miss during refresh may be a newly added shortcut.
-            if (
-                not expanded
-                and isinstance(text, CommandSource)
-                and self._prompt_shortcuts_loading is not None
-                and self.prompt_shortcut_direct_send_enabled()
-            ):
-                return TypedName("pending")
             return TypedName("none")
         if missing := self._missing_tools(shortcut):
             return TypedName("unavailable", missing_tools=missing)
@@ -948,6 +959,10 @@ class SuggestionHandler:
             logger.exception("Prompt shortcuts: loading failed")
             # Read, and none found: a /name waiting on this read must not wait forever.
             commands = []
+        finally:
+            if generation == self._prompt_shortcuts_generation and self._pasted_shortcut is not None:
+                self._pasted_shortcut[1].set()
+                self._pasted_shortcut = None
         if generation != self._prompt_shortcuts_generation:
             return
         self._prompt_shortcuts_loading = None

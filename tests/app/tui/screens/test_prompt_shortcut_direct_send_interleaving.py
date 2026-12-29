@@ -812,3 +812,100 @@ async def test_shortcut_navigation_in_one_key_burst(
             assert not published.events
             assert chat.text == "Second body"
             assert not _list_open(main)
+
+
+@pytest.mark.parametrize("query", ["/zz", "/zzone"])
+@pytest.mark.parametrize("retry", [False, True], ids=["send", "continue"])
+async def test_submit_button_previews_the_navigated_shortcut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str, retry: bool
+) -> None:
+    from chrys.app.tui.widgets.chrome.input_bar import InputBar
+    from tests.support.tui_helpers import click_when_settled
+
+    _global_shortcut("zzone", "First")
+    _global_shortcut("zzonetwo", "Second")
+    app, published = await _app_with_bus(tmp_path, direct_send=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat = await _sendable(pilot, monkeypatch)
+        main.query_one(InputBar).retry_mode = retry
+        await _open_list(pilot, main, chat, query)
+        await wait_for(
+            lambda: main._suggestions._prompt_shortcuts_loading is None, pilot=pilot, description="list ready"
+        )
+        await pilot.press("down")
+        assert _list(main).chosen_value == "/zzonetwo"
+        await click_when_settled(pilot, "#send-btn")
+        await pilot.pause()
+        assert not published.events
+        assert chat.text == "Second" and not _list_open(main)
+
+
+async def test_enter_with_no_file_match_sends_shortcut_with_literal_mention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.app.tui.screens.test_file_suggestions import _install_file_rows, _rows
+
+    _global_shortcut("zzgreet", "Hello $ARGUMENTS")
+    app, published = await _app_with_bus(tmp_path, direct_send=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, _ = await _sendable(pilot, monkeypatch)
+        handler = main._suggestions
+        _install_file_rows(handler, handler._current_file_root(), _rows("other.py"))
+        await pilot.press(*"/zzgreet", "space", *"@alice")
+        await wait_for(
+            lambda: handler.suggestion_mode == "files" and _list(main)._values == [None],
+            pilot=pilot,
+            description="no file matches the username",
+        )
+        await pilot.press("enter")
+        assert published.described() == [("UserMessage", "Hello @alice")]
+        assert not _list_open(main)
+
+
+@pytest.mark.parametrize("argument", ["", "latest", "x" * 900], ids=["bare", "plain", "folded"])
+async def test_pasting_a_whole_call_refreshes_the_template_before_direct_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader, argument: str
+) -> None:
+    parameters = " $ARGUMENTS" if argument else ""
+    _global_shortcut("zzpick", "Old" + parameters)
+    app, published = await _app_with_bus(tmp_path, direct_send=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat = await _sendable(pilot, monkeypatch)
+        handler = main._suggestions
+        await wait_for(lambda: handler._shortcuts() is not None, pilot=pilot, description="initial shortcut cached")
+        _global_shortcut("zzpick", "New" + parameters)
+        loader.held = True
+        try:
+            await chat._on_paste(events.Paste(("/zzpick " + argument).rstrip()))
+            await pilot.pause()
+            original = chat.text
+            await pilot.press("enter")
+            assert not published.events and chat.text == original
+        finally:
+            loader.release.set()
+        await wait_for(
+            lambda: handler._prompt_shortcuts_loading is None, pilot=pilot, description="paste refresh landed"
+        )
+        await pilot.press("enter")
+        assert published.described() == [("UserMessage", ("New " + argument).rstrip())]
+
+
+@pytest.mark.parametrize("query", ["/zzone", "/zz"], ids=["exact", "partial"])
+async def test_paste_and_enter_in_one_burst_use_the_updated_shortcut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str
+) -> None:
+    _global_shortcut("zzone", "Old")
+    app, published = await _app_with_bus(tmp_path, direct_send=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat = await _sendable(pilot, monkeypatch)
+        await wait_for(
+            lambda: main._suggestions._shortcuts() is not None, pilot=pilot, description="initial shortcut cached"
+        )
+        _global_shortcut("zzone", "New")
+        app.post_message(events.Paste(query))
+        app.post_message(events.Key("enter", None))
+        await pilot.pause()
+        if query == "/zzone":
+            assert published.described() == [("UserMessage", "New")]
+        else:
+            assert not published.events and chat.text == "New"

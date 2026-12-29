@@ -1575,6 +1575,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         input_bar = InputBar(locale_controller=self._locale_controller)
         input_bar.submit_router = self._route_submit
         input_bar.command_key = self._command_key
+        input_bar.shortcut_pasted = self._shortcut_pasted
         input_bar.draft_place = self._input_flow.place
         yield input_bar.data_bind(
             agent_running=MainScreen.agent_running_state,
@@ -2646,11 +2647,30 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _on_suggestion_navigate(self, event: InputBar.SuggestionNavigate) -> None:
         self._suggestions.on_suggestion_navigate(event.direction)
 
+    def _shortcut_pasted(self) -> asyncio.Event | None:
+        """Read the same draft as Enter, including the contents of a folded paste."""
+        if self._workflow.workflow_mode or not self._suggestions.prompt_shortcut_direct_send_enabled():
+            return None
+        bar = self.query_one(InputBar)
+        if bar.shell_mode or bar.locked:
+            return None
+        slash = bar.draft().command_source().slash
+        if not slash or not slash.name:
+            return None
+        ready = self._suggestions.refresh_pasted_shortcut(slash.name)
+        if ready is not None and slash.bare and bar.pending_slash_query:
+            # A following Enter can arrive before SlashQueryChanged opens the list.
+            self._suggestions.on_slash_query_changed(bar.value, refresh=False)
+        return ready
+
     def _command_key(self, key: str) -> bool:
         """Process command-list navigation and typed shortcuts in text-area order."""
         if self._workflow.workflow_mode or self.app.screen is not self:
             return False
         mode = self._suggestions.suggestion_mode
+        # With no file match, Enter submits the draft including the literal @mention.
+        if mode == "files" and key == "enter" and self.query_one(SuggestionList).no_matches:
+            mode = None
         if mode not in (None, "commands"):
             return False
         bar = self.query_one(InputBar)
@@ -2821,6 +2841,16 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if draft.is_managed_shortcut:
             route = self._prompt_card.route(draft, continue_button=request.continue_turn and not request.runs_commands)
             return "message" if route == "send" else "taken"
+        if (
+            not request.enter
+            and self._suggestions.suggestion_mode == "commands"
+            and self._suggestions.command_query == draft.text
+        ):
+            # Send and Continue preview a deliberately selected shortcut just like Tab.
+            popup = self.query_one(SuggestionList)
+            if popup.chosen_value is not None and popup.highlighted_prompt is not None:
+                self._suggestions.on_suggestion_select(execute=False)
+                return "taken"
         intent: SubmitRoute = "continue" if request.continue_turn else "message"
         source = draft.command_source()
         text, slash = source.text, source.slash

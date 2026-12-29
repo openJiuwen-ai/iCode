@@ -14,6 +14,8 @@ iCode loads shortcuts from these locations:
 
 New or edited files take effect the next time you type `/` or run `/reload`. If only partial matches are available during a refresh, **Enter** and **Tab** show a loading notice. Check the selection after the refresh and press the key again.
 
+When **Send directly** is on, pasting a shortcut with or without arguments also refreshes its prompt and target. If you see a loading notice, your draft stays in the input field. Press **Enter** again after the refresh to send, or **Tab** to preview.
+
 The file path becomes the shortcut name: `review.md` maps to `/review`, and `git/commit-msg.md` maps to `/git/commit-msg`. When the same name exists in multiple places, the first match wins in this order: personal directory, closest directory moving up from the working directory, then workspace reference folders in list order.
 
 Files with spaces in their names, hidden files or folders starting with `.`, `.chrys/shortcuts` directories pointing outside the Git repository, and symlinked subdirectories are ignored (outside a Git repository, only the working directory itself is scanned). Run `/runtime` and open the **Shortcuts** tab to inspect loaded shortcuts and their sources.

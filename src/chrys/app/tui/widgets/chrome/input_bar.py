@@ -308,6 +308,8 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
         **kwargs,
     ) -> None:
         self.command_key: Callable[[str], bool] | None = None
+        self.shortcut_pasted: Callable[[], asyncio.Event | None] | None = None
+        self._paste_ready: asyncio.Event | None = None
         self._capture_submit = capture_submit
         self._request_shell_mode = request_shell_mode
         self._enter_actions: WeakKeyDictionary[events.Key, _InputButtonAction] = WeakKeyDictionary()
@@ -342,6 +344,11 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
         if isinstance(message, TextArea.Changed | DraftTextArea.DraftOwnerChanged) and self._draft_changed is not None:
             self._draft_changed()
         return super().post_message(message)
+
+    def _finish_paste_attempt(self) -> None:
+        super()._finish_paste_attempt()
+        if self.shortcut_pasted and self.draft_owner is None:
+            self._paste_ready = self.shortcut_pasted()
 
     def set_right_placeholder(self, text: str) -> None:
         """Set literal placeholder text rendered against the input's right edge."""
@@ -458,6 +465,16 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
             event.stop()
             event.prevent_default()
             return
+        if self._paste_ready is not None and event.key in ("enter", "tab"):
+            ready, self._paste_ready = self._paste_ready, None
+            if not ready.is_set():
+                # Let an immediate key use the refreshed shortcut. Slow reads
+                # keep the usual loading notice instead of stalling input.
+                try:
+                    async with asyncio.timeout(0.2):
+                        await ready.wait()
+                except TimeoutError:
+                    pass
         if event.key in ("up", "down", "tab") and not self.read_only:
             if event.key == "tab" and not self._suggestions_active and self.select_next_prompt_field():
                 event.stop()
@@ -892,6 +909,7 @@ class InputBar(Widget):
         self._inject_placeholder = _build_inject_placeholder(self._localizer())
         self._history_search_placeholder = _build_history_search_placeholder(self._localizer())
         self.command_key: Callable[[str], bool] | None = None
+        self.shortcut_pasted: Callable[[], asyncio.Event | None] | None = None
         self.submit_router: SubmitRouter | None = None
         """Where a submit goes (:class:`SubmitRequest`); the screen installs its own, else :func:`default_submit_route`."""
         self.draft_place: Callable[[], object] | None = None
@@ -1002,6 +1020,7 @@ class InputBar(Widget):
         ta.set_clipboard_image_dir(self._clipboard_image_dir)
         ta.draft_place = self._draft_place_now
         ta.command_key = self.command_key
+        ta.shortcut_pasted = self.shortcut_pasted
         self._apply_placeholders(ta)
         self.focus_input()
         # Pin the group to the current visible button widths. Subsequent state

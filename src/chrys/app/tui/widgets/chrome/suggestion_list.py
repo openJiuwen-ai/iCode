@@ -168,6 +168,11 @@ class SuggestionList(Widget):
         return self._loading
 
     @property
+    def no_matches(self) -> bool:
+        """The query finished without a selectable row."""
+        return not self._loading and self._highlighted is None
+
+    @property
     def chosen_value(self) -> str | None:
         """Return the user's choice, excluding the automatic first highlight."""
         highlighted = self._highlighted
