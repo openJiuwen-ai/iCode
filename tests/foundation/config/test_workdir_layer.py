@@ -233,6 +233,7 @@ def test_the_high_risk_keys_are_denied_to_projects() -> None:
         "sandbox.enabled",
         "sandbox.url",
         "sandbox.token",
+        "ui.prompt_shortcuts.direct_send",
     ):
         assert specs[key].workdir_merge is WorkdirMerge.DENY, key
 
@@ -271,6 +272,22 @@ def test_sandbox_defaults_off_and_a_workdir_cannot_enable_it(config_dir: Path, w
     assert loaded.settings.sandbox_token == ""
     (warning,) = loaded.warnings
     assert warning.key == "sandbox.enabled"
+    assert warning.origin.layer is Source.WORKDIR
+    assert warning.origin.path == path
+    assert warning.outcome.reason is CoerceReason.NOT_ALLOWED_IN_WORKDIR
+
+
+def test_a_workdir_cannot_skip_shortcut_expansion(config_dir: Path, workdir: Path) -> None:
+    freeze_process_env()
+    assert Settings().prompt_shortcuts_direct_send is False
+    _enable_gate(config_dir)
+    path = _write_workdir_yaml(workdir, "ui:\n  prompt_shortcuts:\n    direct_send: true\n")
+
+    loaded = load_settings(workdir=workdir)
+
+    assert loaded.settings.prompt_shortcuts_direct_send is False
+    (warning,) = loaded.warnings
+    assert warning.key == "ui.prompt_shortcuts.direct_send"
     assert warning.origin.layer is Source.WORKDIR
     assert warning.origin.path == path
     assert warning.outcome.reason is CoerceReason.NOT_ALLOWED_IN_WORKDIR

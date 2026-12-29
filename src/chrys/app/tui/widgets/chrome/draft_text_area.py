@@ -31,7 +31,6 @@ itself (Textual reads both only from widget classes).
 
 from __future__ import annotations
 
-import re
 import weakref
 from bisect import bisect_right
 from collections.abc import Callable, Generator, Sequence
@@ -56,7 +55,13 @@ from chrys.app.tui.clipboard import (
 from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.app.tui.util.diff_comments import CommentProbe, CommentReplacement
 from chrys.app.tui.widgets.chrome.image_paste import pasted_image_paths, save_clipboard_image_to_file
-from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft, PromptField, ShortcutIntent, shift_prompt_fields
+from chrys.app.tui.widgets.chrome.prompt_draft import (
+    ChatDraft,
+    PromptField,
+    ShortcutIntent,
+    shift_prompt_fields,
+    written_text,
+)
 from chrys.app.tui.widgets.editor import MESSAGE_EDITOR_MAX_CHARACTERS
 from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.platform import safe_getcwd
@@ -126,8 +131,6 @@ QUOTE_TRUNCATED = msg(
 
 DRAFT_COMPONENT_CLASSES = frozenset({"draft--reference", "draft--prompt-field"})
 """The component classes a :class:`DraftTextArea` host declares."""
-
-_NON_LF_LINE_BREAKS = re.compile(r"[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
 
 
 def draft_text_area_css(host: str) -> str:
@@ -772,18 +775,6 @@ class DraftTextArea(_DraftTextAreaBase):
             )
         return _PreparedCopy(output, max_terminal_bytes=OSC52_COPY_MAX_BYTES)
 
-    def _written_text(self, text: str) -> str:
-        """Replacement *text* as Textual's document stores it, normalized to its newline."""
-        if not text:
-            return ""
-        newline = self.document.newline
-        if newline == "\n" and not _NON_LF_LINE_BREAKS.search(text):
-            return text
-        lines = text.splitlines()
-        if text.endswith(("\r\n", "\n", "\r")):
-            lines.append("")
-        return newline.join(lines)
-
     def _label_change(self, edit: Edit, written: str) -> None:
         """Move and record the bound label spans for one ordinary *edit*."""
         pending_insert = self._pending_insert
@@ -984,7 +975,7 @@ class DraftTextArea(_DraftTextAreaBase):
             self._pending_write_tables = None
         self._keep_units_whole(edit)
         tracks_offsets = bool(self._references or self._prompt_fields or self._writing_draft)
-        written = self._written_text(edit.text) if tracks_offsets else edit.text
+        written = written_text(edit.text, self.document.newline) if tracks_offsets else edit.text
         if not isinstance(edit, _DraftLeft | _DraftReplaced) and (self._references or self._writing_draft):
             self._label_change(edit, written)
         else:

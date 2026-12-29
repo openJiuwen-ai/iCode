@@ -7,7 +7,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -16,7 +16,9 @@ from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.widgets.chrome.input_bar import ChatDraft, _ChatTextArea
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 from chrys.foundation.events.types import PromptShortcutRef
+from chrys.foundation.models.plugins import BindingRef, ComponentRef, ConsumerPath, ManagedComponentPin
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
+from chrys.service.prompt_shortcuts import PromptShortcut, load_prompt_shortcuts
 from tests.support.waiting import wait_for
 
 if TYPE_CHECKING:
@@ -24,6 +26,34 @@ if TYPE_CHECKING:
 
 _A_SIX_LINES = "def f():\n    return 1\n\nprint(f())\n# fifth\n# sixth"
 _TAG = "[Pasted text #1 +5 lines]"
+
+
+def _shortcut_pin(name: str) -> ManagedComponentPin:
+    return ManagedComponentPin(
+        "user",
+        "user",
+        ComponentRef("acme/docs", "local", f"shortcut/{name}"),
+        BindingRef("user", ConsumerPath(f"discovery:acme/docs:shortcut/{name}")),
+        "v1",
+        "a" * 64,
+        "gr_example",
+        1,
+        "generation",
+    )
+
+
+def install_managed_shortcut(monkeypatch: pytest.MonkeyPatch, name: str) -> ManagedComponentPin:
+    """Attach the managed pin on each file read, including a refresh at submit time."""
+    pin = _shortcut_pin(name)
+
+    def load(**folders: Any) -> list[PromptShortcut]:
+        return [
+            replace(shortcut, plugin_pin=pin) if shortcut.name == name else shortcut
+            for shortcut in load_prompt_shortcuts(**folders)
+        ]
+
+    monkeypatch.setattr("chrys.app.tui.screens.main.suggestions.load_prompt_shortcuts", load)
+    return pin
 
 
 def _two_agent_registry(tmp_path: Path) -> AgentProfileRegistry:

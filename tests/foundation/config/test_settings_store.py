@@ -19,7 +19,16 @@ from chrys.foundation.config.process_env import freeze_process_env
 from chrys.foundation.config.runtime_pointer import set_model_pointer
 from chrys.foundation.config.settings import MAX_TRANSIENT_RETRIES_LIMIT, Settings
 from chrys.foundation.config.settings_store import load_settings, persist
-from chrys.foundation.config.spec import Apply, Kind, SettingOrigin, Source, specs_by_field
+from chrys.foundation.config.spec import (
+    Apply,
+    InvalidPolicy,
+    Kind,
+    Risk,
+    SettingOrigin,
+    Source,
+    WorkdirMerge,
+    specs_by_field,
+)
 from chrys.foundation.config.user_settings import user_settings_path
 from chrys.foundation.config.yaml_store import ConfigDocumentError
 from chrys.foundation.models.workspace import path_identity
@@ -172,6 +181,24 @@ def test_the_approval_dialog_waits_for_auto_review_by_default_and_round_trips(co
     assert loaded.settings.approval_defer_while_judging is False
     assert loaded.source_for(key).layer is Source.USER
     assert yaml.safe_load(user_settings_path().read_text())["ui"]["approval"]["defer_while_judging"] is False
+
+
+def test_prompt_shortcut_direct_send_defaults_off_and_round_trips(config_dir: Path) -> None:
+    key = "ui.prompt_shortcuts.direct_send"
+    entry = specs_by_field(Settings)["prompt_shortcuts_direct_send"]
+    assert (entry.key, entry.apply, entry.kind) == (key, Apply.LIVE, Kind.BOOL)
+    assert entry.workdir_merge is WorkdirMerge.DENY
+    assert entry.risk is Risk.DANGEROUS
+    assert entry.invalid_policy is InvalidPolicy.SAFE_DEFAULT
+    freeze_process_env()
+    assert load_settings(env={}).settings.prompt_shortcuts_direct_send is False
+
+    assert persist({key: True}).written == {key: True}
+
+    loaded = load_settings()
+    assert loaded.settings.prompt_shortcuts_direct_send is True
+    assert loaded.source_for(key).layer is Source.USER
+    assert yaml.safe_load(user_settings_path().read_text())["ui"]["prompt_shortcuts"]["direct_send"] is True
 
 
 def _write_user_env(config_dir: Path, text: str) -> Path:
