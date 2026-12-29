@@ -16,7 +16,7 @@ from textual.widgets import Static
 
 from chrys.app.tui.remote import RemoteApp, _Permission
 from chrys.app.tui.screens.dialogs.ask_user import AskUserDialog
-from chrys.app.tui.widgets.chat.messages import AgentMessage, InterruptedMessage, UserMessage
+from chrys.app.tui.widgets.chat.messages import AgentMessage, InterruptedMessage, SystemMessage, UserMessage
 from tests.app.acp.test_chrys_in_chrys import _ScriptedOpenAiServer, _workflow_workspace
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
 
@@ -113,6 +113,16 @@ async def test_terminal_approves_asks_cancels_and_retries(tmp_path: Path, monkey
             assert app.chat.failed_turn_status() is previous
             assert previous.display
             assert [m.text for m in app.chat.query(UserMessage)] == ["write and ask"]
+            (workspace / "shot.png").write_bytes(b"image")
+            draft = "/retry review @shot.png"
+            app.entry.text = draft
+            await pilot.press("enter")
+            await wait_for(lambda: not app._busy, timeout=ENGINE_TURN_TIMEOUT)
+            assert app.entry.text == draft
+            assert app.chat.failed_turn_status() is previous and previous.display
+            assert len(server.main_requests) == requests
+            assert sum("shot.png" in str(m.content) for m in app.chat.query(SystemMessage)) == 1
+            assert not any("shot.png" in m.text for m in app.chat.query(AgentMessage))
             app.entry.text = "/retry"
             await pilot.press("enter")
             await wait_for(
@@ -293,6 +303,70 @@ caps = {"_meta": {"chrys": {"apiVersion": 2, "methods": ["workflows/run", "sessi
 reply(hello, protocolVersion=hello["params"]["protocolVersion"], agentCapabilities=caps)
 reply(read(), sessionId=str(os.getpid()))
 """
+
+
+@pytest.mark.parametrize(
+    ("replay", "status", "label"),
+    [
+        (False, "completed", "Completed"),
+        (True, "failed", "Failed"),
+        (False, "cancelled", "Interrupted"),
+        (True, "unknown", "Status unavailable"),
+    ],
+)
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_remote_report_unsent_survives_card_remount(replay: bool, status: str, label: str) -> None:
+    from acp import schema, start_tool_call
+
+    from chrys.app.acp.bridge import delegation_terminal_update
+    from chrys.app.tui.widgets.chat.tool_call import ToolCall, ToolCardHeader, ToolGroup
+    from tests.support.tui_helpers import open_process_for
+
+    app = RemoteApp([sys.executable, "-u", "-c", _PEER + "reply(read())"], "/remote")
+    async with app.run_test(size=(110, 36)) as pilot:
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        for call_id in ("one", "two"):
+            await app.update_session(start_tool_call(call_id, "Review", kind="other", status="in_progress"))
+        await app.update_session(delegation_terminal_update("one", "r1", "Review", "completed", "First", ""))
+        await app.update_session(
+            delegation_terminal_update("two", "r2", "Review", status, "Second", "parent", unsent=replay)
+        )
+        group = app.chat.query_one(ToolGroup)
+        open_process_for(group)
+        group.collapsed = False
+        await group.wait_for_replay_content()
+
+        def check_cards(*, marked: bool) -> None:
+            first, second = group.query(ToolCall)
+            assert first.is_mounted and second.is_mounted
+            assert first.status == "complete"
+            assert second.canonical_status == ("interrupted" if status in {"cancelled", "unknown"} else status)
+            assert str(first.query_one("#tc-body", Static).content) == "First"
+            assert str(second.query_one("#tc-body", Static).content) == "Second"
+            assert "Not included in reply" not in str(first.query_one(ToolCardHeader).content)
+            header = str(second.query_one(ToolCardHeader).content)
+            assert label in header
+            assert header.count("Not included in reply") == int(marked)
+
+        if not replay:
+
+            def patch(call_id: str) -> schema.ToolCallProgress:
+                return schema.ToolCallProgress(
+                    sessionUpdate="tool_call_update",
+                    toolCallId=call_id,
+                    field_meta={"chrys": {"runId": "r2", "reportUnsent": True}},
+                )
+
+            await app.update_session(patch("one"))
+            check_cards(marked=False)
+            await app.update_session(patch("two"))
+            await app.update_session(patch("two"))
+        check_cards(marked=True)
+        group.collapsed = True
+        await wait_for(lambda: not group.query(ToolCall), pilot=pilot)
+        group.collapsed = False
+        await group.wait_for_replay_content()
+        check_cards(marked=True)
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)

@@ -51,6 +51,7 @@ from chrys.app.tui.support.gc_freeze import (
 from chrys.app.tui.util.spinner import SPINNER_FRAMES
 from chrys.app.tui.util.static_update import refresh_static_geometry, update_static_in_place
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
+from chrys.app.tui.widgets.chat.delegations import delegation_label
 from chrys.app.tui.widgets.chat.fold_gap import FoldGap
 from chrys.app.tui.widgets.chat.fold_rows import (
     FOLDED_ARROW,
@@ -1430,9 +1431,20 @@ class ToolCall(BaseToolCard):
         t = Text()
         t.append("• ", style="bold")
         t.append(self.tool_name, style="bold")
+        if self.metadata and (status := self.metadata.get("remote_delegation_status")):
+            label = delegation_label(
+                status, self.metadata.get("cancel_source", ""), report_unsent=self.metadata.get("report_unsent") is True
+            )
+            t.append(f" · {self._render_message(label)}")
         if duration_ms:
             t.append(f" ({fmt_duration(duration_ms)})", style="dim")
         return t
+
+    def mark_report_unsent(self) -> None:
+        """Refresh only the delivery label, leaving the result and its actions intact."""
+        self.metadata = {**(self.metadata or {}), "report_unsent": True}
+        with suppress(NoMatches):
+            self.query_one(ToolCardHeader).update(self._label_text(self.duration_ms))
 
     @staticmethod
     def _format_args_title(args_summary: str) -> str:
@@ -1577,7 +1589,7 @@ class ToolCall(BaseToolCard):
         if render_status == "rejected":
             self.add_class("-rejected")
         elif render_status == "error":
-            if panel is not None:
+            if panel is not None and self.canonical_status != "interrupted":
                 panel.border_subtitle = render_text(widget_localizer(self), TOOL_CARD_ERRORED.bind())
             self.add_class("-error")
         else:
@@ -1604,6 +1616,8 @@ class ToolCall(BaseToolCard):
         self.add_class("-error")
         with suppress(Exception):
             update_static_in_place(self.query_one("#tc-body", Static), Text(sanitize_legacy_block(error)))
+            if self.metadata and self.metadata.get("remote_delegation_status"):
+                self.query_one(ToolCardHeader).update(self._label_text(self.duration_ms))
         self.add_class("-done")
         self._show_tool_copy_button()
 
@@ -2276,6 +2290,19 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
             self.unlock_collapse_for(call_id)
             self._update_title()
             self._schedule_completed_pruning()
+
+    def mark_report_unsent(self, call_id: str, run_id: str) -> None:
+        """Keep a late delivery patch through pruning and rebuilding a completed card."""
+        record = self._tool_records.get(call_id)
+        if record is None or not record.completed_via_result or not record.metadata:
+            return
+        metadata = record.metadata
+        if metadata.get("sub_agent_invocation_id") != run_id or metadata.get("report_unsent") is True:
+            return
+        metadata["report_unsent"] = True
+        card = self.get_tool(call_id)
+        if isinstance(card, ToolCall):
+            card.mark_report_unsent()
 
     def _terminal_record_count(self) -> int:
         """Return how many logical tool records are already terminal."""

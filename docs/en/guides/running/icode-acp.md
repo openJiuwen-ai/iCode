@@ -36,9 +36,11 @@ commands. Unknown commands stay local. Use `//` at the start of a message
 to send a literal slash.
 
 - `/approval` lists modes. `/approval manual` changes this session only.
-- `/retry` resumes an interrupted or failed turn, optionally with a note.
+- `/retry` resumes an interrupted or failed turn, optionally with a note. If the note references an image, the host rejects it without resuming the turn. Remove the image reference and retry.
 - `/workflows` lists workflows. `/workflow ID [input]` runs a built-in or a
   workflow already confirmed on the host.
+
+A completed sub-agent card marked as not included in the reply means the main model did not receive that report.
 
 If disconnected, check the result on the host before repeating any action.
 Nothing is resent automatically. To restore a session, insert `-s FULL_UUID`

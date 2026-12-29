@@ -104,6 +104,7 @@ from chrys.orchestration.workflows.preview import PreparedWorkflow
 from chrys.orchestration.workflows.runner import WorkflowRunResult
 from chrys.sdk import (
     ApprovalModes,
+    InputReceipt,
     SessionDiff,
     SessionRollbacks,
     SessionSettings,
@@ -766,9 +767,10 @@ class ChrysSessionHost:
             request = replace(command, cancel_requested=False, admission_cancelled=False)
             self._active_input = request
             admitted = False
+            receipt: InputReceipt | None = None
 
             async def produce() -> None:
-                nonlocal admitted
+                nonlocal admitted, receipt
                 try:
                     if not self._started and not request.cancel_requested:
                         try:
@@ -780,7 +782,7 @@ class ChrysSessionHost:
                         return
                     admitted = True
                     request.session_id = self.session_id
-                    await self._inputs.submit(request)
+                    receipt = await self._inputs.submit(request)
                     await self._engine.wait_for_run_task()
                 finally:
                     stream.finish()
@@ -838,6 +840,8 @@ class ChrysSessionHost:
                 error=error,
                 question=question,
                 cancelled=request.cancel_requested or request.admission_cancelled,
+                receipt=receipt,
+                retry=isinstance(request, UserRetry),
             )
             self._last_turn_outcome = outcome
             yield outcome
@@ -1302,6 +1306,8 @@ class ChrysSessionHost:
         error: Error | None,
         question: QuestionToUser | None,
         cancelled: bool = False,
+        receipt: InputReceipt | None = None,
+        retry: bool = False,
     ) -> TurnOutcome:
         if question is not None and not self._allow_user_interaction:
             # Headless runs have no one to answer, so a question terminates the turn.
@@ -1316,6 +1322,20 @@ class ChrysSessionHost:
             return Errored(error=error)
         if final is not None:
             return EndTurn(final_text=final.text)
+        # Attachment checks can refuse admission with a warning. Only the
+        # receipt identifies it as this input's refusal, not a run diagnostic.
+        if receipt is not None and isinstance(receipt.refusal, Warning):
+            warning = receipt.refusal
+            return Refused(
+                error=Error(
+                    code=warning.code,
+                    message=warning.message,
+                    display_message=warning.display_message,
+                    display_hint=warning.display_hint,
+                    session_id=self.session_id,
+                    refused_input="retry_note" if retry else "prompt",
+                )
+            )
         return Errored(
             error=Error(
                 code="no_final_response",

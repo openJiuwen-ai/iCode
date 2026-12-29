@@ -1222,11 +1222,14 @@ async def test_session_host_retries_the_failed_turn_with_the_note_in_history(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
     """``iter_retry_events`` resumes the failed turn and keeps the note inside it."""
+    from chrys.sdk import Refused
+
     client = ErrorMockChatClient([FrameworkBoom("boom"), MockResponse(text="recovered")])
     _patch_runtime(monkeypatch, [client], [])
     settings, model_registry = _make_settings_and_models()
     store = JsonFileStateStore(tmp_path / "sessions")
     host = ChrysSessionHost(
+        cwd=str(tmp_path),
         profile_name="Headless",
         settings=settings,
         agent_registry=_make_agent_registry(_make_profile(approval_default="skip")),
@@ -1243,6 +1246,13 @@ async def test_session_host_retries_the_failed_turn_with_the_note_in_history(
     try:
         await host.start()
         await _drain(first, host.iter_turn_events("do it"))
+        assert host.engine.can_retry
+
+        (tmp_path / "shot.png").write_bytes(b"image")
+        refused = await host.turns.retry("review @shot.png")
+        assert isinstance(refused, Refused)
+        assert refused.error.code == "image_attachment_retry_unsupported"
+        assert refused.error.refused_input == "retry_note"
         assert host.engine.can_retry
 
         await _drain(retried, host.iter_retry_events("also check env vars"))

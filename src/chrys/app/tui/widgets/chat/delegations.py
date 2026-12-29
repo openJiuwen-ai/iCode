@@ -50,6 +50,12 @@ _LABELS = {
 }
 
 
+def delegation_label(status: str, cancel_source: str, *, report_unsent: bool) -> MessageRef:
+    """Show the same delivery status on local and remote delegation cards."""
+    label = _INTERRUPTED if status == "cancelled" and cancel_source == "parent" else _LABELS.get(status, _UNKNOWN)
+    return _UNSENT.bind(status=label.bind()) if report_unsent else label.bind()
+
+
 def _new_journal() -> AgentTranscriptJournal:
     from chrys.app.tui.widgets.chat.agent_transcript_surface import AgentTranscriptJournal
 
@@ -103,8 +109,7 @@ class Delegation:
 
     @property
     def label(self) -> MessageRef:
-        label = _INTERRUPTED if self.status == "cancelled" and self.cancel_source == "parent" else _LABELS[self.state]
-        return _UNSENT.bind(status=label.bind()) if self.report_unsent else label.bind()
+        return delegation_label(self.state, self.cancel_source, report_unsent=self.report_unsent)
 
 
 async def load_delegation(

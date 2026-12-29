@@ -28,6 +28,7 @@ from chrys.app.tui.widgets.chrome.sandbox_indicator import sandbox_label
 from chrys.app.tui.widgets.text_area import EnhancedTextArea
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar, sanitize_terminal_block
+from chrys.foundation.tool_result_metadata import TOOL_FAILED_METADATA_KEY
 
 if TYPE_CHECKING:
     from chrys.foundation.models.ask_user import AskUserAnswer, AskUserQuestion
@@ -143,7 +144,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         self._modal = asyncio.Lock()
         self._tools: dict[str, str] = {}
         self._stopping: asyncio.Task[None] | None = None
-        self._retry_note = ""
+        self._retry_note: str | None = None
+        self._turn_warnings: set[str] = set()
 
     def compose(self) -> ComposeResult:
         yield self.status
@@ -233,7 +235,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             if self._stopping is not None:
                 self._stopping.cancel()
                 self._stopping = None
-            self._retry_note = ""
+            self._retry_note = None
+            self._turn_warnings.clear()
             self._tools.clear()
             # Older peers only report expired questions inside workflows.
             if not self.remote.extensions.input_withdrawal:
@@ -304,7 +307,9 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         elif reason == "cancelled":
             await self.chat.add_interrupted(show_action=False)
         else:
-            await self.chat.add_agent_message("")
+            # A refused retry never resumed the interrupted answer.
+            if reason != "refusal" or self._retry_note is None:
+                await self.chat.add_agent_message("")
             if reason == "refusal" and not self.entry.text:
                 self.entry.load_text(draft)
 
@@ -346,21 +351,54 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             elif isinstance(update, schema.AgentThoughtChunk):
                 await self.chat.add_thinking_delta(update.message_id or "thought", "reasoning", text)
             else:
+                # An extension warning can also reach standard clients as a refusal chunk.
+                meta = (update.field_meta or {}).get("chrys", {})
+                if isinstance(meta, dict) and meta.get("refusedInput") in ("retry_note", "prompt"):
+                    if meta.get("code") not in self._turn_warnings:
+                        await self.chat.add_system(text)
+                    return
                 await self.chat.add_answer_delta(update.message_id or "answer", text)
         elif isinstance(update, schema.ToolCallStart):
             title = sanitize_legacy_scalar(update.title)
             self._tools[update.tool_call_id] = title
             await self.chat.add_tool_start(update.tool_call_id, title, update.kind or "other")
-        elif isinstance(update, schema.ToolCallProgress) and update.status in {"completed", "failed"}:
-            self._withdraw(update.tool_call_id)
-            name = self._tools.pop(update.tool_call_id, None)
-            if name is not None:
-                await self.chat.add_tool_result(
-                    update.tool_call_id,
-                    name,
-                    sanitize_terminal_block(_text_content(update)),
-                    canonical_status=update.status,
-                )
+        elif isinstance(update, schema.ToolCallProgress):
+            await self._tool_progress(update)
+
+    async def _tool_progress(self, update: schema.ToolCallProgress) -> None:
+        call_id = update.tool_call_id
+        meta = (update.field_meta or {}).get("chrys")
+        if not isinstance(meta, dict):
+            meta = {}
+        run_id = meta.get("runId")
+        if update.status not in {"completed", "failed"}:
+            if meta.get("reportUnsent") is True and isinstance(run_id, str) and run_id:
+                self.chat.mark_report_unsent(call_id, run_id)
+            return
+        self._withdraw(call_id)
+        name = self._tools.pop(call_id, None)
+        if name is None:
+            return
+        metadata = None
+        canonical_status: str = update.status
+        if isinstance(run_id, str) and run_id:
+            status = str(meta.get("status") or update.status)
+            if status in {"cancelled", "unknown"}:
+                canonical_status = "interrupted"
+            metadata = {
+                "sub_agent_invocation_id": run_id,
+                "remote_delegation_status": status,
+                "cancel_source": meta.get("cancelSource", ""),
+                "report_unsent": meta.get("reportUnsent") is True,
+                TOOL_FAILED_METADATA_KEY: update.status == "failed",
+            }
+        await self.chat.add_tool_result(
+            call_id,
+            name,
+            sanitize_terminal_block(_text_content(update)),
+            metadata=metadata,
+            canonical_status=canonical_status,
+        )
 
     async def notice(self, method: str, params: dict[str, Any]) -> None:
         if method == "chrys/runtime_update":
@@ -390,6 +428,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             elif kind == "notice":
                 await self.chat.add_system(sanitize_terminal_block(params["message"]))
         elif method == "chrys/warning":
+            if self._phase == "running" and (code := params.get("code")):
+                self._turn_warnings.add(code)
             await self.chat.add_system(sanitize_terminal_block(params.get("message") or params.get("code", method)))
 
     async def _show[T](self, key: str, dialog: ModalScreen[T]) -> T | None:
