@@ -31,7 +31,7 @@
 | 工作目录 | 从当前目录逐级向上查找 `.chrys/shortcuts`，直到 Git 仓库根目录 |
 | 工作区 | 按列表顺序查找各[参考文件夹](../daily-use/workspaces.md#工作区)中的 `.chrys/shortcuts` |
 
-在 Git 仓库外，iCode 不查找上级目录。iCode 会忽略名称含空格的文件、隐藏文件和目录、符号链接子目录，以及指向仓库外的项目快捷指令目录。
+在 Git 仓库外，iCode 不查找上级目录。iCode 会忽略名称含空格的文件、隐藏文件和目录、符号链接子目录，以及指向仓库外的 `.chrys/shortcuts` 目录。
 
 文件路径决定指令名。例如，`git/commit-msg.md` 对应 `/git/commit-msg`。输入 `/` 或执行 `/reload` 可刷新列表。若提示正在读取，请在读取完成后确认选中项再重试。在 `/runtime` 的“快捷指令”标签页可查看来源文件。
 

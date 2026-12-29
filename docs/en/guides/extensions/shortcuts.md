@@ -31,7 +31,7 @@ For duplicate names, the first match in this table wins.
 | Working directory | `.chrys/shortcuts` here, then in each parent up to the Git root |
 | Workspace | Each [reference folder's](../daily-use/workspaces.md#workspaces) `.chrys/shortcuts`, in list order |
 
-Outside Git, iCode skips parent directories. It ignores filenames with spaces, hidden files and folders, symlinked subdirectories and project shortcut directories pointing outside the repository.
+Outside Git, iCode skips parent directories. It ignores filenames with spaces, hidden files and folders, symlinked subdirectories and `.chrys/shortcuts` directories pointing outside the repository.
 
 The path sets the name. For example, `git/commit-msg.md` becomes `/git/commit-msg`. Type `/` or run `/reload` to refresh. If you see a loading notice, check the selection after loading and try again. Open **Shortcuts** in `/runtime` to check the source file.
 
