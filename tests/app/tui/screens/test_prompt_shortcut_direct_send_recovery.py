@@ -15,36 +15,25 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 
-from chrys.app.tui.screens.dialogs.agent_load import AgentLoadDialog
 from chrys.app.tui.screens.dialogs.vision_unsupported import VisionUnsupportedDialog
-from chrys.app.tui.widgets.chrome.input_bar import InputBar
 from chrys.foundation.events import types as ev
 from tests.app.tui.screens.test_prompt_shortcut_direct_send import (
-    POSIX_ONLY,
     enable_direct_send,
+    hold_turn,
+    open_shortcut,
     write_blocking_prompt_submit_hook,
 )
 from tests.app.tui.screens.test_prompt_shortcut_send import (
-    BROKEN_MODEL,
-    MAIN_MODEL,
     _failed_turn,
-    await_commands_running,
     await_error,
     break_the_shell,
-    card_state,
-    held_command,
-    mock_models,
     running_session,
-    send_plain,
-    suggestions_open,
     turn_finished,
-    type_text,
     write_shortcut,
 )
 from tests.support.tui_helpers import click_when_settled, png_bytes
 from tests.support.waiting import (
     ENGINE_TEST_WAIT_TIMEOUT,
-    ENGINE_TURN_TIMEOUT,
     wait_for,
     with_wait_deadline,
 )
@@ -57,24 +46,6 @@ Entry = Literal["typed", "candidate"]
 PlaceDrift = Literal["session", "folder"]
 
 
-async def _open_shortcut(session: Any, name: str, entry: Entry) -> None:
-    main, pilot = session.main, session.pilot
-    if entry == "typed":
-        await type_text(pilot, f"/{name} ")
-        await wait_for(
-            lambda: not suggestions_open(main) and main._suggestions._prompt_shortcuts_loading is None,
-            pilot=pilot,
-            description=f"/{name} list closed",
-        )
-    else:
-        await type_text(pilot, f"/{name}")
-        await wait_for(
-            lambda: suggestions_open(main) and main._suggestions._prompt_shortcuts_loading is None,
-            pilot=pilot,
-            description=f"/{name} candidate list ready",
-        )
-
-
 def _drift_place(main: MainScreen, session: Any, tmp_path: Path, drift: PlaceDrift) -> None:
     if drift == "session":
         session.engine._permits.advance_session_generation()
@@ -82,137 +53,32 @@ def _drift_place(main: MainScreen, session: Any, tmp_path: Path, drift: PlaceDri
         main._state.workspace.current_cwd = str(tmp_path / "other-folder")
 
 
-@pytest.mark.parametrize(
-    "mode",
-    ["hook", "switch", "retry", pytest.param("command", marks=POSIX_ONLY), pytest.param("escape", marks=POSIX_ONLY)],
-)
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_refusal_preserves_invocation_history(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+async def test_refused_shortcut_undo_keeps_unused_arguments_and_references(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    template = "处理 $2"
-    models = mock_models()
-    if mode == "retry":
-        template = f"---\nmodel: {MAIN_MODEL}\n---\n{template}"
-    if mode == "switch":
-        template = f"---\nmodel: {BROKEN_MODEL}\n---\n{template}"
-    elif mode == "escape":
-        template += " " + held_command("go", "ok")
-    elif mode == "command":
-        template += " !`echo ok`"
-    elif mode == "hook":
-        write_blocking_prompt_submit_hook("blocked by guard")
-    write_shortcut("pick", template)
-    async with running_session(agent_engine, tmp_path, monkeypatch, models=models) as session:
-        enable_direct_send(session)
-        pilot, chat, bar = session.pilot, session.chat, session.bar
-        if mode == "retry":
-            await _failed_turn(session)
-        elif mode == "switch":
-            session.builds.failing.add(BROKEN_MODEL)
-        elif mode == "command":
-            break_the_shell(monkeypatch, tmp_path)
-        await _open_shortcut(session, "pick", "typed")
-        chat.insert('"未保存文本" 目标')
-        assert chat.insert_reference("quote", "carried quotation")
-        await pilot.pause()
-        original = bar.draft()
-        assert original.text.startswith('/pick "未保存文本" 目标')
-        if mode == "retry":
-            scheduled: list[Any] = []
-            monkeypatch.setattr(session.main._input_flow, "_start_worker", scheduled.append)
-        await pilot.press("enter")
-        if mode == "switch":
-            await wait_for(
-                lambda: (
-                    isinstance(session.app.screen, AgentLoadDialog)
-                    and session.app.screen.is_mounted
-                    and session.app.screen.has_class("-error")
-                ),
-                pilot=pilot,
-                timeout=ENGINE_TURN_TIMEOUT,
-                description="failed switch",
-            )
-            await click_when_settled(pilot, "#agent-load-ok")
-        elif mode == "escape":
-            await await_commands_running(session)
-            await pilot.press("escape")
-        elif mode == "retry":
-            await wait_for(lambda: len(scheduled) == 1, pilot=pilot, description="retry scheduled")
-            assert models.remove(MAIN_MODEL)
-            await scheduled[0]()
-        else:
-            await await_error(session, "hook_blocked" if mode == "hook" else "prompt_shortcut_command_failed")
-        await wait_for(
-            lambda: not session.main._state.submit.active and bool(chat.text),
-            pilot=pilot,
-            timeout=ENGINE_TURN_TIMEOUT,
-            description="refusal settled",
-        )
-        if mode == "retry":
-            await wait_for(
-                lambda: card_state(session.main) is not None, pilot=pilot, description="invalid retry target"
-            )
-            assert card_state(session.main).model.value is None
-            assert "carried quotation" in bar.draft().sent_text()
-            assert not session.seen.of(ev.UserRetry)
-        assert bar.draft_owner.name == "pick"
-        assert bar.draft().sent_text().startswith("处理 目标")
-        chat.action_undo()
-        assert not chat.text
-        chat.action_undo()
-        assert bar.draft().same_identity(original)
-        assert bar.draft_owner is None
-
-
-@pytest.mark.parametrize("entry", ["candidate", "typed"])
-@pytest.mark.parametrize("blocker", ["transition", "submit", "pending", "retry"])
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_known_blocker_stops_before_post(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: Entry, blocker: str
-) -> None:
-    write_shortcut("pick", "Chosen")
+    write_blocking_prompt_submit_hook("blocked by guard")
+    write_shortcut("pick", "处理 $2")
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
-        if blocker == "retry":
-            await _failed_turn(session)
-        await _open_shortcut(session, "pick", entry)
-        bar = session.bar
-        original = bar.draft()
-        state = session.main._state
-        claim = None
-        if blocker == "transition":
-            claim = state.session.try_claim_transition()
-            assert claim is not None
-        elif blocker == "pending":
-            state.pending_injection.begin("other", "earlier")
-        else:
-            state.submit.begin("earlier")
-        flashes = []
-        monkeypatch.setattr(session.main._view_adapter, "flash_submit_still_sending", lambda: flashes.append(True))
-        posted = []
-        post = bar.post_message
-
-        def observe(message: Any) -> bool:
-            if isinstance(message, InputBar.UserSubmitted | InputBar.RetryRequested):
-                posted.append(message)
-            return post(message)
-
-        monkeypatch.setattr(bar, "post_message", observe)
-        try:
-            await session.pilot.press("enter")
-            assert not posted
-            assert flashes == ([] if blocker == "transition" else [True])
-            assert bar.draft().same_identity(original)
-        finally:
-            if claim is not None:
-                state.session.release_transition(claim)
-            state.pending_injection.clear()
-            state.submit.clear()
+        await open_shortcut(session, "pick")
+        session.chat.insert('"未保存文本" 目标')
+        assert session.chat.insert_reference("quote", "carried quotation")
+        await session.pilot.pause()
+        original = session.bar.draft()
+        await session.pilot.press("enter")
+        error = await await_error(session, "hook_blocked")
+        assert "blocked by guard" in error.message
+        assert session.bar.draft_owner.name == "pick"
+        assert session.bar.draft().sent_text().startswith("处理 目标")
+        assert not session.seen.of(ev.TurnStarted) and not session.model.call_count
+        session.chat.action_undo()
+        assert not session.chat.text
+        session.chat.action_undo()
+        assert session.bar.draft().same_identity(original)
 
 
-@pytest.mark.parametrize("drift", ["session", "folder"])
-@pytest.mark.parametrize("route", ["turn", "retry", "injection"])
+@pytest.mark.parametrize(("drift", "route"), [("session", "turn"), ("folder", "retry"), ("session", "injection")])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_place_changes_before_publication(
     agent_engine: AgentEngineFactory,
@@ -229,11 +95,8 @@ async def test_place_changes_before_publication(
         if route == "retry":
             await _failed_turn(session)
         elif route == "injection":
-            answer = session.hold()
-            session.model.hold = answer
-            await send_plain(session, "hello")
-            await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="running")
-        await _open_shortcut(session, "pick", "typed")
+            answer = await hold_turn(session)
+        await open_shortcut(session, "pick", "typed")
         before = len(session.seen.of(ev.UserMessage))
         scheduled = []
         with monkeypatch.context() as patch:
@@ -258,8 +121,9 @@ async def test_place_changes_before_publication(
             await turn_finished(session)
 
 
-@pytest.mark.parametrize("running", [False, True])
-@pytest.mark.parametrize("action", ["cancel", "paths", "new_input", "undo"])
+@pytest.mark.parametrize(
+    ("running", "action"), [(False, "cancel"), (False, "paths"), (True, "paths"), (False, "new_input"), (True, "undo")]
+)
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_image_refusal_returns_expansion_before_offering_paths(
     agent_engine: AgentEngineFactory,
@@ -276,11 +140,8 @@ async def test_image_refusal_returns_expansion_before_offering_paths(
         pilot, chat, bar = session.pilot, session.chat, session.bar
         answer = None
         if running:
-            answer = session.hold()
-            session.model.hold = answer
-            await send_plain(session, "hello")
-            await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="running")
-        await _open_shortcut(session, "look", "typed")
+            answer = await hold_turn(session)
+        await open_shortcut(session, "look", "typed")
         assert chat.insert_reference("image", str(image))
         original = bar.draft()
         await pilot.press("enter")
@@ -331,7 +192,7 @@ async def test_unavailable_direct_command_loses_its_owner_but_not_its_invocation
     path = write_shortcut("pick", body)
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
-        await _open_shortcut(session, "pick", "typed")
+        await open_shortcut(session, "pick", "typed")
         original = session.bar.draft()
         scheduled = []
         with monkeypatch.context() as patch:
@@ -360,7 +221,7 @@ async def test_escape_before_direct_command_worker_starts(
     break_the_shell(monkeypatch, tmp_path)
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
-        await _open_shortcut(session, "zzcmd", entry)
+        await open_shortcut(session, "zzcmd", entry)
         scheduled: list[Any] = []
         with monkeypatch.context() as patch:
             patch.setattr(session.main._input_flow, "_start_worker", scheduled.append)

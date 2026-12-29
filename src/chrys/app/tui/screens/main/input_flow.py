@@ -19,7 +19,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from chrys.app.tui.screens.main.ports import InputFlowView, InputRestore, InputSubmission, StartWorker
+from chrys.app.tui.screens.main.ports import InputFlowView, InputSubmission, StartWorker
 from chrys.app.tui.screens.main.state import DirectSubmit, MainScreenServices, MainScreenState, SubmitKind
 from chrys.app.tui.support.gc_freeze import GcAbsorbReason, GcAbsorbRequested
 from chrys.app.tui.widgets.chat.replay import contents_text
@@ -124,12 +124,10 @@ class InputFlowController:
     def submit_direct(
         self,
         effective: ChatDraft,
-        expand: Callable[[ChatDraft], None],
         *,
         valid: Callable[[], bool],
         target_changed: Callable[[bool], None],
         revision: Callable[[], int],
-        leave: Callable[[], Callable[[ChatDraft], InputRestore | None]],
         text: str,
         retry: bool,
     ) -> None:
@@ -143,7 +141,7 @@ class InputFlowController:
                 return
             publish = partial(self._publish_retry, event)
         elif self._state.run.agent_running:
-            expand(effective)
+            self._view.expand_prompt_in_input(effective)
             queued = self._begin_injection(text, effective)
             if queued is None:
                 return
@@ -152,7 +150,7 @@ class InputFlowController:
             self._begin_claim(text, kind="turn", draft=effective)
             publish = partial(self._send_claimed, text, effective)
         # A running turn locks the expansion in place. Only a departed draft needs a return callback.
-        restore = leave() if self._state.submit.kind != "injection" else None
+        restore = self._view.leave_direct_input() if self._state.submit.kind != "injection" else None
         self._state.submit.direct = DirectSubmit(effective, valid, target_changed, revision, restore)
         self._start_worker(publish)
 
@@ -301,9 +299,12 @@ class InputFlowController:
             ):
                 return
             switch = self._pending_switch(draft) if draft is not None else None
-            if (switch is None or await self._switch_session(switch)) and not submit.withdrawn and self._still_valid():
-                self._state.render_gate.begin()
-                receipt = await self._publish_submit(event)
+            if switch is not None and (
+                not await self._switch_session(switch) or submit.withdrawn or not self._still_valid()
+            ):
+                return
+            self._state.render_gate.begin()
+            receipt = await self._publish_submit(event)
         finally:
             self._clear_commands_status()
             if receipt is None or receipt.status != "started":
@@ -451,7 +452,7 @@ class InputFlowController:
                         owned and queued.owns_draft and submit.direct.revision() == queued.input.revision
                     )
                 return
-            shortcut = _shortcut_ref(submit.direct.effective if submit.direct else submit.draft)
+            shortcut = _shortcut_ref(submit.draft)
             receipt = await self._publish_submit(
                 UserMessage(text=text, injection_id=injection_id, prompt_shortcut=shortcut)
             )

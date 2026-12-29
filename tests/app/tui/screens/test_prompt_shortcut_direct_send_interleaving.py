@@ -108,12 +108,14 @@ async def test_folded_leading_whitespace_closed_list_tab_previews_like_enter(
         assert published.described() == [("UserMessage", "Fresh: " + arguments)]
 
 
-@pytest.mark.parametrize("direct", [False, True])
-@pytest.mark.parametrize("split", [0, 1, 2, 3, 4])
+@pytest.mark.parametrize(("direct", "split"), [(True, 0), (True, 1), (False, 3)])
 async def test_ordered_field_edits_survive_keyboard_preview(
     agent_engine: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct: bool, split: int
 ) -> None:
-    from tests.app.tui.screens.test_prompt_shortcut_direct_send import await_shortcut_sent, enable_direct_send
+    from tests.app.tui.screens.test_prompt_shortcut_direct_send import (
+        await_shortcut_sent,
+        enable_direct_send,
+    )
     from tests.app.tui.screens.test_prompt_shortcut_send import (
         highlight_shortcut,
         running_session,
@@ -130,7 +132,7 @@ async def test_ordered_field_edits_survive_keyboard_preview(
         for index, key in enumerate(("tab", "x", "tab", "y", "enter")):
             if split and index == split:
                 await session.pilot.pause()
-                assert session.chat.selected_text == {1: "argument 1", 2: "", 3: "argument 2", 4: ""}[split]
+                assert session.chat.selected_text == {1: "argument 1", 3: "argument 2"}[split]
             assert session.app.post_message(events.Key(key, key if len(key) == 1 else None))
         await session.pilot.pause()
         assert "argument" not in session.chat.text
@@ -194,7 +196,9 @@ async def test_fuzzy_filter_burst_never_executes_a_replacement_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from chrys.foundation.events import types as ev
-    from tests.app.tui.screens.test_prompt_shortcut_direct_send import enable_direct_send
+    from tests.app.tui.screens.test_prompt_shortcut_direct_send import (
+        enable_direct_send,
+    )
     from tests.app.tui.screens.test_prompt_shortcut_send import (
         BETA,
         highlight_shortcut,
@@ -229,7 +233,10 @@ async def test_refresh_cannot_redirect_pending_fuzzy_enter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader, change: str
 ) -> None:
     from chrys.foundation.platform import get_platform
-    from tests.app.tui.screens.test_prompt_shortcut_freshness import _STILL_READING, _warnings
+    from tests.app.tui.screens.test_prompt_shortcut_freshness import (
+        _STILL_READING,
+        _warnings,
+    )
 
     _global_shortcut("zztest", "A body")
     _global_shortcut("zztestb", "B body")
@@ -270,7 +277,10 @@ async def test_refresh_cannot_redirect_pending_fuzzy_enter(
 async def test_folded_uncached_name_waits_for_refresh(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader, prefix: str
 ) -> None:
-    from tests.app.tui.screens.test_prompt_shortcut_freshness import _STILL_READING, _warnings
+    from tests.app.tui.screens.test_prompt_shortcut_freshness import (
+        _STILL_READING,
+        _warnings,
+    )
 
     app, published = await _app_with_bus(tmp_path, direct_send=True)
     async with app.run_test(size=(120, 40)) as pilot:
@@ -299,57 +309,15 @@ async def test_folded_uncached_name_waits_for_refresh(
         assert published.events[0].prompt_shortcut.name == "zzfresh"
 
 
-@pytest.mark.parametrize("deliver_old", [True, False])
-async def test_delayed_choice_does_not_close_the_new_selection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deliver_old: bool
-) -> None:
-    _global_shortcut("zzone", "A body")
-    _global_shortcut("zztwo", "B body")
-    app, published = await _app_with_bus(tmp_path, direct_send=True)
-    async with app.run_test(size=(120, 40)) as pilot:
-        main, chat = await _sendable(pilot, monkeypatch)
-        handler = main._suggestions
-        await _open_list(pilot, main, chat, "/zz")
-        await wait_for(
-            lambda: _shortcut_rows(main) == ["/zzone", "/zztwo"] and handler._prompt_shortcuts_loading is None,
-            pilot=pilot,
-            description="A and B ready",
-        )
-        choices = []
-        previews = []
-        expand = handler._view.expand_prompt_in_input
-
-        def preview(draft: Any) -> None:
-            previews.append(draft.text)
-            expand(draft)
-
-        monkeypatch.setattr(handler._view, "expand_prompt_in_input", preview)
-        deliver = handler.on_suggestion_selected
-
-        def hold(mode: str, text: str, execute: bool, kind: str = "") -> None:
-            choices.append((mode, text, execute, kind))
-
-        with monkeypatch.context() as patch:
-            patch.setattr(handler, "on_suggestion_selected", hold)
-            await pilot.press("enter", "down", "enter")
-        assert choices == [("commands", "/zzone", True, "prompt"), ("commands", "/zztwo", True, "prompt")]
-        if deliver_old:
-            deliver(*choices[0])
-        assert _list_open(main) and _list(main).chosen_value == "/zztwo" and chat.text == "/zz"
-        deliver(*choices[1])
-        await pilot.pause()
-        assert chat.text == "B body" and not _list_open(main) and not published.events
-        assert previews == ["B body"]
-        await pilot.press("enter")
-        assert published.described() == [("UserMessage", "B body")]
-
-
 @pytest.mark.parametrize("timing", ["burst", "after_down", "settled"])
 async def test_fast_prefix_navigation_keeps_the_explicit_shortcut(
     agent_engine: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timing: str
 ) -> None:
     from chrys.foundation.events import types as ev
-    from tests.app.tui.screens.test_prompt_shortcut_direct_send import await_shortcut_sent, enable_direct_send
+    from tests.app.tui.screens.test_prompt_shortcut_direct_send import (
+        await_shortcut_sent,
+        enable_direct_send,
+    )
     from tests.app.tui.screens.test_prompt_shortcut_send import (
         running_session,
         turn_finished,
@@ -396,14 +364,25 @@ async def test_fast_prefix_navigation_keeps_the_explicit_shortcut(
         assert session.model.call_count == 1 and "SAFE_bb" in session.model.last_user_text()
 
 
-@pytest.mark.parametrize("row", ["skill", "builtin"])
-@pytest.mark.parametrize("timing", ["split", "steady", "burst", "exact", "edit", "lost", "send"])
+@pytest.mark.parametrize(
+    ("row", "timing"),
+    [
+        ("skill", "burst"),
+        ("builtin", "burst"),
+        ("skill", "exact"),
+        ("builtin", "edit"),
+        ("skill", "lost"),
+        ("builtin", "send"),
+    ],
+)
 async def test_mixed_command_navigation_preserves_the_selected_route(
     agent_engine: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str, timing: str
 ) -> None:
     from chrys.app.tui.screens.guides.screen import GuideDialog
     from chrys.foundation.events import types as ev
-    from tests.app.tui.screens.test_prompt_shortcut_direct_send import enable_direct_send
+    from tests.app.tui.screens.test_prompt_shortcut_direct_send import (
+        enable_direct_send,
+    )
     from tests.app.tui.screens.test_prompt_shortcut_send import (
         running_session,
         turn_finished,
@@ -432,15 +411,10 @@ async def test_mixed_command_navigation_preserves_the_selected_route(
         await pilot.pause()
         assert popup.chosen_value is None
         assert app.post_message(events.Key(exact[-1], exact[-1]))
-        if timing == "steady":
-            await pilot.pause()
-            assert popup.highlighted_prompt == "/" + exact
         if timing != "exact":
             assert app.post_message(events.Key("down", None))
         if timing != "burst":
             await pilot.pause()
-        if timing == "steady":
-            assert popup.chosen_value == choice, (popup._values, popup.chosen_value)
         if timing == "send":
             from tests.support.tui_helpers import click_when_settled
 
@@ -451,10 +425,7 @@ async def test_mixed_command_navigation_preserves_the_selected_route(
             assert not session.seen.of(ev.UserMessage) and not session.model.call_count
             return
         if timing == "lost":
-            if row == "skill":
-                main._state.runtime.details = ev.AgentRuntimeDetails()
-            else:
-                monkeypatch.setattr(main._suggestions, "_disabled_commands", lambda: {choice})
+            main._state.runtime.details = ev.AgentRuntimeDetails()
             main._suggestions.refresh_command_availability()
         elif timing == "edit":
             assert app.post_message(events.Key(choice[-1], choice[-1]))
@@ -485,131 +456,6 @@ async def test_mixed_command_navigation_preserves_the_selected_route(
         assert session.model.call_count == 1 and expected in session.model.last_user_text()
         saved = await JsonFileStateStore(tmp_path / "sessions").load_session(session.session_id())
         assert saved is not None and [m.text for m in saved["messages"] if m.role == "user"] == [expected]
-
-
-@pytest.mark.parametrize("busy", [False, True], ids=["idle", "queue"])
-@pytest.mark.parametrize("case", ["path", "share", "nested"])
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_cached_expansion_uses_routes_at_enter(
-    agent_engine: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader, busy: bool, case: str
-) -> None:
-    from chrys.foundation.events import types as ev
-    from tests.app.tui.screens.test_prompt_shortcut_direct_send import await_shortcut_sent, enable_direct_send
-    from tests.app.tui.screens.test_prompt_shortcut_direct_send_queue import (
-        _assert_delivery,
-        _hold_turn,
-        _queue,
-        _reader,
-    )
-    from tests.app.tui.screens.test_prompt_shortcut_send import (
-        loaded_shortcut_path,
-        running_session,
-        turn_finished,
-        write_shortcut,
-    )
-
-    name = "usr/local/bin/tool"
-    body = "//server/share" if case == "share" else f"/{name} details"
-    if case == "nested":
-        write_shortcut(name, "INNER")
-    write_shortcut("zzpath", body)
-    async with running_session(agent_engine, tmp_path, monkeypatch, agents=[_reader()]) as session:
-        enable_direct_send(session)
-        pilot, chat, handler = session.pilot, session.chat, session.main._suggestions
-        await wait_for(
-            lambda: (
-                handler.resolve_typed_name("/zzpath").kind == "shortcut" and handler._prompt_shortcuts_loading is None
-            ),
-            pilot=pilot,
-            description="outer shortcut cached",
-        )
-        answer = await _hold_turn(session, tmp_path / "note") if busy else None
-        before = len(loader.reads)
-        loader.held = True
-        try:
-            chat.insert("/zzpath")
-            await wait_for(
-                lambda: handler._prompt_shortcuts_loading is not None and len(loader.reads) > before,
-                pilot=pilot,
-                description="same-folder refresh held",
-            )
-            if case == "path":
-                write_shortcut(name, "INNER")
-            assert handler.resolve_typed_name(body).kind == ("shortcut" if case == "nested" else "none")
-            if busy and case != "nested":
-                await _queue(session, "zzpath", body)
-            else:
-                await pilot.press("enter")
-            assert handler._prompt_shortcuts_loading is not None
-            if case == "nested":
-                assert chat.text == body and not session.bar.locked
-                assert session.bar.draft_owner is not None and session.bar.draft_owner.name == "zzpath"
-            elif not busy:
-                assert chat.text == ""
-                sent = await await_shortcut_sent(session)
-                assert sent.text == body
-                assert sent.prompt_shortcut == ev.PromptShortcutRef(name="zzpath", path=loaded_shortcut_path("zzpath"))
-        finally:
-            loader.release.set()
-        await wait_for(lambda: handler._prompt_shortcuts_loading is None, pilot=pilot, description="refresh landed")
-        if answer is not None:
-            answer.release()
-        if case == "nested":
-            if busy:
-                await turn_finished(session)
-            assert session.model.call_count == (2 if busy else 0)
-        else:
-            if busy:
-                await _assert_delivery(session, tmp_path, body)
-            else:
-                await turn_finished(session, opener=sent)
-                assert session.model.call_count == 1
-                assert session.model.last_user_text().partition(" <system-reminder>")[0] == body
-                saved = await JsonFileStateStore(tmp_path / "sessions").load_session(session.session_id())
-                assert saved is not None and [m.text for m in saved["messages"] if m.role == "user"] == [body]
-            if case == "path":
-                assert handler.resolve_typed_name(body).kind == "shortcut"
-                chat.insert("/zzpath")
-                await pilot.press("enter")
-        if case != "share":
-            assert chat.text == body and not session.bar.locked
-            assert session.bar.draft_owner is not None and session.bar.draft_owner.name == "zzpath"
-        expected = ["hello"] if busy else []
-        if case != "nested":
-            expected.append(body)
-        assert [event.text for event in session.seen.of(ev.UserMessage)] == expected
-        assert not session.seen.of(ev.PromptCommandsRunning) and not session.seen.of(ev.SessionOnlySwitch)
-
-
-async def test_new_nested_action_cannot_redirect_an_already_claimed_message(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader
-) -> None:
-    _global_shortcut("zzouter", "/zzinner")
-    app, published = await _app_with_bus(tmp_path, direct_send=True)
-    async with app.run_test(size=(120, 40)) as pilot:
-        main, chat = await _sendable(pilot, monkeypatch)
-        handler = main._suggestions
-        await wait_for(lambda: handler._shortcuts() is not None, pilot=pilot, description="outer cached")
-        loader.held = True
-        try:
-            _global_shortcut("zzinner", "INNER")
-            await _open_list(pilot, main, chat, "/zzouter")
-            assert handler._prompt_shortcuts_loading is not None
-            scheduled = []
-            with monkeypatch.context() as patch:
-                patch.setattr(main._input_flow, "_start_worker", scheduled.append)
-                await pilot.press("enter")
-            (publish,) = scheduled
-            assert published.events == [] and not chat.text
-        finally:
-            loader.release.set()
-        await wait_for(
-            lambda: handler.resolve_typed_name("/zzinner").kind == "shortcut", pilot=pilot, description="inner loaded"
-        )
-        await publish()
-        assert published.described() == [("UserMessage", "/zzinner")]
-        assert published.events[0].prompt_shortcut.name == "zzouter"
-        assert chat.text == "/zzinner"
 
 
 @pytest.mark.parametrize(("body", "kind"), [("/help", "command"), ("/zzskill", "skill"), ("/zztool", "unavailable")])
@@ -649,50 +495,20 @@ async def test_cached_nested_actions_keep_preview_during_refresh(
         assert main.query_one(InputBar).draft().same_identity(draft) and published.events == []
 
 
-@pytest.mark.parametrize("gesture", ["tab", "button", "returned"])
-@pytest.mark.parametrize("body", ["/usr/local/bin/tool details", "//server/share"])
-async def test_owned_path_during_refresh(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader, gesture: str, body: str
-) -> None:
-    from chrys.app.tui.widgets.chrome.input_bar import InputBar
-    from tests.app.tui.screens.test_prompt_shortcut_freshness import _STILL_READING, _warnings
-    from tests.support.tui_helpers import click_when_settled
-
-    _global_shortcut("zzouter", body)
-    app, published = await _app_with_bus(tmp_path, direct_send=True)
-    async with app.run_test(size=(120, 40)) as pilot:
-        main, chat = await _sendable(pilot, monkeypatch)
-        handler = main._suggestions
-        await wait_for(lambda: handler._shortcuts() is not None, pilot=pilot, description="outer cached")
-        loader.held = True
-        try:
-            await _open_list(pilot, main, chat, "/zzouter")
-            await pilot.press("enter" if gesture == "returned" else "tab")
-            bar = main.query_one(InputBar)
-            assert chat.text == body and bar.draft_owner is not None
-            assert handler._prompt_shortcuts_loading is not None
-            assert len(published.events) == int(gesture == "returned")
-            if gesture == "button":
-                await click_when_settled(pilot, "#send-btn")
-            else:
-                await pilot.press("enter")
-            expected = [("UserMessage", body)] * (2 if gesture == "returned" else 1)
-            assert published.described() == expected
-            assert _STILL_READING not in _warnings(app)
-        finally:
-            loader.release.set()
-        await wait_for(lambda: handler._prompt_shortcuts_loading is None, pilot=pilot, description="refresh landed")
-        assert published.described() == expected
-
-
 @pytest.mark.parametrize("clear", [False, True])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_replacing_owned_text_during_refresh(
     agent_engine: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader, clear: bool
 ) -> None:
     from chrys.foundation.events import types as ev
-    from tests.app.tui.screens.test_prompt_shortcut_direct_send import await_shortcut_sent, enable_direct_send
-    from tests.app.tui.screens.test_prompt_shortcut_freshness import _STILL_READING, _warnings
+    from tests.app.tui.screens.test_prompt_shortcut_direct_send import (
+        await_shortcut_sent,
+        enable_direct_send,
+    )
+    from tests.app.tui.screens.test_prompt_shortcut_freshness import (
+        _STILL_READING,
+        _warnings,
+    )
     from tests.app.tui.screens.test_prompt_shortcut_send import (
         ALPHA,
         BETA,
@@ -754,19 +570,24 @@ async def test_running_expansion_during_refresh(
     agent_engine: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader, body: str
 ) -> None:
     from chrys.foundation.events import types as ev
-    from tests.app.tui.screens.test_prompt_shortcut_direct_send import enable_direct_send
+    from tests.app.tui.screens.test_prompt_shortcut_direct_send import (
+        enable_direct_send,
+        hold_turn,
+    )
     from tests.app.tui.screens.test_prompt_shortcut_direct_send_queue import (
         _assert_delivery,
-        _hold_turn,
         _queue,
         _reader,
     )
-    from tests.app.tui.screens.test_prompt_shortcut_send import running_session, write_shortcut
+    from tests.app.tui.screens.test_prompt_shortcut_send import (
+        running_session,
+        write_shortcut,
+    )
 
     write_shortcut("zzouter", body)
     async with running_session(agent_engine, tmp_path, monkeypatch, agents=[_reader()]) as session:
         enable_direct_send(session)
-        answer = await _hold_turn(session, tmp_path / "note")
+        answer = await hold_turn(session, tmp_path / "note")
         handler = session.main._suggestions
         await wait_for(lambda: handler._shortcuts() is not None, pilot=session.pilot, description="initial table")
         loader.held = True

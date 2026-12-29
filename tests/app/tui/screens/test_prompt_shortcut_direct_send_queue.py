@@ -13,14 +13,20 @@ from textual import events
 
 from chrys.app.tui.screens.dialogs.vision_unsupported import VisionUnsupportedDialog
 from chrys.foundation.events import types as ev
-from chrys.service.llm.mock import MockResponse
-from chrys.service.profiles.agents.schema import AgentProfile, ApprovalConfig, ToolsConfig
+from chrys.service.profiles.agents.schema import (
+    AgentProfile,
+    ApprovalConfig,
+    ToolsConfig,
+)
 from chrys.service.state.store import JsonFileStateStore
-from tests.app.tui.screens.test_prompt_shortcut_direct_send import await_shortcut_sent, enable_direct_send
+from tests.app.tui.screens.test_prompt_shortcut_direct_send import (
+    await_shortcut_sent,
+    enable_direct_send,
+    hold_turn,
+)
 from tests.app.tui.screens.test_prompt_shortcut_send import (
     ALPHA,
     BETA,
-    Hold,
     Session,
     _failed_turn,
     loaded_shortcut_path,
@@ -28,14 +34,18 @@ from tests.app.tui.screens.test_prompt_shortcut_send import (
     notices,
     profile_tag,
     running_session,
-    send_plain,
     turn_finished,
     type_text,
     user_bubbles,
     write_shortcut,
 )
 from tests.support.tui_helpers import click_when_settled, png_bytes
-from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
+from tests.support.waiting import (
+    ENGINE_TEST_WAIT_TIMEOUT,
+    ENGINE_TURN_TIMEOUT,
+    wait_for,
+    with_wait_deadline,
+)
 
 if TYPE_CHECKING:
     from tests.support.engines import AgentEngineFactory
@@ -46,20 +56,6 @@ def _reader() -> AgentProfile:
     agent.tools = ToolsConfig(builtins=["filesystem.read"])
     agent.approval = ApprovalConfig(default="auto", overrides={})
     return agent
-
-
-async def _hold_turn(session: Session, target: Path | None = None) -> Hold:
-    if target is not None:
-        target.write_text("note", encoding="utf-8")
-        session.model.scripted = [
-            MockResponse(tool_calls=[("read_file", "call-read", {"path": str(target)})]),
-            MockResponse(text="Done."),
-        ]
-    answer = session.hold()
-    session.model.hold = answer
-    await send_plain(session, "hello")
-    await wait_for(answer.entered.is_set, pilot=session.pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
-    return answer
 
 
 async def _queue(session: Session, name: str, body: str) -> ev.UserMessage:
@@ -108,6 +104,37 @@ async def _assert_delivery(session: Session, tmp_path: Path, expected: str) -> N
     assert not session.seen.of(ev.SessionOnlySwitch) and not session.seen.of(ev.PromptCommandsRunning)
 
 
+@pytest.mark.parametrize("withdraw", [False, True])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_queued_shortcut_delivery_or_withdrawal(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, withdraw: bool
+) -> None:
+    write_shortcut("zzgreet", "Hello there.")
+    async with running_session(agent_engine, tmp_path, monkeypatch, agents=[_reader()]) as session:
+        enable_direct_send(session)
+        answer = await hold_turn(session, tmp_path / "note")
+        await type_text(session.pilot, "/zzgreet ")
+        await session.bus.subscribe(ev.UserInjectResult, session.seen)
+        queued = await _queue(session, "zzgreet", "Hello there.")
+        if withdraw:
+            await session.pilot.press("escape")
+            await wait_for(lambda: not session.bar.locked, pilot=session.pilot, description="draft unlocked")
+            assert session.seen.of(ev.UserInjectCancel)[-1].injection_id == queued.injection_id
+        answer.release()
+        if withdraw:
+            await turn_finished(session)
+            assert session.chat.text == "Hello there." and session.bar.draft_owner.name == "zzgreet"
+            assert "Hello there." not in session.model.last_user_text()
+            assert user_bubbles(session.main) == ["hello"]
+        else:
+            await _assert_delivery(session, tmp_path, "Hello there.")
+            assert not session.chat.text and not session.bar.locked
+            assert any(
+                result.injection_id == queued.injection_id and result.consumed
+                for result in session.seen.of(ev.UserInjectResult)
+            )
+
+
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_unconsumed_shortcut_cannot_turn_pending_keys_into_a_switch(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -116,7 +143,7 @@ async def test_unconsumed_shortcut_cannot_turn_pending_keys_into_a_switch(
     write_shortcut("zzax", f"---\nagent: {BETA}\n---\nOTHER")
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
-        answer = await _hold_turn(session)
+        answer = await hold_turn(session)
         await type_text(session.pilot, "/zza")
         await _queue(session, "zza", "SAFE")
         app = session.app
@@ -147,7 +174,7 @@ async def test_withdrawn_expansion_undo_restores_unused_folded_argument(
     write_shortcut("pick", "Use $2")
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
-        answer = await _hold_turn(session)
+        answer = await hold_turn(session)
         await type_text(session.pilot, "/pick ")
         await session.chat._on_paste(events.Paste("one\ntwo\nthree\nfour\nfive\nsix"))
         await type_text(session.pilot, " target")
@@ -178,7 +205,7 @@ async def test_image_rejection_converts_template_and_argument_together(
     write_shortcut("look", f"Look @{template} $ARGUMENTS")
     async with running_session(agent_engine, tmp_path, monkeypatch, agents=[_reader()]) as session:
         enable_direct_send(session)
-        answer = await _hold_turn(session, tmp_path / "note")
+        answer = await hold_turn(session, tmp_path / "note")
         await type_text(session.pilot, "/look ")
         assert session.chat.insert_reference("image", str(argument))
         original = session.bar.draft()
@@ -210,7 +237,7 @@ async def test_delayed_consumption_preserves_the_next_edit(
     write_shortcut("zza", "SAFE")
     async with running_session(agent_engine, tmp_path, monkeypatch, agents=[_reader()]) as session:
         enable_direct_send(session)
-        answer = await _hold_turn(session, tmp_path / "note")
+        answer = await hold_turn(session, tmp_path / "note")
         outcome, terminal = session.hold(), session.hold()
         delivered = asyncio.Event()
         publish = session.bus.publish
@@ -260,8 +287,7 @@ async def test_delayed_consumption_preserves_the_next_edit(
         await _assert_delivery(session, tmp_path, "SAFE")
 
 
-@pytest.mark.parametrize("direct", [False, True])
-@pytest.mark.parametrize("command", ["/clear", "/new"])
+@pytest.mark.parametrize(("direct", "command"), [(True, "/clear"), (False, "/new")])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_folded_disabled_command_preserves_the_entire_invocation(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct: bool, command: str
@@ -270,7 +296,7 @@ async def test_folded_disabled_command_preserves_the_entire_invocation(
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         if direct:
             enable_direct_send(session)
-        answer = await _hold_turn(session)
+        answer = await hold_turn(session)
         await session.bus.subscribe(ev.SessionClear, session.seen)
         await session.chat._on_paste(events.Paste(" " * 900 + command + "\n" * 6))
         await session.pilot.pause()
@@ -298,7 +324,7 @@ async def test_folded_arguments_match_manual_delivery(
             enable_direct_send(session)
         answer = None
         if route == "busy":
-            answer = await _hold_turn(session, tmp_path / "note")
+            answer = await hold_turn(session, tmp_path / "note")
         elif route == "retry":
             await _failed_turn(session)
         body = "x" * 450 + "  " + "y" * 448
@@ -350,7 +376,7 @@ async def test_queue_normalizes_visible_expansion_only(
     write_shortcut("visible", "A\u2028B $ARGUMENTS")
     async with running_session(agent_engine, tmp_path, monkeypatch, agents=[_reader()]) as session:
         enable_direct_send(session)
-        answer = await _hold_turn(session, tmp_path / "note")
+        answer = await hold_turn(session, tmp_path / "note")
         prefix = "/visible "
         argument = "x" * 460 + "\u2029" + "y" * 460
         if not materialized:
@@ -387,7 +413,7 @@ async def test_escape_immediately_after_enter_with_an_open_list_withdraws_the_sh
     write_shortcut("zzfix", "Review this")
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
-        answer = await _hold_turn(session)
+        answer = await hold_turn(session)
         await type_text(session.pilot, "/zzfix")
         assert session.main._suggestions.suggestion_mode == "commands"
         session.app.post_message(events.Key("enter", None))

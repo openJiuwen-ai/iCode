@@ -241,15 +241,14 @@ class PromptCardController:
         if intent.switch_dropped:
             return _ResolvedTarget(None, None, False, "", "", None, "")
         agent_choice, bound_agent, agent_missing = self._agent_target(intent.agent)
-        model_choice, bound_model, model_missing = self._model_target(intent.model, _target(agent_choice))
         switch_agent = _target(agent_choice)
-        switch_model = model_choice.value if model_choice is not None and model_choice.value is not None else ""
+        model_choice, bound_model, model_missing = self._model_target(intent.model, switch_agent)
         return _ResolvedTarget(
             agent_choice,
             model_choice,
             agent_missing or model_missing,
             switch_agent,
-            switch_model,
+            _target(model_choice),
             bound_agent,
             bound_model,
         )
@@ -299,7 +298,7 @@ class PromptCardController:
         if owner is None or owner.switch_dropped:
             return None
         resolved = self._resolve(owner)
-        if not resolved.switch_agent and not resolved.switch_model:
+        if not resolved.switching:
             return None
         return PendingSwitch(agent=resolved.switch_agent, model_profile=resolved.switch_model)
 
@@ -339,9 +338,9 @@ class PromptCardController:
         return CardChoice(value=found.value, label=found.label, current=current_label), found.value, False
 
 
-def _target(agent: CardChoice | None) -> str:
-    """The agent a switch goes to; "" when the send stays on the current one."""
-    return agent.value if agent is not None and agent.value is not None else ""
+def _target(choice: CardChoice | None) -> str:
+    """Return the agent or model to switch to, or an empty string to keep the current one."""
+    return choice.value if choice and choice.value is not None else ""
 
 
 __all__ = [

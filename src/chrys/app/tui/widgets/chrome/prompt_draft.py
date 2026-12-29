@@ -159,9 +159,9 @@ class ChatDraft:
             return CommandSource("", None, None)
         source_start = len(self.text) - len(self.text.lstrip())
         text = self.text[source_start:]
-        stripped = text.strip()
-        if parse_slash_draft(stripped) is not None or not self.references or not stripped.startswith("["):
+        if not self.references or not text.startswith("["):
             return CommandSource(text, source_start, parse_slash_draft(text))
+        stripped = text.rstrip()
         labels = iter_reference_labels(stripped, self.references, offset=source_start)
         if labels and labels[0].start == 0 and labels[0].reference.kind == "paste":
             for index, label in enumerate(labels[1:], start=1):
@@ -182,10 +182,6 @@ class ChatDraft:
                 return CommandSource(sent, None, parse_slash_draft(sent), materialized)
         sent = self.sent_text().strip()
         return CommandSource(sent, None, parse_slash_draft(sent))
-
-    def command_text(self) -> str:
-        """The text a submit reads a ``/command`` from: the one rule for routing and the send button."""
-        return self.command_source().text.strip()
 
 
 @dataclass(frozen=True, slots=True)

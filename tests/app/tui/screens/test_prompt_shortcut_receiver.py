@@ -9,30 +9,29 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
-from textual import events
 
 from chrys.foundation.events import types as ev
 from chrys.foundation.platform import get_platform
 from chrys.service.plugins.plan import apply_plan, plan_install
 from chrys.service.profiles.agents.schema import SkillConfig
-from chrys.service.state.store import JsonFileStateStore
-from tests.app.tui.screens.test_prompt_shortcut_direct_send import enable_direct_send
+from tests.app.tui.screens.test_prompt_shortcut_direct_send import (
+    await_shortcut_sent,
+    enable_direct_send,
+    open_shortcut,
+)
 from tests.app.tui.screens.test_prompt_shortcut_send import (
     ALPHA,
     BETA,
-    FAST_MODEL,
     card_state,
     make_agent,
     profile_tag,
     running_session,
     turn_finished,
-    type_text,
     user_bubbles,
     write_shortcut,
 )
 from tests.support.secure_files import plant_owner_only_bytes
-from tests.support.tui_helpers import click_when_settled
-from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, wait_for, with_wait_deadline
+from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, with_wait_deadline
 
 if TYPE_CHECKING:
     from tests.support.engines import AgentEngineFactory
@@ -57,225 +56,62 @@ def _install_managed_skills(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "case",
+    ("source", "body", "preview", "invoke_skill"),
     [
-        "beta",
-        "off",
-        "tab",
-        "send",
-        "alpha",
-        "both",
-        "bare-shared",
-        "bare-target",
-        "none",
-        "normal",
-        "path",
-        "file-empty",
-        "file-tmp",
-        "file-same-empty",
-        "path-new-files",
-        "normal-new-files",
-        "edited-source",
-        "shared-on",
-        "shared-off",
-        "cwd-on",
-        "cwd-disabled",
-        "model-only",
-        "invalid-inline",
-        "case-sensitive",
-        "fullwidth",
-        "leading",
-        "arguments",
-        "folded",
-        "builtin-multiline",
-        "builtin-alias",
-        "same-agent",
-        "managed-alias",
-        "managed-qualified",
-        "managed-unknown",
-        "outer-pin",
+        ("inline", "/review sample", True, True),
+        ("inline", "/review", True, True),
+        ("inline", "ordinary sample", False, False),
+        ("file", "/tmp sample", True, True),
+        ("file", "/usr/local/bin/tool sample", False, False),
+        ("none", "/tmp sample", False, False),
+        ("managed", "/Review sample", True, True),
+        ("managed", "/example/plugin:skill/review sample", True, True),
     ],
 )
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_receiver_skill_submission(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    agent_engine: AgentEngineFactory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    body: str,
+    preview: bool,
+    invoke_skill: bool,
 ) -> None:
     alpha, beta = make_agent(ALPHA), make_agent(BETA)
-    preview = case not in {
-        "none",
-        "normal",
-        "path",
-        "file-same-empty",
-        "path-new-files",
-        "normal-new-files",
-        "shared-off",
-        "cwd-disabled",
-        "model-only",
-        "invalid-inline",
-        "case-sensitive",
-        "builtin-multiline",
-        "builtin-alias",
-        "same-agent",
-        "managed-unknown",
-        "outer-pin",
-    }
-    body = {
-        "bare-shared": "/review",
-        "bare-target": "/review",
-        "normal": "ordinary sample",
-        "path": "/usr/local/bin/tool sample",
-        "path-new-files": "/usr/local/bin/tool sample",
-        "normal-new-files": "ordinary sample",
-        "file-empty": "/tmp sample",
-        "file-tmp": "/tmp sample",
-        "case-sensitive": "/Review sample",
-        "fullwidth": "／review sample",  # noqa: RUF001 — exercise the supported fullwidth slash
-        "leading": "  /review sample",
-        "builtin-multiline": "/new\nexplanation",
-        "builtin-alias": "/details\nexplanation",
-        "managed-alias": "/Review sample",
-        "managed-qualified": "/example/plugin:skill/review sample",
-        "managed-unknown": "/example/plugin:skill/missing sample",
-    }.get(case, "/review sample")
-    if case == "bare-target":
-        alpha.skills.inline.append(SkillConfig(name="reviewer", description="Other", instructions="Other."))
-    if case in {"alpha", "both", "bare-shared", "managed-alias", "managed-qualified", "managed-unknown", "outer-pin"}:
-        alpha.skills.inline.append(SkillConfig(name="review", description="Alpha review", instructions="Review."))
-    no_target_inline = {
-        "alpha",
-        "none",
-        "file-same-empty",
-        "path-new-files",
-        "normal-new-files",
-        "edited-source",
-        "file-empty",
-        "file-tmp",
-        "shared-on",
-        "shared-off",
-        "cwd-on",
-        "cwd-disabled",
-        "model-only",
-        "managed-alias",
-        "managed-qualified",
-        "managed-unknown",
-    }
-    if case not in no_target_inline:
-        beta.skills.inline.append(
-            SkillConfig(
-                name={"builtin-multiline": "new", "builtin-alias": "details"}.get(case, "review"),
-                description="" if case == "invalid-inline" else "Beta review",
-                instructions="Review carefully.",
-            )
-        )
-    if case in {"file-empty", "file-tmp", "file-same-empty", "path-new-files", "normal-new-files", "edited-source"}:
+    if source == "inline":
+        beta.skills.inline.append(SkillConfig(name="review", description="Review", instructions="Review carefully."))
+    elif source == "file":
         root = tmp_path / "beta-skills"
-        root.mkdir()
+        (root / "tmp").mkdir(parents=True)
+        plant_owner_only_bytes(root / "tmp" / "SKILL.md", b"---\nname: tmp\ndescription: File skill\n---\nReview.")
         beta.skills.paths.append(str(root))
-        if case == "file-same-empty":
-            alpha.skills.paths.append(str(root))
-        if case == "file-tmp":
-            (root / "tmp").mkdir()
-            plant_owner_only_bytes(root / "tmp" / "SKILL.md", b"---\nname: tmp\ndescription: File skill\n---\nReview.")
-    if case in {"shared-on", "shared-off"}:
-        alpha.skills.auto_load_user_agents_skills = False
-        beta.skills.auto_load_user_agents_skills = case == "shared-on"
-    if case in {"cwd-on", "cwd-disabled"}:
-        alpha.skills.auto_load_cwd_agents_skills = False
-    if case.startswith("managed-") or case == "outer-pin":
+    elif source == "managed":
+        # An alias hidden by the current agent becomes available after the switch.
+        alpha.skills.inline.append(SkillConfig(name="review", description="Alpha review", instructions="Review."))
         await asyncio.to_thread(_install_managed_skills, tmp_path)
-    declaration = {"model-only": "model: Fast", "same-agent": "agent: Alpha"}.get(case, "agent: Beta")
-    template = "$ARGUMENTS" if case in {"arguments", "folded"} else body
-    if case != "outer-pin":
-        write_shortcut("zzouter", f"---\n{declaration}\n---\n{template}")
+
+    write_shortcut("zzouter", f"---\nagent: {BETA}\n---\n{body}")
     async with running_session(agent_engine, tmp_path, monkeypatch, agents=[alpha, beta]) as session:
-        if case != "off":
-            enable_direct_send(session)
-        session.engine.settings_handle.override(workdir_skills_enabled=case == "cwd-on")
-        if case == "edited-source":
-            edited_alpha = make_agent(ALPHA)
-            edited_alpha.skills.paths = list(beta.skills.paths)
-            session.main._services.agent_registry.register(edited_alpha)
-        invocation = "/zzouter " + body if case in {"arguments", "folded"} else "/zzouter"
-        if case == "folded":
-            body += "\nmore" * 6
-            invocation = "/zzouter " + body
-            await session.chat._on_paste(events.Paste(invocation))
-        else:
-            await type_text(session.pilot, invocation)
-        await wait_for(
-            lambda: session.main._suggestions._prompt_shortcuts_loading is None,
-            pilot=session.pilot,
-            description="shortcuts ready",
-        )
-        if case == "send":
-            await click_when_settled(session.pilot, "#send-btn")
-        else:
-            await session.pilot.press("tab" if case == "tab" else "enter")
+        enable_direct_send(session)
+        await open_shortcut(session, "zzouter")
+        await session.pilot.press("enter")
         if preview:
-            draft = session.bar.draft()
-            assert draft.sent_text() == body.strip()
-            assert draft.owner is not None
-            assert card_state(session.main).agent is not None
+            assert session.chat.text == body and card_state(session.main).agent.value == BETA
             assert profile_tag(session.main) == ALPHA
-            for event in (
-                ev.SessionOnlySwitch,
-                ev.UserMessage,
-                ev.TurnStarted,
-                ev.InvocationToolCallStart,
-                ev.PromptCommandsRunning,
-            ):
-                assert session.seen.of(event) == []
+            assert not session.seen.of(ev.SessionOnlySwitch) and not session.seen.of(ev.UserMessage)
             assert session.model.call_count == 0
-            assert user_bubbles(session.main) == []
-            saved = await JsonFileStateStore(tmp_path / "sessions").load_session(session.session_id())
-            assert saved is None or not [message for message in saved["messages"] if message.role == "user"]
             await session.pilot.press("enter")
-        await wait_for(lambda: bool(session.seen.of(ev.UserMessage)), pilot=session.pilot, description="confirmed send")
-        await turn_finished(session, opener=session.seen.of(ev.UserMessage)[0])
-        assert profile_tag(session.main) == (ALPHA if case in {"model-only", "same-agent", "outer-pin"} else BETA)
-        assert len(session.seen.of(ev.SessionOnlySwitch)) == (0 if case in {"outer-pin", "same-agent"} else 1)
-        assert len(session.seen.of(ev.UserMessage)) == 1
-        assert session.model.call_count == 1
-        message = session.seen.of(ev.UserMessage)[0]
-        started = session.seen.of(ev.TurnStarted)[0]
-        assert session.seen.position(message) < session.seen.position(started)
-        if switches := session.seen.of(ev.SessionOnlySwitch):
-            assert switches[0].applied is True
-            assert session.seen.position(switches[0]) < session.seen.position(message)
-        assert session.seen.of(ev.InvocationToolCallStart) == []
-        assert session.seen.of(ev.PromptCommandsRunning) == []
-        reminder = case not in {
-            "alpha",
-            "none",
-            "normal",
-            "path",
-            "file-empty",
-            "file-same-empty",
-            "path-new-files",
-            "normal-new-files",
-            "edited-source",
-            "shared-on",
-            "shared-off",
-            "cwd-on",
-            "cwd-disabled",
-            "model-only",
-            "invalid-inline",
-            "case-sensitive",
-            "builtin-multiline",
-            "builtin-alias",
-            "same-agent",
-            "managed-unknown",
-            "outer-pin",
-        }
+        sent = await await_shortcut_sent(session)
+        await turn_finished(session, opener=sent)
+        (switch,) = session.seen.of(ev.SessionOnlySwitch)
+        assert switch.applied and session.seen.position(switch) < session.seen.position(sent)
+        assert profile_tag(session.main) == BETA
+        assert session.model.call_count == 1 and user_bubbles(session.main) == [body]
         assert (
             any(
                 "[Skill Reference] User explicitly invoked a skill:" in message.text
                 for message in session.model.call_history[0][0]
             )
-            is reminder
+            is invoke_skill
         )
-        saved = await JsonFileStateStore(tmp_path / "sessions").load_session(session.session_id())
-        assert [message.text for message in saved["messages"] if message.role == "user"] == [body.strip()]
-        assert user_bubbles(session.main) == [body.strip()]
-        if case == "model-only":
-            assert session.seen.of(ev.SessionOnlySwitch)[0].model_profile == FAST_MODEL

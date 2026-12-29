@@ -30,14 +30,13 @@ def test_leading_whitespace_is_trimmed_from_the_source_but_normal_trailing_space
     assert draft.text[source.source_start + source.slash.arguments_start :] == "first line\nsecond  "
 
 
-def test_trailing_whitespace_still_closes_a_bare_token_while_command_text_trims_it() -> None:
+def test_trailing_whitespace_still_closes_a_bare_token_in_the_draft() -> None:
     bare = ChatDraft("  /zzfresh").command_source()
     spaced = ChatDraft("  /zzfresh ").command_source()
 
     assert bare.slash is not None and bare.slash.bare is True
     assert spaced.slash is not None and spaced.slash.bare is False
     assert spaced.slash.arguments == "" and spaced.slash.arguments_start == len(spaced.text)
-    assert ChatDraft("  /zzfresh ").command_text() == "/zzfresh"
 
 
 def test_fullwidth_slash_and_leading_whitespace_share_the_same_reading() -> None:
@@ -47,7 +46,7 @@ def test_fullwidth_slash_and_leading_whitespace_share_the_same_reading() -> None
     assert source.source_start == 2
     assert source.slash is not None
     assert (source.slash.name, source.slash.arguments) == ("zzfresh", "x y")
-    assert draft.command_text() == "\uff0fzzfresh  x y"
+    assert source.text == "\uff0fzzfresh  x y"
 
 
 def test_argument_offsets_stay_in_the_original_draft_and_references_are_not_expanded_first() -> None:
@@ -76,7 +75,6 @@ def test_a_whole_folded_paste_reads_its_materialized_stripped_text_without_a_sou
     assert source.text == "/zzfresh  alpha  beta"
     assert source.slash is not None
     assert (source.slash.name, source.slash.arguments) == ("zzfresh", "alpha  beta")
-    assert draft.command_text() == "/zzfresh  alpha  beta"
     assert expand_draft(draft, 0).text == "   /zzfresh  alpha  beta  \n"
 
 

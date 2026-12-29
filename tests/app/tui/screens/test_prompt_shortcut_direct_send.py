@@ -30,10 +30,6 @@ from chrys.foundation.events import types as ev
 from chrys.foundation.platform import get_platform
 from chrys.orchestration.engine.run.runtime_skills import RuntimeSkillRefresher
 from chrys.service.llm.mock import MockResponse
-from chrys.service.profiles.agents.schema import (
-    ApprovalConfig,
-    ToolsConfig,
-)
 from chrys.service.state.store import JsonFileStateStore
 from tests.app.tui.screens.test_prompt_shortcut_send import (
     ALPHA,
@@ -42,13 +38,13 @@ from tests.app.tui.screens.test_prompt_shortcut_send import (
     FAST_MODEL,
     MAIN_MODEL,
     MODEL_NAMES,
+    Hold,
     Session,
     _failed_turn,
     _shortcut_row,
     await_commands_ended,
     await_commands_running,
     await_error,
-    await_injection_admitted,
     break_the_shell,
     card_state,
     clear_composer,
@@ -81,7 +77,6 @@ from tests.support.waiting import (
     ENGINE_TEST_WAIT_TIMEOUT,
     ENGINE_TURN_TIMEOUT,
     wait_for,
-    wait_until,
     with_wait_deadline,
 )
 
@@ -154,6 +149,51 @@ def write_blocking_prompt_submit_hook(reason: str) -> None:
     path.write_text(json.dumps(document), encoding="utf-8")
 
 
+async def open_shortcut(session: Session, name: str, entry: str = "typed") -> None:
+    candidate = entry == "candidate"
+    await type_text(session.pilot, f"/{name}" if candidate else f"/{name} ")
+    await wait_for(
+        lambda: (
+            suggestions_open(session.main) == candidate and session.main._suggestions._prompt_shortcuts_loading is None
+        ),
+        pilot=session.pilot,
+        description=f"/{name} loaded",
+    )
+
+
+async def hold_turn(session: Session, target: Path | None = None) -> Hold:
+    """Keep a turn open while the user composes a follow-up."""
+    if target is not None:
+        target.write_text("note", encoding="utf-8")
+        session.model.scripted = [
+            MockResponse(tool_calls=[("read_file", "call-read", {"path": str(target)})]),
+            MockResponse(text="Done."),
+        ]
+    answer = session.hold()
+    session.model.hold = answer
+    await send_plain(session, "hello")
+    await wait_for(answer.entered.is_set, pilot=session.pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
+    return answer
+
+
+@pytest.mark.parametrize("entry", ["typed", "candidate"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_default_off_previews_before_sending(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    write_shortcut("zzgreet", "Review this")
+    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
+        await open_shortcut(session, "zzgreet", entry)
+        await session.pilot.press("enter")
+        assert session.chat.text == "Review this" and session.bar.draft_owner is not None
+        assert not session.seen.of(ev.UserMessage) and not session.model.call_count
+        await session.pilot.press("enter")
+        sent = await await_shortcut_sent(session)
+        await turn_finished(session, opener=sent)
+        assert sent.text == "Review this" and sent.prompt_shortcut.name == "zzgreet"
+        assert session.model.call_count == 1 and user_bubbles(session.main) == ["Review this"]
+
+
 @pytest.mark.parametrize(
     ("name", "template", "arguments", "expected"),
     [
@@ -161,10 +201,8 @@ def write_blocking_prompt_submit_hook(reason: str) -> None:
         ("zzextra", "Hello there.", "extra", "Hello there.\n\nextra"),
         ("zzreview", "Review $ARGUMENTS now", "auth logic", "Review auth logic now"),
         ("zzcmp", "$1|$2", '"a b" c d', "a b|c d"),
-        ("zzmix", "$1 :: $ARGUMENTS", "x y", "x y :: x y"),
-        ("zzskip", "$3|$1|$3", "one two three four", "three four|one|three four"),
     ],
-    ids=["no-args", "appended-args", "arguments", "quoted-positionals", "mixed", "repeated-skip"],
+    ids=["no-args", "appended-args", "arguments", "quoted-positionals"],
 )
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_typed_enter_sends_a_ready_shortcut_with_its_expanded_text_and_history(
@@ -289,7 +327,7 @@ async def test_a_candidate_or_typed_shortcut_with_missing_arguments_still_expand
         )
         assert session.bar.draft().text == "Need argument 1 and argument 3"
         assert not suggestions_open(main)
-        assert not await wait_until(lambda: bool(session.seen.of(ev.UserMessage)), timeout=0.3, pilot=pilot)
+        assert not session.seen.of(ev.UserMessage) and not session.main._state.submit.active
 
         await clear_composer(session)
         await type_text(pilot, "/zzneed a b")
@@ -301,7 +339,7 @@ async def test_a_candidate_or_typed_shortcut_with_missing_arguments_still_expand
             description="typed Enter expands the missing field",
         )
         assert session.bar.draft().text == "Need a and argument 3"
-        assert not await wait_until(lambda: bool(session.seen.of(ev.UserMessage)), timeout=0.3, pilot=pilot)
+        assert not session.seen.of(ev.UserMessage) and not session.main._state.submit.active
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
@@ -316,7 +354,7 @@ async def test_tab_mouse_row_and_send_button_still_expand_a_ready_shortcut(
         # Tab keeps expanding.
         draft = await expand_shortcut(session, "zzgreet")
         assert draft.text == "Hello there."
-        assert not await wait_until(lambda: bool(session.seen.of(ev.UserMessage)), timeout=0.3, pilot=pilot)
+        assert not session.seen.of(ev.UserMessage) and not session.main._state.submit.active
         await clear_composer(session)
 
         # A mouse click on the row selects without executing.
@@ -336,19 +374,18 @@ async def test_tab_mouse_row_and_send_button_still_expand_a_ready_shortcut(
             pilot=pilot,
             description="row click expanded the shortcut",
         )
-        assert not await wait_until(lambda: bool(session.seen.of(ev.UserMessage)), timeout=0.3, pilot=pilot)
+        assert not session.seen.of(ev.UserMessage) and not session.main._state.submit.active
         await clear_composer(session)
 
         # The Send button is not an Enter gesture.
-        await type_text(pilot, "/zzgreet ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+        await open_shortcut(session, "zzgreet")
         await click_when_settled(pilot, "#send-btn")
         await wait_for(
             lambda: session.bar.draft_owner is not None and chat.text == "Hello there.",
             pilot=pilot,
             description="Send button expanded the shortcut",
         )
-        assert not await wait_until(lambda: bool(session.seen.of(ev.UserMessage)), timeout=0.3, pilot=pilot)
+        assert not session.seen.of(ev.UserMessage) and not session.main._state.submit.active
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
@@ -358,11 +395,10 @@ async def test_the_continue_button_in_retry_mode_still_expands_the_shortcut(
     write_shortcut("zzgreet", "Hello there.")
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
-        main, pilot, chat = session.main, session.pilot, session.chat
+        _main, pilot, chat = session.main, session.pilot, session.chat
         await _failed_turn(session)
         before = len(session.seen.of(ev.UserMessage))
-        await type_text(pilot, "/zzgreet ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+        await open_shortcut(session, "zzgreet")
 
         await click_when_settled(pilot, "#send-btn")
 
@@ -393,8 +429,7 @@ async def test_a_ready_shortcut_runs_its_commands_directly_on_enter(
         if trigger == "candidate":
             await highlight_shortcut(session, "zzcmd")
         else:
-            await type_text(pilot, "/zzcmd ")
-            await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+            await open_shortcut(session, "zzcmd")
 
         card = main.query_one(PromptCard)
         shown = []
@@ -448,8 +483,7 @@ async def test_a_working_directory_shortcut_runs_its_commands_directly_on_enter(
             timeout=ENGINE_TURN_TIMEOUT,
             description="project shortcut loaded",
         )
-        await type_text(pilot, "/zzlocal ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+        await open_shortcut(session, "zzlocal")
 
         await pilot.press("enter")
 
@@ -478,9 +512,8 @@ async def test_other_slash_routes_and_recursion_still_expand_for_preview(
         enable_direct_send(session)
         main, pilot = session.main, session.pilot
 
-        async def submit_expecting_expand(name: str, expected_text: str) -> ChatDraft:
-            await type_text(pilot, f"/{name} ")
-            await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+        async def submit_expecting_expand(name: str, expected_text: str) -> None:
+            await open_shortcut(session, name)
             await pilot.press("enter")
             await wait_for(
                 lambda: (
@@ -492,8 +525,7 @@ async def test_other_slash_routes_and_recursion_still_expand_for_preview(
                 pilot=pilot,
                 description=f"/{name} expanded for preview",
             )
-            assert not await wait_until(lambda: bool(session.seen.of(ev.UserMessage)), timeout=0.3, pilot=pilot)
-            return session.bar.draft()
+            assert not session.seen.of(ev.UserMessage) and not session.main._state.submit.active
 
         await session.bus.subscribe(ev.SessionClear, session.seen)
         await submit_expecting_expand("zzclear", "/clear")
@@ -524,8 +556,7 @@ async def test_a_prompt_hook_blocks_a_direct_command_before_it_runs(
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
         pilot = session.pilot
-        await type_text(pilot, "/zzcmd ")
-        await wait_for(lambda: not suggestions_open(session.main), pilot=pilot, description="the / list closed")
+        await open_shortcut(session, "zzcmd")
 
         await pilot.press("enter")
 
@@ -554,12 +585,11 @@ async def test_a_direct_command_failure_returns_the_original_draft(
         write_shortcut("zzwait", "Wait !`echo ok`")
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
-        main, pilot, chat = session.main, session.pilot, session.chat
+        _main, pilot, chat = session.main, session.pilot, session.chat
         expected = ChatDraft("/zzwait ")
         if failure == "start_failed":
             break_the_shell(monkeypatch, tmp_path)
-        await type_text(pilot, "/zzwait ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+        await open_shortcut(session, "zzwait")
 
         await pilot.press("enter")
 
@@ -583,8 +613,7 @@ async def test_esc_while_a_direct_command_runs_returns_the_original_draft(
         enable_direct_send(session)
         main, pilot, app = session.main, session.pilot, session.app
         expected = ChatDraft("/zzwait ")
-        await type_text(pilot, "/zzwait ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+        await open_shortcut(session, "zzwait")
 
         await pilot.press("enter")
 
@@ -680,8 +709,7 @@ async def test_a_ready_shortcut_switches_the_session_directly_on_enter(
         enable_direct_send(session)
         main, pilot, chat, seen = session.main, session.pilot, session.chat, session.seen
         loads_before = len(seen.of(ev.AgentLoadStarted))
-        await type_text(pilot, "/zzfast ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+        await open_shortcut(session, "zzfast")
 
         await pilot.press("enter")
 
@@ -714,8 +742,7 @@ async def test_a_direct_shortcut_for_the_current_target_does_not_switch(
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
         main, pilot, seen = session.main, session.pilot, session.seen
-        await type_text(pilot, "/zzsame ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+        await open_shortcut(session, "zzsame")
 
         await pilot.press("enter")
 
@@ -730,59 +757,6 @@ async def test_a_direct_shortcut_for_the_current_target_does_not_switch(
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_a_direct_shortcut_with_a_missing_switch_target_shows_its_warning_card(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_shortcut("zzmissagent", "---\nagent: NoSuchAgent\n---\nReview this")
-    write_shortcut("zzmissmodel", "---\nmodel: NoSuchModel\n---\nReview this")
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        enable_direct_send(session)
-        main, pilot, seen = session.main, session.pilot, session.seen
-
-        await type_text(pilot, "/zzmissagent ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
-        await pilot.press("enter")
-
-        await wait_for(
-            lambda: (state := card_state(main)) is not None and state.agent is not None and state.agent.value is None,
-            pilot=pilot,
-            description="missing agent warning card shown",
-        )
-        draft = session.bar.draft()
-        assert draft is not None and draft.owner is not None and draft.owner.name == "zzmissagent"
-        assert draft.text == "Review this"
-        assert seen.of(ev.UserMessage) == []
-        assert seen.of(ev.SessionOnlySwitch) == []
-        assert profile_tag(main) == ALPHA
-        assert model_tag(main) == MODEL_NAMES[MAIN_MODEL]
-        await clear_composer(session)
-        await wait_for(lambda: card_state(main) is None, pilot=pilot, description="missing agent card cleared")
-
-        expansions: list[tuple[ChatDraft, object | None]] = []
-        monkeypatch.setattr(
-            main._view_adapter,
-            "expand_prompt_in_input",
-            lambda draft, *, origin=None: expansions.append((draft, origin)),
-        )
-        await highlight_shortcut(session, "zzmissmodel")
-        await pilot.press("enter")
-
-        await wait_for(
-            lambda: (state := card_state(main)) is not None and state.model is not None and state.model.value is None,
-            pilot=pilot,
-            description="missing model warning card shown",
-        )
-        draft = session.bar.draft()
-        assert draft is not None and draft.owner is not None and draft.owner.name == "zzmissmodel"
-        assert draft.text == "Review this"
-        assert expansions == []
-        assert seen.of(ev.UserMessage) == []
-        assert seen.of(ev.SessionOnlySwitch) == []
-        assert profile_tag(main) == ALPHA
-        assert model_tag(main) == MODEL_NAMES[MAIN_MODEL]
-
-
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_a_direct_switch_failure_returns_the_original_draft(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -792,8 +766,7 @@ async def test_a_direct_switch_failure_returns_the_original_draft(
         main, pilot, app = session.main, session.pilot, session.app
         expected = ChatDraft("/zzbroken ")
         session.builds.failing.add(BROKEN_MODEL)
-        await type_text(pilot, "/zzbroken ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+        await open_shortcut(session, "zzbroken")
 
         await pilot.press("enter")
 
@@ -827,8 +800,7 @@ async def test_change_after_direct_switch_prevents_sending_to_another_target(
         first_session = session.session_id()
         between = session.hold()
         await hold_next(session.bus, ev.SessionOnlySwitch, between)
-        await type_text(pilot, "/zzbeta ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+        await open_shortcut(session, "zzbeta")
 
         await pilot.press("enter")
         await wait_for(between.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="switch applied")
@@ -855,7 +827,7 @@ async def test_change_after_direct_switch_prevents_sending_to_another_target(
         else:
             assert session.bar.draft_owner.agent == BETA
             await assert_returned_expansion(session, ChatDraft("/zzbeta "), "Review this")
-        assert not await wait_until(lambda: bool(session.seen.of(ev.UserMessage)), timeout=0.3, pilot=pilot)
+        assert not session.seen.of(ev.UserMessage) and not session.main._state.submit.active
         assert no_turn(session)
         assert profile_tag(main) == ALPHA
 
@@ -869,8 +841,7 @@ async def test_a_direct_switch_and_command_applies_the_switch_and_runs(
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
         main, pilot, seen = session.main, session.pilot, session.seen
-        await type_text(pilot, "/zzmix ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+        await open_shortcut(session, "zzmix")
 
         await pilot.press("enter")
 
@@ -931,108 +902,37 @@ async def test_a_withdrawn_or_failed_direct_switch_and_command_keeps_the_switch(
         assert model_tag(main) == MODEL_NAMES[MAIN_MODEL]
 
 
-@POSIX_ONLY
-@pytest.mark.parametrize("kind", ["command", "mixed"])
+@pytest.mark.parametrize("kind", [pytest.param("command", marks=POSIX_ONLY), "managed", "switch"])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_a_direct_command_shortcut_keeps_its_source_while_a_turn_runs(
-    agent_engine: AgentEngineFactory,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    kind: str,
+async def test_shortcut_requiring_a_new_turn_stays_in_the_composer_while_busy(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    name = "zzrun" if kind == "command" else "zzrunmix"
-    frontmatter = "" if kind == "command" else f"---\nagent: {BETA}\n---\n"
-    write_shortcut(name, f"{frontmatter}Status: !`echo clean > ran.txt`")
+    body = {
+        "command": "Status: !`echo clean > ran.txt`",
+        "switch": f"---\nagent: {BETA}\n---\nReview",
+        "managed": "Review",
+    }
+    write_shortcut("zzbusy", body[kind])
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
-        main, pilot, app, chat = session.main, session.pilot, session.app, session.chat
-        answer = session.hold()
-        session.model.hold = answer
-        await send_plain(session, "hello")
-        await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
-        before = len(session.seen.of(ev.UserMessage))
-        notices_before = len(notices(app))
-
-        await type_text(pilot, f"/{name} ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
-        await pilot.press("enter")
-
-        await wait_for(lambda: len(notices(app)) > notices_before, pilot=pilot, description="busy new-turn notice")
-        assert any("starts a new turn" in message for _severity, message in notices(app)[notices_before:])
-        assert chat.text.strip() == f"/{name}"
-        assert session.bar.draft_owner is None
-        assert len(session.seen.of(ev.UserMessage)) == before
-        assert session.seen.of(ev.SessionOnlySwitch) == []
-        assert profile_tag(main) == ALPHA
-        assert not Path("ran.txt").exists()
-        answer.release()
-        await turn_finished(session)
-
-
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_a_direct_managed_shortcut_keeps_its_source_while_a_turn_runs(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_shortcut("zzmanaged", "Review ready")
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        enable_direct_send(session)
-        main, pilot, app, chat = session.main, session.pilot, session.app, session.chat
-        answer = session.hold()
-        session.model.hold = answer
-        await send_plain(session, "hello")
-        await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
-        before = len(session.seen.of(ev.UserMessage))
-        notices_before = len(notices(app))
-
-        await type_text(pilot, "/zzmanaged ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
-        await wait_for(
-            lambda: main._suggestions._prompt_shortcuts_loading is None,
-            pilot=pilot,
-            description="shortcut refresh finished",
-        )
-        install_managed_shortcut(main, "zzmanaged")
-        await pilot.press("enter")
-
-        await wait_for(lambda: len(notices(app)) > notices_before, pilot=pilot, description="busy new-turn notice")
-        assert any("starts a new turn" in message for _severity, message in notices(app)[notices_before:])
-        assert chat.text.strip() == "/zzmanaged"
-        assert session.bar.draft_owner is None
-        assert len(session.seen.of(ev.UserMessage)) == before
-        assert session.seen.of(ev.SessionOnlySwitch) == []
-        answer.release()
-        await turn_finished(session)
-
-
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_a_direct_switch_only_shortcut_keeps_its_source_while_a_turn_runs(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_shortcut("zzfast", f"---\nagent: {BETA}\n---\nReview this")
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        enable_direct_send(session)
-        main, pilot, app = session.main, session.pilot, session.app
-        answer = session.hold()
-        session.model.hold = answer
-        await send_plain(session, "hello")
-        await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
-        before = len(session.seen.of(ev.UserMessage))
-        notices_before = len(notices(app))
-
-        await type_text(pilot, "/zzfast ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
-        await pilot.press("enter")
-
-        assert session.bar.draft() == ChatDraft("/zzfast ")
-        assert card_state(main) is None
-        busy_notices = [message for _severity, message in notices(app)[notices_before:]]
-        assert any("starts a new turn" in message and "Don't switch" not in message for message in busy_notices)
-        assert len(session.seen.of(ev.UserMessage)) == before
-        assert session.seen.of(ev.SessionOnlySwitch) == []
-        await pilot.press("tab")
-        await wait_for(lambda: card_state(main) is not None, pilot=pilot, description="Tab shows switch card")
-        assert card_state(main).agent.value == BETA
-        assert profile_tag(main) == ALPHA
+        answer = await hold_turn(session)
+        await open_shortcut(session, "zzbusy")
+        if kind == "managed":
+            install_managed_shortcut(session.main, "zzbusy")
+        before = len(notices(session.app))
+        await session.pilot.press("enter")
+        assert any("starts a new turn" in message for _, message in notices(session.app)[before:])
+        assert session.bar.draft() == ChatDraft("/zzbusy ")
+        assert [event.text for event in session.seen.of(ev.UserMessage)] == ["hello"]
+        assert not session.seen.of(ev.SessionOnlySwitch) and not session.seen.of(ev.PromptCommandsRunning)
+        assert not Path("ran.txt").exists() and profile_tag(session.main) == ALPHA
+        if kind == "switch":
+            await session.pilot.press("tab")
+            assert card_state(session.main).agent.value == BETA
+            draft = session.bar.draft()
+            await session.pilot.press("enter")
+            assert session.bar.draft().same_identity(draft) and not session.bar.locked
+            assert not session.seen.of(ev.SessionOnlySwitch)
         answer.release()
         await turn_finished(session)
 
@@ -1046,8 +946,7 @@ async def test_unavailable_plugin_route_text_in_a_shortcut_still_sends_directly(
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
         main, pilot, chat = session.main, session.pilot, session.chat
-        await type_text(pilot, "/zzexample ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+        await open_shortcut(session, "zzexample")
 
         await pilot.press("enter")
 
@@ -1081,218 +980,30 @@ async def test_a_reference_argument_is_carried_through_a_direct_send(
         assert user_bubbles(main) and "said" in user_bubbles(main)[-1]
 
 
+@pytest.mark.parametrize(("target", "entry"), [("agent", "typed"), ("model", "candidate")])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_a_direct_send_blocked_before_admission_gives_the_typed_source_back(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_missing_target_previews_then_sends_with_current_config(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, entry: str
 ) -> None:
-    write_shortcut("zzgreet", "Hello there.")
+    write_shortcut("zzmiss", f"---\n{target}: Missing\n---\nReview this")
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
-        main, pilot, chat = session.main, session.pilot, session.chat
-        monkeypatch.setattr(main, "_model_unconfigured", lambda: True)
-        dialogs = []
-        monkeypatch.setattr(main, "_show_model_unconfigured_dialog", lambda: dialogs.append(True))
-
-        await type_text(pilot, "/zzgreet ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
-        await pilot.press("enter")
-
+        await open_shortcut(session, "zzmiss", entry)
+        await session.pilot.press("enter")
         await wait_for(
-            lambda: (
-                bool(dialogs)
-                and (draft := session.bar.draft()) is not None
-                and draft.owner is None
-                and draft.text.strip() == "/zzgreet"
-            ),
-            pilot=pilot,
-            description="the typed source handed back",
+            lambda: card_state(session.main) is not None, pilot=session.pilot, description="missing target card"
         )
-        assert session.seen.of(ev.UserMessage) == []
-        assert chat.text.strip() == "/zzgreet"
-
-
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_a_hook_refusal_keeps_the_original_shortcut_draft(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_blocking_prompt_submit_hook("blocked by guard")
-    write_shortcut("zzgreet", "Hello there.")
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        enable_direct_send(session)
-        pilot = session.pilot
-        await type_text(pilot, "/zzgreet ")
-        await wait_for(lambda: not suggestions_open(session.main), pilot=pilot, description="the / list closed")
-
-        await pilot.press("enter")
-
-        error = await await_error(session, "hook_blocked")
-        assert "blocked by guard" in error.message
-        await assert_returned_expansion(session, ChatDraft("/zzgreet "), "Hello there.")
-        assert not session.seen.of(ev.TurnStarted)
-        assert session.model.call_count == 0
-        assert shortcut_messages(session) and not shortcut_messages(session)[-1].started_turn
-
-
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_a_direct_shortcut_queued_while_running_clears_its_source_once_consumed(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_shortcut("zzgreet", "Hello there.")
-    target = tmp_path / "target.txt"
-    target.write_text("note", encoding="utf-8")
-    agent = make_agent(ALPHA)
-    agent.tools = ToolsConfig(builtins=["filesystem.read"])
-    agent.approval = ApprovalConfig(default="auto", overrides={})
-    async with running_session(agent_engine, tmp_path, monkeypatch, agents=[agent]) as session:
-        enable_direct_send(session)
-        main, pilot, chat = session.main, session.pilot, session.chat
-        session.model.scripted = [
-            MockResponse(tool_calls=[("read_file", "call-read", {"path": str(target)})]),
-            MockResponse(text="Done."),
-        ]
-        answer = session.hold()
-        session.model.hold = answer
-        await send_plain(session, "hello")
-        await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
-        before = len(session.seen.of(ev.UserMessage))
-
-        await type_text(pilot, "/zzgreet ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
-        await pilot.press("enter")
-
-        await wait_for(
-            lambda: (
-                len(session.seen.of(ev.UserMessage)) > before
-                and main._state.pending_injection.active
-                and session.bar.locked
-            ),
-            pilot=pilot,
-            timeout=ENGINE_TURN_TIMEOUT,
-            description="direct shortcut queued",
-        )
-        admitted = await await_injection_admitted(session, after=before)
-        queued = session.seen.of(ev.UserMessage)[-1]
-        assert queued is admitted
-        assert queued.text == "Hello there."
-        assert queued.prompt_shortcut == ev.PromptShortcutRef(name="zzgreet", path=loaded_shortcut_path("zzgreet"))
-        assert not queued.started_turn
-        assert chat.text == "Hello there."
-        assert session.bar.draft_owner.name == "zzgreet"
-        assert session.bar.draft_owner.path == loaded_shortcut_path("zzgreet")
-
-        answer.release()
-        await wait_for(
-            lambda: not main._state.pending_injection.active and not session.bar.locked,
-            pilot=pilot,
-            timeout=ENGINE_TURN_TIMEOUT,
-            description="queued shortcut settled",
-        )
-        await wait_for(lambda: chat.text == "", pilot=pilot, description="consumed source cleared")
-        await wait_for(
-            lambda: user_bubbles(main).count("Hello there.") == 1,
-            pilot=pilot,
-            timeout=ENGINE_TURN_TIMEOUT,
-            description="queued message shown once",
-        )
-        await turn_finished(session)
-        assert any(
-            result.injection_id == queued.injection_id and result.consumed is True
-            for result in session.seen.of(ev.UserInjectResult)
-        )
-        assert user_bubbles(main).count("Hello there.") == 1
-        assert "Hello there." in session.model.last_user_text()
-        saved = await JsonFileStateStore(tmp_path / "sessions").load_session(session.session_id())
-        assert [msg.text for msg in saved["messages"] if msg.role == "user"] == ["hello", "Hello there."]
-
-
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_a_queued_direct_shortcut_cancelled_with_esc_keeps_its_expansion(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_shortcut("zzgreet", "Hello there.")
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        enable_direct_send(session)
-        main, pilot, chat = session.main, session.pilot, session.chat
-        answer = session.hold()
-        session.model.hold = answer
-        await send_plain(session, "hello")
-        await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
-        before = len(session.seen.of(ev.UserMessage))
-
-        await type_text(pilot, "/zzgreet ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
-        await pilot.press("enter")
-        await wait_for(
-            lambda: (
-                len(session.seen.of(ev.UserMessage)) > before
-                and main._state.pending_injection.active
-                and session.bar.locked
-            ),
-            pilot=pilot,
-            timeout=ENGINE_TURN_TIMEOUT,
-            description="direct shortcut queued",
-        )
-        queued = session.seen.of(ev.UserMessage)[-1]
-
-        await pilot.press("escape")
-
-        await wait_for(
-            lambda: not main._state.pending_injection.active and not session.bar.locked,
-            pilot=pilot,
-            description="queued shortcut cancelled",
-        )
-        assert session.seen.of(ev.UserInjectCancel)[-1].injection_id == queued.injection_id
-        assert chat.text == "Hello there."
-        assert session.bar.draft_owner.name == "zzgreet"
-        assert session.bar.draft_owner.path == loaded_shortcut_path("zzgreet")
-        answer.release()
-        await turn_finished(session)
-        assert "Hello there." not in session.model.last_user_text()
-        assert user_bubbles(main).count("Hello there.") == 0
-
-
-# ---------------------------------------------------------------------------
-# 28. Review regressions: second Enter on an expanded draft, gesture provenance,
-#     draft revisions, unavailable composers and retry hand-back
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("direct_send", [False, True], ids=["direct-off", "direct-on"])
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_second_enter_on_a_missing_target_draft_sends_with_the_current_config(
-    agent_engine: AgentEngineFactory,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    direct_send: bool,
-) -> None:
-    write_shortcut("zzmiss", "---\nagent: NoSuchAgent\n---\nReview this")
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        if direct_send:
-            enable_direct_send(session)
-        main, pilot, seen = session.main, session.pilot, session.seen
-        if direct_send:
-            await type_text(pilot, "/zzmiss ")
-            await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
-            await pilot.press("enter")
-        else:
-            await expand_shortcut(session, "zzmiss")
-        await wait_for(
-            lambda: (state := card_state(main)) is not None and state.agent is not None and state.agent.value is None,
-            pilot=pilot,
-            description="missing target warning card shown",
-        )
-        assert seen.of(ev.UserMessage) == []
-        assert session.bar.draft_owner is not None
-
-        await pilot.press("enter")
-
+        card = card_state(session.main)
+        missing = card.agent if target == "agent" else card.model
+        assert missing is not None and missing.value is None
+        assert session.chat.text == "Review this" and session.bar.draft_owner.name == "zzmiss"
+        assert not session.seen.of(ev.UserMessage) and not session.seen.of(ev.SessionOnlySwitch)
+        await session.pilot.press("enter")
         sent = await await_shortcut_sent(session)
-        assert sent.text == "Review this"
         await turn_finished(session, opener=sent)
-        assert seen.of(ev.SessionOnlySwitch) == []
-        assert profile_tag(main) == ALPHA
-        assert user_bubbles(main) == ["Review this"]
-        assert card_state(main) is None
+        assert not session.seen.of(ev.SessionOnlySwitch)
+        assert profile_tag(session.main) == ALPHA and model_tag(session.main) == MODEL_NAMES[MAIN_MODEL]
+        assert user_bubbles(session.main) == ["Review this"] and card_state(session.main) is None
 
 
 @POSIX_ONLY
@@ -1309,10 +1020,9 @@ async def test_second_enter_on_a_nested_shortcut_expands_the_inner_shortcut(
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         if direct_send:
             enable_direct_send(session)
-        main, pilot, seen = session.main, session.pilot, session.seen
+        _main, pilot, seen = session.main, session.pilot, session.seen
         if direct_send:
-            await type_text(pilot, "/zzouter ")
-            await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+            await open_shortcut(session, "zzouter")
             await pilot.press("enter")
         else:
             await expand_shortcut(session, "zzouter")
@@ -1351,23 +1061,25 @@ async def test_second_enter_on_a_nested_shortcut_expands_the_inner_shortcut(
         assert "!`" not in session.model.last_user_text()
 
 
-@pytest.mark.parametrize("direct_send", [False, True], ids=["direct-off", "direct-on"])
+@pytest.mark.parametrize(("direct_send", "retry"), [(False, False), (True, False), (True, True)])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_second_enter_on_an_expanded_slash_command_draft_routes_the_command(
     agent_engine: AgentEngineFactory,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     direct_send: bool,
+    retry: bool,
 ) -> None:
     write_shortcut("zzhelp", "/help please")
-    write_shortcut("zzclear", "/clear")
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         if direct_send:
             enable_direct_send(session)
         main, pilot, app, seen = session.main, session.pilot, session.app, session.seen
+        if retry:
+            await _failed_turn(session)
+        before = seen.of(ev.UserMessage)
         if direct_send:
-            await type_text(pilot, "/zzhelp ")
-            await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
+            await open_shortcut(session, "zzhelp")
             await pilot.press("enter")
         else:
             await expand_shortcut(session, "zzhelp")
@@ -1376,7 +1088,7 @@ async def test_second_enter_on_an_expanded_slash_command_draft_routes_the_comman
             pilot=pilot,
             description="help slash draft expanded",
         )
-        assert seen.of(ev.UserMessage) == []
+        assert seen.of(ev.UserMessage) == before
 
         await pilot.press("enter")
 
@@ -1385,7 +1097,7 @@ async def test_second_enter_on_an_expanded_slash_command_draft_routes_the_comman
             pilot=pilot,
             description="the help guide opened on the second Enter",
         )
-        assert seen.of(ev.UserMessage) == []
+        assert seen.of(ev.UserMessage) == before
         assert seen.of(ev.UserRetry) == []
         assert main.query_one(InputBar).draft_owner is None
 
@@ -1407,105 +1119,6 @@ async def test_second_enter_on_an_expanded_btw_draft_asks_a_side_question(
         assert seen.of(ev.UserMessage) == []
 
 
-@pytest.mark.parametrize("direct_send", [False, True], ids=["direct-off", "direct-on"])
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_second_enter_on_an_expanded_slash_draft_in_retry_mode_routes_the_command(
-    agent_engine: AgentEngineFactory,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    direct_send: bool,
-) -> None:
-    write_shortcut("zzhelp", "/help please")
-    write_shortcut("zzclear", "/clear")
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        if direct_send:
-            enable_direct_send(session)
-        main, pilot, app, seen = session.main, session.pilot, session.app, session.seen
-        await _failed_turn(session)
-        if direct_send:
-            await type_text(pilot, "/zzhelp ")
-            await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
-            await pilot.press("enter")
-        else:
-            await expand_shortcut(session, "zzhelp")
-        await wait_for(
-            lambda: (draft := session.bar.draft()) is not None and draft.text == "/help please",
-            pilot=pilot,
-            description="help slash draft expanded in retry mode",
-        )
-
-        await pilot.press("enter")
-
-        await wait_for(
-            lambda: isinstance(app.screen, GuideDialog) and app.screen.is_mounted,
-            pilot=pilot,
-            description="the help guide opened instead of a retry note",
-        )
-        assert seen.of(ev.UserRetry) == []
-        assert shortcut_messages(session) == []
-
-
-@pytest.mark.parametrize("direct_send", [False, True], ids=["direct-off", "direct-on"])
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_second_enter_on_a_running_switch_only_draft_does_not_rewrite_the_composer(
-    agent_engine: AgentEngineFactory,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    direct_send: bool,
-) -> None:
-    write_shortcut("zzfast", f"---\nagent: {BETA}\n---\nReview this")
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        if direct_send:
-            enable_direct_send(session)
-        main, pilot, app, seen = session.main, session.pilot, session.app, session.seen
-        answer = session.hold()
-        session.model.hold = answer
-        await send_plain(session, "hello")
-        await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
-        if direct_send:
-            await type_text(pilot, "/zzfast ")
-            await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
-            await pilot.press("tab")
-        else:
-            await expand_shortcut(session, "zzfast")
-        await wait_for(
-            lambda: (
-                (draft := session.bar.draft()) is not None
-                and draft.owner is not None
-                and draft.owner.agent == BETA
-                and draft.text == "Review this"
-            ),
-            pilot=pilot,
-            description="switch-only draft expanded",
-        )
-        before_draft = session.bar.draft()
-        rewrites: list[str] = []
-        original_rewrite = session.bar.rewrite_draft
-
-        def record_rewrite(
-            draft: ChatDraft,
-            *,
-            select_field: bool = False,
-            cursor_location: tuple[int, int] | None = None,
-        ) -> None:
-            rewrites.append(draft.text)
-            original_rewrite(draft, select_field=select_field, cursor_location=cursor_location)
-
-        monkeypatch.setattr(session.bar, "rewrite_draft", record_rewrite)
-        notices_before = len(notices(app))
-        messages_before = len(seen.of(ev.UserMessage))
-
-        await pilot.press("enter")
-
-        await wait_for(lambda: len(notices(app)) > notices_before, pilot=pilot, description="busy notice")
-        assert rewrites == []
-        assert session.bar.draft() == before_draft
-        assert len(seen.of(ev.UserMessage)) == messages_before
-        assert seen.of(ev.SessionOnlySwitch) == []
-        answer.release()
-        await turn_finished(session)
-
-
 @pytest.mark.parametrize(
     "body",
     [
@@ -1525,10 +1138,7 @@ async def test_running_send_with_an_open_candidate_list_previews_instead_of_queu
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
         main, pilot, seen = session.main, session.pilot, session.seen
-        answer = session.hold()
-        session.model.hold = answer
-        await send_plain(session, "hello")
-        await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
+        answer = await hold_turn(session)
         await highlight_shortcut(session, "zzgreet")
         assert suggestions_open(main)
         await wait_for(
@@ -1553,46 +1163,6 @@ async def test_running_send_with_an_open_candidate_list_previews_instead_of_queu
         assert not Path("ran.txt").exists()
         answer.release()
         await turn_finished(session)
-
-
-@pytest.mark.parametrize("availability", ["locked", "retry_pending", "hidden"])
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_expanding_a_shortcut_keeps_an_unavailable_composer_untouched(
-    agent_engine: AgentEngineFactory,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    availability: str,
-) -> None:
-    write_shortcut("zzgreet", "Hello there.")
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        pilot = session.pilot
-        expanded = await expand_shortcut(session, "zzgreet")
-        await clear_composer(session)
-        session.chat.insert("keep")
-        await wait_for(lambda: session.chat.text == "keep", pilot=pilot, description="sentinel draft inserted")
-        set_input_unavailable(session.bar, availability)
-        focused: list[bool] = []
-        monkeypatch.setattr(session.bar, "focus_input", lambda: focused.append(True))
-        rewrites: list[str] = []
-        original_rewrite = session.bar.rewrite_draft
-
-        def record_rewrite(
-            draft: ChatDraft,
-            *,
-            select_field: bool = False,
-            cursor_location: tuple[int, int] | None = None,
-        ) -> None:
-            rewrites.append(draft.text)
-            original_rewrite(draft, select_field=select_field, cursor_location=cursor_location)
-
-        monkeypatch.setattr(session.bar, "rewrite_draft", record_rewrite)
-
-        session.bar.expand_prompt(expanded)
-        await pilot.pause()
-
-        assert session.chat.text == "keep"
-        assert rewrites == []
-        assert focused == []
 
 
 @pytest.mark.parametrize("availability", ["locked", "retry_pending", "hidden"])
@@ -1633,47 +1203,6 @@ async def test_a_candidate_direct_send_does_not_overwrite_an_unavailable_compose
         assert user_bubbles(main) == ["Hello there."]
 
 
-@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_a_direct_send_refused_before_admission_in_retry_mode_gives_the_typed_source_back(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_shortcut("zzgreet", "Hello there.")
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        enable_direct_send(session)
-        main, pilot, chat, seen = session.main, session.pilot, session.chat, session.seen
-        await _failed_turn(session)
-        assert session.bar.retry_mode
-        messages_before = len(seen.of(ev.UserMessage))
-        retries_before = len(seen.of(ev.UserRetry))
-        monkeypatch.setattr(main, "_model_unconfigured", lambda: True)
-        dialogs = []
-        monkeypatch.setattr(main, "_show_model_unconfigured_dialog", lambda: dialogs.append(True))
-        await type_text(pilot, "/zzgreet ")
-        await wait_for(lambda: not suggestions_open(main), pilot=pilot, description="the / list closed")
-
-        await pilot.press("enter")
-
-        await wait_for(
-            lambda: (
-                bool(dialogs)
-                and (draft := session.bar.draft()) is not None
-                and draft.owner is None
-                and draft.text.strip() == "/zzgreet"
-            ),
-            pilot=pilot,
-            description="the typed source handed back in retry mode",
-        )
-        assert chat.text.strip() == "/zzgreet"
-        assert len(seen.of(ev.UserMessage)) == messages_before
-        assert len(seen.of(ev.UserRetry)) == retries_before
-
-
-# ---------------------------------------------------------------------------
-# 29. A selected shortcut row, not its query text, is the draft kept on hand-back
-# ---------------------------------------------------------------------------
-
-
-@POSIX_ONLY
 @pytest.mark.parametrize("query", ["/zz", "/"])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_busy_candidate_keeps_selected_shortcut_for_second_enter(
@@ -1685,10 +1214,7 @@ async def test_busy_candidate_keeps_selected_shortcut_for_second_enter(
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
         pilot, app, chat = session.pilot, session.app, session.chat
-        answer = session.hold()
-        session.model.hold = answer
-        await send_plain(session, "hello")
-        await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
+        answer = await hold_turn(session)
         before, notices_before = len(shortcut_messages(session)), len(notices(app))
         await highlight_shortcut(session, "zzcheck", query=query)
         await pilot.press("enter")
@@ -1717,10 +1243,7 @@ async def test_candidate_plain_text_queued_from_fuzzy_query_keeps_selected_short
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
         main, pilot, chat = session.main, session.pilot, session.chat
-        answer = session.hold()
-        session.model.hold = answer
-        await send_plain(session, "hello")
-        await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
+        answer = await hold_turn(session)
         before = len(shortcut_messages(session))
         await highlight_shortcut(session, "zzcheck", query="/zz")
         await pilot.press("enter")
@@ -1766,10 +1289,7 @@ async def test_same_named_candidate_keeps_shortcut_route_after_recovery(
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         enable_direct_send(session)
         main, pilot, app, chat = session.main, session.pilot, session.app, session.chat
-        answer = session.hold()
-        session.model.hold = answer
-        await send_plain(session, "hello")
-        await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
+        answer = await hold_turn(session)
         if kind == "skill":
             main._state.runtime.details = ev.AgentRuntimeDetails(
                 skill_details=[ev.RuntimeSkillDetails(name=name, description="same")]
@@ -1911,3 +1431,23 @@ async def test_removed_personal_shortcut_yields_to_project_after_refresh(
             assert sent.text == body
             assert body in session.model.last_user_text()
         assert user_bubbles(session.main) == ["Personal", "Project"]
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_missing_model_keeps_the_invocation(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool
+) -> None:
+    write_shortcut("zzgreet", "Hello there.")
+    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
+        enable_direct_send(session)
+        if retry:
+            await _failed_turn(session)
+        await open_shortcut(session, "zzgreet")
+        dialogs = []
+        monkeypatch.setattr(session.main, "_model_unconfigured", lambda: True)
+        monkeypatch.setattr(session.main, "_show_model_unconfigured_dialog", lambda: dialogs.append(True))
+        before = session.seen.of(ev.UserMessage)
+        await session.pilot.press("enter")
+        assert dialogs == [True] and session.bar.draft() == ChatDraft("/zzgreet ")
+        assert session.seen.of(ev.UserMessage) == before and not session.seen.of(ev.UserRetry)

@@ -1210,7 +1210,7 @@ class InputBar(Widget):
         btn = self.query_one("#send-btn", Button)
         self.query_one("#editor-btn", Button).disabled = self.locked or self.shell_mode
         draft = ta.chat_draft()
-        slash = parse_slash_draft(draft.command_text())
+        slash = draft.command_source().slash
         side_question = slash is not None and slash.name == "btw"
         open_history = side_question and slash is not None and not slash.arguments.strip()
 
@@ -1584,7 +1584,7 @@ class InputBar(Widget):
 
     def _is_side_question(self) -> bool:
         draft = self.query_one("#chat-input", _ChatTextArea).chat_draft()
-        slash = parse_slash_draft(draft.command_text())
+        slash = draft.command_source().slash
         return slash is not None and slash.name == "btw"
 
     def confirm_no_quote_in_command(self, draft: ChatDraft) -> bool:
@@ -1704,6 +1704,10 @@ class InputBar(Widget):
             self._refresh_interaction_state()
         return result
 
+    @property
+    def can_expand_prompt(self) -> bool:
+        return self.display and not (self.locked or self.retry_pending or self.shell_mode)
+
     def expand_prompt(self, draft: ChatDraft) -> None:
         """Replace the draft with an expanded prompt shortcut, its first unfilled field selected.
 
@@ -1712,7 +1716,7 @@ class InputBar(Widget):
         expansion is the same reversible clear step as any other empty whole
         write, with no owner carried by its empty side.
         """
-        if not self.display or self.locked or self.retry_pending or self.shell_mode:
+        if not self.can_expand_prompt:
             return
         self.rewrite_draft(draft, select_field=True)
         self.focus_input()

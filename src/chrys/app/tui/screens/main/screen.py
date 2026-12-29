@@ -2674,7 +2674,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if mode not in (None, "commands"):
             return False
         bar = self.query_one(InputBar)
-        if not bar.draft_has_focus or bar.shell_mode or not bar.display or bar.locked or bar.retry_pending:
+        if not bar.draft_has_focus or not bar.can_expand_prompt:
             return False
         if mode is None and key in ("up", "down"):
             # An edit and an arrow can reach the editor before SlashQueryChanged reaches us.
@@ -2696,8 +2696,6 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._suggestions.on_suggestion_navigate(key)
             return True
         draft = bar.draft()
-        if draft.is_managed_shortcut:
-            return False
         source = draft.command_source()
         slash = source.slash
         if slash is None:
@@ -2734,23 +2732,21 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         return False
 
     def _defer_command_selection(self, value: str, execute: bool) -> bool:
-        if not self._suggestions.waiting_for_exact_shortcut(value):
-            if self.query_one(SuggestionList).highlighted_prompt == value:
-                bar = self.query_one(InputBar)
-                if not (
-                    self._state.session.foreground_transition is not None
-                    or (execute and (self._state.transition_busy or bar.agent_loading))
-                    or bar.locked
-                    or bar.retry_pending
-                    or bar.shell_mode
-                    or bar.value != self._suggestions.command_query
-                    or bar.draft().is_managed_shortcut
-                ):
-                    self._suggestions.on_suggestion_selected("commands", value, execute, "prompt")
-                return True
+        if self._suggestions.waiting_for_exact_shortcut(value):
+            notice = _SHORTCUTS_LOADING if execute else _SHORTCUTS_LOADING_TAB
+            self._warn_slash_command(notice.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
+            return True
+        if self.query_one(SuggestionList).highlighted_prompt != value:
             return False
-        notice = _SHORTCUTS_LOADING if execute else _SHORTCUTS_LOADING_TAB
-        self._warn_slash_command(notice.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
+        bar = self.query_one(InputBar)
+        if (
+            bar.can_expand_prompt
+            and bar.value == self._suggestions.command_query
+            and not bar.draft().is_managed_shortcut
+            and self._state.session.foreground_transition is None
+            and not (execute and (self._state.transition_busy or bar.agent_loading))
+        ):
+            self._suggestions.on_suggestion_selected("commands", value, execute, "prompt")
         return True
 
     @on(InputBar.SuggestionSelect)
@@ -2951,14 +2947,14 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _submit_shortcut(self, request: SubmitRequest, expanded: ChatDraft) -> None:
         bar = self.query_one(InputBar)
         target = self._prompt_card.target_of(expanded)
+        if target is None:
+            bar.expand_prompt(expanded)
+            return
         sent = expanded.sent_text()
         text = sent.strip()
-        typed = self._suggestions.direct_submit_name(expanded, text) if target is not None else None
+        typed = self._suggestions.direct_submit_name(expanded, text)
         if typed is None or (
-            target is not None
-            and not expanded.is_managed_shortcut
-            and typed.kind != "command"
-            and self._receiver_skill_preview(target, text)
+            not expanded.is_managed_shortcut and typed.kind != "command" and self._receiver_skill_preview(target, text)
         ):
             bar.expand_prompt(expanded)
             return
@@ -2978,25 +2974,16 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         def target_changed(restored: bool) -> None:
             if self._input_flow.place() != place or not bar.is_attached:
                 return
-            if (
-                restored
-                and not bar.locked
-                and bar.display
-                and not bar.retry_pending
-                and not bar.shell_mode
-                and self._prompt_card.target_of(expanded) is None
-            ):
+            if restored and bar.can_expand_prompt and self._prompt_card.target_of(expanded) is None:
                 self._prompt_card.on_draft_changed()
             else:
                 self._warn_slash_command(_TARGET_CHANGED.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
 
         self._input_flow.submit_direct(
             expanded,
-            expand=bar.expand_prompt,
             valid=valid,
             target_changed=target_changed,
             revision=lambda: bar.draft_revision,
-            leave=self._view_adapter.leave_direct_input,
             text=sent if route == "continue" else text,
             retry=route == "continue",
         )

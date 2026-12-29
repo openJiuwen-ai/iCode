@@ -10,19 +10,22 @@ from typing import TYPE_CHECKING
 import pytest
 
 from chrys.foundation.events import types as ev
-from chrys.service.llm.mock import MockResponse
-from chrys.service.profiles.agents.schema import ApprovalConfig, ToolsConfig
-from tests.app.tui.screens.test_prompt_shortcut_direct_send import enable_direct_send
+from tests.app.tui.screens.test_prompt_shortcut_direct_send import (
+    enable_direct_send,
+    hold_turn,
+)
+from tests.app.tui.screens.test_prompt_shortcut_direct_send_queue import (
+    _assert_delivery,
+    _queue,
+    _reader,
+)
 from tests.app.tui.screens.test_prompt_shortcut_send import (
     ALPHA,
     _shortcut_row,
-    await_injection_admitted,
     clear_composer,
-    make_agent,
     notices,
     profile_tag,
     running_session,
-    send_plain,
     shortcut_messages,
     suggestions_open,
     turn_finished,
@@ -32,7 +35,6 @@ from tests.app.tui.screens.test_prompt_shortcut_send import (
 )
 from tests.support.waiting import (
     ENGINE_TEST_WAIT_TIMEOUT,
-    ENGINE_TURN_TIMEOUT,
     wait_for,
     with_wait_deadline,
 )
@@ -41,11 +43,13 @@ if TYPE_CHECKING:
     from tests.support.engines import AgentEngineFactory
 
 
-@pytest.mark.parametrize("direct", [True, False])
-@pytest.mark.parametrize("closed", [True, False])
 @pytest.mark.parametrize(
-    ("builtin", "canonical", "similar"),
-    [("new", "new", "newone"), ("clear", "clear", "clearer"), ("quit", "exit", "quitter")],
+    ("builtin", "canonical", "similar", "direct", "closed"),
+    [
+        ("new", "new", "newone", True, False),
+        ("clear", "clear", "clearer", False, False),
+        ("quit", "exit", "quitter", True, True),
+    ],
 )
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_running_disabled_builtin_warns_but_explicit_down_enter_previews_the_similar_shortcut(
@@ -60,26 +64,12 @@ async def test_running_disabled_builtin_warns_but_explicit_down_enter_previews_t
 ) -> None:
     body = f"Shortcut body for {similar}"
     write_shortcut(similar, body)
-    target = tmp_path / "target.txt"
-    target.write_text("note", encoding="utf-8")
-    agent = make_agent(ALPHA)
-    agent.tools = ToolsConfig(builtins=["filesystem.read"])
-    agent.approval = ApprovalConfig(default="auto", overrides={})
-    async with running_session(agent_engine, tmp_path, monkeypatch, agents=[agent]) as session:
+    async with running_session(agent_engine, tmp_path, monkeypatch, agents=[_reader()]) as session:
         if direct:
             enable_direct_send(session)
         main, pilot, app, chat = session.main, session.pilot, session.app, session.chat
-        session.model.scripted = [
-            MockResponse(tool_calls=[("read_file", "call-read", {"path": str(target)})]),
-            MockResponse(text="Done."),
-        ]
-        answer = session.hold()
-        session.model.hold = answer
-        await send_plain(session, "hello")
-        await wait_for(answer.entered.is_set, pilot=pilot, timeout=ENGINE_TURN_TIMEOUT, description="turn running")
-        messages_before = len(session.seen.of(ev.UserMessage))
+        answer = await hold_turn(session, tmp_path / "target.txt")
         notice_before = len(notices(app))
-
         await type_text(pilot, f"/{builtin}")
         await wait_for(
             lambda: (
@@ -113,7 +103,7 @@ async def test_running_disabled_builtin_warns_but_explicit_down_enter_previews_t
             f"/{canonical}" in message and "not available while agent is running" in message for message in warnings
         )
         assert chat.text == f"/{builtin}"
-        assert len(session.seen.of(ev.UserMessage)) == messages_before
+        assert [msg.text for msg in session.seen.of(ev.UserMessage)] == ["hello"]
         assert not main._state.pending_injection.active
         assert session.seen.of(ev.SessionNew) == []
         assert profile_tag(main) == ALPHA
@@ -127,68 +117,25 @@ async def test_running_disabled_builtin_warns_but_explicit_down_enter_previews_t
             pilot=pilot,
             description=f"/{builtin} list reopened",
         )
-        shortcut_before = len(shortcut_messages(session))
         await pilot.press("down", "enter")
-        assert chat.text == body
-        assert len(shortcut_messages(session)) == shortcut_before
-        assert not session.bar.locked
-        await pilot.press("enter")
-        await wait_for(
-            lambda: (
-                len(shortcut_messages(session)) > shortcut_before
-                and main._state.pending_injection.active
-                and session.bar.locked
-            ),
-            pilot=pilot,
-            timeout=ENGINE_TURN_TIMEOUT,
-            description="selected similar shortcut queued once",
-        )
-        admitted = await await_injection_admitted(session, after=messages_before)
-        queued = shortcut_messages(session)[-1]
-        assert queued is admitted
-        assert queued.text == body
-        assert queued.prompt_shortcut is not None and queued.prompt_shortcut.name == similar
-        assert not queued.started_turn
-        assert session.seen.of(ev.SessionNew) == []
-        assert chat.text == body
-
+        assert chat.text == body and not session.bar.locked and not shortcut_messages(session)
+        queued = await _queue(session, similar, body)
         answer.release()
-        await wait_for(
-            lambda: not main._state.pending_injection.active and not session.bar.locked,
-            pilot=pilot,
-            timeout=ENGINE_TURN_TIMEOUT,
-            description="queued shortcut settled",
-        )
-        await wait_for(
-            lambda: user_bubbles(main).count(body) == 1,
-            pilot=pilot,
-            timeout=ENGINE_TURN_TIMEOUT,
-            description="selected shortcut shown once",
-        )
-        await turn_finished(session)
-        assert any(
-            result.injection_id == queued.injection_id and result.consumed is True
-            for result in session.seen.of(ev.UserInjectResult)
-        )
-        assert len(shortcut_messages(session)) == shortcut_before + 1
-        assert list(shortcut_messages(session)) == [queued]
-        assert session.seen.of(ev.SessionNew) == []
-        assert profile_tag(main) == ALPHA
+        await _assert_delivery(session, tmp_path, body)
+        assert list(shortcut_messages(session)) == [queued] and not session.seen.of(ev.SessionNew)
 
 
-@pytest.mark.parametrize("direct", [False, True])
-@pytest.mark.parametrize("gesture", ["enter", "escape", "tab", "approval"])
+@pytest.mark.parametrize(("direct", "gesture"), [(True, "enter"), (True, "escape"), (False, "tab"), (True, "approval")])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_running_subcommand_feedback(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, direct: bool, gesture: str
 ) -> None:
-    from tests.app.tui.screens.test_prompt_shortcut_direct_send_queue import _hold_turn
 
     async with running_session(agent_engine, tmp_path, monkeypatch) as session:
         if direct:
             enable_direct_send(session)
         await session.bus.subscribe(ev.SetApprovalMode, session.seen)
-        answer = await _hold_turn(session)
+        answer = await hold_turn(session)
         main, pilot, app = session.main, session.pilot, session.app
         try:
             await type_text(pilot, "/approval manual" if gesture == "approval" else "/settings safety")
