@@ -213,6 +213,8 @@ If you run iCode inside tmux in VS Code, try entering and leaving tmux copy mode
 
 Type `/exit` or press **Ctrl+Q** to quit iCode.
 
+If an SSH disconnect closes the terminal on Linux or macOS, iCode exits and stops the session’s background commands. To keep iCode running across disconnects, start it inside `tmux` on the remote host. Otherwise, reconnect and [resume the saved session](../guides/daily-use/sessions.md#resume-an-existing-session).
+
 ## Next steps
 
 You have installed iCode, configured a model, and completed your first task. Continue exploring:
