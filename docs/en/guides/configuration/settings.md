@@ -34,6 +34,8 @@ Changes save automatically as you edit them; text fields submit when you press *
 | "Changes apply when the current turn ends" | After closing **Settings** and the current turn/workflow finishes |
 | Message showing N changes apply after restart | After quitting and restarting iCode |
 
+If a saved change fails to reload, reopen and close **Settings** to retry applying it.
+
 ## Settings
 
 ### General

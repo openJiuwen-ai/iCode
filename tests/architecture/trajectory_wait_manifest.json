@@ -1473,17 +1473,17 @@
       "PromptContentPreparer.prepare_fresh": [
         ["wrapper", "await self.publish_current_prompt_vision_rejection(image_references, session_id=event_session_id, should_publish=should_publish)", "unresolved", "chrys.orchestration.engine.run.prompt_content.PromptContentPreparer.publish_current_prompt_vision_rejection"],
         ["wrapper", "await self.publish_history_vision_rejection(session_id=event_session_id, should_publish=should_publish)", "unresolved", "chrys.orchestration.engine.run.prompt_content.PromptContentPreparer.publish_history_vision_rejection"],
-        ["awaitable", "await self._bus.publish(Error(code='image_attachment_error', message=format_attachment_error_message(discovered.errors), display_message=attachment_error_display(discovered.errors), session_id=event_session_id))", "unresolved"],
+        ["awaitable", "await self._bus.publish(_attachment_refusal(discovered.errors, event_session_id))", "unresolved"],
         ["awaitable", "await self._bus.publish(ImageAttachmentCompressionStarted(image_count=compression_count, session_id=event_session_id))", "unresolved"],
         ["timeout", "await asyncio.wait_for(asyncio.to_thread(load), timeout=self._compression_timeout_seconds)", "unresolved"],
         ["thread_pool", "asyncio.to_thread(load)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(load)", "unresolved"],
         ["awaitable", "await self._bus.publish(ImageAttachmentCompressionFinished(image_count=compression_count, session_id=event_session_id))", "unresolved"],
-        ["awaitable", "await self._bus.publish(Error(code='image_attachment_error', message=format_attachment_error_message(timeout_errors), display_message=attachment_error_display(timeout_errors), session_id=event_session_id))", "unresolved"],
-        ["awaitable", "await self._bus.publish(Error(code='image_attachment_error', message=format_attachment_error_message(loaded.errors), display_message=attachment_error_display(loaded.errors), session_id=event_session_id))", "unresolved"]
+        ["awaitable", "await self._bus.publish(_attachment_refusal(timeout_errors, event_session_id))", "unresolved"],
+        ["awaitable", "await self._bus.publish(_attachment_refusal(loaded.errors, event_session_id))", "unresolved"]
       ],
       "PromptContentPreparer.publish_current_prompt_vision_rejection": [
-        ["awaitable", "await self._bus.publish(Error(code='vision_unsupported', message=format_vision_unsupported_message(self._current.manifest.runtime_details.model.name, images), display_message=vision_unsupported_display(self._current.manifest.runtime_details.model.name, images), session_id=self._session.session_id if session_id is None else session_id))", "unresolved"]
+        ["awaitable", "await self._bus.publish(Error(code='vision_unsupported', refused_input='prompt', message=format_vision_unsupported_message(self._current.manifest.runtime_details.model.name, images), display_message=vision_unsupported_display(self._current.manifest.runtime_details.model.name, images), session_id=self._session.session_id if session_id is None else session_id))", "unresolved"]
       ],
       "PromptContentPreparer.publish_history_vision_rejection": [
         ["awaitable", "await self._bus.publish(Error(code='vision_unsupported', message=format_history_vision_unsupported_message(self._current.manifest.runtime_details.model.name), display_message=history_vision_unsupported_display(self._current.manifest.runtime_details.model.name), session_id=self._session.session_id if session_id is None else session_id))", "unresolved"]

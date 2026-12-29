@@ -428,6 +428,7 @@ class ChrysAcpServer:
         self._initial_vision = initial_vision
         self._permission_timeout_seconds = permission_timeout_seconds
         self._client: Client | None = None
+        self._input_unsupported = False
         self._plugin_previews: dict[str, dict[str, Preview]] = {}
         self._pending_input_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
@@ -458,6 +459,7 @@ class ChrysAcpServer:
         """Capture the ACP client connection used for server-to-client requests."""
         self._plugin_previews.clear()
         self._client = conn
+        self._input_unsupported = False
 
     async def initialize(
         self,
@@ -2523,7 +2525,7 @@ class ChrysAcpServer:
         )
 
         async def _request(params: dict[str, Any]) -> object | None:
-            if cancel_future.done():
+            if cancel_future.done() or self._input_unsupported:
                 return None
             request_task = asyncio.create_task(client.ext_method("chrys/request_input", params))
             try:
@@ -2553,6 +2555,11 @@ class ChrysAcpServer:
                     return None
                 try:
                     return request_task.result()
+                except RequestError as exc:
+                    # Older clients implement the callback without advertising it.
+                    if exc.code == -32601 and self._client is client:
+                        self._input_unsupported = True
+                    return None
                 except asyncio.CancelledError:
                     # Only the client callback died; the prompt itself keeps
                     # running and reads this as "no answer". Cancellation of

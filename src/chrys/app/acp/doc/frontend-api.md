@@ -400,7 +400,7 @@ All routed through `ext_method`.
 | Method | Params | Effect |
 |---|---|---|
 | `session/delete` | `sessionId`, `cwd?` | Delete a saved session scoped to cwd. |
-| `session/inject` | `sessionId`, `text` | Inject a prompt into the active turn. Rejected when no turn is running (use `session/prompt` to start one). |
+| `session/inject` | `sessionId`, `text` | Inject a prompt into the active turn. An empty response confirms handling only. It does not guarantee queuing or model consumption. Rejected when no turn is running (use `session/prompt` to start one). |
 | `session/preview_rollback` | `sessionId`, `targetTurn` | Returns a single-use `previewId`, candidate `paths`, `recoveryOnly`, `exclusions`, warning codes and `blockedByMissingBackup`. The preview omits files already restored and ordinary file edits that canceled each other out, unless another restore depends on them. A new preview supersedes this session's previous one. |
 | `session/commit_rollback` | `sessionId`, `previewId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Requires both preview and commit capabilities. For file restoration, omit the selection or use null to select the previewed set. An empty list selects no writes and can still export backups. Omit the selection for chat-only rollback. Read `committed`, `reachedTarget`, `runtimeSessionId`, `saveSucceeded` (null if no post-restore save was attempted), `synchronized`, `errorCode` and the file `result` independently. Files omitted from the preview as already restored stay out of `untouchedPaths` if they still match at commit. Check `untouchedPaths`, `recoveryPath` and `swapRecoveryPath` before removing any backups. A failed replay can follow a committed change. Require a new preview after a conflict. Never automatically repeat an uncertain commit or substitute the legacy call. |
 | `session/rollback` | `sessionId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Roll back; replays history + emits `chrys/rollback_result`. When `revertChanges` is `true`, omitting `selectedPaths` (or `null`) reverts all eligible files, `[]` reverts no files, and a non-empty list restricts reversion to those paths. Response/notification carry `rolledBackUserText` (first discarded user prompt, for restoring the composer), `exclusions` (`[{path, reason}]`, reason = `RollbackExclusionReason` value like `"unrestorable"` / `"move_poisoned"`) for files the plan dropped, and advisory `warnings` (strings). `unverified_content` leaves the current file untouched when rollback cannot confirm its content came from the recorded shell operation (or when an older session lacks proof), and exports any available prior version for recovery. If the rollback window encounters `backup_removed` and the request asks to revert files, the RPC rejects with an error before changing files or session state. |
@@ -710,7 +710,10 @@ change. When a session's agent file is gone, a full reload falls back to
 
 A receiver rejects unknown fields, wrong nested types, over-cap payloads, and
 malformed metadata. There is no capability negotiation and no single-question
-projection: every peer speaks this shape.
+projection: every peer speaks this shape. If a client returns JSON-RPC
+`-32601` for this callback, the server treats the question as unanswered and
+skips further input requests on this connection. Cancellation and transient
+failures do not disable later questions.
 
 The client returns a fixed-length positional `answers` array:
 
@@ -854,6 +857,16 @@ running turn (`session/inject`) that its hooks refuse is refused alone: the
 turn it was sent into ends as it would have, and the request that started that
 turn answers with that turn's own outcome. Any other failed turn is still a
 JSON-RPC error.
+
+A text prompt that references an image on the host can be refused before
+execution with `vision_unsupported` or `image_attachment_error`. The refusal
+belongs to the new prompt. Errors validating ACP content blocks or loading
+images from prior turns keep their existing error handling.
+
+A retry note that references an image is refused before execution. Its
+`refusal` response carries the attachment diagnostic in `_meta.chrys`.
+A client rendering both `chrys/warning` and the standard refusal notice
+should show the matching diagnostic only once for this request.
 
 An unavailable qualified plugin route (such as `/acme/review:skill/check`)
 uses the same refusal flow with code `plugin_route_unavailable`. A rejected

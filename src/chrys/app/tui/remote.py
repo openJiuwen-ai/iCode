@@ -28,6 +28,7 @@ from chrys.app.tui.widgets.chrome.sandbox_indicator import sandbox_label
 from chrys.app.tui.widgets.text_area import EnhancedTextArea
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar, sanitize_terminal_block
+from chrys.foundation.tool_result_metadata import TOOL_FAILED_METADATA_KEY
 
 if TYPE_CHECKING:
     from chrys.foundation.models.ask_user import AskUserAnswer, AskUserQuestion
@@ -135,8 +136,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         self.status = Static(id="remote-status", markup=False)
         self.entry = _Composer(id="remote-input", disabled=True)
         self._connection: asyncio.Task[None] | None = None
-        self._online = False
-        self._phase: Literal["idle", "pending", "command", "running", "cancelled"] = "idle"
+        self._disconnect: asyncio.Event | None = None
+        self._phase: Literal["idle", "pending", "command", "running", "not_started"] = "idle"
         self._mode = ""
         self._replay_turn_id: str | None = None
         self._dialogs: dict[str, asyncio.Future[Any]] = {}
@@ -144,6 +145,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         self._tools: dict[str, str] = {}
         self._stopping: asyncio.Task[None] | None = None
         self._retry_note = ""
+        self._turn_warnings: set[str] = set()
 
     def compose(self) -> ComposeResult:
         yield self.status
@@ -165,15 +167,15 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
 
     async def _connect(self) -> None:
         try:
-            async with self.remote.connect(self.command) as closed:
+            async with self.remote.connect(self.command) as disconnected:
                 if self.remote.modes:
                     self._mode = self.remote.modes.current_mode_id
                 await self.chat.add_agent_message("")
-                self._online = True
+                self._disconnect = disconnected
                 self._refresh_status()
                 self.entry.disabled = False
                 self.entry.focus()
-                await closed.wait()
+                await disconnected.wait()
                 self._disconnected()
         except Exception as exc:
             self._disconnected()
@@ -182,7 +184,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             await self.chat.add_error_notice(sanitize_terminal_block(self.remote.stderr_tail))
 
     def _disconnected(self) -> None:
-        self._online = False
+        self._disconnect = None
         self._withdraw_all()
         self.entry.disabled = True
         disconnected = render_str(widget_localizer(self), _DISCONNECTED.bind())
@@ -198,8 +200,13 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                 fields.append(render_str(localizer, _BUSY.bind()))
             self.status.update(sanitize_legacy_scalar(" · ".join(filter(None, fields))))
 
-    async def _error(self, exc: Exception) -> None:
-        await self.chat.add_error_notice(sanitize_terminal_block(str(exc) or type(exc).__name__))
+    async def _error(self, exc: Exception, *, notice_only: bool = False) -> None:
+        show = self.chat.add_error_notice if notice_only else self.chat.add_error
+        await show(sanitize_terminal_block(str(exc) or type(exc).__name__), action_label=None)
+
+    @property
+    def _online(self) -> bool:
+        return self._disconnect is not None and not self._disconnect.is_set()
 
     @property
     def _busy(self) -> bool:
@@ -222,23 +229,33 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         self._refresh_status()
         self.run_worker(self._execute(text))
 
+    def _not_started(self) -> bool:
+        # EOF can precede the UI disconnect handler. Only unsent work is safe to restore.
+        return self._phase == "not_started" or (self._phase == "pending" and not self._online)
+
     async def _execute(self, text: str) -> None:
         try:
-            if self._phase != "cancelled":
-                await self._dispatch(text)
+            if self._not_started():
+                return
+            await self._dispatch(text)
         except Exception as exc:
-            await self.remote.drain()
-            await self.chat.add_error(sanitize_terminal_block(str(exc) or type(exc).__name__), action_label=None)
+            try:
+                await self.remote.drain()
+            except ConnectionError:
+                # The connection owner reports disconnects, including display overload.
+                return
+            await self._error(exc)
         finally:
             if self._stopping is not None:
                 self._stopping.cancel()
                 self._stopping = None
             self._retry_note = ""
+            self._turn_warnings.clear()
             self._tools.clear()
             # Older peers only report expired questions inside workflows.
             if not self.remote.extensions.input_withdrawal:
                 self._withdraw_all()
-            if self._phase == "cancelled" and not self.entry.text:
+            if self._not_started() and not self.entry.text:
                 self.entry.load_text(text)
             self._phase = "idle"
             self._refresh_status()
@@ -248,10 +265,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         stripped = text.lstrip()
         if not stripped.startswith("/") or stripped.startswith(("//", "/*")):
             prompt = text.removeprefix("/") if text.startswith("//") else text
-            async with self.chat.pending_prompt(
-                sanitize_terminal_block(prompt), cancelled=lambda: self._phase == "cancelled"
-            ):
-                if self._phase == "cancelled":
+            async with self.chat.pending_prompt(sanitize_terminal_block(prompt), cancelled=self._not_started):
+                if self._not_started():
                     return
                 self._phase = "running"
                 await self._finish_turn(await self.remote.prompt(prompt), text)
@@ -292,28 +307,31 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             await self.chat.add_system(sanitize_terminal_block("\n".join(filter(None, lines))))
         elif command == "/retry":
             self._retry_note = arg
-            result = await ext.retry(arg or None)
-            await self._finish_turn(result["stopReason"], text)
+            await self._finish_turn(await self.remote.retry(arg or None), text)
         else:
             await self.chat.add_system(render_str(widget_localizer(self), _UNKNOWN.bind()))
 
     async def _finish_turn(self, reason: str | None, draft: str) -> None:
-        await self.remote.drain()
-        if reason is None:
-            self._phase = "cancelled"
-        elif reason == "cancelled":
-            await self.chat.add_interrupted(show_action=False)
-        else:
-            await self.chat.add_agent_message("")
-            if reason == "refusal" and not self.entry.text:
+        try:
+            await self.remote.drain()
+        finally:
+            # A confirmed refusal still owns the draft if the peer closes mid-render.
+            if reason is None:
+                self._phase = "not_started"
+            elif reason == "refusal" and not self.entry.text:
                 self.entry.load_text(draft)
+        if reason == "cancelled":
+            await self.chat.add_interrupted(show_action=False)
+        elif reason is not None and (reason != "refusal" or self.chat.failed_turn_status() is None):
+            # A streamed answer replaces the retry status. A warning alone must leave it intact.
+            await self.chat.add_agent_message("")
 
     async def action_quit(self) -> None:
         self.exit(0 if self._online else 1)
 
     def action_stop(self) -> None:
         if self._phase == "pending":
-            self._phase = "cancelled"
+            self._phase = "not_started"
         elif self._phase == "running" and self._stopping is None:
             self._stopping = asyncio.create_task(self._cancel())
 
@@ -323,7 +341,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                 await self.remote.cancel()
             self._withdraw_all()
         except Exception as exc:
-            await self._error(exc)
+            # A failed cancellation leaves the turn running.
+            await self._error(exc, notice_only=True)
         finally:
             self._stopping = None
 
@@ -346,26 +365,60 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             elif isinstance(update, schema.AgentThoughtChunk):
                 await self.chat.add_thinking_delta(update.message_id or "thought", "reasoning", text)
             else:
+                # An extension warning can also reach standard clients as a refusal chunk.
+                meta = (update.field_meta or {}).get("chrys", {})
+                if isinstance(meta, dict) and meta.get("refusedInput") in ("retry_note", "prompt"):
+                    if meta.get("code") not in self._turn_warnings:
+                        await self.chat.add_system(text)
+                    return
                 await self.chat.add_answer_delta(update.message_id or "answer", text)
         elif isinstance(update, schema.ToolCallStart):
             title = sanitize_legacy_scalar(update.title)
             self._tools[update.tool_call_id] = title
             await self.chat.add_tool_start(update.tool_call_id, title, update.kind or "other")
-        elif isinstance(update, schema.ToolCallProgress) and update.status in {"completed", "failed"}:
-            self._withdraw(update.tool_call_id)
-            name = self._tools.pop(update.tool_call_id, None)
-            if name is not None:
-                await self.chat.add_tool_result(
-                    update.tool_call_id,
-                    name,
-                    sanitize_terminal_block(_text_content(update)),
-                    canonical_status=update.status,
-                )
+        elif isinstance(update, schema.ToolCallProgress):
+            await self._tool_progress(update)
+
+    async def _tool_progress(self, update: schema.ToolCallProgress) -> None:
+        call_id = update.tool_call_id
+        meta = (update.field_meta or {}).get("chrys")
+        if not isinstance(meta, dict):
+            meta = {}
+        run_id = meta.get("runId")
+        if update.status not in {"completed", "failed"}:
+            if meta.get("reportUnsent") is True and isinstance(run_id, str) and run_id:
+                self.chat.mark_report_unsent(call_id, run_id)
+            return
+        self._withdraw(call_id)
+        name = self._tools.pop(call_id, None)
+        if name is None:
+            return
+        metadata = None
+        canonical_status: str = update.status
+        if isinstance(run_id, str) and run_id:
+            status = str(meta.get("status") or update.status)
+            if status in {"cancelled", "unknown"}:
+                canonical_status = "interrupted"
+            metadata = {
+                "sub_agent_invocation_id": run_id,
+                "remote_delegation_status": status,
+                "cancel_source": meta.get("cancelSource", ""),
+                "report_unsent": meta.get("reportUnsent") is True,
+                TOOL_FAILED_METADATA_KEY: update.status == "failed",
+            }
+        await self.chat.add_tool_result(
+            call_id,
+            name,
+            sanitize_terminal_block(_text_content(update)),
+            metadata=metadata,
+            canonical_status=canonical_status,
+        )
 
     async def notice(self, method: str, params: dict[str, Any]) -> None:
         if method == "chrys/runtime_update":
             runtime = params["runtime"]
-            self.chat.profile_name = sanitize_legacy_scalar(runtime.get("displayName") or runtime["agentProfile"])
+            if name := runtime.get("displayName") or runtime.get("agentProfile"):
+                self.chat.profile_name = sanitize_legacy_scalar(name)
         elif method == "chrys/turn_started":
             if not params["isRetry"]:
                 self.chat.apply_turn_started(params["turnNumber"], opening_item_id=params.get("openingItemId"))
@@ -390,6 +443,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             elif kind == "notice":
                 await self.chat.add_system(sanitize_terminal_block(params["message"]))
         elif method == "chrys/warning":
+            if self._phase == "running" and (code := params.get("code")):
+                self._turn_warnings.add(code)
             await self.chat.add_system(sanitize_terminal_block(params.get("message") or params.get("code", method)))
 
     async def _show[T](self, key: str, dialog: ModalScreen[T]) -> T | None:

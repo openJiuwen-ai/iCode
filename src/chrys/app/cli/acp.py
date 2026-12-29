@@ -18,7 +18,7 @@ from acp.stdio import stdio_streams
 
 from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionManager
-from chrys.app.acp.transport import AbortableMessageSender, ServerMessageStore
+from chrys.app.acp.transport import AbortableMessageSender, ConnectionMessageStore
 from chrys.app.cli.launch_cwd import launch_cwd_missing_message, resolve_workdir
 from chrys.app.cli.runtime_parsers import build_acp_parser as build_parser
 from chrys.app.features.buddy.lifecycle import on_successful_turn as on_buddy_successful_turn
@@ -156,7 +156,7 @@ async def _serve_agent(server: ChrysAcpServer) -> None:
         reader,
         listening=False,
         use_unstable_protocol=True,
-        state_store=ServerMessageStore(),
+        state_store=ConnectionMessageStore(),
         sender_factory=partial(AbortableMessageSender, on_failure=disconnect),
     )
     try:

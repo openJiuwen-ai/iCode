@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     from chrys.app.tui.notifications import NotificationService
     from chrys.app.tui.screens.main.ports import ProfileDescriptionProvider, RuntimeConfigView, StartWorker
     from chrys.app.tui.screens.main.settings_coordinator import SettingsCoordinator
-    from chrys.sdk import InputReceipt
+    from chrys.sdk import InputReceipt, SettingsReceipt
     from chrys.service.profiles.agents.schema import AgentProfile
 
 
@@ -226,17 +226,18 @@ class RuntimeConfigController:
         await self.reload_settings(SettingsReload(model_chosen=True))
         self._callbacks.user_picked()
 
-    async def reload_settings(self, command: SettingsReload) -> None:
+    async def reload_settings(self, command: SettingsReload) -> SettingsReceipt:
         """Only a full rescan or a confirmed target can settle an outstanding agent edit."""
         runtime = self._state.runtime
         edit = runtime.pending_agent_edit
         receipt = await SessionSettings(self._services.bus).apply(command)
         if not receipt.applied or edit is None:
-            return
+            return receipt
         target = edit.target
         refreshed = target is not None and receipt.refreshed_agent == (target.name, target.id)
         if command.manual or (edit.action != "scan" and refreshed):
             runtime.confirm_agent_edit(edit)
+        return receipt
 
     def start_agent_profile_switch(self, profile_name: str) -> object:
         """Run :meth:`switch_agent_profile` in a screen worker."""
