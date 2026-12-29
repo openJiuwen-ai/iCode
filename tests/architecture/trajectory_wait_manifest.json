@@ -61,7 +61,7 @@
         ["queue", "await self._queue.get()", "unresolved"]
       ],
       "EventStream._deliver": [
-        ["queue", "await self._queue.put(event)", "unresolved"]
+        ["sync_primitive", "await self._space.wait()", "unresolved"]
       ]
     },
     "chrys.foundation.models.execution_validity": {

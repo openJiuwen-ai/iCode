@@ -1211,7 +1211,11 @@ class ChrysSessionHost:
                 # after release, then let the producer close its stream.
                 raise asyncio.CancelledError
             if self._turn_stream is not None:
-                self._turn_stream.finish(discard=True)
+                if self._active_input is not None:
+                    self._turn_stream.finish(discard=True)
+                else:
+                    # A workflow still owes its reader the paired start and finish events.
+                    self._turn_stream.release_backpressure()
             await self._cancel_startup()
         finally:
             await self._local.close()

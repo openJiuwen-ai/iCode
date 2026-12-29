@@ -4,16 +4,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from chrys.foundation.events import types as events
+from chrys.foundation.events.workflow import WorkflowRunEvent
 from chrys.foundation.platform.files import read_owner_verified_bounded
 from chrys.service.workflows.discovery import MAX_SOURCE_BYTES
 from chrys.service.workflows.layout import SOURCE_FILE, iter_run_dirs, run_dir
 from chrys.service.workflows.orphans import read_run_terminal
-from chrys.service.workflows.records import RunRecord, decode_run_event
+from chrys.service.workflows.records import RunRecord, decode_run_event, run_started_event
 from chrys.service.workflows.store import (
     NODE_RECORD_INPUT,
     NODE_RECORD_OUTPUT,
@@ -24,6 +26,7 @@ from chrys.service.workflows.store import (
     read_node_value,
     read_run_events,
     read_run_header,
+    read_run_input,
     read_run_output,
     read_run_spec,
 )
@@ -45,6 +48,19 @@ class WorkflowRunRecord:
     directory: Path
     header: dict[str, Any]
     terminal: RunTerminal | None = None
+
+    def replay(self) -> Iterator[WorkflowRunEvent]:
+        """Read the start snapshot once, even for a run interrupted before its first journal entry."""
+        records = read_run_events(self.directory).events
+        sequence = next((r.sequence for r in records if r.event_type == RunRecord.RUN_STARTED), 0)
+        yield run_started_event(
+            self.header, read_run_spec(self.directory), read_run_input(self.directory), seq=sequence
+        )
+        for record in records:
+            if record.event_type != RunRecord.RUN_STARTED:
+                event = decode_run_event(record, directory=self.directory)
+                if event is not None:
+                    yield event
 
 
 @dataclass(frozen=True, slots=True)

@@ -349,6 +349,7 @@ class ProgramStatusReporter:
 
     async def on_ask_user_timed_out(self, event: AskUserTimedOut) -> None:
         self._questions.pop(event.request_id, None)
+        self._workflow_asks.pop(event.request_id, None)
         self._refresh()
 
     async def on_invocation_paused(self, event: InvocationPaused) -> None:

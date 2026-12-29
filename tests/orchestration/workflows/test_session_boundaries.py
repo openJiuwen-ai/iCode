@@ -12,7 +12,7 @@ import pytest
 
 import chrys.orchestration.workflows.coordinator as coordinator_module
 from chrys.foundation.config.settings import Settings
-from chrys.foundation.events.types import Event, Warning, WorkflowRunAccepted
+from chrys.foundation.events.types import Event, Warning, WorkflowRunAccepted, WorkflowRunFinished, WorkflowRunStarted
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import atomic_write_owner_only_bytes
 from chrys.orchestration.session_hooks import SessionHookFactory
@@ -172,8 +172,11 @@ async def test_shutdown_while_rendering_an_admission_warning(tmp_path: Path) -> 
     )
     host = _host_with_invalid_hooks(tmp_path, source)
     paused, release = asyncio.Event(), asyncio.Event()
+    lifecycle = []
 
     async def render(event: Event) -> None:
+        if isinstance(event, WorkflowRunStarted | WorkflowRunFinished):
+            lifecycle.append(type(event))
         if isinstance(event, Warning):
             paused.set()
             await release.wait()
@@ -193,6 +196,7 @@ async def test_shutdown_while_rendering_an_admission_warning(tmp_path: Path) -> 
                 await close
             release.set()
             assert (await caller).outcome.value == "cancelled"
+            assert lifecycle == [WorkflowRunStarted, WorkflowRunFinished]
     finally:
         release.set()
         await host.shutdown()

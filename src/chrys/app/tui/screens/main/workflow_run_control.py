@@ -400,7 +400,7 @@ class WorkflowRunControl:
             confirmation[1].finish()
 
     async def on_workflow_event(
-        self, event: WorkflowRunEvent | events.WorkflowRunAccepted | events.WorkflowRunRejected
+        self, event: WorkflowRunEvent | events.WorkflowRunAccepted | events.WorkflowRunRejected | events.AskUserTimedOut
     ) -> None:
         if self.host.closed:
             return
@@ -506,7 +506,6 @@ class WorkflowRunControl:
                     logger.warning("workflow question %s: dropped an answer that does not fit it", request.request_id)
                     self.host.request_refresh()
                     return
-            self._pending_answers.add(request.request_id)
             live = self.host.session_view.projector.run(request.run_id)
             if (
                 answers is not None
@@ -514,6 +513,7 @@ class WorkflowRunControl:
                 and live.finished is None
                 and request.request_id in live.questions
             ):
+                self._pending_answers.add(request.request_id)
                 self.host.spawn(
                     self.host.events.respond(
                         events.WorkflowNodeAnswer(

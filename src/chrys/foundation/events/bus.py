@@ -125,6 +125,7 @@ class _StreamQueue(asyncio.Queue[Event]):
     """Keep control replies in the same FIFO without waiting for their own reader."""
 
     reader: asyncio.Task[object] | None = None
+    draining = False
 
     def is_reader(self) -> bool:
         if self.reader is None:
@@ -133,7 +134,7 @@ class _StreamQueue(asyncio.Queue[Event]):
         return self.reader is asyncio.current_task() or (readers is not None and self.reader in readers)
 
     def full(self) -> bool:
-        return super().full() and not self.is_reader()
+        return not self.draining and super().full() and not self.is_reader()
 
 
 class EventStream:
@@ -143,13 +144,17 @@ class EventStream:
         self._bus = bus
         self._event_types = event_types
         self._queue = _StreamQueue(maxsize=capacity)
+        self._space = asyncio.Event()
         self._warned_high_water = False
 
     async def _deliver(self, event: Event) -> None:
         if self._event_types and not isinstance(event, self._event_types):
             return
+        while self._queue.full():
+            self._space.clear()
+            await self._space.wait()
         try:
-            await self._queue.put(event)
+            self._queue.put_nowait(event)
         except asyncio.QueueShutDown:
             # The reader detached during delivery, e.g. its connection closed.
             return
@@ -173,8 +178,14 @@ class EventStream:
     def reader(self) -> asyncio.Task[object] | None:
         return self._queue.reader
 
+    def release_backpressure(self) -> None:
+        """Let a stopping producer publish its last events even when the reader is paused."""
+        self._queue.draining = True
+        self._space.set()
+
     def finish(self, *, discard: bool = False) -> None:
         """Release publishers. Only a closing host discards undeliverable updates."""
+        self.release_backpressure()
         self._queue.reader = None
         self._queue.shutdown(immediate=discard)
 
@@ -185,6 +196,8 @@ class EventStream:
         if self._queue.maxsize:
             self._queue.reader = asyncio.current_task()
         try:
-            return await self._queue.get()
+            event = await self._queue.get()
+            self._space.set()
+            return event
         except asyncio.QueueShutDown:
             raise StopAsyncIteration from None

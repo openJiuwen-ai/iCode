@@ -45,7 +45,7 @@ from chrys.foundation.events.types import (
     UserMessage,
 )
 from chrys.foundation.models.ask_user import AskUserAnswer
-from chrys.foundation.platform.files import atomic_write_owner_only_text
+from chrys.foundation.platform.files import atomic_write_owner_only_bytes, atomic_write_owner_only_text
 from chrys.orchestration.engine.engine import AgentEngine
 from chrys.orchestration.session_host import ChrysSessionHost
 from chrys.sdk import Cancelled, EndTurn, SetModelProfile, list_workflows
@@ -341,7 +341,8 @@ async def test_workflow_run_matches_sdk_over_real_stdio(tmp_path: Path) -> None:
     from tests.support.workflow_workers import python_workflow
 
     home, workspace, config, source = _workflow_workspace(tmp_path, "demo")
-    source.write_bytes(
+    atomic_write_owner_only_bytes(
+        source,
         python_workflow(
             """import asyncio
 async def echo(value, ctx):
@@ -354,7 +355,7 @@ async def echo(value, ctx):
     return value.text.upper() * 14000
 """,
             "echo",
-        )
+        ),
     )
     host = ChrysSessionHost(
         profile_name="RemoteSmoke",
@@ -510,7 +511,9 @@ async def test_workflow_input_releases_the_session_on_stop(tmp_path: Path, stop:
     from tests.support.workflow_workers import python_workflow
 
     home, workspace, config, source = _workflow_workspace(tmp_path, "question")
-    source.write_bytes(python_workflow("async def ask(value, ctx):\n    return await ctx.ask('Colour?')\n", "ask"))
+    atomic_write_owner_only_bytes(
+        source, python_workflow("async def ask(value, ctx):\n    return await ctx.ask('Colour?')\n", "ask")
+    )
     catalog = WorkflowCatalog(config_dir=config, workdir=workspace)
     catalog.confirm(await catalog.preview("question", trust=True))
     client = _FakeClient()
