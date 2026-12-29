@@ -29,6 +29,8 @@ from chrys.foundation.events.types import (
     TodoListUpdated,
     UsageUpdate,
     Warning,
+    WorkflowNodeAnswer,
+    WorkflowNodeAskUser,
 )
 from chrys.foundation.models.ask_user import AskUserAnswer, AskUserOption, AskUserQuestion
 from chrys.foundation.models.invocations import InvocationOrigin
@@ -1016,3 +1018,33 @@ async def test_missing_backup_rollback_rpc_has_no_success_notification_or_replay
     assert replays == []
     assert client.ext_notifications == []
     assert client.updates == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["unsupported", "transient", "cancelled"])
+async def test_request_input_only_remembers_method_not_found_for_this_connection(failure: str) -> None:
+    async def fail(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if failure == "cancelled":
+            return {"cancelled": True}
+        if failure == "unsupported":
+            raise RequestError.method_not_found(method)
+        raise RequestError.internal_error()
+
+    host = _FakeHost(event_bus=EventBus())
+    server = ChrysAcpServer(_FakeManager(host), initial_vision=False)
+    client = _FakeClient(input_responder=fail)
+    server.on_connect(client)
+    answers: list[AskUserResponse] = []
+    workflow: list[WorkflowNodeAnswer] = []
+    await host.event_bus.subscribe(AskUserResponse, lambda event: _append_async(answers, event))
+    await host.event_bus.subscribe(WorkflowNodeAnswer, lambda event: _append_async(workflow, event))
+    questions = (AskUserQuestion("Which?"),)
+    await server._request_input("s1", QuestionToUser(request_id="a", questions=questions))
+    await server._request_input("s1", WorkflowNodeAskUser(request_id="b", questions=questions, run_id="run"))
+    assert len(client.input_requests) == (1 if failure == "unsupported" else 2)
+    assert [(a.request_id, a.cancelled) for a in answers] == [("a", True)]
+    assert [(a.request_id, a.cancelled) for a in workflow] == [("b", True)]
+
+    server.on_connect(_FakeClient())
+    await server._request_input("s1", QuestionToUser(request_id="c", questions=questions))
+    assert [(a.request_id, a.cancelled) for a in answers] == [("a", True), ("c", False)]

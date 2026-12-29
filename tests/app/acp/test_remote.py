@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -77,3 +78,25 @@ async def test_remote_session_round_trip(tmp_path: Path, monkeypatch: pytest.Mon
                 assert receipt and receipt.session_id == session.session_id
     finally:
         await server.close()
+
+
+@pytest.mark.parametrize(("version", "session_id"), [(999, None), (999, "restore"), (True, None), (1.0, "restore")])
+async def test_incompatible_handshake_never_opens_a_session(tmp_path: Path, version, session_id) -> None:
+    peer = """
+import json, sys
+from pathlib import Path
+request = json.loads(sys.stdin.readline())
+print(json.dumps({"jsonrpc":"2.0", "id": request["id"], "result":{
+    "protocolVersion": json.loads(sys.argv[1]), "agentCapabilities":{"loadSession":True}
+}}), flush=True)
+line = sys.stdin.readline()
+if line:
+    Path(sys.argv[2]).write_text(line, encoding="utf-8")
+"""
+    attempted = tmp_path / "opened"
+    session = RemoteSession(_View(), str(tmp_path), session_id)
+    command = [sys.executable, "-u", "-c", peer, json.dumps(version), str(attempted)]
+    with pytest.raises(ValueError, match="protocol version"):
+        async with session.connect(command):
+            pytest.fail("incompatible peer opened a session")
+    assert not attempted.exists()

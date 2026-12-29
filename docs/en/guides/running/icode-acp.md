@@ -14,6 +14,8 @@ an interactive login. Run this command on your own machine, replacing
 icode remote -C /srv/project -- ssh -T -o BatchMode=yes dev icode acp
 ```
 
+If the host returns an incompatible ACP protocol version, the terminal stops before creating or restoring a session.
+
 To request a sandbox on the host, append `--sandbox` to `icode acp` after the separator. The status line shows the sandbox state reported at connection time.
 
 Everything after `--` is a command you trust. Its standard input and output

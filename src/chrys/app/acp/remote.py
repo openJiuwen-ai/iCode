@@ -20,6 +20,7 @@ from chrys.app.workspace_commands import parse_workspace_command
 from chrys.foundation.models.ask_user import validate_request_input_params
 from chrys.foundation.platform.process import managed_subprocess
 from chrys.foundation.util.session_ids import same_session_id
+from chrys.service.acp_client.protocol import supports_protocol_version
 from chrys.service.acp_client.spawn import StderrCapture
 
 if TYPE_CHECKING:
@@ -45,12 +46,21 @@ class _ConnectionState(InMemoryMessageStateStore):
     def __init__(self) -> None:
         super().__init__()
         self.closed = asyncio.Event()
+        self._initialize_id: int | None = None
 
     def register_outgoing(self, request_id: int, method: str) -> asyncio.Future[Any]:
+        if method == "initialize":
+            self._initialize_id = request_id
         future = super().register_outgoing(request_id, method)
         # A write cancelled in drain never reaches the SDK's await of this reply.
         future.add_done_callback(lambda reply: None if reply.cancelled() else reply.exception())
         return future
+
+    def resolve_outgoing(self, request_id: int, result: Any) -> None:
+        if request_id == self._initialize_id and not supports_protocol_version(result):
+            self.reject_outgoing(request_id, ValueError("The ACP agent returned an unsupported protocol version."))
+            return
+        super().resolve_outgoing(request_id, result)
 
     def reject_all_outgoing(self, error: Any) -> None:
         super().reject_all_outgoing(error)

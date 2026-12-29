@@ -710,7 +710,10 @@ change. When a session's agent file is gone, a full reload falls back to
 
 A receiver rejects unknown fields, wrong nested types, over-cap payloads, and
 malformed metadata. There is no capability negotiation and no single-question
-projection: every peer speaks this shape.
+projection: every peer speaks this shape. If a client returns JSON-RPC
+`-32601` for this callback, the server treats the question as unanswered and
+skips further input requests on this connection. Cancellation and transient
+failures do not disable later questions.
 
 The client returns a fixed-length positional `answers` array:
 

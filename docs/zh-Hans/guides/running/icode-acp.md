@@ -12,6 +12,8 @@
 icode remote -C /srv/project -- ssh -T -o BatchMode=yes dev icode acp
 ```
 
+若远端返回不兼容的 ACP 协议版本，终端会在新建或恢复会话前停止连接。
+
 如需启用远端沙箱，在分隔符 `--` 后的 `icode acp` 末尾添加 `--sandbox`。状态栏显示连接时远端报告的沙箱状态。
 
 只在 `--` 后指定你信任的命令。它的标准输入和输出用于传输 ACP 消息。远端负责执行工具、应用沙箱策略和保存会话。终端仅发送文本，粘贴本地路径只会发送路径文字，不会上传文件。也可以用 `icode remote -C "$PWD" -- icode acp` 在同一台机器上体验双进程运行。
