@@ -144,7 +144,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         self._modal = asyncio.Lock()
         self._tools: dict[str, str] = {}
         self._stopping: asyncio.Task[None] | None = None
-        self._retry_note: str | None = None
+        self._retry_note = ""
         self._turn_warnings: set[str] = set()
 
     def compose(self) -> ComposeResult:
@@ -240,7 +240,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             if self._stopping is not None:
                 self._stopping.cancel()
                 self._stopping = None
-            self._retry_note = None
+            self._retry_note = ""
             self._turn_warnings.clear()
             self._tools.clear()
             # Older peers only report expired questions inside workflows.
@@ -315,7 +315,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                 self.entry.load_text(draft)
         if reason == "cancelled":
             await self.chat.add_interrupted(show_action=False)
-        elif reason is not None and (reason != "refusal" or self._retry_note is None):
+        elif reason is not None:
             await self.chat.add_agent_message("")
 
     async def action_quit(self) -> None:

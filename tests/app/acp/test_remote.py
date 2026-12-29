@@ -248,6 +248,31 @@ sys.stdin.read()
     assert len(view.updates) == 1
 
 
+async def test_workflow_cancel_does_not_move_the_run_reply_boundary() -> None:
+    from chrys.app.acp.remote import _ConnectionState
+
+    state = _ConnectionState()
+    state.register_outgoing(1, "_workflows/run")
+    state.register_outgoing(2, "_workflows/cancel")
+    state.received = 1
+    state.resolve_outgoing(1, {"outcome": "cancelled"})
+    state.received = 2
+    state.resolve_outgoing(2, {"cancelled": True})
+    assert state.reply_boundary == 1
+
+
+async def test_disconnect_during_prompt_waits_for_received_updates() -> None:
+    from chrys.app.acp.remote import _ConnectionState
+
+    state = _ConnectionState()
+    state.register_outgoing(1, "session/prompt")
+    state.received = 1
+    state.reject_all_outgoing(ConnectionError("lost connection"))
+    assert state.reply_boundary == 1
+    state.displayed()
+    assert state.closed.is_set()
+
+
 async def test_completed_reply_survives_peer_exit() -> None:
     peer = (
         _PEER
@@ -256,24 +281,30 @@ send(id=opening["id"], result={"sessionId":"slow"})
 prompt = read()
 chunk(0)
 send(id=prompt["id"], result={"stopReason":"refusal"})
+chunk(1)
 """
     )
 
     class Slow(_View):
         async def update_session(self, update):
-            await release.wait()
-            await super().update_session(update)
+            await release[int(update.content.text)].wait()
+            self.updates.append(update.content.text)
 
-    release = asyncio.Event()
+    release = [asyncio.Event(), asyncio.Event()]
     view = Slow()
     session = RemoteSession(view, "/workspace")
     async with asyncio.timeout(ENGINE_TEST_WAIT_TIMEOUT), session.connect([sys.executable, "-u", "-c", peer]) as closed:
         assert await session.prompt("go") == "refusal"
-        await session._agent._conn._recv_task
-        release.set()
+        reader = session._agent._conn._recv_task
+        assert reader is not None
+        await reader
+        release[0].set()
         await session.drain()
+        # The reply is complete, but EOF must also drain the later notification.
+        assert not closed.is_set()
+        release[1].set()
         await closed.wait()
-        assert len(view.updates) == 1
+        assert view.updates == ["0", "1"]
 
 
 async def test_broken_sender_stops_render_before_discarding_updates(monkeypatch) -> None:

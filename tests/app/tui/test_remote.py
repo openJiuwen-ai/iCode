@@ -383,8 +383,20 @@ async def test_remote_report_unsent_survives_card_remount(replay: bool, status: 
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_cancellation_without_turn_metadata_on_a_standard_peer_keeps_the_prompt() -> None:
-    peer = _PEER + 'reply(read(), stopReason="cancelled")\nreply(read())'
+async def test_peer_without_turn_metadata_keeps_cancelled_prompt_and_separates_retries() -> None:
+    peer = (
+        _PEER
+        + """
+reply(read(), stopReason="cancelled")
+for text, reason in (("Refused.", "refusal"), ("Second answer.", "end_turn")):
+    retry = read()
+    chunk = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
+    params = {"sessionId": str(os.getpid()), "update": chunk}
+    print(json.dumps(dict(jsonrpc="2.0", method="session/update", params=params)), flush=True)
+    reply(retry, stopReason=reason)
+reply(read())
+"""
+    )
     app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
     async with app.run_test() as pilot:
         await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
@@ -394,6 +406,12 @@ async def test_cancellation_without_turn_metadata_on_a_standard_peer_keeps_the_p
         assert app.entry.text == ""
         assert app.chat.query_one(UserMessage).text == "in progress"
         assert isinstance(app.chat.failed_turn_status(), InterruptedMessage)
+
+        for text in ("/retry with a note", "/retry"):
+            app.entry.text = text
+            await pilot.press("enter")
+            await wait_for(lambda: not app._busy)
+        assert [m.format_agent_response_copy() for m in app.chat.query(AgentMessage)] == ["Refused.", "Second answer."]
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)

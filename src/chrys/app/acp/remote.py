@@ -53,7 +53,7 @@ class _ConnectionState(ConnectionMessageStore):
         self.received = self.rendered = self.reply_boundary = 0
         self.progress = asyncio.Event()
         self._eof_timeout: asyncio.TimerHandle | None = None
-        self._initialize_id: int | None = None
+        self._command: tuple[int, str] | None = None
 
     def fail(self, reason: str) -> None:
         if not self.failure:
@@ -70,28 +70,33 @@ class _ConnectionState(ConnectionMessageStore):
             self.fail(f"Remote display failed: {exc}. Check host history before retrying.")
 
     def register_outgoing(self, request_id: int, method: str) -> asyncio.Future[Any]:
-        if method == "initialize":
-            self._initialize_id = request_id
+        # The terminal runs one foreground command. Its cancellation can overlap it.
+        if method != "_workflows/cancel":
+            self._command = (request_id, method)
         return super().register_outgoing(request_id, method)
 
+    def _finish_command(self, request_id: int | None = None) -> None:
+        if self._command is not None and (request_id is None or self._command[0] == request_id):
+            self.reply_boundary = self.received
+            self._command = None
+
     def resolve_outgoing(self, request_id: int, result: Any) -> None:
-        if request_id == self._initialize_id and not supports_protocol_version(result):
+        if self._command == (request_id, "initialize") and not supports_protocol_version(result):
             self.reject_outgoing(request_id, ValueError("The ACP agent returned an unsupported protocol version."))
             return
-        # Capture the boundary in the reader, before a subsequent background
-        # report in the same read can delay completion of this command.
-        self.reply_boundary = self.received
+        self._finish_command(request_id)
         super().resolve_outgoing(request_id, result)
 
     def reject_outgoing(self, request_id: int, error: Any) -> None:
-        self.reply_boundary = self.received
+        self._finish_command(request_id)
         super().reject_outgoing(request_id, error)
 
     def reject_all_outgoing(self, error: Any) -> None:
+        # If the command never got a reply, render its updates before reporting the disconnect.
+        self._finish_command()
         super().reject_all_outgoing(error)
-        # A peer can exit in the same read as its last reply. Give already
-        # received updates a short grace period, never wait on a stuck view.
-        if not self.failure and not self.closed.is_set() and self.rendered < self.reply_boundary:
+        # EOF also owns background updates received after the last reply.
+        if not self.failure and not self.closed.is_set() and self.rendered < self.received:
             self._eof_timeout = asyncio.get_running_loop().call_later(
                 1, self.fail, "Connection closed before remote updates were displayed. Check host history."
             )
@@ -108,7 +113,7 @@ class _ConnectionState(ConnectionMessageStore):
     def displayed(self) -> None:
         self.rendered += 1
         self.progress.set()
-        if self._eof_timeout is not None and self.rendered >= self.reply_boundary:
+        if self._eof_timeout is not None and self.rendered >= self.received:
             self.close()
 
     async def drain(self) -> None:
