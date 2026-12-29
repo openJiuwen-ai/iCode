@@ -163,7 +163,7 @@ class WorkflowRunControl:
             self._model_request = request_id
             self.host.refresh()
             try:
-                await self.host.services.bus.publish(
+                await self.host.events.respond(
                     events.WorkflowModelChangeRequest(
                         session_id=self.host.session_view.selection.session_id,
                         profile_id=model.profile_id,
@@ -341,7 +341,7 @@ class WorkflowRunControl:
         self._forget_tab_run()
         event = prepared.run_request(input_text=draft, request_id=self._pending_run.request_id)
         self.host.refresh()
-        self.host.spawn(self.host.services.bus.publish(event))
+        self.host.spawn(self.host.events.respond(event))
         if panel.code_visible or panel.output_visible:
             self.host.session_view.content.invalidate_source()
         panel.show_graph(focus=True)
@@ -389,7 +389,7 @@ class WorkflowRunControl:
                 and current.run_id == run_id
                 and (run is None or run.finished is None)
             ):
-                self.host.spawn(self.host.services.bus.publish(events.WorkflowCancelRequest(run_id=run_id)))
+                self.host.spawn(self.host.events.respond(events.WorkflowCancelRequest(run_id=run_id)))
             self.host.request_refresh()
 
         self.host.panel.app.push_screen(dialog, confirmed)
@@ -400,7 +400,7 @@ class WorkflowRunControl:
             confirmation[1].finish()
 
     async def on_workflow_event(
-        self, event: WorkflowRunEvent | events.WorkflowRunAccepted | events.WorkflowRunRejected
+        self, event: WorkflowRunEvent | events.WorkflowRunAccepted | events.WorkflowRunRejected | events.AskUserTimedOut
     ) -> None:
         if self.host.closed:
             return
@@ -446,7 +446,7 @@ class WorkflowRunControl:
         self._retried.add(key)
         self.host.request_refresh()
         self.host.spawn(
-            self.host.services.bus.publish(
+            self.host.events.respond(
                 events.WorkflowNodeRetryRequest(
                     run_id=attempt.run_id,
                     node_id=attempt.node_id,
@@ -506,7 +506,6 @@ class WorkflowRunControl:
                     logger.warning("workflow question %s: dropped an answer that does not fit it", request.request_id)
                     self.host.request_refresh()
                     return
-            self._pending_answers.add(request.request_id)
             live = self.host.session_view.projector.run(request.run_id)
             if (
                 answers is not None
@@ -514,8 +513,9 @@ class WorkflowRunControl:
                 and live.finished is None
                 and request.request_id in live.questions
             ):
+                self._pending_answers.add(request.request_id)
                 self.host.spawn(
-                    self.host.services.bus.publish(
+                    self.host.events.respond(
                         events.WorkflowNodeAnswer(
                             run_id=request.run_id,
                             node_id=request.node_id,

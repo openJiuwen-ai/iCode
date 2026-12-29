@@ -43,7 +43,6 @@ from chrys.foundation.events.types import (
 from chrys.foundation.i18n import Localizer
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.workflow_session import WorkflowIdentity, WorkflowSessionSelection, WorkspaceSnapshot
-from chrys.orchestration import session_host
 from chrys.orchestration.session_host import (
     ChrysSessionHost,
     WorkflowRunRejectedError,
@@ -56,6 +55,7 @@ from chrys.service.approval.policy import ApprovalMode
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.schema import AgentProfile
 from chrys.service.state.store import JsonFileStateStore
+from chrys.service.workflows import artifacts
 from chrys.service.workflows.discovery import (
     SOURCE_KIND_BUILTIN,
     SOURCE_KIND_WORKDIR,
@@ -468,6 +468,7 @@ def test_run_passes_the_request_through_and_prints_outputs(
         "input_text": "hello",
         "timeout": 2.5,
         "include_node_activity": True,
+        "standalone": False,
     }
 
 
@@ -513,8 +514,8 @@ def test_run_captured_output_precedes_the_summary_line(
         "load": {"text": "loading\n  step 2 \x1b[2Jdone\n", "truncated": True},
         "native": {"text": "stray print"},
     }
-    read = create_autospec(session_host.read_run_output, return_value=diagnostics)
-    monkeypatch.setattr(session_host, "read_run_output", read)
+    read = create_autospec(artifacts.read_run_output, return_value=diagnostics)
+    monkeypatch.setattr(artifacts, "read_run_output", read)
     fake_host.session_dir = tmp_path
 
     assert workflow_cli.main(["run", "chain", *(["-q"] if quiet else [])]) == 0
@@ -540,8 +541,8 @@ def test_run_with_a_closed_stderr_still_writes_the_report(
     fake_host: type[FakeHost], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     fake_host.result = _result(RunOutcome.COMPLETED)
-    read = create_autospec(session_host.read_run_output, return_value={"native": {"text": "stray print"}})
-    monkeypatch.setattr(session_host, "read_run_output", read)
+    read = create_autospec(artifacts.read_run_output, return_value={"native": {"text": "stray print"}})
+    monkeypatch.setattr(artifacts, "read_run_output", read)
     fake_host.session_dir = tmp_path
     stderr = FailingTextStream()
     monkeypatch.setattr(sys, "stderr", stderr)
@@ -1151,6 +1152,7 @@ async def test_trust_preview_consumes_the_same_deadline_budget_as_the_run(
     clock = create_autospec(time, spec_set=True)
     clock.monotonic.side_effect = [0.0, 1.0, 2.5, 4.0]  # preview consumes 1.5 seconds of the original 25
     monkeypatch.setattr(workflow_cli, "time", clock)
+    monkeypatch.setattr("chrys.orchestration.session_host.time", clock)
     # The real preview and run still start workers under these deadlines: keep both well above a cold start.
     args = workflow_cli.build_parser().parse_args(["run", "chain", "--trust", "--timeout", "25"])
     try:

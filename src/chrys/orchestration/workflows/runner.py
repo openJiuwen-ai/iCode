@@ -38,6 +38,7 @@ from chrys.foundation.events.types import (
     WORKFLOW_NOTICE_DATA_DROPPED,
     WORKFLOW_OUTPUT_EMIT,
     WORKFLOW_OUTPUT_FINAL,
+    AskUserTimedOut,
     WorkflowOutputSummary,
 )
 from chrys.foundation.models.ask_user import AskUserAnswer, AskUserQuestion, validate_ask_user_answers
@@ -231,6 +232,7 @@ class WorkflowRunner:
         resources: AgentNodeResources,
         checkpoint: Callable[[], Awaitable[None]],
         mode: RunMode,
+        pause_on_failure: bool = True,
         timeout: float | None = None,
         trace: WorkflowTrace | None = None,
         load_stdout: CapturedOutput | None = None,
@@ -249,12 +251,14 @@ class WorkflowRunner:
         self._output_attempts: dict[str, int] = {}
         self._record_end: Callable[[WorkflowRunResult], Awaitable[None]] | None = None
         self._run_id = journal.run_id
-        self._scheduler = WorkflowScheduler(admitted.graph, run_id=self._run_id, mode=mode)
+        self._scheduler = WorkflowScheduler(
+            admitted.graph, run_id=self._run_id, mode=mode if pause_on_failure else RunMode.HEADLESS
+        )
         self._lock = asyncio.Lock()
         self._agent_slots = asyncio.BoundedSemaphore(MAX_CONCURRENT_AGENT_ATTEMPTS)
         self._lock_holder: asyncio.Task[Any] | None = None
         self._tasks: set[asyncio.Task[None]] = set()
-        self._aborts: set[asyncio.Task[None]] = set()
+        self._cleanup_tasks: set[asyncio.Task[None]] = set()
         self._invocations: dict[str, str] = {}
         self._shells: dict[str, WorkflowAgentShell] = {}
         self._loops: dict[str, _LoopState] = {}
@@ -288,6 +292,11 @@ class WorkflowRunner:
     def finished(self) -> bool:
         return self._terminal is not None
 
+    @property
+    def accepts_input(self) -> bool:
+        """Stop accepting input as soon as cancellation is requested, before teardown."""
+        return self._run_validity_latch.is_valid
+
     def holds(self, task: asyncio.Task[Any] | None) -> bool:
         """True when *task* is one the run waits for: a subscriber to one of the run's events runs on one.
 
@@ -301,7 +310,7 @@ class WorkflowRunner:
         return (
             task is self._lock_holder
             or task in self._tasks
-            or task in self._aborts
+            or task in self._cleanup_tasks
             or task.get_context().get(_RUNNER_ROLLBACK) is self
             or any(state.rollback_task is task for state in self._loops.values())
             or self._journal.holds(task)
@@ -431,20 +440,31 @@ class WorkflowRunner:
             if not retry_deferred:
                 return
 
-    def answer(self, node_id: str, activation_id: str, request_id: str, answers: tuple[AskUserAnswer, ...]) -> bool:
+    def answer(
+        self,
+        node_id: str,
+        activation_id: str,
+        request_id: str,
+        answers: tuple[AskUserAnswer, ...],
+        *,
+        cancelled: bool = False,
+    ) -> bool:
         """Queue one answer, including from an inline ask subscriber; reject duplicate or invalid admissions.
 
         An invalid answer leaves the ask open, so a corrected one can still follow.
         """
         pending = self._asks.get(request_id)
         if (
-            self._terminal is not None
+            not self.accepts_input
             or pending is None
             or pending.future.done()
             or pending.answering
             or (pending.ref.node_id, pending.ref.activation_id) != (node_id, activation_id)
         ):
             return False
+        # A dismissed prompt from an earlier attempt must not cancel its retry.
+        if cancelled:
+            return self.cancel() is not None
         validated = validate_ask_user_answers(answers, questions=pending.questions)
         if validated is None:
             return False
@@ -481,6 +501,12 @@ class WorkflowRunner:
             return await pending.future
         finally:
             self._asks.pop(request_id, None)
+            if not pending.future.done() or pending.future.cancelled():
+                # A slow frontend may still have the question queued behind node progress.
+                withdrawn = AskUserTimedOut(request_id=request_id, session_id=self._resources.session_id)
+                task = asyncio.create_task(self._resources.bus.publish(withdrawn))
+                self._track_cleanup(task)
+                await finish_close(task)
 
     async def on_emit(self, ref: AttemptRef, ordinal: int, text: str) -> None:
         if not await self._write_emit(ref, ordinal, text):
@@ -625,8 +651,12 @@ class WorkflowRunner:
         if shell is not None:
             cause = self._cause or AbortCause.RUN_TERMINAL
             task = asyncio.create_task(shell.abort(cause), name=f"chrys.workflow.abort.{ref.activation_id}")
-            self._aborts.add(task)
-            task.add_done_callback(self._aborts.discard)
+            self._track_cleanup(task)
+
+    def _track_cleanup(self, task: asyncio.Task[None]) -> None:
+        """Teardown waits for these publishers, so inline subscribers must not wait for the run."""
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
 
     # -- attempts --------------------------------------------------------------------
 
@@ -1265,7 +1295,7 @@ class WorkflowRunner:
         for watch in (self._deadline_task, self._worker_watch):
             if watch is not None:
                 watch.cancel()  # the terminal is settled: nothing waits out the timer, and the close below is no fault
-        live = [task for task in [*self._tasks, *self._aborts] if task is not current]
+        live = [task for task in [*self._tasks, *self._cleanup_tasks] if task is not current]
         if live:
             await asyncio.gather(*live, return_exceptions=True)
         # Every shell, opened or interrupted while opening: close() tolerates both.

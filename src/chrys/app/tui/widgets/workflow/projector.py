@@ -45,7 +45,7 @@ from chrys.foundation.models.turns import sub_agent_reminder_id
 from chrys.foundation.tool_result_metadata import canonical_tool_result_status
 from chrys.service.workflows.transcript import NodeUsage
 
-WORKFLOW_EVENTS = (events.WorkflowRunAccepted, events.WorkflowRunRejected, *WORKFLOW_RUN_EVENTS)
+WORKFLOW_EVENTS = (events.WorkflowRunAccepted, events.WorkflowRunRejected, events.AskUserTimedOut, *WORKFLOW_RUN_EVENTS)
 INVOCATION_EVENTS = (
     events.InvocationStarted,
     events.InvocationSettled,
@@ -162,7 +162,14 @@ class WorkflowProjector:
                 return run
         return None
 
-    def record(self, event: WorkflowRunEvent) -> None:
+    def record(self, event: WorkflowRunEvent | events.AskUserTimedOut) -> None:
+        if isinstance(event, events.AskUserTimedOut):
+            # One Python question can expire while its attempt continues.
+            for run in (self.current, self.previous):
+                if run is not None and run.questions.pop(event.request_id, None) is not None:
+                    run.question_states[event.request_id] = "abandoned"
+                    break
+            return
         if isinstance(event, events.WorkflowRunStarted):
             self.previous, self.current = self.current, ObservedRun(event)
         run = self.run(event.run_id)

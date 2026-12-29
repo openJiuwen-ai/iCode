@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Literal
 
 from chrys.foundation import guard
 from chrys.foundation.events.types import WorkflowPreviewProgress
-from chrys.foundation.models.workflow_session import WorkflowIdentity
+from chrys.foundation.models.workflow_session import WorkflowIdentity, WorkflowModelSelection
 from chrys.foundation.platform.files import can_unlink_owner_verified, secure_unlink_owner_verified
 from chrys.orchestration.workflows.preview import (
     REJECT_NOT_CONFIRMED,
@@ -29,6 +29,7 @@ from chrys.orchestration.workflows.preview import (
     WorkflowPreview,
     WorkflowPreviewError,
     WorkflowTrustDeclined,
+    bind_preview,
     materialize_runtime_sdk,
     preview_workflow,
     worker_bytecode_cache_dir,
@@ -58,7 +59,11 @@ from chrys.service.workflows.discovery import (
 from chrys.service.workflows.ledger import ConfirmationLedger, ledger_path
 
 if TYPE_CHECKING:
+    from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandle
     from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.models.workflow_session import WorkspaceSnapshot
+    from chrys.service.profiles.agents.registry import AgentProfileRegistry
+    from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.workflows.environment import PreparedEnvironment
 
 
@@ -77,6 +82,23 @@ class _Observed:
 
     preview: WorkflowPreview
     shadowing: tuple[_PathState, ...]
+
+
+@dataclass(frozen=True)
+class LoadedPreview:
+    preview: WorkflowPreview
+    catalog: WorkflowCatalog
+    model: WorkflowModelSelection | None = None
+    managed_models: tuple[WorkflowModelSelection, ...] = ()
+    model_error: str = ""
+
+    def needs_binding_review(self, model: WorkflowModelSelection | None) -> bool:
+        from chrys.service.profiles.models.resolver import is_managed_model_id
+
+        return self.model != model and (
+            bool(self.model_error or self.preview.binding_digest)
+            or any(choice and is_managed_model_id(choice.profile_id) for choice in (self.model, model))
+        )
 
 
 class WorkflowCatalog:
@@ -101,6 +123,56 @@ class WorkflowCatalog:
         if include_shadowed:
             for hidden in discovery.shadowed:
                 yield hidden.source, self.title(hidden.source, ledger=ledger) or "", True
+
+    async def needs_bindings(self, preview: WorkflowPreview) -> bool:
+        return bool(preview.source.plugin) or await asyncio.to_thread(self.has_plugins)
+
+    async def resolve_preview(
+        self,
+        preview: WorkflowPreview,
+        *,
+        workspace: WorkspaceSnapshot,
+        selected: WorkflowModelSelection | None,
+        agent_registry: AgentProfileRegistry,
+        model_registry: ModelProfileRegistry | None,
+        settings_handle: SettingsHandle,
+        startup: LoadedSettings,
+        draft_picker: bool = False,
+    ) -> LoadedPreview:
+        """Bind the reviewed graph. Only an editable draft can repair a missing default model."""
+        from chrys.orchestration.workflows.settings import preview_bindings
+        from chrys.service.plugins.runtime import profile_catalog
+        from chrys.service.profiles.models.schema import is_model_profile_selectable
+        from chrys.service.workflows.admission import REJECT_MODEL_UNRESOLVABLE, AdmissionError
+
+        error = ""
+        try:
+            admitted = await preview_bindings(
+                preview.manifest,
+                workflow=preview.source.route,
+                workspace=workspace,
+                selected=selected,
+                agent_registry=agent_registry,
+                model_registry=model_registry,
+                settings_handle=settings_handle,
+                startup=startup,
+            )
+        except AdmissionError as exc:
+            if exc.code != REJECT_MODEL_UNRESOLVABLE or not draft_picker:
+                raise WorkflowPreviewError(exc.code, exc.message) from exc
+            error = exc.message
+            plugins = await asyncio.to_thread(profile_catalog, self.workdir)
+        else:
+            preview = bind_preview(preview, admitted)
+            plugins = admitted.catalog
+        models = ()
+        if draft_picker and plugins:
+            models = tuple(
+                WorkflowModelSelection(model.id, model.name, model.model_id)
+                for model in plugins.models.values()
+                if is_model_profile_selectable(model)
+            )
+        return LoadedPreview(preview, self, selected, models, error)
 
     def has_plugins(self) -> bool:
         from chrys.service.plugins.state import state_file_path

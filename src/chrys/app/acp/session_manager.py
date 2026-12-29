@@ -508,6 +508,12 @@ class ManagedSession:
         """
         return self._turns_reserved > 0
 
+    def owns_event(self, session_id: str | None) -> bool:
+        """Workflow waits live under their own ID on the same host."""
+        return session_id == self.session_id or (
+            session_id is not None and session_id == self.host.active_workflow_session_id
+        )
+
     def reserve_turn(self) -> bool:
         """Admit one turn under this session, refusing a second.
 

@@ -365,7 +365,7 @@ class WorkflowWorkerClient:
         self._projection = asyncio.Condition()
         self._emits: asyncio.Queue[tuple[AttemptRef, int, str] | None] = asyncio.Queue()
         self._ask_tasks: dict[str, set[asyncio.Task[None]]] = defaultdict(set)
-        self._asks: set[asyncio.Task[None]] = set()  # every live ask task, whichever attempt it served
+        self._asks: dict[int, asyncio.Task[None]] = {}  # worker request id → live ask, including cleanup
         self._lost: WorkerLostError | None = None
         self._lost_event = asyncio.Event()
         self._closing: asyncio.Task[None] | None = None
@@ -499,7 +499,7 @@ class WorkflowWorkerClient:
         for task in self._tasks:
             task.cancel()
         # Ask tasks were cancelled by settlement or by _mark_lost; their handlers may still be cleaning up.
-        for task in [*self._tasks, *self._asks]:
+        for task in [*self._tasks, *self._asks.values()]:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
         self._process.close_transports()
@@ -913,6 +913,13 @@ class WorkflowWorkerClient:
                 self._hello.set_result(_hello_from_wire(params))
         elif method == Method.EMIT:
             self._on_emit(params)
+        elif method == Method.WITHDRAW_ASK:
+            request_id = params.get("request_id")
+            if not isinstance(request_id, int) or isinstance(request_id, bool):
+                raise ProtocolError("withdraw_ask needs an int request_id.")
+            task = self._asks.get(request_id)
+            if task is not None:
+                task.cancel()
 
     def _settle_attempt(self, key: str) -> None:
         self._terminal.add(key)
@@ -958,12 +965,12 @@ class WorkflowWorkerClient:
             return
         task = self._loop.create_task(self._serve_ask(request_id, ref, questions), name="chrys.workflow.worker.ask")
         self._ask_tasks[key].add(task)
-        self._asks.add(task)
-        task.add_done_callback(lambda done, key=key: self._forget_ask(key, done))
+        self._asks[request_id] = task
+        task.add_done_callback(lambda done: self._forget_ask(key, request_id, done))
 
-    def _forget_ask(self, key: str, task: asyncio.Task[None]) -> None:
+    def _forget_ask(self, key: str, request_id: int, task: asyncio.Task[None]) -> None:
         self._ask_tasks[key].discard(task)
-        self._asks.discard(task)
+        self._asks.pop(request_id)
 
     async def _serve_ask(self, request_id: int, ref: AttemptRef, questions: tuple[AskUserQuestion, ...]) -> None:
         if self._ask_handler is None:

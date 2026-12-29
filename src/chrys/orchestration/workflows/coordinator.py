@@ -177,7 +177,7 @@ class WorkflowCoordinator:
         self._turn_state = turn_state
         self._settings_handle = settings_handle
         self._allow_git_writes = lambda: settings_handle.settings.approval_allow_git_writes
-        self._startup_settings = settings_handle.loaded
+        self.startup_settings: Final = settings_handle.loaded
         self._agent_registry = agent_registry
         self._model_registry = model_registry
         self._mode = RunMode.INTERACTIVE if allow_user_interaction else RunMode.HEADLESS
@@ -196,6 +196,15 @@ class WorkflowCoordinator:
     @property
     def active_run_id(self) -> str | None:
         return self._active.execution.run_id if self._active is not None else None
+
+    def accepts_input(self, run_id: str) -> bool:
+        runner = self._active.runner if self._active is not None else None
+        return runner is not None and runner.run_id == run_id and runner.accepts_input
+
+    @property
+    def active_session_id(self) -> str | None:
+        owner = self._active.owner if self._active is not None else None
+        return owner.session.session_id if owner is not None else None
 
     @property
     def active_request_id(self) -> str | None:
@@ -442,7 +451,9 @@ class WorkflowCoordinator:
         active = self._active
         if active is None or active.runner is None or event.run_id != active.execution.run_id:
             return
-        if not active.runner.answer(event.node_id, event.activation_id, event.request_id, event.answers):
+        if not active.runner.answer(
+            event.node_id, event.activation_id, event.request_id, event.answers, cancelled=event.cancelled
+        ):
             logger.info("workflow run %s: no open ask accepts answer %s", event.run_id, event.request_id)
 
     async def on_retry(self, event: WorkflowNodeRetryRequest) -> None:
@@ -571,7 +582,12 @@ class WorkflowCoordinator:
         finally:
             try:
                 if active.owner is not None:
-                    await active.owner.close()
+                    try:
+                        # End one-shot sessions while their recorder and session guard are still open.
+                        if event.standalone and not active.owner.restoring and active.owner.hooks_transferred:
+                            await self._hooks.release(active.owner.require_session_id())
+                    finally:
+                        await active.owner.close()
             finally:
                 self._turn_state.lease.end_workflow(execution)
                 if self._active is active:
@@ -581,7 +597,7 @@ class WorkflowCoordinator:
             logger.debug("workflow run %s released the execution lease (session %s)", execution.run_id, session_id)
 
     async def _load_run_settings(self, workdir: Path, *, request_id: str) -> Settings:
-        effective = await load_workflow_settings(workdir, startup=self._startup_settings, handle=self._settings_handle)
+        effective = await load_workflow_settings(workdir, startup=self.startup_settings, handle=self._settings_handle)
         for warning in settings_warning_events(effective):
             await self._bus.publish(replace(warning, request_id=request_id))
         return effective.settings
@@ -823,6 +839,7 @@ class WorkflowCoordinator:
             resources=resources,
             checkpoint=owner.checkpoint,
             mode=self._mode,
+            pause_on_failure=not event.standalone,
             timeout=event.timeout if event.timeout > 0 else None,
             trace=WorkflowTrace(owner.trajectory.context(), run_id=execution.run_id, workflow_id=source.workflow_id),
         )

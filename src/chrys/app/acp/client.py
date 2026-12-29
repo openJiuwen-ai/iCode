@@ -90,6 +90,13 @@ class SessionExtensions:
             ),
         )
 
+    async def run_workflow(self, workflow_id: str, *, input_text: str = "", timeout: float = 0.0) -> dict[str, Any]:
+        """Run a built-in or previously confirmed workflow in the session workspace."""
+        return await self._call("workflows/run", workflowId=workflow_id, input=input_text, timeout=timeout)
+
+    async def cancel_workflow(self, run_id: str) -> bool:
+        return (await self._call("workflows/cancel", runId=run_id))["cancelled"]
+
     async def preview_rollback(self, target_turn: int) -> RollbackPreview:
         data = await self._call(_PREVIEW, targetTurn=target_turn)
         if data["sessionId"] != self._session_id or data["targetTurn"] != target_turn:

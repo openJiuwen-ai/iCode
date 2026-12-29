@@ -22,6 +22,7 @@ from chrys.service.state.store import JsonFileStateStore
 from chrys.service.workflows.outcomes import RunOutcome
 from tests.orchestration.workflows._hosting import (
     confirm,
+    install_workflow_model,
     make_host,
     make_profile,
     make_workdir,
@@ -42,6 +43,7 @@ async def test_chat_model_switch_does_not_change_workflow_node_bindings(
         [MockChatClient(responses=[]), *[MockChatClient(responses=[MockResponse(text="done")]) for _ in range(4)]],
     )
     project = make_workdir(tmp_path)
+    install_workflow_model(tmp_path, project)  # Preview resolves bindings in a plugin workspace.
     write_workflow(
         project,
         "review",
@@ -69,14 +71,20 @@ async def test_chat_model_switch_does_not_change_workflow_node_bindings(
         workflow_session_id = host.workflow_session_id
         await host.event_bus.publish(SetModelProfile(profile_id="chat-model"), raise_handler_errors=True)
         assert host.engine.settings.model_profile_override == "chat-model"
+        prepared, _ = await host.prepare_workflow_run(
+            host.workflow_target("review", new_session=True), trust=True, binding_digest=None, timeout=0
+        )
         # Embedders can also use runtime overrides. Those are still Chat-owned.
         host.engine.settings_handle.override(model_profile_override="chat-model", model_profile="chat-model")
         second, after = await run(host, "review")
         assert first.outcome is second.outcome is RunOutcome.COMPLETED
         assert host.workflow_session_id == workflow_session_id
-        for events in (before, after):
-            started = of_type(events, WorkflowRunStarted)[0]
-            assert {node["node_id"]: node["model_profile_id"] for node in started.resolved_nodes} == {
+        for nodes in (
+            of_type(before, WorkflowRunStarted)[0].resolved_nodes,
+            prepared.preview.resolved_nodes,
+            of_type(after, WorkflowRunStarted)[0].resolved_nodes,
+        ):
+            assert {node["node_id"]: node["model_profile_id"] for node in nodes} == {
                 "bound": "bound-model",
                 "fallback": "mock-profile",
             }

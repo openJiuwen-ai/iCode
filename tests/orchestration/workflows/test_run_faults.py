@@ -23,6 +23,7 @@ import chrys.service.workflows.environment as environment_module
 import chrys.service.workflows.store as store_module
 from chrys.foundation.errors.provider import ProviderResponseError
 from chrys.foundation.events.types import (
+    AskUserTimedOut,
     Error,
     Event,
     InvocationProgress,
@@ -646,8 +647,9 @@ async def test_shutdown_during_a_run_cancels_it_as_a_shutdown(tmp_path: Path, mo
     assert host.engine.workflows.active_run_id is None
 
 
+@pytest.mark.parametrize("asynchronous", [False, True])
 async def test_progress_failure_releases_workflow_before_returning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, asynchronous: bool
 ) -> None:
     patch_runtime(monkeypatch, [MockChatClient(responses=[])])
     workers = _track_workers(monkeypatch)
@@ -659,10 +661,15 @@ async def test_progress_failure_releases_workflow_before_returning(
         if isinstance(event, WorkflowRunStarted):
             raise ConnectionError("progress consumer disconnected")
 
+    async def send(event):
+        disconnected(event)
+
     try:
         await confirm(host, "sleeper")
         with pytest.raises(ConnectionError, match="progress consumer disconnected"):
-            await host.run_workflow_until_final(host.workflow_target("sleeper"), on_event=disconnected)
+            await host.run_workflow_until_final(
+                host.workflow_target("sleeper"), on_event=send if asynchronous else disconnected
+            )
         assert host.engine.execution() == ExecutionSnapshot("idle")
         assert host.engine.workflows.active_run_id is None
         await _workers_gone(workers)
@@ -810,8 +817,9 @@ async def test_a_shutdown_behind_a_queued_request_answers_it_and_frees_the_lease
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+@pytest.mark.parametrize("session_stop", [False, True], ids=["workflow", "session"])
 async def test_a_cancel_during_admission_rejects_without_waiting_for_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_stop: bool
 ) -> None:
     patch_runtime(monkeypatch, [MockChatClient(responses=[])])
     workers = _track_workers(monkeypatch)
@@ -843,8 +851,11 @@ async def test_a_cancel_during_admission_rejects_without_waiting_for_admission(
             )
             run_id = host.engine.workflows.active_run_id
             assert run_id is not None
-            await host.cancel_workflow()
-            await host.cancel_workflow()  # repeated cancellation must not interrupt cleanup or the reply
+            if session_stop:
+                await host.cancel_current_turn()
+            else:
+                await host.cancel_workflow()
+                await host.cancel_workflow()  # repeated cancellation must not interrupt cleanup or the reply
             await wait_for(
                 lambda: host.engine.workflows.active_run_id is None,
                 description="cancelled admission released its lease",
@@ -1452,6 +1463,29 @@ async def test_a_replayed_acceptance_for_an_earlier_request_is_not_narrated_as_t
         await host.shutdown()
 
 
+async def test_workflow_drains_progress_while_a_request_subscriber_waits_for_completion(tmp_path: Path) -> None:
+    project = make_workdir(tmp_path)
+    burst = python_workflow(
+        "async def emit(value, ctx):\n    for i in range(100):\n        ctx.emit(str(i))\n    return 'ok'\n", "emit"
+    )
+    write_workflow(project, "burst", burst)
+    host = make_host(tmp_path, project=project)
+
+    async def wait_for_run(_request: WorkflowRunRequest) -> None:
+        await host.engine.workflows.wait_idle()
+
+    try:
+        await host.engine.prepare()
+        await confirm(host, "burst")
+        await host.event_bus.subscribe(WorkflowRunRequest, wait_for_run)
+        async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+            result, events = await run(host, "burst")
+        assert result.outcome.value == "completed"
+        assert [e.ordinal for e in of_type(events, WorkflowNodeOutput) if e.kind == "emit"] == list(range(1, 101))
+    finally:
+        await host.shutdown()
+
+
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_a_caller_cancelled_while_its_request_is_still_being_published_gives_up_its_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1490,6 +1524,11 @@ async def test_a_caller_cancelled_while_its_request_is_still_being_published_giv
                 description="the node is running",
                 timeout=ENGINE_TEST_WAIT_TIMEOUT,
             )
+            await wait_for(
+                lambda: host.workflow_session_id,
+                description="the host consumes acceptance while publication is held",
+                timeout=ENGINE_TEST_WAIT_TIMEOUT,
+            )
             run_id = host.engine.workflows.active_run_id
             assert run_id is not None
             caller.cancel()
@@ -1501,7 +1540,7 @@ async def test_a_caller_cancelled_while_its_request_is_still_being_published_giv
                 (run_id, "cancelled", "shutdown")
             ]
         release.set()
-        result, _events = await run(host, "chain", input_text="next")
+        result, _events = await run(host, "chain", input_text="next", new_session=True)
         assert result.outcome.value == "completed"
     finally:
         release.set()
@@ -1709,6 +1748,7 @@ def _any(event: Event) -> bool:
         ),
         pytest.param(EMITTER_SECOND, WorkflowNodeOutput, _output("emit"), False, id="emit: by the worker's task"),
         pytest.param(ASKER, WorkflowNodeAskUser, _any, True, id="ask: by the worker's ask task"),
+        pytest.param(ASKER, AskUserTimedOut, _any, True, id="withdrawal: by the ask cleanup task"),
     ],
 )
 async def test_a_shutdown_awaited_inside_a_run_event_handler_does_not_deadlock_the_run(
@@ -1721,8 +1761,7 @@ async def test_a_shutdown_awaited_inside_a_run_event_handler_does_not_deadlock_t
 ) -> None:
     """The engine cannot wait the run out from inside the run's own event: the shutdown returns, the queued cancel ends it.
 
-    Every run event is published under a lock the cancel needs: scheduler events under the runner's, outputs
-    and asks under the journal's alone; the second node of each source is still to run when the cancel lands.
+    The run waits for scheduler and journal publishers as well as pending question withdrawals.
     """
     patch_runtime(monkeypatch, [MockChatClient(responses=[])])
     workers = _track_workers(monkeypatch)
@@ -1736,6 +1775,12 @@ async def test_a_shutdown_awaited_inside_a_run_event_handler_does_not_deadlock_t
             await host.shutdown()  # waited on from within, this run could never end
             shut_down.set()
 
+    if event_type is AskUserTimedOut:
+
+        async def abandon_on_ask(_event: WorkflowNodeAskUser) -> None:
+            await host.engine.workflows.abandon_active()
+
+        await host.event_bus.subscribe(WorkflowNodeAskUser, abandon_on_ask)
     await host.event_bus.subscribe(event_type, _shutdown_inline)
     try:
         await confirm(host, "sleeper")
