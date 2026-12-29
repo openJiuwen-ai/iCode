@@ -109,7 +109,7 @@ def validate_agent_spec(spec: AcpAgentSpec) -> None:
 class StderrCapture:
     """Quota-bounded owner-only stderr log plus a small diagnostics tail."""
 
-    def __init__(self, reader: asyncio.StreamReader, path: Path) -> None:
+    def __init__(self, reader: asyncio.StreamReader, path: Path | None = None) -> None:
         self._reader = reader
         self._path = path
         self._tail = bytearray()
@@ -129,14 +129,15 @@ class StderrCapture:
     def start(self) -> None:
         if self._task is not None:
             raise RuntimeError("stderr capture already started")
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            fd = secure_open_owner_only(self._path, write=True, create=True, truncate=True)
-        except SecureFileError as exc:
-            if exc.errno not in {errno.EEXIST, 80, 183}:
-                raise
-            fd = secure_open_owner_only(self._path, write=True, truncate=True)
-        self._file = os.fdopen(fd, "wb", closefd=True)
+        if self._path is not None:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                fd = secure_open_owner_only(self._path, write=True, create=True, truncate=True)
+            except SecureFileError as exc:
+                if exc.errno not in {errno.EEXIST, 80, 183}:
+                    raise
+                fd = secure_open_owner_only(self._path, write=True, truncate=True)
+            self._file = os.fdopen(fd, "wb", closefd=True)
         self._task = asyncio.create_task(self._run(), name="chrys.acp.stderr")
 
     async def _run(self) -> None:

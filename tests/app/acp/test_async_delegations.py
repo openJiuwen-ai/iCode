@@ -229,6 +229,9 @@ async def test_parallel_child_decisions_never_block_sibling_or_resume_parent(jud
         await wait_for(lambda: (one.tool_call_id, "failed") in statuses())
         assert not turn.done()
         await bus.publish(AskUserTimedOut(session_id="s1", request_id="q"))
+        await wait_for(
+            lambda: ("chrys/input_withdrawn", {"sessionId": "s1", "requestId": "q"}) in client.ext_notifications
+        )
         release.set()
         await asyncio.wait_for(turn, 5)
     assert statuses().count((one.tool_call_id, "failed")) == statuses().count((two.tool_call_id, "completed")) == 1

@@ -25,6 +25,7 @@ from chrys.foundation.events.types import (
     ApprovalModeUpdated,
     ApprovalRequest,
     ApprovalReviewed,
+    AskUserTimedOut,
     CompactionFinished,
     CompactionStarted,
     ContextCompressed,
@@ -72,6 +73,7 @@ from chrys.foundation.events.types import (
     UserMessage,
     UserRetry,
     Warning,
+    WorkflowNodeAnswered,
     WorkflowNodeAskUser,
     WorkflowNodeStateChanged,
     WorkflowRunAccepted,
@@ -125,6 +127,7 @@ from chrys.service.state.store import AmbiguousSessionIdError as AmbiguousSessio
 from chrys.service.state.store import JsonFileStateStore, SessionTranscript, StartupSessionInUseError, StateStore
 from chrys.service.workflows.artifacts import WorkflowRunFiles
 from chrys.service.workflows.discovery import Discovery
+from chrys.service.workflows.graph import ManifestWarning
 from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED
 from chrys.service.workspaces.registry import RegistrySnapshot
 
@@ -960,7 +963,13 @@ class ChrysSessionHost:
         return PreparedWorkflow(target, preview)
 
     async def prepare_workflow_run(
-        self, target: WorkflowTarget, *, trust: bool, binding_digest: str | None, timeout: float
+        self,
+        target: WorkflowTarget,
+        *,
+        trust: bool,
+        binding_digest: str | None,
+        timeout: float,
+        on_warning: Callable[[ManifestWarning], None] | None = None,
     ) -> tuple[PreparedWorkflow, float]:
         """Apply explicit local approvals and return the remaining run budget."""
         started = time.monotonic()
@@ -974,6 +983,9 @@ class ChrysSessionHost:
             raise WorkflowRunTimeoutError("Workflow run timed out during preview.") from exc
         if not self.workflow_catalog.confirm_prepared(prepared.preview, trust=trust, binding_digest=binding_digest):
             raise WorkflowBindingReviewRequired(prepared)
+        if on_warning is not None:
+            for warning in prepared.preview.warnings:
+                on_warning(warning)
         if timeout:
             timeout -= time.monotonic() - started
             if timeout <= 0:
@@ -1022,7 +1034,7 @@ class ChrysSessionHost:
             raise RuntimeError(error_message)
         async with (
             self._run_lock,
-            self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY) as stream,
+            self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, AskUserTimedOut, capacity=_TURN_EVENT_CAPACITY) as stream,
         ):
             self._load_registries_if_needed()
             await self._engine.prepare()
@@ -1036,6 +1048,7 @@ class ChrysSessionHost:
             run_id: str | None = None
             execution_session_id: str | None = None
             owned_invocations: set[str] = set()
+            questions: set[str] = set()
             admission_warnings: list[Warning] = []
             rejected = False
             finished = False
@@ -1067,7 +1080,12 @@ class ChrysSessionHost:
             try:
                 async for event in stream:
                     node_activity = include_node_activity and allows_workflow_node_event(event)
-                    if not node_activity and not allows_headless_event(event):
+                    # Withdrawals carry no run ID. Only forward those for questions we delivered.
+                    if isinstance(event, AskUserTimedOut):
+                        if event.request_id not in questions:
+                            continue
+                        questions.remove(event.request_id)
+                    elif not node_activity and not allows_headless_event(event):
                         continue
                     if isinstance(event, WorkflowRunAccepted | WorkflowRunRejected):
                         if event.request_id != request_id:
@@ -1108,6 +1126,10 @@ class ChrysSessionHost:
                         event, WorkflowNodeAskUser | QuestionToUser | ApprovalRequest
                     ) and not self._engine.workflows.accepts_input(run_id):
                         continue
+                    if isinstance(event, WorkflowNodeAskUser | QuestionToUser):
+                        questions.add(event.request_id)
+                    elif isinstance(event, WorkflowNodeAnswered):
+                        questions.discard(event.request_id)
                     if isinstance(event, WorkflowNodeStateChanged) and event.invocation_id:
                         owned_invocations.add(event.invocation_id)
                     if (

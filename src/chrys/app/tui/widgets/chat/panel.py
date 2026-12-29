@@ -11,8 +11,8 @@ from __future__ import annotations
 import itertools
 import logging
 from asyncio import Lock
-from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
-from contextlib import nullcontext
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Sequence
+from contextlib import asynccontextmanager, nullcontext
 from fractions import Fraction
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -2592,6 +2592,23 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         """Mark live TOC entries in the backend turn range as compressed."""
         return self._toc.mark_turn_range_compressed(turn_range)
 
+    @asynccontextmanager
+    async def pending_prompt(self, text: str, *, cancelled: Callable[[], bool]) -> AsyncGenerator[None]:
+        """Keep the previous retry status until the new prompt has a turn."""
+        previous = self.failed_turn_status()
+        if previous is not None:
+            previous.display = False
+        try:
+            await self.add_user_message(text, preserve_status=True)
+            yield
+        finally:
+            if cancelled():
+                await self._live_renderer.discard_pending_prompt()
+                if previous is not None:
+                    previous.display = True
+            elif previous is not None:
+                await self.remove_transcript_widget(previous)
+
     async def add_user_message(
         self,
         text: str,
@@ -2601,6 +2618,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         contents: list[Any] | None = None,
         item_id: str | None = None,
         client_message_id: str | None = None,
+        preserve_status: bool = False,
     ) -> None:
         """Display a user message."""
         process = self._process_controller
@@ -2615,6 +2633,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
                     contents=contents,
                     item_id=item_id,
                     client_message_id=client_message_id,
+                    preserve_status=preserve_status,
                 )
                 if is_injection and not self.agent_running:
                     # A detached delivery can finish after the turn's completion event.
@@ -3200,11 +3219,13 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         await self._live_renderer.remove_system(key)
         self._sync_waiting_row()
 
-    async def add_interrupted(self, reason: MessageRef | str | None = None, source: str = "user") -> None:
+    async def add_interrupted(
+        self, reason: MessageRef | str | None = None, source: str = "user", *, show_action: bool = True
+    ) -> None:
         """Display an interruption notice, replacing any trailing error/interrupted widget."""
         async with self._turn_completion_lock:
             with self.app.batch_update():
-                await self._live_renderer.add_interrupted(reason, source)
+                await self._live_renderer.add_interrupted(reason, source, show_action=show_action)
                 preserved_folds = self._process_controller.section_fold_states() if source == "user" else None
                 await self._end_live_process(preserved_folds)
 

@@ -3000,7 +3000,7 @@
       ],
       "ChrysSessionHost.iter_workflow_events": [
         ["sync_primitive", "async with self._run_lock", "unresolved"],
-        ["async_context", "async with self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY)", "unresolved"],
+        ["async_context", "async with self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, AskUserTimedOut, capacity=_TURN_EVENT_CAPACITY)", "unresolved"],
         ["awaitable", "await self._engine.prepare()", "unresolved"],
         ["async_iteration", "async for event in stream", "unresolved"],
         ["future", "await deadline_task", "unresolved"],

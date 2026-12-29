@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.guard import GuardStatus
 from chrys.sdk import ApprovalModeResult, RollbackPreview, WorkflowSummary
 from chrys.service.workflows.discovery import SkippedSource
 
@@ -28,6 +29,11 @@ class SessionExtensions:
         api = (metadata or {}).get("chrys")
         supported = api if isinstance(api, dict) and api.get("apiVersion") == 2 else {}
         self.mode_result = supported.get("modeResult") is True
+        sandbox = supported.get("sandbox") or {}
+        self.sandbox = GuardStatus(state=sandbox.get("state", "inactive"), requested=sandbox.get("requested") is True)
+        notifications = supported.get("notifications")
+        self.turn_started = isinstance(notifications, list) and "chrys/turn_started" in notifications
+        self.input_withdrawal = isinstance(notifications, list) and "chrys/input_withdrawn" in notifications
         methods = supported.get("methods")
         self.methods = frozenset(m for m in methods if isinstance(m, str)) if isinstance(methods, list) else frozenset()
 
