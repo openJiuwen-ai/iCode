@@ -216,13 +216,13 @@ async def test_delayed_consumption_preserves_the_next_edit(
         publish = session.bus.publish
         results = []
 
-        async def delay(event: ev.Event, *, raise_handler_errors: bool = False) -> None:
+        async def delay(event: ev.Event, **options: bool) -> None:
             if isinstance(event, ev.UserInjectResult):
                 results.append(event)
                 await outcome.pass_through()
             if edit == "withdraw" and isinstance(event, ev.InvocationMessage) and event.is_final:
                 await terminal.pass_through()
-            await publish(event, raise_handler_errors=raise_handler_errors)
+            await publish(event, **options)
             if isinstance(event, ev.UserInjectResult):
                 delivered.set()
 

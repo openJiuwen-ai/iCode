@@ -674,7 +674,7 @@ class SuggestionHandler:
     # Trigger handlers (called by thin @on forwarders in MainScreen)
     # -------------------------------------------------------------- #
 
-    def on_slash_triggered(self) -> None:
+    def on_slash_triggered(self, *, refresh: bool = True) -> None:
         """Show slash command suggestions, then reread prompt shortcuts in the background."""
         self._show_suggestions("commands", self._all_command_items(), disabled=self._disabled_commands())
         # A burst of keys can reach the text area before this trigger is handled.
@@ -683,9 +683,10 @@ class SuggestionHandler:
         self.command_query = text
         if text not in ("/", "\uff0f"):
             self.on_text_changed(text)
-        self.refresh_prompt_shortcuts()
+        if refresh:
+            self.refresh_prompt_shortcuts()
 
-    def on_slash_query_changed(self, text: str) -> None:
+    def on_slash_query_changed(self, text: str, *, refresh: bool = True) -> None:
         """Reopen the command list for a ``/name`` draft when the list would stay open for it.
 
         Uses the same test that keeps an open list open, so a path or comment
@@ -700,7 +701,7 @@ class SuggestionHandler:
         ):
             return
         # Opening filters by the live draft.
-        self.on_slash_triggered()
+        self.on_slash_triggered(refresh=refresh)
 
     def _exact_command_value(self, query: str, typed: TypedName) -> str | None:
         """The row a fully typed name would run: the one :meth:`resolve_typed_name` names.

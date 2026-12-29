@@ -773,3 +773,42 @@ async def test_running_expansion_during_refresh(
             answer.release()
         await _assert_delivery(session, tmp_path, body)
         assert not session.seen.of(ev.SessionNew)
+
+
+@pytest.mark.parametrize("gesture", ["type", "paste", "enter_escape", "escape_enter"])
+async def test_shortcut_navigation_in_one_key_burst(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gesture: str
+) -> None:
+    _global_shortcut("zzone", "First body")
+    _global_shortcut("zzonetwo", "Second body")
+    app, published = await _app_with_bus(tmp_path, direct_send=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat = await _sendable(pilot, monkeypatch)
+        handler = main._suggestions
+        await wait_for(lambda: handler._shortcuts() is not None, pilot=pilot, description="startup cache")
+        if gesture in ("type", "paste"):
+            assert not _list_open(main)
+            if gesture == "paste":
+                app.post_message(events.Paste("/zzone"))
+            else:
+                for char in "/zzone":
+                    app.post_message(events.Key("slash" if char == "/" else char, char))
+            app.post_message(events.Key("down", None))
+        else:
+            await _open_list(pilot, main, chat, "/zzone")
+            await wait_for(lambda: handler._prompt_shortcuts_loading is None, pilot=pilot, description="list ready")
+            await pilot.press("down")
+            assert _list(main).chosen_value == "/zzonetwo"
+
+        if gesture == "escape_enter":
+            app.post_message(events.Key("escape", None))
+        app.post_message(events.Key("enter", None))
+        if gesture == "enter_escape":
+            app.post_message(events.Key("escape", None))
+        await pilot.pause()
+        if gesture == "escape_enter":
+            assert published.described() == [("UserMessage", "First body")]
+        else:
+            assert not published.events
+            assert chat.text == "Second body"
+            assert not _list_open(main)

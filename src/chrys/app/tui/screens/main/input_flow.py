@@ -210,7 +210,8 @@ class InputFlowController:
             return self.cancel_pending_injection()
         if not submit.withdrawn:
             submit.withdrawn = True
-            self._start_worker(partial(self._inputs.withdraw, submit.message_id))
+            if submit.publisher is not None:
+                self._start_worker(partial(self._inputs.withdraw, submit.message_id))
         return True
 
     def _claim_submit(self, text: str, *, kind: SubmitKind, draft: ChatDraft | None = None) -> bool:
@@ -234,6 +235,14 @@ class InputFlowController:
         # Native shortcuts lose their owner outside the original session and folder.
         generation, cwd = self.place() if draft is not None and draft.owner is not None else (0, "")
         self._state.submit.begin(text, kind=kind, draft=draft, session_generation=generation, cwd=cwd)
+        # Direct sends give up the composer before the worker runs. Esc owns that gap too.
+        if (
+            kind == "turn"
+            and draft is not None
+            and draft.owner is not None
+            and (draft.is_managed_shortcut or shell_commands(text))
+        ):
+            self._state.submit.message_id = uuid4().hex[:12]
 
     def place(self) -> tuple[int, str]:
         """The engine's session generation and the working folder, now: where a prompt shortcut's draft is its own."""
@@ -282,12 +291,14 @@ class InputFlowController:
     async def _send_claimed(self, text: str, draft: ChatDraft | None) -> None:
         submit = self._state.submit
         ref = _shortcut_ref(draft)
-        if ref is not None and (ref.plugin_pin is not None or shell_commands(text)):
-            submit.message_id = uuid4().hex[:12]
         event = UserMessage(text=text, injection_id=submit.message_id, prompt_shortcut=ref)
         receipt = None
         try:
-            if not self._still_valid() or (submit.direct is not None and self._state.run.agent_running):
+            if (
+                submit.withdrawn
+                or not self._still_valid()
+                or (submit.direct is not None and self._state.run.agent_running)
+            ):
                 return
             switch = self._pending_switch(draft) if draft is not None else None
             if (switch is None or await self._switch_session(switch)) and not submit.withdrawn and self._still_valid():
@@ -613,7 +624,10 @@ class InputFlowController:
                     await self._finish_unrendered()
                     return
                 self._state.run.pending_retry_note = (
-                    (receipt.client_message_id, self._state.submit.direct or self._state.submit.draft or ChatDraft(text))
+                    (
+                        receipt.client_message_id,
+                        self._state.submit.direct or self._state.submit.draft or ChatDraft(text),
+                    )
                     if receipt.client_message_id
                     else None
                 )

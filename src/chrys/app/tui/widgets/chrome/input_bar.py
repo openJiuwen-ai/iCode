@@ -872,6 +872,7 @@ class InputBar(Widget):
         **kwargs: Any,
     ) -> None:
         self._draft_revision = 0
+        self._dismissed_revision = -1
         self._queue_generation = 0
         self._run_generation = 0
         self._locale_controller = locale_controller
@@ -901,6 +902,8 @@ class InputBar(Widget):
 
     def set_suggestions_active(self, active: bool, mode: str = "") -> None:
         """Set suggestion-active state on both InputBar and _ChatTextArea."""
+        if self._suggestions_active and not active:
+            self._dismissed_revision = self._draft_revision
         self._suggestions_active = active
         self._suggestion_mode = mode
         text_area = self.query_one("#chat-input", _ChatTextArea)
@@ -1938,6 +1941,19 @@ class InputBar(Widget):
         result = ta.replace(replacement, document.get_location_from_index(start), document.end)
         with ta.programmatic_cursor():
             ta.move_cursor(result.end_location)
+
+    def after_draft_keys(self, callback: Callable[[], None]) -> None:
+        """Order an action with keys already posted to the editor."""
+        self.query_one("#chat-input", _ChatTextArea).call_later(callback)
+
+    @property
+    def pending_slash_query(self) -> bool:
+        """An arrow can open a new query, but never reopen a dismissed or recalled draft."""
+        area = self.query_one("#chat-input", _ChatTextArea)
+        if area._history_browsing or self._draft_revision == self._dismissed_revision:
+            return False
+        slash = parse_slash_draft(area.text)
+        return slash is not None and slash.bare
 
     @property
     def draft_has_focus(self) -> bool:

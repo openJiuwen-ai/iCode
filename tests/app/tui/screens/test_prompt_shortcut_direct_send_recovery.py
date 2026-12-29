@@ -347,3 +347,32 @@ async def test_unavailable_direct_command_loses_its_owner_but_not_its_invocation
         assert not session.chat.text
         session.chat.action_undo()
         assert session.bar.draft().same_identity(original)
+
+
+@pytest.mark.parametrize("entry", ["typed", "candidate"])
+async def test_escape_before_direct_command_worker_starts(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: Entry
+) -> None:
+    from tests.app.tui.screens.test_prompt_shortcut_send import BETA
+
+    body = "Status: !`echo hello`"
+    write_shortcut("zzcmd", f"---\nagent: {BETA}\n---\n{body}")
+    break_the_shell(monkeypatch, tmp_path)
+    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
+        enable_direct_send(session)
+        await _open_shortcut(session, "zzcmd", entry)
+        scheduled: list[Any] = []
+        with monkeypatch.context() as patch:
+            patch.setattr(session.main._input_flow, "_start_worker", scheduled.append)
+            await session.pilot.press("enter")
+        assert len(scheduled) == 1 and not session.chat.text
+        await session.pilot.press("escape")
+        await scheduled[0]()
+        await session.pilot.pause()
+        assert session.app.screen is session.main
+        assert not session.seen.of(ev.SessionOnlySwitch)
+        assert not session.seen.of(ev.UserMessage)
+        assert not session.seen.of(ev.PromptCommandsRunning)
+        assert not session.main._state.submit.active
+        assert session.bar.draft_owner.name == "zzcmd"
+        assert session.chat.text == body

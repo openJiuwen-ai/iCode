@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import create_autospec
 
 import pytest
+from textual import events
 from textual.widgets import Static
 from textual.widgets._footer import FooterKey
 
@@ -1923,3 +1924,23 @@ async def test_a_second_esc_while_the_withdraw_settles_opens_no_confirm(
         assert not sent.started_turn
         assert no_turn(session)
         assert app.screen is main
+
+
+@pytest.mark.parametrize("suffix", [" ", "\n", "\n\n"])
+async def test_retry_slash_candidate_ignores_trailing_whitespace(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
+        await session.bus.subscribe(ev.UnansweredInputDropped, session.seen)
+        await _failed_turn(session)
+        await session.chat._on_paste(events.Paste("/tmp check" + suffix))
+        await session.pilot.pause()
+        assert session.chat.text == "/tmp check" + suffix
+        await session.pilot.press("enter")
+        await wait_for(
+            lambda: len(session.seen.of(ev.TurnStarted)) == 2, pilot=session.pilot, description="second turn"
+        )
+        await turn_finished(session)
+        assert not session.seen.of(ev.UserRetry)
+        assert session.seen.of(ev.UserMessage)[-1].text == "/tmp check"
+        assert len(session.seen.of(ev.UnansweredInputDropped)) == 1

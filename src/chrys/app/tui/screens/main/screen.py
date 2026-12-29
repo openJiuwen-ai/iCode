@@ -2651,11 +2651,21 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if self._workflow.workflow_mode or self.app.screen is not self:
             return False
         mode = self._suggestions.suggestion_mode
-        if mode not in (None, "commands") or (mode is None and key in ("up", "down")):
+        if mode not in (None, "commands"):
             return False
         bar = self.query_one(InputBar)
         if not bar.draft_has_focus or bar.shell_mode or not bar.display or bar.locked or bar.retry_pending:
             return False
+        if mode is None and key in ("up", "down"):
+            # An edit and an arrow can reach the editor before SlashQueryChanged reaches us.
+            if not bar.pending_slash_query or bar.draft().is_managed_shortcut:
+                return False
+            self._suggestions.on_slash_query_changed(bar.value, refresh=False)
+            mode = self._suggestions.suggestion_mode
+            if mode != "commands":
+                return False
+            # Navigate the current cache before starting a new read behind this key burst.
+            bar.after_draft_keys(self._suggestions.refresh_prompt_shortcuts)
         if mode == "commands" and self._suggestions.command_query != bar.value:
             # TextChanged may still be in flight. Never let an old choice replace a newer draft.
             self._suggestions.on_text_changed(bar.value)
@@ -2843,7 +2853,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return "taken"
         if draft.owner is not None:
             return self._expanded_submit_route(request, draft, typed)
-        if request.runs_commands and (typed.kind != "none" or is_slash_command_candidate(text)):
+        if request.runs_commands and (typed.kind != "none" or is_slash_command_candidate(text.strip())):
             return "command"
         return intent
 
@@ -4228,6 +4238,10 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         """Esc Back from a surface that replaces the chat; the same path as the hidden Esc."""
         self.action_escape()
 
+    def _dismiss_command_list(self) -> None:
+        if self._suggestions.suggestion_mode == "commands":
+            self._suggestions.dismiss_suggestions()
+
     def action_escape(self) -> None:
         """Unified Esc handler — dismiss overlays, confirm interrupt, or confirm exit."""
         if self.theme_editor is not None:
@@ -4236,7 +4250,13 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._navigation.escape(on_idle=self.theme_editor.action_close)
             return
         if self._suggestions_active_for_bindings():
-            self._suggestions.dismiss_suggestions()
+            bar = self.query_one(InputBar)
+            if self._suggestions.suggestion_mode == "commands" and bar.draft_has_focus:
+                # The app handles priority Esc ahead of the editor. Preserve Enter → Esc
+                # and Esc → Enter order, including a selection still queued in the editor.
+                bar.after_draft_keys(self._dismiss_command_list)
+            else:
+                self._suggestions.dismiss_suggestions()
             return
         if self._chat_foreground() and self._btw.handle_escape(
             composer_focused=isinstance(self.focused, BtwFollowUpInput)
