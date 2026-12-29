@@ -37,7 +37,6 @@ from chrys.foundation.events.types import (
     SetModelProfile,
     UserMessage,
 )
-from chrys.foundation.models.plugins import BindingRef, ComponentRef, ConsumerPath, ManagedComponentPin
 from chrys.foundation.platform import get_platform
 from chrys.foundation.text.draft_references import iter_reference_labels
 from chrys.foundation.text.mentions import format_file_mention
@@ -51,8 +50,10 @@ from tests.app.tui.screens._prompt_flow_helpers import (
     _memory_clipboard,
     _ready,
     _Sent,
+    _shortcut_pin,
     _two_agent_registry,
     _type,
+    install_managed_shortcut,
 )
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.toasts import shown_toasts
@@ -1180,28 +1181,6 @@ _IMAGE_1 = "[Image #1]"
 _ENCODED_IMAGE = "[Image\ue000#1]"
 
 
-def _shortcut_pin(name: str) -> ManagedComponentPin:
-    return ManagedComponentPin(
-        "user",
-        "user",
-        ComponentRef("acme/docs", "local", f"shortcut/{name}"),
-        BindingRef("user", ConsumerPath(f"discovery:acme/docs:shortcut/{name}")),
-        "v1",
-        "a" * 64,
-        "gr_example",
-        1,
-        "generation",
-    )
-
-
-def _install_plugin_shortcut(main: MainScreen, name: str, pin: ManagedComponentPin) -> None:
-    shortcuts = main._suggestions._shortcuts()
-    assert shortcuts is not None
-    main._suggestions._prompt_shortcuts = [
-        replace(shortcut, plugin_pin=pin) if shortcut.name == name else shortcut for shortcut in shortcuts
-    ]
-
-
 @pytest.mark.asyncio
 async def test_tab_and_enter_take_the_same_shortcut_source_with_leading_space_and_fullwidth_slash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1454,7 +1433,7 @@ async def test_empty_shortcut_expansion_with_dormant_reference_table_is_undoable
 async def test_managed_empty_expansion_redo_does_not_route_new_input_as_managed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_input: str
 ) -> None:
-    pin = _shortcut_pin("s")
+    install_managed_shortcut(monkeypatch, "s")
     async with _quote_shortcut_flow(tmp_path, monkeypatch, "$2") as (_app, pilot, main, chat, sent, _text, _hw, _tw):
         dispatched: list[str] = []
         original_dispatch = main._suggestions.dispatch_slash_command
@@ -1472,7 +1451,6 @@ async def test_managed_empty_expansion_redo_does_not_route_new_input_as_managed(
             pilot=pilot,
             description="shortcut refresh finished",
         )
-        _install_plugin_shortcut(main, "s", pin)
         await pilot.press("tab")
         await wait_for(lambda: chat.text == "", pilot=pilot, description="empty managed expansion")
         assert chat.draft_owner is None
@@ -1592,11 +1570,10 @@ async def test_materialized_folded_command_on_enter_records_plugin_typed_text_wi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _global_shortcut("p", "$1|$2")
-    pin = _shortcut_pin("p")
+    pin = install_managed_shortcut(monkeypatch, "p")
     app = make_chrys_app(tmp_path / "state", engine=SessionGenerationEngine())
     async with app.run_test(size=(120, 40)) as pilot:
-        main, chat, sent = await _ready(pilot, monkeypatch)
-        _install_plugin_shortcut(main, "p", pin)
+        _main, chat, sent = await _ready(pilot, monkeypatch)
         await chat._on_paste(events.Paste("/p" + " " * 801))
         await wait_for(lambda: chat.text == "[Pasted text #1]", pilot=pilot, description="first paste folded")
         await chat._on_paste(events.Paste("[Pasted text #2]" + " " * 801))
@@ -1623,11 +1600,50 @@ async def test_materialized_folded_command_on_enter_records_plugin_typed_text_wi
 
 
 @pytest.mark.asyncio
+async def test_a_ready_managed_shortcut_sends_directly_when_the_setting_is_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _global_shortcut("p", "Review ready")
+    pin = install_managed_shortcut(monkeypatch, "p")
+    registry = ModelProfileRegistry()
+    registry.register(ModelProfile(id="model-p", name="Model P", model_id="pointer-wire"))
+    app = make_chrys_app(tmp_path / "state", model_registry=registry)
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat, _sent = await _ready(pilot, monkeypatch)
+        scheduled = []
+        monkeypatch.setattr(main._input_flow, "_start_worker", scheduled.append)
+        assert main._services.settings_handle is not None
+        main._services.settings_handle.override(prompt_shortcuts_direct_send=True)
+        await _type(pilot, "/p ")
+        await wait_for(
+            lambda: not main.query_one(SuggestionList).is_visible, pilot=pilot, description="the / list closed"
+        )
+        await wait_for(
+            lambda: main._suggestions._prompt_shortcuts_loading is None,
+            pilot=pilot,
+            description="shortcut refresh finished",
+        )
+
+        await pilot.press("enter")
+
+        (worker,) = scheduled
+        direct = main._state.submit.direct
+        assert direct is not None
+        draft = direct.effective
+        assert draft.sent_text() == "Review ready"
+        assert draft is not None and draft.owner is not None
+        assert draft.owner.plugin_pin is pin
+        assert draft.owner.typed_text == "/p"
+        assert chat.text == ""
+        await worker()
+
+
+@pytest.mark.asyncio
 async def test_raw_plugin_shortcut_records_expanded_typed_text_and_field_edits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _global_shortcut("p", "Review $1 $2")
-    pin = _shortcut_pin("p")
+    pin = install_managed_shortcut(monkeypatch, "p")
     app = make_chrys_app(tmp_path / "state", agent_registry=_two_agent_registry(tmp_path))
     async with app.run_test(size=(120, 40)) as pilot:
         main, chat, sent = await _ready(pilot, monkeypatch)
@@ -1641,7 +1657,6 @@ async def test_raw_plugin_shortcut_records_expanded_typed_text_and_field_edits(
             pilot=pilot,
             description="shortcut refresh finished",
         )
-        _install_plugin_shortcut(main, "p", pin)
 
         await pilot.press("tab")
         expanded = f"Review {_TAG} argument 2"
@@ -1721,8 +1736,8 @@ async def test_inconsistent_source_slice_and_crossing_label_leave_draft_unchange
                 notify_warning=lambda *args: warnings.append(args),
             ),
         )
-        text, source_start = before.command_source()
-        typed = main._suggestions.resolve_typed_name(text, source_start=source_start)
+        source = before.command_source()
+        typed = main._suggestions.resolve_typed_name(source)
         assert typed.kind == "shortcut"
         assert typed.arguments == _TAG
         assert typed.arguments_start is not None
@@ -1768,7 +1783,7 @@ async def _folded_command_draft(pilot: Pilot, chat: _ChatTextArea, description: 
     ],
 )
 @pytest.mark.asyncio
-async def test_folded_command_tab_moves_focus_across_frontends_while_enter_still_materializes(
+async def test_folded_command_tab_previews_across_frontends_like_enter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frontend: str, ssh: bool, browser: bool
 ) -> None:
     from chrys.app.tui import clipboard
@@ -1780,28 +1795,20 @@ async def test_folded_command_tab_moves_focus_across_frontends_while_enter_still
         monkeypatch.setattr(clipboard, "_clipboard_frontend", lambda: "browser")
     app = make_chrys_app(tmp_path / "state", engine=SessionGenerationEngine())
     async with app.run_test(size=(120, 40)) as pilot:
-        main, chat, sent = await _ready(pilot, monkeypatch)
+        _main, chat, sent = await _ready(pilot, monkeypatch)
         source = await _folded_command_draft(pilot, chat, frontend)
         assert len(source.references.entries) == 2
         assert source.owner is None
 
         await pilot.press("tab")
-        await wait_for(lambda: not chat.has_focus, pilot=pilot, description=f"{frontend} tab moved focus")
-        assert main.focused is main.query_one("#send-btn")
-        assert chat.chat_draft() == source
-        assert chat.prompt_fields == ()
-        assert len(chat.references.entries) == 2
+        await wait_for(lambda: chat.text == "[Pasted|text #2]", pilot=pilot, description=f"{frontend} tab previewed")
+        assert chat.has_focus
+        assert chat.chat_draft().references.bound == ()
+        assert len(chat.chat_draft().references.entries) == 2
+        assert _live_labels(chat) == []
+        assert sent.texts == []
         assert shown_toasts(app) == []
 
-        main.query_one(InputBar).set_draft(source)
-        await wait_for(lambda: chat.text == source.text, pilot=pilot, description=f"{frontend} source restored")
-        await pilot.press("enter")
-        await wait_for(
-            lambda: chat.text == "[Pasted|text #2]", pilot=pilot, description=f"{frontend} Enter materialized"
-        )
-        assert chat.references.bound == ()
-        assert len(chat.references.entries) == 2
-        assert _live_labels(chat) == []
         await pilot.press("enter")
         await wait_for(lambda: sent.texts == ["[Pasted|text #2]"], pilot=pilot, description=f"{frontend} sent")
 
@@ -1818,35 +1825,34 @@ async def test_folded_command_tab_does_not_grab_pending_or_missing_tool_shortcut
         source = await _folded_command_draft(pilot, chat, "loading and plugin")
         shortcuts = main._suggestions._shortcuts()
         assert shortcuts is not None
-        main._suggestions._prompt_shortcuts = [
+        main._suggestions._prompt_shortcuts = tuple(
             replace(shortcut, plugin_pin=pin, uses=(("acme/docs:tool", "missing", ("missing_tool",)),))
             if shortcut.name == "p"
             else shortcut
             for shortcut in shortcuts
-        ]
+        )
         with monkeypatch.context() as pending:
             pending.setattr(main._suggestions, "_shortcuts", lambda: None)
             await pilot.press("tab")
-            await wait_for(lambda: not chat.has_focus, pilot=pilot, description="pending tab moved focus")
-            assert main.focused is main.query_one("#send-btn")
+            await wait_for(lambda: len(shown_toasts(app)) == 1, pilot=pilot, description="pending tab explained wait")
+            assert chat.has_focus
             assert chat.chat_draft() == source
-            assert shown_toasts(app) == []
+            assert sent.texts == []
 
         main.query_one(InputBar).set_draft(source)
         chat.focus()
         await wait_for(lambda: chat.has_focus and chat.text == source.text, pilot=pilot, description="source back")
         await pilot.press("tab")
-        await wait_for(lambda: not chat.has_focus, pilot=pilot, description="missing tools tab moved focus")
-        assert main.focused is main.query_one("#send-btn")
+        await wait_for(lambda: len(shown_toasts(app)) == 2, pilot=pilot, description="missing tools warned")
+        assert chat.has_focus
         assert chat.chat_draft() == source
-        assert shown_toasts(app) == []
         assert sent.texts == []
 
         main.query_one(InputBar).set_draft(ChatDraft("/p x"))
         chat.focus()
         await wait_for(lambda: chat.has_focus and chat.text == "/p x", pilot=pilot, description="visible command")
         await pilot.press("tab")
-        await wait_for(lambda: bool(shown_toasts(app)), pilot=pilot, description="visible missing tool warning")
+        await wait_for(lambda: len(shown_toasts(app)) == 3, pilot=pilot, description="visible missing tool warning")
         assert chat.has_focus
         assert chat.text == "/p x"
         assert sent.texts == []

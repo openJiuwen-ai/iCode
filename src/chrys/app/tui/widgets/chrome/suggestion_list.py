@@ -127,7 +127,7 @@ class SuggestionList(Widget):
         marquee: OverflowMarquee | None = None,
         locale_controller: LocaleController | None = None,
         before_open: Callable[[], None] | None = None,
-        defer_command: Callable[[str, bool], bool] | None = None,
+        defer_command: Callable[[str, bool, str], bool] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -142,6 +142,7 @@ class SuggestionList(Widget):
         self._marquee_starts: list[int | None] = []
         self._highlighted: int | None = None
         self._navigated = False
+        self.selection_lost = False
         self._hovered_row: int | None = None
         self._window_start = 0
         self._marquee = marquee or OverflowMarquee()
@@ -165,6 +166,11 @@ class SuggestionList(Widget):
     def is_loading(self) -> bool:
         """Return whether the popup is waiting for its initial result set."""
         return self._loading
+
+    @property
+    def no_matches(self) -> bool:
+        """The query finished without a selectable row."""
+        return not self._loading and self._highlighted is None
 
     @property
     def chosen_value(self) -> str | None:
@@ -259,15 +265,28 @@ class SuggestionList(Widget):
         highlighted = self._highlighted
         # A newly discovered exact command takes precedence over an automatic fuzzy highlight.
         navigated = self._navigated
+        lost = self.selection_lost and keep_selection
         if self._mode == "commands" and initial is not None and not navigated:
             keep_selection = False
         kept = self._values[highlighted] if keep_selection and highlighted is not None else None
+        previous_kind = self._kinds[highlighted] if kept is not None and highlighted is not None else None
         window_start = self._window_start
         self._populate(items, disabled, initial, kept=kept, empty_text=empty_text)
         if kept is not None and self._highlighted is not None and self._values[self._highlighted] == kept:
             self._navigated = navigated
             self._window_start = window_start
             self._ensure_highlight_visible()
+        if self._mode == "commands" and (
+            lost
+            or (
+                navigated
+                and kept is not None
+                and (
+                    self._highlighted is None or not self._navigated or self._kinds[self._highlighted] != previous_kind
+                )
+            )
+        ):
+            self.selection_lost = True
         self._restart_marquee()
 
     def _set_loading(self, loading: bool) -> None:
@@ -297,6 +316,7 @@ class SuggestionList(Widget):
         self._marquee_starts.clear()
         self._highlighted = None
         self._navigated = False
+        self.selection_lost = False
         self._hovered_row = None
         self._window_start = 0
 
@@ -453,6 +473,7 @@ class SuggestionList(Widget):
         self._move_highlight(target)
 
     def _move_highlight(self, target: int) -> None:
+        self.selection_lost = False
         self._navigated = True
         self._highlighted = target
         self._ensure_highlight_visible()
@@ -578,6 +599,13 @@ class SuggestionList(Widget):
         if self._window_start != old_window_start:
             self._hovered_row = None
 
+    @property
+    def highlighted_prompt(self) -> str | None:
+        index = self._highlighted
+        if index is None or self._disabled[index] or self._kinds[index] != "prompt":
+            return None
+        return self._values[index]
+
     def select_highlighted(self, execute: bool = False) -> bool:
         """Post a Selected message for the currently highlighted item.
 
@@ -591,14 +619,15 @@ class SuggestionList(Widget):
             if value is None:
                 return False
             # Check before posting: a refresh can land before the screen handles Selected.
-            if self._mode == "commands" and self._defer_command and self._defer_command(value, execute):
+            kind = self._kinds[highlighted]
+            if self._mode == "commands" and self._defer_command and self._defer_command(value, execute, kind):
                 return True
             self.post_message(
                 self.Selected(
                     text=value,
                     mode=self._mode,
                     execute=execute,
-                    kind=self._kinds[highlighted],
+                    kind=kind,
                 )
             )
             return True

@@ -67,6 +67,7 @@ llm:
 | `approval.baseline_learning_interval_replies` | `CHRYS_APPROVAL_BASELINE_LEARNING_INTERVAL_REPLIES` | `0` | 仅用户设置。设置自动学习的间隔。例如，设为 `3` 时，主智能体每成功保存 3 条回复，iCode 就会学习一次，处理撤销并提出建议。新规则须手动启用。`0` 关闭自动学习。手动编辑设置文件后，在空闲时执行 `/reload`。见[开启自动学习](../guides/configuration/approval.md#开启自动学习) |
 | `approval.timeout_seconds` | `CHRYS_APPROVAL_TIMEOUT_SECONDS` | `0` | 整数；TUI 和 ACP 等待人工审批的秒数，`0`（或负数调整为 `0`）表示不超时；超时则拒绝该工具调用。重启后生效 |
 | `ui.approval.defer_while_judging` | 无 | `true` | 布尔值；自动审批模式下，TUI 仅在裁判标记风险或评估失败时弹出审批窗口；`false` 表示评估期间立即弹出。`icode acp` 和 `icode run` 忽略此键 |
+| `ui.prompt_shortcuts.direct_send` | 无 | `false` | 布尔值；TUI 中完整输入免填或参数齐全的快捷指令名并按 **Enter** 直接发送而不先预览，立即执行 `` !`命令` `` 且不经工具审批（含没有单独信任开关的工作目录/工作区快捷指令及参数、粘贴带入的命令）并应用会话级智能体/模型切换；从候选列表选择、按 **Tab** 或缺参仍先展开。仅用户设置生效；`icode acp` 和 `icode run` 忽略此键 |
 | `workdir.config_enabled` | 无 | `false` | 布尔值；是否加载会话主工作目录的 `.chrys/settings.yaml`（须在用户设置中开启） |
 | `workdir.hooks_enabled` | 无 | `false` | 布尔值；是否加载工作目录 `.chrys/hooks` 中的 Hooks（须在用户设置中开启，不影响用户级 Hooks） |
 | `workdir.skills_enabled` | 无 | `false` | 布尔值；是否加载主工作目录及工作区参考文件夹中的 `.agents/skills`（须在用户设置与智能体设置中同时开启；工作流节点不加载参考文件夹 Skills） |

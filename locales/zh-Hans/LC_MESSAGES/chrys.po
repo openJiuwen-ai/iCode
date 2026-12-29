@@ -2228,6 +2228,12 @@ msgstr "编辑器键位"
 msgid "settings.ui.locale.label"
 msgstr "界面显示语言"
 
+#. English: Send directly
+#. chrys-meta={"fingerprint":"132920a585872a3c8acc2b98f2d58fd089132b66d3fd4d612b0d8e9034f2e71b","multiline":false,"placeholders":[]}
+#: src/chrys/foundation/config/settings.py
+msgid "settings.ui.prompt_shortcuts.direct_send.label"
+msgstr "直接发送"
+
 #. English: Theme
 #. chrys-meta={"fingerprint":"49d55fbf7777cdaa91c6617170df2667a0ff527402e1e40134fa8897ce704da7","multiline":false,"placeholders":[]}
 #: src/chrys/foundation/config/settings.py
@@ -12796,6 +12802,13 @@ msgstr "发送时生效，之后本会话一直使用"
 msgid "tui.prompt_card.remove"
 msgstr "不切换智能体和模型"
 
+#. English: The shortcut's agent or model changed or is unavailable, so this
+#. shortcut was not sent. Check and try again.
+#. chrys-meta={"fingerprint":"fd21a8910bba670130e650d4e9856d361ef11c7bbcc25396d7631f62ccb5554f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.prompt_card.target_changed"
+msgstr "快捷指令指定的智能体或模型已变化或不可用，本次未发送。请检查后重试。"
+
 #. English: Prompt shortcut
 #. chrys-meta={"fingerprint":"c8656f0ed5ab920c024c257ed3314e5744912a82454cc00baf63e7262f63c632","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/prompt_card.py
@@ -14141,6 +14154,16 @@ msgstr "将永久清理闲置超期的会话文件备份，最早在闲置超过
 msgid "tui.settings.confirm.otel_sensitive_data"
 msgstr "这会在遥测数据中记录提示词、模型回复、工具参数和工具结果。是否继续？"
 
+#. English: Shortcuts can switch agents or models and run shell commands
+#. without approval. Commands can come from workspace shortcuts, arguments, or
+#. pasted text. Enable direct send?
+#. chrys-meta={"fingerprint":"211e0135c86421e08f260e22fb04eaec0362d07a8a743e3163a4ec0286083f89","multiline":true,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/rows.py
+msgid "tui.settings.confirm.prompt_shortcuts_direct_send"
+msgstr ""
+"快捷指令可切换智能体或模型，无需审批即可执行 Shell 命令。\n"
+"命令可能来自工作区快捷指令、参数或粘贴内容。确定开启？"
+
 #. English: Logs prompts, output, and credentials in URLs/headers/bodies in
 #. plain text to <session>/llm_raw_http.jsonl. Continue?
 #. chrys-meta={"fingerprint":"93d138c1dbd30a6d89a0d2e7d76eeacacf1453d442a54816c7b5b1d195f109a2","multiline":false,"placeholders":[]}
@@ -14502,6 +14525,13 @@ msgstr "在 Ghostty、kitty、iTerm2 3.7.5 及以上版本、WezTerm、开启了
 msgid "tui.settings.hint.ui.locale"
 msgstr "菜单、提示和消息使用的语言；更改立即生效。"
 
+#. English: Type /name and any required arguments. Press Enter to send or Tab
+#. to preview.
+#. chrys-meta={"fingerprint":"dada505e7d232c626c8dc5bbd70dbf763612e7bb5a97759ff507f72b04507958","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.hint.ui.prompt_shortcuts.direct_send"
+msgstr "输入完整指令名和所需参数后，按 Enter 发送，按 Tab 预览。"
+
 #. English: Preview themes with F9.
 #. chrys-meta={"fingerprint":"91693c5ea2c35832f9e6e5413eee0c8032ef9aafca815d58e7d558818a9bd169","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/settings/layout.py
@@ -14839,6 +14869,12 @@ msgstr "模型角色"
 #: src/chrys/app/tui/screens/settings/layout.py
 msgid "tui.settings.section.notifications"
 msgstr "通知"
+
+#. English: Prompt shortcuts
+#. chrys-meta={"fingerprint":"e42b5a105027ac8a210a098574b218a5dc99b06f0e487b6934d9483b084ff3be","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/settings/layout.py
+msgid "tui.settings.section.prompt_shortcuts"
+msgstr "快捷指令"
 
 #. English: Rollback
 #. chrys-meta={"fingerprint":"a6f676dbe1a7754d87fa0370c0d6c07595a08e6b1721f72fed7bfff7ac125348","multiline":false,"placeholders":[]}
@@ -15967,6 +16003,13 @@ msgstr[0] "提示词历史 · 共 {count} 条匹配，显示前 {shown} 条"
 #: src/chrys/app/tui/screens/main/suggestions.py
 msgid "tui.suggestions.prompt_shortcuts"
 msgstr "快捷指令"
+
+#. English: The selected suggestion is no longer available after refresh, so no
+#. action was taken. Choose again from the list.
+#. chrys-meta={"fingerprint":"9d15ba9a666950624af62da832e4060cfd30f24522b7b52ed61d9cee4a3db91c","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/suggestions.py
+msgid "tui.suggestions.selection_gone"
+msgstr "所选候选项在刷新后已不可用，未执行操作。请从列表中重新选择。"
 
 #. English: shadowed by /{name}
 #. chrys-meta={"fingerprint":"c6e9d455a22ca69ecf7c15a92b895855fdbacc8c707c815f809ea22116849bab","multiline":false,"placeholders":["name"]}

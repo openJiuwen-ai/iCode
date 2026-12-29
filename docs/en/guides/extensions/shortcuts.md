@@ -1,75 +1,78 @@
 # Write and use shortcuts
 
-A shortcut is a reusable prompt stored as a Markdown file: type `/` and its name in the TUI to insert the prompt into the input field, edit it if needed, and send it. Shortcuts can also accept arguments, switch the session's agent or model, and inline shell command output on send. Shortcuts work in the TUI only; `icode run` and editors connected through `icode acp` treat `/name` as plain text.
-
-## Where shortcut files go
-
-iCode loads shortcuts from these locations:
-
-| Location | macOS and Linux | Windows |
-| --- | --- | --- |
-| Personal shortcuts | `~/.chrys/shortcuts` | `%APPDATA%\chrys\shortcuts` |
-| Working directory shortcuts | `.chrys/shortcuts` in the working directory and parent directories up to the Git root | Same |
-| Workspace shortcuts | Each [reference folder's](../daily-use/workspaces.md#workspaces) own `.chrys/shortcuts` | Same |
-
-New or edited files take effect the next time you type `/` or run `/reload`. If only partial matches are available during a refresh, **Enter** and **Tab** show a loading notice. Check the selection after the refresh and press the key again.
-
-The file path becomes the shortcut name: `review.md` maps to `/review`, and `git/commit-msg.md` maps to `/git/commit-msg`. When the same name exists in multiple places, the first match wins in this order: personal directory, closest directory moving up from the working directory, then workspace reference folders in list order.
-
-Files with spaces in their names, hidden files or folders starting with `.`, `.chrys/shortcuts` directories pointing outside the Git repository, and symlinked subdirectories are ignored (outside a Git repository, only the working directory itself is scanned). Run `/runtime` and open the **Shortcuts** tab to inspect loaded shortcuts and their sources.
-
-## Write a shortcut
-
-A shortcut is a Markdown file with optional frontmatter between `---` lines:
-
-```text
----
-description: Review my uncommitted changes
-agent: QA
-model: my-provider/my-model
----
-
-Review these changes and point out bugs first:
-
-!`git diff --stat`
-
-Focus on $ARGUMENTS.
-```
-
-| Setting | Effect |
-| --- | --- |
-| `description` | Shown next to the name in the `/` completion list. |
-| `agent` | Agent to switch to when sending. Use a profile ID, name or unique display name. For a plugin agent, use its qualified name or exact full ID. |
-| `model` | Model to switch to when sending (profile ID, profile name or `provider/model`). A full plugin model ID with a source suffix must match exactly. |
-
-Everything after the frontmatter is the prompt body, which supports:
-
-- `$ARGUMENTS`: Everything typed after the shortcut name.
-- `$1`, `$2`, …: Space-separated positional arguments (quote arguments containing spaces, such as `"the meeting moved"`). The highest-numbered placeholder receives all remaining arguments.
-- No placeholder: Any text after the name is appended to the prompt after a blank line.
-- `` !`command` ``: Runs `command` in the session's working directory on send and replaces the placeholder with its output.
+A shortcut is a reusable prompt saved as a Markdown file. In the TUI, type `/` to see **Prompt Shortcuts**. In `icode run` and `icode acp`, `/name` is plain text.
 
 ## Use a shortcut
 
-1. Type `/` in the input field to see shortcuts under **Prompt Shortcuts**.
-2. Select one, or type its name with optional arguments (such as `/review error handling`) and press **Tab** or **Enter**.
-3. The prompt fills the input field with unfilled arguments highlighted. Press **Tab** to jump between them and fill them in; if any remain empty, pressing **Enter** prompts once before sending.
-4. Edit as needed and press **Enter** to send.
+1. Select a shortcut or type its name and arguments, such as `/review error handling`. If you typed the name, press **Tab** to preview.
+2. Edit the prompt. Press **Tab** to move between highlighted arguments.
+3. Press **Enter** to send. If any arguments are missing, iCode reminds you once.
 
-An unavailable qualified plugin route at the start of a local text shortcut’s body stays literal, including in messages added during a turn and retry notes. Typing that same route directly still reports it as unavailable.
+### Send directly
+
+By default, **Enter** previews the prompt first. To skip preview, turn on **Settings → Safety → Prompt shortcuts → Send directly**. Working directory settings cannot override this choice.
+
+- **Enter** sends when you type the exact name and all required arguments. This also works with pasted shortcuts and input history.
+- **Tab** always previews. Choosing a suggestion or clicking **Send** or **Continue** also previews first.
+
+**Only send shortcuts you trust.** iCode automatically loads shortcuts from your working directory and workspace. A single **Enter** can switch agents or models and run shell commands without approval. Arguments and pasted text can add or change commands. If unsure, press **Tab** first.
+
+iCode still previews the prompt if arguments are missing, the agent or model is missing or ambiguous, or the prompt would trigger another slash command, loaded skill or shortcut. Run `/reload` after adding skills.
+
+While the agent is running, **Enter** [queues a text-only prompt](../daily-use/sessions.md#add-guidance-while-the-agent-runs). Press **Esc** to edit it. For commands, switches or plugin targets, iCode keeps `/name` in the input field. Press **Enter** after the task ends to send.
+
+## Where shortcut files go
+
+For duplicate names, the first match in this table wins.
+
+| Location | Directory |
+| --- | --- |
+| Personal | `~/.chrys/shortcuts` on macOS and Linux, `%APPDATA%\chrys\shortcuts` on Windows |
+| Working directory | `.chrys/shortcuts` here, then in each parent up to the Git root |
+| Workspace | Each [reference folder's](../daily-use/workspaces.md#workspaces) `.chrys/shortcuts`, in list order |
+
+Outside Git, iCode skips parent directories. It ignores filenames with spaces, hidden files and folders, symlinked subdirectories and `.chrys/shortcuts` directories pointing outside the repository.
+
+The path sets the name. For example, `git/commit-msg.md` becomes `/git/commit-msg`. Type `/` or run `/reload` to refresh. If you see a loading notice, check the selection after loading and try again. Open **Shortcuts** in `/runtime` to check the source file.
+
+## Write a shortcut
+
+Save this as `review.md` in a shortcut directory.
+
+```text
+---
+description: Review unstaged changes
+---
+
+Review my unstaged changes. Focus on $ARGUMENTS.
+
+!`git diff --stat`
+```
+
+With `/review error handling`, iCode replaces `$ARGUMENTS` with `error handling` and inserts the Git summary when you send.
+
+- `$ARGUMENTS` takes everything after the name. Without argument placeholders, iCode appends that text after a blank line.
+- `$1`, `$2`, … take space-separated arguments. Quote phrases with spaces. The highest number takes all remaining arguments.
+- Type a space before pasting code. A collapsed paste counts as one argument and keeps its formatting.
+
+The fields between `---` lines are optional.
+
+| Field | Value |
+| --- | --- |
+| `description` | Text shown beside the name in suggestions |
+| `agent` | Profile ID, name or unique display name. For plugins, use the qualified name or exact full ID. |
+| `model` | Profile ID, profile name, `provider/model` or exact full plugin model ID |
 
 ### Commands in the prompt
 
-When a shortcut contains `` !`command` ``, a card above the input field shows how many commands will run. On send, your [prompt hooks](hooks.md) check the raw input first, then each command runs in the session's working directory and its output replaces the placeholder. Each command is limited to 10 seconds and 16 KB of output; press **Esc** to cancel while running.
+Preview shows how many commands will run. On send, [prompt hooks](hooks.md) check the input first. Each `` !`command` `` then runs in the session's working directory without approval or a guaranteed sandbox. Model tool calls follow their usual approval rules.
 
-Commands run only for prompts triggered through a shortcut—plain messages you type and text inside `[Quote #n]` tags never execute `` !`command` ``—and only if the shortcut is still loaded from the same file for the current working directory (otherwise sending fails with an error). Once a shortcut is selected, however, editing or pasting into the draft keeps shortcut execution active until you clear or replace the input: pressing **Enter** also runs any `` !`command` `` you typed or pasted afterward, including commands inside collapsed long-paste tags. While a task is running, shortcuts containing `` !`command` `` always wait until the task ends so you can press **Enter** to start a new turn; switch-only shortcuts can be sent into the running task immediately after clicking **✕ Don't switch**.
+Each command has a 10-second time limit and a 16 KB output limit. Press **Esc** to cancel.
+
+Commands added while editing a shortcut can run too, even inside collapsed pastes. Clear the input to return to plain text. Ordinary messages, `[Quote #n]` blocks and arguments to [managed plugin shortcuts](plugins.md#using-plugins-in-a-session) never execute these commands.
 
 ### Agent and model
 
-When a shortcut specifies a different `agent` or `model`, a card above the input field previews the change (such as `Code → QA`). Sending switches the current session first; the switch applies only to the current session, while new sessions (`/new` or `/clear`) use your defaults.
+Press **Tab** to preview a switch. Click **✕ Don't switch** to cancel it, or choose an agent with `#` or a model with `$`. Sending changes only the current session. New sessions use your defaults.
 
-Before `/new` or `/clear` closes the current session, iCode checks the destination working directory for the next agent and its plugin bindings. Your session stays open if neither your chosen agent nor the default agent is available, a required plugin model is unavailable, or an MCP attachment is stale. These checks include local sub-agents and also apply when switching to a saved session.
-
-If the launch plugin agent is unavailable when you restore a session with `icode -s`, iCode retries that choice when you start a new session. Choose another agent with `#`, or re-enable the original plugin and run `/reload`.
-
-Click **✕ Don't switch** on the card—or select an agent with `#` / model with `$` manually—to cancel or override the switch. If the requested agent or model is missing, iCode shows a notice and keeps the current setting; if the target agent uses a dedicated model, iCode shows a notice, switches to that agent on its own model, and ignores the shortcut's `model` without carrying it over.
+If a target is missing, iCode shows a notice and keeps your current setting. An agent with a dedicated model always uses its own model.

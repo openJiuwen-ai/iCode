@@ -103,6 +103,14 @@ _CONFIRM_OTEL_SENSITIVE = msg(
     fallback="This records prompts, model responses, tool arguments, and tool results in telemetry. Continue?",
 )
 _CONFIRM_DANGEROUS = msg("tui.settings.confirm.dangerous", fallback="This lowers a safety setting. Continue?")
+_CONFIRM_PROMPT_SHORTCUTS_DIRECT_SEND = msg(
+    "tui.settings.confirm.prompt_shortcuts_direct_send",
+    fallback=(
+        "Shortcuts can switch agents or models and run shell commands without approval.\n"
+        "Commands can come from workspace shortcuts, arguments, or pasted text. Enable direct send?"
+    ),
+    multiline=True,
+)
 _CONFIRM_MUTATIONS_IDLE_CLEANUP_DURATION = msg(
     "tui.settings.confirm.mutations_idle_cleanup_duration",
     fallback=(
@@ -151,6 +159,7 @@ _CONFIRM_MESSAGES: dict[str, MessageDef] = {
     "approval.default_mode": _CONFIRM_APPROVAL_AUTO,
     "log.raw_http_capture": _CONFIRM_RAW_HTTP_CAPTURE,
     "otel.sensitive_data": _CONFIRM_OTEL_SENSITIVE,
+    "ui.prompt_shortcuts.direct_send": _CONFIRM_PROMPT_SHORTCUTS_DIRECT_SEND,
 }
 _ACTIVE_PLACEHOLDER_KEYS = frozenset({"model.role.session_title", "model.role.approval_judge", "model.role.buddy"})
 _APPROVAL_MODE_KEY = "approval.default_mode"

@@ -61,7 +61,12 @@ from chrys.app.tui.screens.main.model_indicator import (
 )
 from chrys.app.tui.screens.main.navigation import MainNavigationController
 from chrys.app.tui.screens.main.ports import StatusMessage
-from chrys.app.tui.screens.main.prompt_card import PROMPT_SHORTCUT_TITLE, PromptCardCallbacks, PromptCardController
+from chrys.app.tui.screens.main.prompt_card import (
+    PROMPT_SHORTCUT_TITLE,
+    DirectTarget,
+    PromptCardCallbacks,
+    PromptCardController,
+)
 from chrys.app.tui.screens.main.prompt_card import Option as PromptCardOption
 from chrys.app.tui.screens.main.prompt_card import shortcut_model_text as listed_shortcut_model
 from chrys.app.tui.screens.main.rollback_controller import RollbackController
@@ -81,7 +86,7 @@ from chrys.app.tui.screens.main.settings_persistence import (
 from chrys.app.tui.screens.main.shell_mode import ShellModeController
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, running_model
 from chrys.app.tui.screens.main.subscriptions import main_screen_handlers
-from chrys.app.tui.screens.main.suggestions import SuggestionCallbacks, SuggestionHandler
+from chrys.app.tui.screens.main.suggestions import SuggestionCallbacks, SuggestionHandler, TypedName
 from chrys.app.tui.screens.main.tool_action_bridge import ToolActionBridge
 from chrys.app.tui.screens.main.view_adapter import MainScreenViewAdapter
 from chrys.app.tui.screens.main.workflow_controller import WorkflowController
@@ -185,7 +190,6 @@ from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.platform import get_platform, safe_getcwd
 from chrys.foundation.text.draft_references import iter_reference_labels
-from chrys.foundation.text.slash import parse_slash_draft
 from chrys.foundation.util.abandonable import run_abandonable
 from chrys.sdk import ApprovalDefaultWrite, ApprovalMode, ApprovalModes
 from chrys.service.mutations.live_diff import LiveDiffOwner, LiveDiffTracker
@@ -238,6 +242,10 @@ _PLUGIN_TEST = msg("tui.plugins.test", fallback="Run this plugin test once?")
 _BYPASS_STARTUP_WARNING = msg(
     "tui.startup.approval.bypass",
     fallback="Approval mode is bypass. Tool calls will run without asking for approval.",
+)
+_TARGET_CHANGED = msg(
+    "tui.prompt_card.target_changed",
+    fallback="The shortcut's agent or model changed or is unavailable, so this shortcut was not sent. Check and try again.",
 )
 _SHORTCUTS_LOADING = msg(
     "tui.prompt_shortcuts.loading",
@@ -1566,6 +1574,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         )
         input_bar = InputBar(locale_controller=self._locale_controller)
         input_bar.submit_router = self._route_submit
+        input_bar.command_key = self._command_key
+        input_bar.prepare_shortcut = self._prepare_shortcut
         input_bar.draft_place = self._input_flow.place
         yield input_bar.data_bind(
             agent_running=MainScreen.agent_running_state,
@@ -2280,7 +2290,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         draft = input_bar.draft()
         if draft.is_managed_shortcut:
             return
-        typed = self._suggestions.resolve_typed_name(draft.text, source_start=0)
+        typed = self._suggestions.resolve_draft_name(draft, draft.command_source())
         if typed.kind == "pending":
             self._warn_slash_command(_SHORTCUTS_LOADING_TAB.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
         elif not self._suggestions.expand_typed_name(typed, draft):
@@ -2341,9 +2351,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _submit_user_text(self, text: str, draft: ChatDraft | None = None) -> None:
         """Submit normal user text as a new turn or mid-run injection.
 
-        Sole chokepoint for chat submissions — composer submits and
-        suggestion-originated ones (runtime skills, unmatched fallback
-        text) alike — so the unconfigured-model guard cannot be bypassed.
+        Composer and suggestion-originated submissions share this model guard.
+        Ready shortcut direct sends check the model in _submit_shortcut.
         """
         if self._workflow.workflow_mode:
             return
@@ -2624,17 +2633,121 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     @on(InputBar.TextChanged)
     def _on_text_changed_for_suggestions(self, event: InputBar.TextChanged) -> None:
         self._workspace_picker.draft_changed(event.text)
+        if self._suggestions.suggestion_mode == "commands":
+            # Down may already have filtered the live draft and chosen a command, skill or shortcut.
+            # Replaying the queued change would reset that choice to the first row.
+            popup = self.query_one(SuggestionList)
+            if (
+                popup.chosen_value is not None or popup.selection_lost
+            ) and self._suggestions.command_query == self.query_one(InputBar).value:
+                return
         self._suggestions.on_text_changed(event.text)
 
     @on(InputBar.SuggestionNavigate)
     def _on_suggestion_navigate(self, event: InputBar.SuggestionNavigate) -> None:
         self._suggestions.on_suggestion_navigate(event.direction)
 
-    def _defer_command_selection(self, value: str, execute: bool) -> bool:
-        if not self._suggestions.waiting_for_exact_shortcut(value):
+    def _prepare_shortcut(self) -> asyncio.Event | None:
+        """Read the same draft as Enter, including the contents of a folded paste."""
+        if self._workflow.workflow_mode or not self._suggestions.prompt_shortcut_direct_send_enabled():
+            return None
+        bar = self.query_one(InputBar)
+        if bar.shell_mode or bar.locked:
+            return None
+        slash = bar.draft().command_source().slash
+        if not slash or not slash.name:
+            return None
+        ready = self._suggestions.refresh_shortcut_call(slash.name)
+        if ready is not None and slash.bare and bar.pending_slash_query:
+            # A following Enter can arrive before SlashQueryChanged opens the list.
+            self._suggestions.on_slash_query_changed(bar.value, refresh=False)
+        return ready
+
+    def _command_key(self, key: str) -> bool:
+        """Process command-list navigation and typed shortcuts in text-area order."""
+        if self._workflow.workflow_mode or self.app.screen is not self:
             return False
-        notice = _SHORTCUTS_LOADING if execute else _SHORTCUTS_LOADING_TAB
-        self._warn_slash_command(notice.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
+        mode = self._suggestions.suggestion_mode
+        # An unmatched @mention is literal text for both preview and submission.
+        if mode == "files" and key in ("enter", "tab") and self.query_one(SuggestionList).no_matches:
+            mode = None
+        if mode not in (None, "commands"):
+            return False
+        bar = self.query_one(InputBar)
+        if not bar.draft_has_focus or not bar.can_expand_prompt:
+            return False
+        if mode is None and key in ("up", "down"):
+            # An edit and an arrow can reach the editor before SlashQueryChanged reaches us.
+            if not bar.pending_slash_query or bar.draft().is_managed_shortcut:
+                return False
+            self._suggestions.on_slash_query_changed(bar.value, refresh=False)
+            mode = self._suggestions.suggestion_mode
+            if mode != "commands":
+                return False
+            # Navigate the current cache before starting a new read behind this key burst.
+            bar.after_draft_keys(self._suggestions.refresh_prompt_shortcuts)
+        if mode == "commands" and self._suggestions.command_query != bar.value:
+            # TextChanged may still be in flight. Never let an old choice replace a newer draft.
+            self._suggestions.on_text_changed(bar.value)
+            mode = self._suggestions.suggestion_mode
+            if key in ("up", "down") and mode != "commands":
+                return True
+        if mode == "commands" and key in ("up", "down"):
+            self._suggestions.on_suggestion_navigate(key)
+            return True
+        draft = bar.draft()
+        source = draft.command_source()
+        slash = source.slash
+        if slash is None:
+            return False
+        if self._state.session.foreground_transition is not None or (
+            key == "enter" and (self._state.transition_busy or bar.agent_loading)
+        ):
+            return True
+        if mode == "commands":
+            popup = self.query_one(SuggestionList)
+            if popup.selection_lost and self._suggestions.prompt_shortcut_direct_send_enabled():
+                self._suggestions.warn_selection_gone()
+                return True
+            if popup.chosen_value is not None and slash.bare:
+                return self._suggestions.on_suggestion_select(key == "enter")
+        typed = self._suggestions.resolve_draft_name(draft, source)
+        if (
+            key == "enter"
+            and typed.kind == "command"
+            and is_slash_command_candidate(draft.sent_text().strip())
+            and self._suggestions.reject_disabled_command(slash.name)
+        ):
+            return True
+        if typed.kind in ("shortcut", "pending", "unavailable"):
+            if key == "enter":
+                bar.submit_typed_command()
+            elif typed.kind == "pending":
+                self._warn_slash_command(_SHORTCUTS_LOADING_TAB.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
+            else:
+                self._suggestions.expand_typed_name(typed, draft)
+            return True
+        if mode == "commands" and slash.bare and self.query_one(SuggestionList).highlighted_prompt is not None:
+            return self._suggestions.on_suggestion_select(key == "enter")
+        return False
+
+    def _defer_command_selection(self, value: str, execute: bool, kind: str) -> bool:
+        if self._suggestions.waiting_for_exact_shortcut(value):
+            notice = _SHORTCUTS_LOADING if execute else _SHORTCUTS_LOADING_TAB
+            self._warn_slash_command(notice.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
+            return True
+        # Consume a confirmed skill before later keystrokes can enter the next draft.
+        if kind != "prompt" and not (kind == "skill" and execute):
+            return False
+        bar = self.query_one(InputBar)
+        if (
+            bar.can_expand_prompt
+            and bar.value == self._suggestions.command_query
+            and not bar.draft().is_managed_shortcut
+            and self._state.session.foreground_transition is None
+            and not (execute and (self._state.transition_busy or bar.agent_loading))
+        ):
+            self._suggestions.on_suggestion_selected("commands", value, execute, kind)
         return True
 
     @on(InputBar.SuggestionSelect)
@@ -2710,7 +2823,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
         Called by the input bar at the gesture, before it touches the
         composer. A typed ``/name arguments`` for a prompt shortcut lands in
-        the draft, never sent unseen; while the shortcuts are still being read,
+        the draft unless direct send is enabled for this Enter. While shortcuts are still being read,
         a ``/name`` that may be one waits in the composer with a notice. A
         draft that names a command or skill runs as one, a prompt shortcut's
         too (typed over it, say), except from the Continue button, whose text
@@ -2725,9 +2838,23 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if draft.is_managed_shortcut:
             route = self._prompt_card.route(draft, continue_button=request.continue_turn and not request.runs_commands)
             return "message" if route == "send" else "taken"
+        source = draft.command_source()
+        typed = self._suggestions.resolve_draft_name(draft, source)
+        if (
+            not request.enter
+            and self._suggestions.suggestion_mode == "commands"
+            and self._suggestions.command_query == draft.text
+        ):
+            # Buttons preview a deliberate choice like Tab. A fuzzy shortcut
+            # also previews when there is no exact command or skill to run.
+            popup = self.query_one(SuggestionList)
+            if popup.chosen_value is not None or (
+                draft.owner is None and typed.kind == "none" and popup.highlighted_prompt is not None
+            ):
+                self._suggestions.on_suggestion_select(execute=False)
+                return "taken"
         intent: SubmitRoute = "continue" if request.continue_turn else "message"
-        text, source_start = draft.command_source()
-        slash = parse_slash_draft(text)
+        text, slash = source.text, source.slash
         if request.runs_commands and slash is not None and slash.name == "btw":
             if not slash.arguments.strip():
                 return "command"
@@ -2738,21 +2865,132 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 self._show_model_unconfigured_dialog()
                 return "taken"
             return "command"
-        typed = self._suggestions.resolve_typed_name(text, source_start=source_start)
         if typed.kind == "pending":
             self._warn_slash_command(_SHORTCUTS_LOADING.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
             return "taken"
+        if (
+            request.enter
+            and draft.owner is None
+            and typed.shortcut is not None
+            and self._suggestions.prompt_shortcut_direct_send_enabled()
+        ):
+            self._suggestions.dismiss_suggestions()
+            expanded = self._suggestions.build_typed_shortcut_draft(typed, draft)
+            if expanded is not None:
+                self._submit_shortcut(request, expanded)
+            return "taken"
         if self._suggestions.expand_typed_name(typed, draft):
             return "taken"
-        if draft.owner is not None and (typed.kind == "none" or not request.runs_commands):
-            route = self._prompt_card.route(draft, continue_button=request.continue_turn and not request.runs_commands)
-            if route == "keep":
-                return "taken"
-            # A shortcut's prompt with work opens a turn of its own, even where Enter would continue one.
-            return "message" if route == "send" else intent
-        if request.runs_commands and (typed.kind != "none" or is_slash_command_candidate(text)):
+        if draft.owner is not None:
+            return self._expanded_submit_route(request, draft, typed)
+        if request.runs_commands and (typed.kind != "none" or is_slash_command_candidate(text.strip())):
             return "command"
         return intent
+
+    def _expanded_submit_route(
+        self, request: SubmitRequest, draft: ChatDraft, typed: TypedName, *, direct: DirectTarget | None = None
+    ) -> SubmitRoute:
+        # Manual command dispatch also carries multiline messages headed by a builtin.
+        # Direct sends have ruled out real actions but still need the same new turn.
+        command = request.runs_commands and typed.kind != "none"
+        if command and not direct:
+            return "command"
+        route = self._prompt_card.route(
+            draft, continue_button=request.continue_turn and not request.runs_commands, direct=direct
+        )
+        if route == "keep":
+            return "taken"
+        if command or route == "send":
+            return "message"
+        return "continue" if request.continue_turn else "message"
+
+    def _receiver_skill_preview(self, target: DirectTarget, text: str) -> bool:
+        """Predict only skill routes introduced by an actual agent switch, without discovering files."""
+        from chrys.foundation.text.slash import parse_slash_draft
+        from chrys.service.skills.loader import validate_skill_metadata
+
+        if not target.agent or target.agent == self._state.runtime.profile_name:
+            return False
+        slash = parse_slash_draft(text)
+        if slash is None or not slash.name:
+            return False
+        provider = self._services.engine_provider
+        current = provider().agent_profile if provider is not None else None
+        receiver = next((profile for profile in self._prompt_card_agents() if profile.name == target.agent), None)
+        # The runtime, rather than an edited registry entry, owns the scanned source configuration.
+        if current is None or receiver is None or not self._state.runtime.details_confirmed:
+            return True
+        token = slash.name
+        if any(
+            skill.name == token and validate_skill_metadata(skill.name, skill.description) is None
+            for skill in receiver.skills.inline
+        ):
+            return True
+        skills = self._state.runtime.details.skill_details
+        # A native casefold collision hides a managed alias behind its qualified route.
+        # The existing manifest can prove that possibility without loading plugin state.
+        if any(skill.qualified_route and skill.name == skill.qualified_route for skill in skills) and any(
+            not skill.qualified_route and skill.name != token and skill.name.casefold() == token.casefold()
+            for skill in skills
+        ):
+            return True
+        if validate_skill_metadata(token, "Skill") is not None:
+            return False
+        source, destination = current.skills, receiver.skills
+        handle = self._services.settings_handle
+        workdir_enabled = handle is not None and handle.settings.workdir_skills_enabled
+        return (
+            not set(destination.paths).issubset(source.paths)
+            or (destination.auto_load_user_agents_skills and not source.auto_load_user_agents_skills)
+            or (workdir_enabled and destination.auto_load_cwd_agents_skills and not source.auto_load_cwd_agents_skills)
+        )
+
+    def _submit_shortcut(self, request: SubmitRequest, expanded: ChatDraft) -> None:
+        bar = self.query_one(InputBar)
+        target = self._prompt_card.target_of(expanded)
+        if target is None:
+            bar.expand_prompt(expanded)
+            return
+        sent = expanded.sent_text()
+        text = sent.strip()
+        typed = self._suggestions.direct_submit_name(expanded, text)
+        if typed is None or (
+            not expanded.is_managed_shortcut and typed.kind != "command" and self._receiver_skill_preview(target, text)
+        ):
+            bar.expand_prompt(expanded)
+            return
+        if self._suggestions.prompt_shortcuts_loading:
+            self._warn_slash_command(_SHORTCUTS_LOADING.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
+            return
+        if not bar.confirm_no_quote_in_command(expanded):
+            return
+        route = self._expanded_submit_route(request, expanded, typed, direct=target)
+        if route == "taken":
+            return
+        if self._model_unconfigured():
+            self._show_model_unconfigured_dialog()
+            return
+        place = self._input_flow.place()
+
+        def valid() -> bool:
+            return self._input_flow.place() == place and self._prompt_card.target_of(expanded) == target
+
+        def target_changed(restored: bool) -> None:
+            if self._input_flow.place() != place or not bar.is_attached:
+                return
+            if restored and bar.can_expand_prompt and self._prompt_card.target_of(expanded) is None:
+                self._prompt_card.on_draft_changed()
+            else:
+                self._warn_slash_command(_TARGET_CHANGED.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
+
+        self._input_flow.submit_direct(
+            expanded,
+            valid=valid,
+            target_changed=target_changed,
+            revision=lambda: bar.draft_revision,
+            text=sent if route == "continue" else text,
+            retry=route == "continue",
+        )
 
     @on(ConversationStatusAction.Pressed)
     def _on_conversation_status_action_pressed(self, event: ConversationStatusAction.Pressed) -> None:
@@ -4024,6 +4262,13 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         """Esc Back from a surface that replaces the chat; the same path as the hidden Esc."""
         self.action_escape()
 
+    def _escape_after_command_keys(self) -> None:
+        if self._suggestions.suggestion_mode == "commands":
+            self._suggestions.dismiss_suggestions()
+        elif not self._input_flow.withdraw_submit():
+            # The preceding Enter consumed the list and queued a message.
+            self._input_flow.cancel_pending_injection()
+
     def action_escape(self) -> None:
         """Unified Esc handler — dismiss overlays, confirm interrupt, or confirm exit."""
         if self.theme_editor is not None:
@@ -4032,7 +4277,13 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             self._navigation.escape(on_idle=self.theme_editor.action_close)
             return
         if self._suggestions_active_for_bindings():
-            self._suggestions.dismiss_suggestions()
+            bar = self.query_one(InputBar)
+            if self._suggestions.suggestion_mode == "commands" and bar.draft_has_focus:
+                # The app handles priority Esc ahead of the editor. Preserve Enter → Esc
+                # and Esc → Enter order, including a selection still queued in the editor.
+                bar.after_draft_keys(self._escape_after_command_keys)
+            else:
+                self._suggestions.dismiss_suggestions()
             return
         if self._chat_foreground() and self._btw.handle_escape(
             composer_focused=isinstance(self.focused, BtwFollowUpInput)
