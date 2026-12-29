@@ -489,6 +489,8 @@ class _ChatTextArea(DraftTextArea, EnhancedTextArea):
                         await ready.wait()
                 except TimeoutError:
                     pass
+            if ready.is_set():
+                self._shortcut_ready = None
         if event.key in ("up", "down", "tab") and not self.read_only:
             if event.key == "tab" and not self._suggestions_active and self.select_next_prompt_field():
                 event.stop()

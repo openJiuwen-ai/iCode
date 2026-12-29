@@ -935,6 +935,12 @@ async def test_shortcut_requiring_a_new_turn_stays_in_the_composer_while_busy(
             assert not session.seen.of(ev.SessionOnlySwitch)
         answer.release()
         await turn_finished(session)
+        if kind == "command":
+            write_shortcut("zzbusy", "Updated review")
+            await session.pilot.press("enter")
+            sent = await await_shortcut_sent(session)
+            await turn_finished(session, opener=sent)
+            assert sent.text == "Updated review" and not Path("ran.txt").exists()
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
