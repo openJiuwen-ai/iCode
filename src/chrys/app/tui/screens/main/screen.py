@@ -2731,12 +2731,13 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return self._suggestions.on_suggestion_select(key == "enter")
         return False
 
-    def _defer_command_selection(self, value: str, execute: bool) -> bool:
+    def _defer_command_selection(self, value: str, execute: bool, kind: str) -> bool:
         if self._suggestions.waiting_for_exact_shortcut(value):
             notice = _SHORTCUTS_LOADING if execute else _SHORTCUTS_LOADING_TAB
             self._warn_slash_command(notice.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
             return True
-        if self.query_one(SuggestionList).highlighted_prompt != value:
+        # Consume a confirmed skill before later keystrokes can enter the next draft.
+        if kind != "prompt" and not (kind == "skill" and execute):
             return False
         bar = self.query_one(InputBar)
         if (
@@ -2746,7 +2747,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             and self._state.session.foreground_transition is None
             and not (execute and (self._state.transition_busy or bar.agent_loading))
         ):
-            self._suggestions.on_suggestion_selected("commands", value, execute, "prompt")
+            self._suggestions.on_suggestion_selected("commands", value, execute, kind)
         return True
 
     @on(InputBar.SuggestionSelect)
@@ -2957,6 +2958,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             not expanded.is_managed_shortcut and typed.kind != "command" and self._receiver_skill_preview(target, text)
         ):
             bar.expand_prompt(expanded)
+            return
+        if self._suggestions.prompt_shortcuts_loading:
+            self._warn_slash_command(_SHORTCUTS_LOADING.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
             return
         if not bar.confirm_no_quote_in_command(expanded):
             return

@@ -542,77 +542,31 @@ async def test_tab_on_a_name_still_being_read_waits_with_a_notice_then_expands(
         await wait_for(lambda: chat.text == "Global body\n\nx", pilot=pilot, description="expanded once read")
 
 
-@pytest.mark.parametrize("entry", ["typed", "candidate"])
-async def test_direct_send_uses_same_folder_cache_until_refresh_lands(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader, entry: str
+async def test_direct_send_waits_for_an_edited_shortcut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader
 ) -> None:
-    _global_shortcut("zzedit", "Old body")
+    _global_shortcut("zzedit", "Old !`echo old`")
     app, published = await _app_with_bus(tmp_path, direct_send=True)
     async with app.run_test(size=(120, 40)) as pilot:
         main, chat = await _sendable(pilot, monkeypatch)
         handler = main._suggestions
-        await wait_for(
-            lambda: handler.resolve_typed_name("/zzedit").kind == "shortcut",
-            pilot=pilot,
-            description="startup shortcut read landed",
-        )
-        loader.held = True
-        reads_before = len(loader.reads)
+        await wait_for(lambda: handler._shortcuts() is not None, pilot=pilot, description="initial shortcut loaded")
         _global_shortcut("zzedit", "New body")
-
-        chat.insert("/zzedit")
-        await wait_for(
-            lambda: handler._prompt_shortcuts_loading is not None and len(loader.reads) > reads_before,
-            pilot=pilot,
-            description="same-folder refresh pending",
-        )
-        if entry == "typed" and _list(main).is_visible:
-            await pilot.press("escape")
-            await wait_for(lambda: not _list(main).is_visible, pilot=pilot, description="list dismissed")
-
-        bar = main.query_one(InputBar)
-        original = bar.draft()
+        loader.held = True
+        try:
+            chat.insert(" /zzedit")
+            await pilot.pause()
+            await pilot.press("enter")
+            assert not published.events and chat.text == " /zzedit"
+            assert _STILL_READING in _warnings(app)
+        finally:
+            loader.release.set()
+        await wait_for(lambda: handler._prompt_shortcuts_loading is None, pilot=pilot, description="refresh landed")
         await pilot.press("enter")
-
         await wait_for(
-            lambda: published.described() == [("UserMessage", "Old body")],
+            lambda: published.described() == [("UserMessage", "New body")],
             pilot=pilot,
-            description="cached shortcut sent",
-        )
-        await wait_for(lambda: chat.text == "Old body", pilot=pilot, description="unadmitted expansion returned")
-        returned = bar.draft()
-        revision = bar.draft_revision
-        assert returned.owner is not None and returned.owner.name == "zzedit"
-        assert returned.owner.path == str(get_platform().config_dir / "shortcuts" / "zzedit.md")
-        assert len(loader.reads) == reads_before + 1
-
-        loader.release.set()
-        await wait_for(
-            lambda: handler._prompt_shortcuts_loading is None,
-            pilot=pilot,
-            description="same-folder refresh landed",
-        )
-        await wait_for(
-            lambda: (
-                (typed := handler.resolve_typed_name("/zzedit")).kind == "shortcut"
-                and typed.shortcut is not None
-                and typed.shortcut.template == "New body"
-            ),
-            pilot=pilot,
-            description="edited shortcut refreshed",
-        )
-
-        assert bar.draft_revision == revision and bar.draft().same_identity(returned)
-        assert len(loader.reads) == reads_before + 1
-        assert published.described() == [("UserMessage", "Old body")]
-        await pilot.press("ctrl+z", "ctrl+z")
-        assert bar.draft().same_identity(original) and chat.text == "/zzedit"
-        await pilot.press("enter")
-
-        await wait_for(
-            lambda: published.described() == [("UserMessage", "Old body"), ("UserMessage", "New body")],
-            pilot=pilot,
-            description="fresh shortcut body sent",
+            description="only the edited shortcut sent",
         )
 
 

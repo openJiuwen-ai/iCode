@@ -127,7 +127,7 @@ class SuggestionList(Widget):
         marquee: OverflowMarquee | None = None,
         locale_controller: LocaleController | None = None,
         before_open: Callable[[], None] | None = None,
-        defer_command: Callable[[str, bool], bool] | None = None,
+        defer_command: Callable[[str, bool, str], bool] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -619,14 +619,15 @@ class SuggestionList(Widget):
             if value is None:
                 return False
             # Check before posting: a refresh can land before the screen handles Selected.
-            if self._mode == "commands" and self._defer_command and self._defer_command(value, execute):
+            kind = self._kinds[highlighted]
+            if self._mode == "commands" and self._defer_command and self._defer_command(value, execute, kind):
                 return True
             self.post_message(
                 self.Selected(
                     text=value,
                     mode=self._mode,
                     execute=execute,
-                    kind=self._kinds[highlighted],
+                    kind=kind,
                 )
             )
             return True

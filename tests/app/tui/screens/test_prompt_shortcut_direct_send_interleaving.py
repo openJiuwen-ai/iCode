@@ -434,6 +434,9 @@ async def test_mixed_command_navigation_preserves_the_selected_route(
             assert main._suggestions.command_query == "/" + exact + choice[-1]
             assert popup.highlighted_prompt is None
         assert app.post_message(events.Key("enter", None))
+        if row == "skill" and timing == "burst":
+            for char in "abc":
+                assert app.post_message(events.Key(char, char))
         await pilot.pause()
         assert not session.seen.of(ev.PromptCommandsRunning) and not session.seen.of(ev.SessionOnlySwitch)
         if timing == "lost":
@@ -452,6 +455,8 @@ async def test_mixed_command_navigation_preserves_the_selected_route(
         else:
             assert sent.prompt_shortcut is None
         await turn_finished(session, opener=sent)
+        if row == "skill" and timing == "burst":
+            assert session.chat.text == "abc"
         assert session.seen.of(ev.UserMessage) == [sent] and user_bubbles(main) == [expected]
         assert session.model.call_count == 1 and expected in session.model.last_user_text()
         saved = await JsonFileStateStore(tmp_path / "sessions").load_session(session.session_id())
@@ -593,10 +598,17 @@ async def test_running_expansion_during_refresh(
         loader.held = True
         try:
             await _open_list(session.pilot, session.main, session.chat, "/zzouter")
-            if "\n" not in body:
+            assert handler._prompt_shortcuts_loading is not None
+            if "\n" in body:
+                loader.release.set()
+                await wait_for(
+                    lambda: handler._prompt_shortcuts_loading is None,
+                    pilot=session.pilot,
+                    description="shortcut refreshed before direct send",
+                )
+            else:
                 await session.pilot.press("tab")
                 assert session.chat.text == body and not session.bar.locked
-            assert handler._prompt_shortcuts_loading is not None
             await _queue(session, "zzouter", body)
         finally:
             loader.release.set()

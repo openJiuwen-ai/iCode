@@ -1028,6 +1028,11 @@ class SuggestionHandler:
         """Return the shortcut a row stands for (:func:`_prompt_row_value`)."""
         return next((c for c in self._known_shortcuts() if _prompt_row_value(c) == value), None)
 
+    @property
+    def prompt_shortcuts_loading(self) -> bool:
+        """Cached rows are available for preview, but not for direct submission."""
+        return self._prompt_shortcuts_loading is not None
+
     def prompt_shortcut_direct_send_enabled(self) -> bool:
         """Whether the user's Safety setting lets ready shortcut submits skip the composer preview."""
         handle = self._services.settings_handle
@@ -1655,6 +1660,7 @@ class SuggestionHandler:
             return
         if self._suggestion_mode == "commands":
             self.command_query = text
+            text = text.lstrip()
             slash = parse_slash_draft(text)
             if slash is None:
                 self.dismiss_suggestions()
@@ -1790,7 +1796,7 @@ class SuggestionHandler:
         """Keep a fuzzy choice in the list until the refresh confirms which rows still exist."""
         if self._prompt_shortcuts_loading is None:
             return False
-        text = self._view.input_value()
+        text = self._view.input_value().lstrip()
         slash = parse_slash_draft(text)
         if not slash or not slash.name or not slash.bare:
             return False
