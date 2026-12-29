@@ -714,7 +714,7 @@ def test_child_uses_pinned_native_model(tmp_path: Path, monkeypatch: pytest.Monk
     native = ModelProfile(id="review", name="Review", model_id="v1", base_url="https://models.example.org/v1")
     models = ModelProfileRegistry()
     models.register(native)
-    monkeypatch.setattr("chrys.service.plugins.bindings.native_models", lambda: {native.id: native})
+    monkeypatch.setattr("chrys.service.plugins.bindings.native_models", lambda cache=None: {native.id: native})
     package = tmp_path / "package"
     package.mkdir()
     (package / "icode.plugin.yaml").write_text(

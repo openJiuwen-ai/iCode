@@ -26,8 +26,8 @@ from chrys.foundation.models.plugins import (
 from chrys.service.plugins.errors import ManifestError, PlanError, UnsupportedFeatureError
 from chrys.service.profiles.agents.loader import parse_agent_mapping, parse_mcp_server
 from chrys.service.profiles.agents.schema import MCPServerConfig
-from chrys.service.profiles.file_scan import ProfileLoadError, profile_file_view
-from chrys.service.profiles.models.loader import parse_model_mapping
+from chrys.service.profiles.file_scan import ProfileLoadError, ProfileParseCache, profile_file_view
+from chrys.service.profiles.models.loader import parse_model_mapping, scan_profile_dir
 from chrys.service.profiles.models.schema import ModelProfile, is_model_profile_selectable
 
 if TYPE_CHECKING:
@@ -172,11 +172,12 @@ def validate_profile(kind: str, data: dict[str, Any], slots: dict[str, Any], pat
         raise ManifestError(f"Invalid {kind} profile in {path!r}: {exc}", code="invalid_profile") from exc
 
 
-def native_models() -> dict[str, ModelProfile]:
+def native_models(cache: ProfileParseCache[ModelProfile] | None = None) -> dict[str, ModelProfile]:
     from chrys.service.profiles.models.registry import ModelProfileRegistry
 
     registry = ModelProfileRegistry()
-    directory, scan = registry.read_profiles()
+    directory = registry.directory
+    scan = scan_profile_dir(directory, cache=cache)
     registry.install_profiles(directory, scan)
     return {m.id: m for m in registry.list_profiles() if is_model_profile_selectable(m)}
 
@@ -218,26 +219,24 @@ def consumer_name(parent: str, child: str = "", *, role: str = "chat") -> str:
 
 
 def native_consumers(*, attaching: str = "") -> dict[str, dict[str, Any]]:
-    from chrys.foundation.config.errors import ConfigError
-    from chrys.service.profiles.agents.registry import AgentProfileRegistry
+    from chrys.service.profiles.agents.identities import read_agent_identities
 
-    agents = AgentProfileRegistry()
     try:
-        agents.load_all_readonly()
-    except ConfigError as exc:
+        agents = read_agent_identities()
+    except OSError as exc:
         raise ManifestError(
             "Cannot read agent profiles to verify plugin attachments.", code="consumer_unavailable"
         ) from exc
     result = {}
-    for agent in agents.list_profiles(include_sub_agent_only=True):
-        if agent.acp is not None:
+    for agent in agents.values():
+        if agent.is_acp:
             continue
-        for child in [None, *agent.sub_agents.agents]:
-            target = agents.get(child.profile) if child else agent
-            if not target or target.acp is not None:
+        for child in [None, *agent.children]:
+            target = agents.get(child) if child else agent
+            if not target or target.is_acp:
                 continue
             for role in ("workflow",) if agent.sub_agent_only else ("chat", "workflow"):
-                name = consumer_name(agent.name, child.profile if child else "", role=role)
+                name = consumer_name(agent.name, child or "", role=role)
                 if not agent.id or not target.id:
                     if name == attaching:
                         missing = agent if not agent.id else target
@@ -288,7 +287,13 @@ def check_input(spec: InputSpec, value: Any, scope: ScopeEntity) -> Any:
     return value
 
 
-def _pin_input(spec: InputSpec, value: Any, *, files: RollbackFiles | None = None) -> Any:
+def _pin_input(
+    spec: InputSpec,
+    value: Any,
+    *,
+    files: RollbackFiles | None = None,
+    models: ProfileParseCache[ModelProfile] | None = None,
+) -> Any:
     if spec.input_type == "secret":
         _check(
             isinstance(value, dict)
@@ -302,7 +307,7 @@ def _pin_input(spec: InputSpec, value: Any, *, files: RollbackFiles | None = Non
         _check(isinstance(value, dict) and isinstance(value.get("native_id"), str), "Invalid model reference.")
         _check(spec.kind == "model", "Invalid native model kind.")
         with profile_file_view(files):
-            profile = native_models().get(value["native_id"])
+            profile = native_models(models).get(value["native_id"])
         _check(profile and value == model_reference(profile), f"Unknown model for {spec.key!r}.")
         if not profile:
             raise ManifestError("Missing model.")
@@ -427,6 +432,7 @@ def mount_record(
 def edit_choices(
     manifest: PluginManifest, origin: str, scope: ScopeEntity, local: Choices, parent: Choices, change: BindingEdit
 ) -> Choices:
+    models: ProfileParseCache[ModelProfile] = {}
     inputs = dict(local.inputs)
     actions = (*change.inputs, *change.unset, *change.clear)
     _check(len(actions) == len(set(actions)), "Conflicting input changes.")
@@ -440,7 +446,7 @@ def edit_choices(
         _check(key in change.clear or value is not None, "Use --clear-input to mask an input.")
         inputs[key] = check_input(manifest.inputs[key], value, scope)
         if value is not None and manifest.inputs[key].input_type != "secret":
-            _pin_input(manifest.inputs[key], inputs[key])
+            _pin_input(manifest.inputs[key], inputs[key], models=models)
     mounts = dict(local.mounts)
     hidden = set(local.hidden)
     _check(bool(change.consumer) == bool(change.attach), "Use --consumer and --attach together.")
@@ -652,6 +658,7 @@ def compile_bindings(
     from chrys.service.plugins.composition import linked_provider, resource_bindings
     from chrys.service.plugins.manifest import component_support_problem, valid_instance
 
+    models: ProfileParseCache[ModelProfile] = {}
     mounts = local.effective_mounts(parent)
     values = effective_inputs(manifest, parent, local)
     nodes: dict[ConsumerPath, tuple[dict[str, Any], dict[str, Any]]] = {}
@@ -693,7 +700,7 @@ def compile_bindings(
                 _check(spec.optional, f"Bind required input {source!r}.")
                 continue
             _check(spec.is_known_type, f"Unsupported input {key!r}.")
-            inputs[key] = _pin_input(package.inputs[source], value)
+            inputs[key] = _pin_input(package.inputs[source], value, models=models)
         node: dict[str, Any] = {"component": cid, "path": path.to_dict(), "consumer": consumer, "optional": optional}
         slots = package.bindings.get(cid, {})
         if comp.kind == "mcp":
@@ -869,8 +876,12 @@ def compile_bindings(
 
 
 def recheck_bindings(manifest: PluginManifest, graph: dict[str, Any], *, files: RollbackFiles | None = None) -> None:
+    models: ProfileParseCache[ModelProfile] = {}
     for name, value in graph.get("inputs", {}).items():
-        if value is not None and _pin_input(manifest.inputs[name], value, files=files) != graph["pins"][name]:
+        if (
+            value is not None
+            and _pin_input(manifest.inputs[name], value, files=files, models=models) != graph["pins"][name]
+        ):
             raise PlanError(f"Input {name!r} changed. Preview the activation again.", code="input_changed")
     native = None
     for record in graph.get("mounts", {}).values():

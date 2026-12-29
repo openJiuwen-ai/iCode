@@ -74,6 +74,10 @@ def legacy_profile_id(name: str) -> str:
     return _BUILTIN_IDS.get(name) or uuid.uuid4().hex[:12]
 
 
+def builtin_profile_paths() -> list[Path]:
+    return sorted((Path(__file__).parent / "builtins").glob("*.yaml"))
+
+
 def _default_user_dir() -> Path:
     from chrys.foundation.platform import get_platform
 
@@ -475,16 +479,12 @@ class AgentProfileRegistry:
 
         Returns the number of profiles loaded.
         """
-        builtins_dir = Path(__file__).parent / "builtins"
-        if not builtins_dir.exists():
-            return 0
-
         loaded = 0
         # Case-folded key → original filename.  Names are case-insensitive
         # because the filesystem is (macOS/Windows), so "Code.yaml" and
         # "code.yaml" would clobber each other on disk.
         seen: dict[str, str] = {}
-        for path in sorted(builtins_dir.glob("*.yaml")):
+        for path in builtin_profile_paths():
             try:
                 profile = load_profile_from_yaml(path)
                 key = profile.name.casefold()
