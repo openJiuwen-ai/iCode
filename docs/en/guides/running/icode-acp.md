@@ -22,7 +22,9 @@ session. The terminal sends text only. Pasting a local path sends its name,
 without uploading the file. To try two processes on the same machine, use
 `icode remote -C "$PWD" -- icode acp`.
 
-Press Enter to send and Shift+Enter for a new line. Use Ctrl+C to cancel,
+Press Enter to send. Further typing stays in the next draft. Shift+Enter adds
+a line break, including before the input to `/workflow ID` or `/retry`.
+When idle, Ctrl+C copies selected text. During a request, use Ctrl+C to cancel,
 including during an approval or question, and Ctrl+Q to exit. Type `/help`
 for supported commands and `//` to start a message with a literal slash.
 

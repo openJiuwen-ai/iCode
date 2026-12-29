@@ -16,7 +16,7 @@ icode remote -C /srv/project -- ssh -T -o BatchMode=yes dev icode acp
 
 只在 `--` 后指定你信任的命令。它的标准输入和输出用于传输 ACP 消息。远端负责执行工具、应用沙箱策略和保存会话。终端仅发送文本，粘贴本地路径只会发送路径文字，不会上传文件。也可以用 `icode remote -C "$PWD" -- icode acp` 在同一台机器上体验双进程运行。
 
-按 Enter 发送，Shift+Enter 换行。按 Ctrl+C 取消当前操作，审批和提问期间也可使用。按 Ctrl+Q 退出。输入 `/help` 查看对端支持的命令，用 `//` 发送以斜杠开头的消息。
+按 Enter 发送，随后输入的文字会保留在下一条草稿中。Shift+Enter 可以换行，也可以在 `/workflow ID` 或 `/retry` 后换行输入正文。空闲时按 Ctrl+C 复制选中的文字，运行时按 Ctrl+C 取消当前操作，审批和提问期间也可使用。按 Ctrl+Q 退出。输入 `/help` 查看对端支持的命令，用 `//` 发送以斜杠开头的消息。
 
 - `/approval` 列出可用模式，`/approval manual` 只修改当前会话的审批模式。
 - `/retry` 继续中断或失败的轮次，可在命令后附加说明。

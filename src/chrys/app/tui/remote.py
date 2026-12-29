@@ -7,14 +7,13 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from acp import schema
 from rich.text import Text
 from textual import events, on
 from textual.app import App, ComposeResult
 from textual.containers import Vertical, VerticalScroll
-from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static
 
@@ -22,6 +21,7 @@ from chrys.app.acp.remote import RemoteSession
 from chrys.app.tui.binding_display import CANCEL_BINDING, QUIT_BINDING, localized_binding
 from chrys.app.tui.i18n import LocaleController, render_str, widget_localizer
 from chrys.app.tui.screens.dialogs.ask_user import AskUserDialog
+from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.theme import TuiVariableDefaultsMixin
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chrome.sandbox_indicator import sandbox_label
@@ -42,6 +42,16 @@ _BUSY = msg("tui.remote.busy", fallback="Running")
 _UNKNOWN = msg("tui.remote.unknown", fallback="Unknown command. Use /help or type // to send a leading slash.")
 
 
+def _split_argument(text: str) -> tuple[str, str]:
+    """Consume one separator, keeping indentation and line breaks in the body."""
+    text = text.lstrip()
+    for index, char in enumerate(text):
+        if char.isspace():
+            rest = text[index + 1 :]
+            return text[:index], "" if rest.isspace() else rest
+    return text, ""
+
+
 def _text_content(call: schema.ToolCallUpdate | schema.ToolCall) -> str:
     return "\n".join(
         item.content.text
@@ -53,17 +63,18 @@ def _text_content(call: schema.ToolCallUpdate | schema.ToolCall) -> str:
 class _Composer(EnhancedTextArea):
     """Keep paste and Shift+Enter multiline, without the local attachment pipeline."""
 
-    class Send(Message):
-        pass
-
     async def _on_key(self, event: events.Key) -> None:
         if event.key == "enter":
             event.stop()
             event.prevent_default()
-            self.post_message(self.Send())
+            # Capture and clear this draft before the next queued key edits it.
+            await self.app.run_action("submit")
+        elif event.key == "ctrl+c" and await self.app.run_action("stop"):
+            event.stop()
+            event.prevent_default()
 
 
-class _Permission(ModalScreen[str]):
+class _Permission(BaseDialog[str]):
     """Present the peer's options verbatim. Escape never selects an option."""
 
     BINDINGS: ClassVar[list] = [localized_binding("escape", "dismiss", CANCEL_BINDING, show=False, priority=True)]
@@ -74,7 +85,7 @@ class _Permission(ModalScreen[str]):
     """
 
     def __init__(self, call: schema.ToolCallUpdate, options: list[schema.PermissionOption]) -> None:
-        super().__init__()
+        super().__init__(dismiss_on_backdrop=False)
         self.call = call
         self.options = options
 
@@ -125,7 +136,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         self.entry = _Composer(id="remote-input", disabled=True)
         self._connection: asyncio.Task[None] | None = None
         self._online = False
-        self._busy = False
+        self._phase: Literal["idle", "pending", "running", "cancelled"] = "idle"
         self._mode = ""
         self._replay_turn_id: str | None = None
         self._dialogs: dict[str, asyncio.Future[Any]] = {}
@@ -190,8 +201,16 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
     async def _error(self, exc: Exception) -> None:
         await self.chat.add_error_notice(sanitize_terminal_block(str(exc) or type(exc).__name__))
 
-    @on(_Composer.Send)
-    def submit(self) -> None:
+    @property
+    def _busy(self) -> bool:
+        return self._phase != "idle"
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "stop":
+            return self._online and self._busy
+        return super().check_action(action, parameters)
+
+    def action_submit(self) -> None:
         text = self.entry.text
         if self._busy or not self._online or not text.strip():
             return
@@ -199,13 +218,14 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         if text.strip() == "/quit":
             self.exit()
             return
-        self._busy = True
+        self._phase = "pending"
         self._refresh_status()
         self.run_worker(self._execute(text))
 
     async def _execute(self, text: str) -> None:
         try:
-            await self._dispatch(text)
+            if self._phase != "cancelled":
+                await self._dispatch(text)
         except Exception as exc:
             await self.remote.drain()
             await self.chat.add_error(sanitize_terminal_block(str(exc) or type(exc).__name__), action_label=None)
@@ -218,12 +238,14 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             # Older peers only report expired questions inside workflows.
             if not self.remote.extensions.input_withdrawal:
                 self._withdraw_all()
-            self._busy = False
+            if self._phase == "cancelled" and not self.entry.text:
+                self.entry.load_text(text)
+            self._phase = "idle"
             self._refresh_status()
 
     async def _dispatch(self, text: str) -> None:
         ext = self.remote.extensions
-        command, _, arg = text.strip().partition(" ")
+        command, arg = _split_argument(text) if text.lstrip().startswith("/") else ("", "")
         if command == "/help":
             commands = ["/help", "/quit"]
             if self.remote.modes:
@@ -249,13 +271,15 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             rows = [f"{w.id}  {w.title}" for w in workflows] + [s.reason for s in skipped]
             await self.chat.add_system(sanitize_terminal_block("\n".join(rows) or "—"))
         elif command == "/workflow":
-            workflow, _, value = arg.strip().partition(" ")
+            workflow, value = _split_argument(arg)
+            self._phase = "running"
             result = await self.remote.run_workflow(workflow, value)
             lines = [result["outcome"], result.get("reason"), result.get("error")]
             lines.extend(item["text"] for item in result["outputs"])
             await self.chat.add_system(sanitize_terminal_block("\n".join(filter(None, lines))))
         elif command == "/retry":
             self._retry_note = arg
+            self._phase = "running"
             result = await ext.retry(arg or None)
             await self._finish_turn(result["stopReason"], text)
         elif text.startswith("/") and not text.startswith("//"):
@@ -263,6 +287,10 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         else:
             prompt = text.removeprefix("/") if text.startswith("//") else text
             await self.chat.add_user_message(sanitize_terminal_block(prompt))
+            if self._phase == "cancelled":
+                await self.chat.add_interrupted(show_action=False)
+                return
+            self._phase = "running"
             await self._finish_turn(await self.remote.prompt(prompt), text)
 
     async def _finish_turn(self, reason: str, draft: str) -> None:
@@ -278,7 +306,9 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         self.exit(0 if self._online else 1)
 
     def action_stop(self) -> None:
-        if self._online and self._busy and self._stopping is None:
+        if self._phase == "pending":
+            self._phase = "cancelled"
+        elif self._phase == "running" and self._stopping is None:
             self._stopping = asyncio.create_task(self._cancel())
 
     async def _cancel(self) -> None:
@@ -374,8 +404,11 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                     return await future
                 finally:
                     # Textual clears the screen stack before unmount cancels pending RPCs.
-                    if self.is_running and self.screen is dialog:
-                        self.pop_screen()
+                    if self.is_running and dialog in self.screen_stack:
+                        if isinstance(dialog, AskUserDialog):
+                            dialog.dismiss_due_to_timeout()
+                        elif isinstance(dialog, _Permission):
+                            dialog.dismiss_when_topmost()
         finally:
             self._dialogs.pop(key, None)
 

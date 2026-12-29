@@ -83,12 +83,14 @@ async def test_remote_workflow_replaces_withdrawn_question(tmp_path: Path, monke
 
     from chrys.app.tui.widgets.chat.messages import SystemMessage
     from chrys.app.tui.widgets.text_area import EnhancedTextArea
+    from chrys.foundation.platform.files import atomic_write_owner_only_bytes
     from chrys.orchestration.workflows.catalog import WorkflowCatalog
     from tests.support.workflow_workers import python_workflow
 
     home, workspace, config, source = await asyncio.to_thread(_workflow_workspace, tmp_path, "question")
     await asyncio.to_thread(
-        source.write_bytes,
+        atomic_write_owner_only_bytes,
+        source,
         python_workflow(
             """import asyncio
 async def ask(value, ctx):
@@ -218,3 +220,157 @@ async def test_terminal_shows_connect_error_and_exits_unsuccessfully() -> None:
         await wait_for(lambda: any("Cannot connect to host" in str(row.content) for row in app.chat.query(Static)))
         await pilot.press("ctrl+q")
     assert app.return_value == 1
+
+
+_PEER = """
+import json, os, sys
+def read():
+    return json.loads(sys.stdin.readline())
+def reply(request, **result):
+    print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
+hello = read()
+caps = {"_meta": {"chrys": {"apiVersion": 2, "methods": ["workflows/run", "session/retry"]}}}
+reply(hello, protocolVersion=hello["params"]["protocolVersion"], agentCapabilities=caps)
+reply(read(), sessionId=str(os.getpid()))
+"""
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_terminal_snapshots_drafts_and_cancels_before_sending(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from textual.events import Key
+
+    peer = (
+        _PEER
+        + """
+while True:
+    req = read()
+    if req["method"] == "session/close":
+        reply(req)
+        break
+    reply(req, stopReason="end_turn")
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online and app.entry.has_focus, timeout=ENGINE_TURN_TIMEOUT)
+        prompt = AsyncMock(wraps=app.remote.prompt)
+        monkeypatch.setattr(app.remote, "prompt", prompt)
+        for char in "hello\rnext":
+            app.post_message(Key("enter" if char == "\r" else char, char))
+        await wait_for(lambda: prompt.await_count and not app._busy and app.entry.text == "next")
+        prompt.assert_awaited_once_with("hello")
+        copy = Mock(return_value="ok")
+        monkeypatch.setattr("chrys.app.tui.widgets.text_area.copy_text_area_or_screen_selection", copy)
+        app.entry.select_all()
+        await pilot.press("ctrl+c")
+        copy.assert_called_once_with(app.entry)
+
+        mounting = asyncio.Event()
+        release = asyncio.Event()
+        add = app.chat.add_user_message
+
+        async def delayed_mount(text: str) -> None:
+            mounting.set()
+            await release.wait()
+            await add(text)
+
+        monkeypatch.setattr(app.chat, "add_user_message", delayed_mount)
+        await pilot.press("enter")
+        await wait_for(mounting.is_set)
+        await pilot.press("ctrl+c")
+        release.set()
+        await wait_for(lambda: not app._busy)
+        prompt.assert_awaited_once_with("hello")
+        assert app.entry.text == "next"
+
+        code = "    // keep this comment\n    run();"
+        app.entry.text = code
+        await pilot.press("enter")
+        await wait_for(lambda: not app._busy)
+        prompt.assert_awaited_with(code)
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_terminal_preserves_multiline_command_input() -> None:
+    from chrys.app.tui.widgets.chat.messages import SystemMessage
+
+    peer = (
+        _PEER
+        + """
+run = read()
+params = run["params"]
+reply(run, outcome=params["workflowId"], outputs=[{"text": params["input"]}])
+retry = read()
+chunk = {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "retry:" + retry["params"]["text"]}}
+print(json.dumps(dict(jsonrpc="2.0", method="session/update", params={"sessionId": str(os.getpid()), "update": chunk})), flush=True)
+reply(retry, stopReason="end_turn")
+blank = read()
+reply(blank, stopReason="refusal" if "text" in blank["params"] else "end_turn")
+reply(read())
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        body = "  line one\n    line two"
+        for command in ("  /workflow demo", "/retry"):
+            app.entry.text = f"{command}\n{body}"
+            await pilot.press("enter")
+            await wait_for(lambda: not app._busy)
+            assert app.entry.text == ""
+        assert app.chat.query_one(AgentMessage).format_agent_response_copy() == f"retry:{body}"
+        assert any(f"demo\n{body}" in str(row.content) for row in app.chat.query(SystemMessage))
+        app.entry.text = "/retry  \n"
+        await pilot.press("enter")
+        await wait_for(lambda: not app._busy)
+        assert app.entry.text == ""
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_terminal_quits_when_peer_stops_reading() -> None:
+    import psutil
+
+    peer = _PEER + "import threading; threading.Event().wait()"
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+    async with asyncio.timeout(ENGINE_TEST_WAIT_TIMEOUT) as deadline, app.run_test() as pilot:
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        pid = int(app.remote.session_id)
+        app.entry.text = ("large input " * 10 + "\n") * 2400
+        await pilot.press("enter")
+        transport = app.remote._agent._conn._writer.transport
+        await wait_for(lambda: transport.get_write_buffer_size() > transport.get_write_buffer_limits()[1])
+        await pilot.press("ctrl+q")
+    assert not deadline.expired()
+    assert not psutil.pid_exists(pid)
+
+
+@pytest.mark.parametrize("permission", [False, True])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_withdrawal_under_command_palette_leaves_only_the_chat(permission: bool) -> None:
+    from acp import schema
+    from textual.command import CommandPalette
+
+    from chrys.foundation.models.ask_user import AskUserQuestion
+
+    app = RemoteApp([sys.executable, "-u", "-c", _PEER + "reply(read())"], "/remote")
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        chat = app.screen
+        if permission:
+            call = schema.ToolCallUpdate(tool_call_id="pending", title="Write file")
+            request = app.approve(call, [schema.PermissionOption(option_id="deny", name="Deny", kind="reject_once")])
+        else:
+            request = app.ask("pending", (AskUserQuestion(question="Continue?"),), "")
+        async with asyncio.TaskGroup() as tasks:
+            reply = tasks.create_task(request)
+            await wait_for(lambda: isinstance(app.screen, (_Permission, AskUserDialog)) and app.screen.is_mounted)
+            await pilot.press("ctrl+p")
+            await wait_for(lambda: isinstance(app.screen, CommandPalette) and app.screen.is_mounted)
+            app._withdraw("pending")
+            await wait_for(reply.done)
+            assert reply.result() is None
+            assert isinstance(app.screen, CommandPalette)
+            await pilot.press("escape")
+            await wait_for(lambda: app.screen is chat, pilot=pilot)

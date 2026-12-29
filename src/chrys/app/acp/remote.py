@@ -46,6 +46,12 @@ class _ConnectionState(InMemoryMessageStateStore):
         super().__init__()
         self.closed = asyncio.Event()
 
+    def register_outgoing(self, request_id: int, method: str) -> asyncio.Future[Any]:
+        future = super().register_outgoing(request_id, method)
+        # A write cancelled in drain never reaches the SDK's await of this reply.
+        future.add_done_callback(lambda reply: None if reply.cancelled() else reply.exception())
+        return future
+
     def reject_all_outgoing(self, error: Any) -> None:
         super().reject_all_outgoing(error)
         self.closed.set()
@@ -80,18 +86,26 @@ class RemoteSession:
             stderr=asyncio.subprocess.PIPE,
             limit=DEFAULT_STDIO_BUFFER_LIMIT_BYTES,
         ) as process:
+            writer = cast(asyncio.StreamWriter, process.stdin)
+            agent = ClientSideConnection(
+                cast(Client, self), writer, process.stdout, queue=self._queue, state_store=self._state
+            )
             diagnostics = StderrCapture(cast(asyncio.StreamReader, process.stderr))
             diagnostics.start()
             try:
-                async with ClientSideConnection(
-                    cast(Client, self), process.stdin, process.stdout, queue=self._queue, state_store=self._state
-                ) as agent:
-                    yield agent
+                yield agent
             finally:
-                # ACP stops its sender but leaves the pipe open. Send EOF before draining stderr.
-                cast(asyncio.StreamWriter, process.stdin).close()
-                await diagnostics.stop()
-                self.stderr_tail = diagnostics.tail.strip()
+                # session/close already had its grace period. Bound the SDK's join
+                # of a sender stuck in drain, then discard any remaining pipe data.
+                try:
+                    with suppress(TimeoutError, ConnectionError):
+                        async with asyncio.timeout(1):
+                            await agent.close()
+                finally:
+                    if not writer.is_closing():
+                        writer.transport.abort()
+                    await diagnostics.stop()
+                    self.stderr_tail = diagnostics.tail.strip()
 
     @asynccontextmanager
     async def connect(self, command: list[str]) -> AsyncGenerator[asyncio.Event]:
