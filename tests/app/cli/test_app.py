@@ -756,13 +756,18 @@ def test_guard_workdir_alias_reads_the_same_policy_as_the_command(tmp_path, monk
 
 def test_remote_preserves_host_paths_and_command_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
     from chrys.app.tui.remote import RemoteApp
+    from chrys.foundation.patches import textual_extended_keys, textual_kitty_keyboard
 
+    patches = []
+    monkeypatch.setattr(textual_kitty_keyboard, "apply_runtime_patch", lambda: patches.append("kitty"))
+    monkeypatch.setattr(textual_extended_keys, "apply_runtime_patch", lambda: patches.append("extended"))
     command = ["ssh", "-T", "dev", "icode", "acp", "--sandbox", "-C", "/different"]
     cwd = "/only on the remote host/repo"
     session = "f" * 32
     monkeypatch.setattr(sys, "argv", [APP_COMMAND, "remote", "-C", cwd, "-s", session, "--", *command])
 
     def capture(app: RemoteApp) -> int:
+        assert patches == ["kitty", "extended"]
         assert app.remote.cwd == cwd
         assert app.remote.session_id == session
         assert app.command == command

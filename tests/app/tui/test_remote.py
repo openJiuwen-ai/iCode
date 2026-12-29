@@ -362,7 +362,11 @@ reply(read())
         await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
         body = "  line one\n    line two"
         for command in ("  /workflow demo", "/retry"):
-            app.entry.text = f"{command}\n{body}"
+            app.entry.text = command
+            app.entry.move_cursor(app.entry.document.end)
+            await pilot.press("shift+enter")
+            assert app.entry.text == f"{command}\n"
+            app.entry.insert(body)
             await pilot.press("enter")
             await wait_for(lambda: not app._busy)
             assert app.entry.text == ""

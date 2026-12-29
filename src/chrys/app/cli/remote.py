@@ -26,5 +26,7 @@ def main(argv: list[str]) -> int:
     if args.session and len(args.session) == SESSION_SHORT_ID_LEN:
         parser.error("remote sessions require a full UUID")
     from chrys.app.tui.remote import RemoteApp
+    from chrys.foundation.patches.patcher import apply_keyboard_patches
 
+    apply_keyboard_patches()
     return RemoteApp(command, args.workdir, args.session).run() or 0
