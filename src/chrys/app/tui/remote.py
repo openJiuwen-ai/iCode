@@ -136,7 +136,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         self.entry = _Composer(id="remote-input", disabled=True)
         self._connection: asyncio.Task[None] | None = None
         self._online = False
-        self._phase: Literal["idle", "pending", "running", "cancelled"] = "idle"
+        self._phase: Literal["idle", "pending", "command", "running", "cancelled"] = "idle"
         self._mode = ""
         self._replay_turn_id: str | None = None
         self._dialogs: dict[str, asyncio.Future[Any]] = {}
@@ -207,7 +207,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action == "stop":
-            return self._online and self._busy
+            return self._online and self._phase in {"pending", "running"}
         return super().check_action(action, parameters)
 
     def action_submit(self) -> None:
@@ -245,7 +245,20 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
 
     async def _dispatch(self, text: str) -> None:
         ext = self.remote.extensions
-        command, arg = _split_argument(text) if text.lstrip().startswith("/") else ("", "")
+        stripped = text.lstrip()
+        if not stripped.startswith("/") or stripped.startswith(("//", "/*")):
+            prompt = text.removeprefix("/") if text.startswith("//") else text
+            await self.chat.add_user_message(
+                sanitize_terminal_block(prompt), cancelled=lambda: self._phase == "cancelled"
+            )
+            if self._phase != "cancelled":
+                self._phase = "running"
+                await self._finish_turn(await self.remote.prompt(prompt), text)
+            return
+
+        command, arg = _split_argument(stripped)
+        # Only turns and workflow runs support remote cancellation.
+        self._phase = "running" if command in {"/retry", "/workflow"} else "command"
         if command == "/help":
             commands = ["/help", "/quit"]
             if self.remote.modes:
@@ -272,26 +285,16 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             await self.chat.add_system(sanitize_terminal_block("\n".join(rows) or "—"))
         elif command == "/workflow":
             workflow, value = _split_argument(arg)
-            self._phase = "running"
             result = await self.remote.run_workflow(workflow, value)
             lines = [result["outcome"], result.get("reason"), result.get("error")]
             lines.extend(item["text"] for item in result["outputs"])
             await self.chat.add_system(sanitize_terminal_block("\n".join(filter(None, lines))))
         elif command == "/retry":
             self._retry_note = arg
-            self._phase = "running"
             result = await ext.retry(arg or None)
             await self._finish_turn(result["stopReason"], text)
-        elif text.startswith("/") and not text.startswith("//"):
-            await self.chat.add_system(render_str(widget_localizer(self), _UNKNOWN.bind()))
         else:
-            prompt = text.removeprefix("/") if text.startswith("//") else text
-            await self.chat.add_user_message(sanitize_terminal_block(prompt))
-            if self._phase == "cancelled":
-                await self.chat.add_interrupted(show_action=False)
-                return
-            self._phase = "running"
-            await self._finish_turn(await self.remote.prompt(prompt), text)
+            await self.chat.add_system(render_str(widget_localizer(self), _UNKNOWN.bind()))
 
     async def _finish_turn(self, reason: str, draft: str) -> None:
         await self.remote.drain()

@@ -206,6 +206,7 @@ class LiveTranscriptRenderer:
         contents: list[Any] | None = None,
         item_id: str | None = None,
         client_message_id: str | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> None:
         """Display a live user or injection message.
 
@@ -215,6 +216,7 @@ class LiveTranscriptRenderer:
         *client_message_id*.
         """
         await self._ui.dismiss_welcome_for_content()
+        previous_status = None
         if not is_injection:
             self._ui.on_live_user_turn_started()
             if self._cleanup_failed_input:
@@ -222,7 +224,10 @@ class LiveTranscriptRenderer:
             else:
                 status = self._status.failed_turn_status()
                 if isinstance(status, (ErrorMessage, InterruptedMessage, RetryMessage)):
-                    await remove_shielded(status)
+                    if cancelled is None:
+                        await remove_shielded(status)
+                    else:
+                        previous_status = status
             self._finalize_current_agent_message()
             self._answer_streamed = False
             self._streamed_answer = None
@@ -255,6 +260,16 @@ class LiveTranscriptRenderer:
         if not is_injection:
             self._pending_user_message = widget
         await self._mount_segment_start(widget)
+        # An unsent opener must not replace the previous turn's retry status.
+        if cancelled is not None and cancelled():
+            self._pending_user_message = None
+            self._toc.remove_failed_prompt(widget.id)
+            if self._process is not None:
+                await self._process.end_live()
+            await self._mount.remove_transcript_widget(widget)
+            return
+        if previous_status is not None:
+            widget.app.call_later(remove_shielded, previous_status)
         self._ui.scroll_user_message_to_top(widget)
 
     async def _remove_nested_failed_input(self) -> None:

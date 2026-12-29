@@ -2601,6 +2601,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         contents: list[Any] | None = None,
         item_id: str | None = None,
         client_message_id: str | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> None:
         """Display a user message."""
         process = self._process_controller
@@ -2615,6 +2616,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
                     contents=contents,
                     item_id=item_id,
                     client_message_id=client_message_id,
+                    cancelled=cancelled,
                 )
                 if is_injection and not self.agent_running:
                     # A detached delivery can finish after the turn's completion event.

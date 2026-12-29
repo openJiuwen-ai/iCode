@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 
 import pytest
+from textual.pilot import Pilot
+from textual.widget import Widget
 from textual.widgets import Static
 
 from chrys.app.tui.remote import RemoteApp, _Permission
@@ -17,6 +19,34 @@ from chrys.app.tui.screens.dialogs.ask_user import AskUserDialog
 from chrys.app.tui.widgets.chat.messages import AgentMessage, InterruptedMessage, UserMessage
 from tests.app.acp.test_chrys_in_chrys import _ScriptedOpenAiServer, _workflow_workspace
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
+
+
+async def _cancel_during_mount(app: RemoteApp, pilot: Pilot, monkeypatch: pytest.MonkeyPatch) -> None:
+    mounting = asyncio.Event()
+    release = asyncio.Event()
+    mount = app.chat.mount_transcript_widget
+    toc = app.chat.toc_items
+    status = app.chat.failed_turn_status()
+    draft = app.entry.text
+
+    async def delayed_mount(widget: Widget) -> bool:
+        mounted = await mount(widget)
+        if isinstance(widget, UserMessage):
+            mounting.set()
+            await release.wait()
+        return mounted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(app.chat, "mount_transcript_widget", delayed_mount)
+        await pilot.press("enter")
+        await wait_for(mounting.is_set)
+        await pilot.press("ctrl+c")
+        release.set()
+        await wait_for(lambda: not app._busy)
+    assert app.entry.text == draft
+    assert app.chat.toc_items == toc
+    assert app.chat.failed_turn_status() is status
+    assert all(m.text != draft for m in app.chat.query(UserMessage))
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
@@ -55,6 +85,9 @@ async def test_terminal_approves_asks_cancels_and_retries(tmp_path: Path, monkey
             await wait_for(
                 lambda: not app._busy and not app._dialogs, timeout=ENGINE_TURN_TIMEOUT, description="cancel"
             )
+            assert isinstance(app.chat.failed_turn_status(), InterruptedMessage)
+            app.entry.text = "never sent"
+            await _cancel_during_mount(app, pilot, monkeypatch)
             app.entry.text = "/retry"
             await pilot.press("enter")
             await wait_for(
@@ -267,29 +300,42 @@ while True:
         await pilot.press("ctrl+c")
         copy.assert_called_once_with(app.entry)
 
-        mounting = asyncio.Event()
-        release = asyncio.Event()
-        add = app.chat.add_user_message
+        await _cancel_during_mount(app, pilot, monkeypatch)
+        prompt.assert_awaited_once_with("hello")
 
-        async def delayed_mount(text: str) -> None:
-            mounting.set()
-            await release.wait()
-            await add(text)
-
-        monkeypatch.setattr(app.chat, "add_user_message", delayed_mount)
+        app.entry.text = " /retr note"
         await pilot.press("enter")
-        await wait_for(mounting.is_set)
-        await pilot.press("ctrl+c")
-        release.set()
         await wait_for(lambda: not app._busy)
         prompt.assert_awaited_once_with("hello")
-        assert app.entry.text == "next"
 
         code = "    // keep this comment\n    run();"
         app.entry.text = code
         await pilot.press("enter")
         await wait_for(lambda: not app._busy)
         prompt.assert_awaited_with(code)
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_ctrl_c_does_not_restore_a_dispatched_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent = asyncio.Event()
+    release = asyncio.Event()
+
+    async def list_workflows():
+        sent.set()
+        await release.wait()
+        return [], ()
+
+    app = RemoteApp([sys.executable, "-u", "-c", _PEER + "reply(read())"], "/remote")
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        monkeypatch.setattr(app.remote.extensions, "list_workflows", list_workflows)
+        app.entry.text = "/workflows"
+        await pilot.press("enter")
+        await wait_for(sent.is_set)
+        await pilot.press("ctrl+c")
+        release.set()
+        await wait_for(lambda: not app._busy)
+        assert app.entry.text == ""
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
