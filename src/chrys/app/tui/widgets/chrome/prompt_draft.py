@@ -151,9 +151,9 @@ class ChatDraft:
         shortcut's arguments stays one argument; the source start is its left
         trim in :attr:`text`. One that starts with a label is read as it sends:
         a long paste folds by its size, so a command it holds is the command
-        that goes out. Keep independent quotes as labels so the expanded
-        shortcut can check them against its shell commands. A managed
-        expansion is always message text.
+        that goes out. Separate arguments stay whole as labels, including
+        quotes the shortcut must check against its shell commands.
+        A managed expansion is always message text.
         """
         if self.is_managed_shortcut:
             return CommandSource("", None, None)
@@ -164,14 +164,14 @@ class ChatDraft:
             return CommandSource(text, source_start, parse_slash_draft(text))
         labels = iter_reference_labels(stripped, self.references, offset=source_start)
         if labels and labels[0].start == 0 and labels[0].reference.kind == "paste":
-            for index, label in enumerate(labels):
-                if label.reference.kind != "quote":
+            for index, label in enumerate(labels[1:], start=1):
+                # Adjacent pastes form one command. After a typed separator,
+                # keep the next block whole so its contents cannot fill other fields.
+                quote = label.reference.kind == "quote"
+                if not quote and not stripped[label.start - 1].isspace():
                     continue
-                # Expand through the command prefix only. A literal label
-                # spelling inside a paste must never acquire an identity.
                 prefix = expand_references(stripped[: label.start], self.references, offset=source_start).lstrip()
-                # Keep the same line boundary as the quote's send form.
-                if prefix and not prefix.endswith("\n"):
+                if quote and prefix and not prefix.endswith("\n"):
                     prefix += "\n"
                 sent = prefix + stripped[label.start :]
                 shift = len(prefix) - label.start

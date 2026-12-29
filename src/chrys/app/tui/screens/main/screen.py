@@ -2668,8 +2668,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if self._workflow.workflow_mode or self.app.screen is not self:
             return False
         mode = self._suggestions.suggestion_mode
-        # With no file match, Enter submits the draft including the literal @mention.
-        if mode == "files" and key == "enter" and self.query_one(SuggestionList).no_matches:
+        # An unmatched @mention is literal text for both preview and submission.
+        if mode == "files" and key in ("enter", "tab") and self.query_one(SuggestionList).no_matches:
             mode = None
         if mode not in (None, "commands"):
             return False
@@ -2841,18 +2841,22 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if draft.is_managed_shortcut:
             route = self._prompt_card.route(draft, continue_button=request.continue_turn and not request.runs_commands)
             return "message" if route == "send" else "taken"
+        source = draft.command_source()
+        typed = self._suggestions.resolve_draft_name(draft, source)
         if (
             not request.enter
             and self._suggestions.suggestion_mode == "commands"
             and self._suggestions.command_query == draft.text
         ):
-            # Send and Continue preview a deliberately selected shortcut just like Tab.
+            # Buttons preview a deliberate choice like Tab. A fuzzy shortcut
+            # also previews when there is no exact command or skill to run.
             popup = self.query_one(SuggestionList)
-            if popup.chosen_value is not None and popup.highlighted_prompt is not None:
+            if popup.chosen_value is not None or (
+                draft.owner is None and typed.kind == "none" and popup.highlighted_prompt is not None
+            ):
                 self._suggestions.on_suggestion_select(execute=False)
                 return "taken"
         intent: SubmitRoute = "continue" if request.continue_turn else "message"
-        source = draft.command_source()
         text, slash = source.text, source.slash
         if request.runs_commands and slash is not None and slash.name == "btw":
             if not slash.arguments.strip():
@@ -2864,7 +2868,6 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 self._show_model_unconfigured_dialog()
                 return "taken"
             return "command"
-        typed = self._suggestions.resolve_draft_name(draft, source)
         if typed.kind == "pending":
             self._warn_slash_command(_SHORTCUTS_LOADING.bind(), title=PROMPT_SHORTCUT_TITLE.bind())
             return "taken"
@@ -4268,9 +4271,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         """Esc Back from a surface that replaces the chat; the same path as the hidden Esc."""
         self.action_escape()
 
-    def _dismiss_command_list(self) -> None:
+    def _escape_after_command_keys(self) -> None:
         if self._suggestions.suggestion_mode == "commands":
             self._suggestions.dismiss_suggestions()
+        elif not self._input_flow.withdraw_submit():
+            # The preceding Enter consumed the list and queued a message.
+            self._input_flow.cancel_pending_injection()
 
     def action_escape(self) -> None:
         """Unified Esc handler — dismiss overlays, confirm interrupt, or confirm exit."""
@@ -4284,7 +4290,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             if self._suggestions.suggestion_mode == "commands" and bar.draft_has_focus:
                 # The app handles priority Esc ahead of the editor. Preserve Enter → Esc
                 # and Esc → Enter order, including a selection still queued in the editor.
-                bar.after_draft_keys(self._dismiss_command_list)
+                bar.after_draft_keys(self._escape_after_command_keys)
             else:
                 self._suggestions.dismiss_suggestions()
             return

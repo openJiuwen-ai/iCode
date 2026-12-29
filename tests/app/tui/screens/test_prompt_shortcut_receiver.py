@@ -65,6 +65,8 @@ def _install_managed_skills(tmp_path: Path) -> None:
         "send",
         "alpha",
         "both",
+        "bare-shared",
+        "bare-target",
         "none",
         "normal",
         "path",
@@ -118,6 +120,8 @@ async def test_receiver_skill_submission(
         "outer-pin",
     }
     body = {
+        "bare-shared": "/review",
+        "bare-target": "/review",
         "normal": "ordinary sample",
         "path": "/usr/local/bin/tool sample",
         "path-new-files": "/usr/local/bin/tool sample",
@@ -133,7 +137,9 @@ async def test_receiver_skill_submission(
         "managed-qualified": "/example/plugin:skill/review sample",
         "managed-unknown": "/example/plugin:skill/missing sample",
     }.get(case, "/review sample")
-    if case in {"alpha", "both", "managed-alias", "managed-qualified", "managed-unknown", "outer-pin"}:
+    if case == "bare-target":
+        alpha.skills.inline.append(SkillConfig(name="reviewer", description="Other", instructions="Other."))
+    if case in {"alpha", "both", "bare-shared", "managed-alias", "managed-qualified", "managed-unknown", "outer-pin"}:
         alpha.skills.inline.append(SkillConfig(name="review", description="Alpha review", instructions="Review."))
     no_target_inline = {
         "alpha",

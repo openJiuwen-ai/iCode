@@ -1796,24 +1796,32 @@ class SuggestionHandler:
             return False
         return value != self._exact_command_value(slash.name, self.resolve_typed_name(text))
 
+    def _prefer_command_draft(self) -> bool:
+        """Keep the draft when accepting an automatic row would change its destination."""
+        if self._view.chosen_suggestion() is not None:
+            return False
+        draft = self._view.input_draft()
+        slash = parse_slash_draft(draft.text)
+        if not slash or not slash.bare:
+            return False
+        if draft.owner is not None:
+            # The list shows the current agent's skills. The shortcut can name another agent.
+            return self.resolve_typed_name(draft.text).kind in ("none", "skill")
+        # Let admission check the typed plugin route instead of executing a similar command.
+        return (
+            self._prompt_shortcuts_loading is None
+            and looks_like_qualified_plugin_route(slash.name)
+            and self.resolve_typed_name(draft.text).kind == "none"
+        )
+
     def on_suggestion_select(self, execute: bool) -> bool:
         """Handle Tab/Enter on suggestion list. Returns True if handled."""
         if self._defer_prompt_history_key("select", "execute" if execute else "insert"):
             return True
-        if execute and self._suggestion_mode == "commands" and self._prompt_shortcuts_loading is None:
-            text = self._view.input_value()
-            slash = parse_slash_draft(text)
-            if (
-                slash
-                and slash.bare
-                and looks_like_qualified_plugin_route(slash.name)
-                and self.resolve_typed_name(text).kind == "none"
-                and self._view.chosen_suggestion() is None
-            ):
-                # Let admission check the typed route instead of executing a similar command.
-                self.dismiss_suggestions()
-                self._view.submit_from_input()
-                return True
+        if execute and self._suggestion_mode == "commands" and self._prefer_command_draft():
+            self.dismiss_suggestions()
+            self._view.submit_from_input()
+            return True
         selected = self._view.select_highlighted_suggestion(execute=execute)
         if not selected and execute:
             mode = self._suggestion_mode

@@ -397,7 +397,7 @@ async def test_fast_prefix_navigation_keeps_the_explicit_shortcut(
 
 
 @pytest.mark.parametrize("row", ["skill", "builtin"])
-@pytest.mark.parametrize("timing", ["split", "steady", "burst", "exact", "edit", "lost"])
+@pytest.mark.parametrize("timing", ["split", "steady", "burst", "exact", "edit", "lost", "send"])
 async def test_mixed_command_navigation_preserves_the_selected_route(
     agent_engine: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, row: str, timing: str
 ) -> None:
@@ -441,6 +441,15 @@ async def test_mixed_command_navigation_preserves_the_selected_route(
             await pilot.pause()
         if timing == "steady":
             assert popup.chosen_value == choice, (popup._values, popup.chosen_value)
+        if timing == "send":
+            from tests.support.tui_helpers import click_when_settled
+
+            assert popup.chosen_value == choice
+            await click_when_settled(pilot, "#send-btn")
+            await pilot.pause()
+            assert session.chat.text == f"/{choice} "
+            assert not session.seen.of(ev.UserMessage) and not session.model.call_count
+            return
         if timing == "lost":
             if row == "skill":
                 main._state.runtime.details = ev.AgentRuntimeDetails()
@@ -814,10 +823,10 @@ async def test_shortcut_navigation_in_one_key_burst(
             assert not _list_open(main)
 
 
-@pytest.mark.parametrize("query", ["/zz", "/zzone"])
+@pytest.mark.parametrize(("query", "navigate"), [("/zz", False), ("/zz", True), ("/zzone", True)])
 @pytest.mark.parametrize("retry", [False, True], ids=["send", "continue"])
-async def test_submit_button_previews_the_navigated_shortcut(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str, retry: bool
+async def test_submit_button_previews_the_highlighted_shortcut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str, navigate: bool, retry: bool
 ) -> None:
     from chrys.app.tui.widgets.chrome.input_bar import InputBar
     from tests.support.tui_helpers import click_when_settled
@@ -832,23 +841,26 @@ async def test_submit_button_previews_the_navigated_shortcut(
         await wait_for(
             lambda: main._suggestions._prompt_shortcuts_loading is None, pilot=pilot, description="list ready"
         )
-        await pilot.press("down")
-        assert _list(main).chosen_value == "/zzonetwo"
+        if navigate:
+            await pilot.press("down")
+        assert _list(main).highlighted_prompt == ("/zzonetwo" if navigate else "/zzone")
         await click_when_settled(pilot, "#send-btn")
         await pilot.pause()
         assert not published.events
-        assert chat.text == "Second" and not _list_open(main)
+        assert chat.text == ("Second" if navigate else "First")
+        assert not _list_open(main)
 
 
-async def test_enter_with_no_file_match_sends_shortcut_with_literal_mention(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("key", ["enter", "tab"])
+async def test_shortcut_with_literal_mention_when_no_file_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
 ) -> None:
     from tests.app.tui.screens.test_file_suggestions import _install_file_rows, _rows
 
     _global_shortcut("zzgreet", "Hello $ARGUMENTS")
     app, published = await _app_with_bus(tmp_path, direct_send=True)
     async with app.run_test(size=(120, 40)) as pilot:
-        main, _ = await _sendable(pilot, monkeypatch)
+        main, chat = await _sendable(pilot, monkeypatch)
         handler = main._suggestions
         _install_file_rows(handler, handler._current_file_root(), _rows("other.py"))
         await pilot.press(*"/zzgreet", "space", *"@alice")
@@ -857,8 +869,12 @@ async def test_enter_with_no_file_match_sends_shortcut_with_literal_mention(
             pilot=pilot,
             description="no file matches the username",
         )
-        await pilot.press("enter")
-        assert published.described() == [("UserMessage", "Hello @alice")]
+        await pilot.press(key)
+        if key == "enter":
+            assert published.described() == [("UserMessage", "Hello @alice")]
+        else:
+            assert not published.events
+            assert chat.text == "Hello @alice"
         assert not _list_open(main)
 
 
@@ -909,3 +925,30 @@ async def test_paste_and_enter_in_one_burst_use_the_updated_shortcut(
             assert published.described() == [("UserMessage", "New")]
         else:
             assert not published.events and chat.text == "New"
+
+
+@pytest.mark.parametrize("missing_reviewer", [False, True])
+async def test_code_pasted_after_a_folded_call_is_one_argument(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_reviewer: bool
+) -> None:
+    template = "Requirements: $1\nCode: $2"
+    _global_shortcut("zzreview", template + ("\nReviewer: $3" if missing_reviewer else ""))
+    requirements = "Add numbers\n- decimals\n- ints\n- type hints\n- no logging\n- tests"
+    code = 'def add(a, b):\n    """Example"""\n    # inputs\n    a = float(a)\n    b = float(b)\n    return a + b'
+    app, published = await _app_with_bus(tmp_path, direct_send=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat = await _sendable(pilot, monkeypatch)
+        await chat._on_paste(events.Paste(f'/zzreview "{requirements}"'))
+        await pilot.press("space")
+        await chat._on_paste(events.Paste(code))
+        await wait_for(
+            lambda: main._suggestions._prompt_shortcuts_loading is None, pilot=pilot, description="shortcut loaded"
+        )
+        await pilot.press("enter")
+        expected = f"Requirements: {requirements}\nCode: {code}"
+        if missing_reviewer:
+            assert not published.events
+            draft = chat.chat_draft()
+            assert len(draft.fields) == 1 and draft.sent_text().startswith(expected + "\nReviewer: ")
+        else:
+            assert published.described() == [("UserMessage", expected)]

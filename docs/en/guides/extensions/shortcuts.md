@@ -47,7 +47,7 @@ Focus on $ARGUMENTS.
 Everything after the frontmatter is the prompt body, which supports:
 
 - `$ARGUMENTS`: Everything typed after the shortcut name.
-- `$1`, `$2`, …: Space-separated positional arguments (quote arguments containing spaces, such as `"the meeting moved"`). The highest-numbered placeholder receives all remaining arguments.
+- `$1`, `$2`, …: Space-separated positional arguments (quote arguments containing spaces, such as `"the meeting moved"`). The highest-numbered placeholder receives all remaining arguments. Type a space before pasting a code block. If it folds into a label, it counts as one argument and keeps its line breaks and indentation.
 - No placeholder: Any text after the name is appended to the prompt after a blank line.
 - `` !`command` ``: Runs `command` in the session's working directory on send and replaces the placeholder with its output.
 

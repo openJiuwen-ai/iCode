@@ -378,3 +378,23 @@ async def test_queue_normalizes_visible_expansion_only(
             answer.release()
             await _assert_delivery(session, tmp_path, expected)
             assert not session.bar.locked and not session.chat.text
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_escape_immediately_after_enter_with_an_open_list_withdraws_the_shortcut(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_shortcut("zzfix", "Review this")
+    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
+        enable_direct_send(session)
+        answer = await _hold_turn(session)
+        await type_text(session.pilot, "/zzfix")
+        assert session.main._suggestions.suggestion_mode == "commands"
+        session.app.post_message(events.Key("enter", None))
+        session.app.post_message(events.Key("escape", None))
+        await session.pilot.pause()
+        assert session.chat.text == "Review this" and not session.bar.locked
+        assert not session.main._state.pending_injection.active
+        answer.release()
+        await turn_finished(session)
+        assert user_bubbles(session.main) == ["hello"]
