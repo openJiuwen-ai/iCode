@@ -79,7 +79,7 @@ async def test_calibration_app_mounts_with_the_frontend_engine_contract(
 ) -> None:
     """Catch backend-boundary drift in ordinary PR CI, without the slow GC probes."""
     calibration = _calibration_module(monkeypatch)
-    app, _updater = calibration._build_app(tmp_path, enabled=False)
+    app, updater = calibration._build_app(tmp_path, enabled=False)
 
     async with app.run_test(size=(120, 36)) as pilot:
         await wait_for(
@@ -88,6 +88,12 @@ async def test_calibration_app_mounts_with_the_frontend_engine_contract(
             pilot=pilot,
             description="calibration main screen mounted",
         )
+        # The calibration measures a live title task created by the production callback.
+        updater.on_turn_finished()
+        await wait_for(updater.started.is_set, description="calibration title task started")
+        assert updater._task is not None and not updater._task.done()
+        updater.release.set()
+        await updater._task
 
 
 def test_absorb_points_must_not_exceed_soft_reclaim_threshold() -> None:
