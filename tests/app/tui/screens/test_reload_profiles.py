@@ -466,7 +466,17 @@ async def test_reload_follows_the_user_file_when_a_builtin_is_revealed_and_rejec
         await ask_after_reload(session, "continue with the fallback")
 
 
-async def test_escape_during_save_waits_for_settings_and_reloads_once(agent_engine, tmp_path, monkeypatch):
+async def _close_during_save(session, dialog, close):
+    if close == "escape":
+        await session.pilot.press("escape")
+    else:
+        await click_when_settled(session.pilot, "#mc-cancel" if close == "button" else dialog)
+    assert dialog._close_after_edit
+    assert session.app.screen is dialog
+
+
+@pytest.mark.parametrize("close", ["escape", "button", "backdrop"])
+async def test_close_during_save_waits_for_settings_and_reloads_once(agent_engine, tmp_path, monkeypatch, close):
     from textual.widgets import Button
 
     from chrys.foundation.config.yaml_store import lock_path_for
@@ -483,10 +493,7 @@ async def test_escape_during_save_waits_for_settings_and_reloads_once(agent_engi
         with FileLock(lock_path_for(settings_path()), timeout=2):
             dialog.query_one("#mc-save", Button).press()
             await wait_for(lambda: models.get(MAIN_MODEL).http_read_timeout == 177, description="profile written")
-            escape = asyncio.create_task(session.pilot.press("escape"))
-            await wait_for(lambda: dialog._close_after_edit, description="pending dialog close")
-            assert session.app.screen is dialog
-        await escape
+            await _close_during_save(session, dialog, close)
         await wait_for(
             lambda: session.seen.of(ev.SettingsReloaded), timeout=ENGINE_TURN_TIMEOUT, description="reload complete"
         )
@@ -499,7 +506,8 @@ async def test_escape_during_save_waits_for_settings_and_reloads_once(agent_engi
         assert len(session.seen.of(ev.SettingsReloaded)) == 1
 
 
-async def test_escape_during_conflicting_save_keeps_the_model_draft(agent_engine, tmp_path, monkeypatch):
+@pytest.mark.parametrize("close", ["escape", "button", "backdrop"])
+async def test_close_during_conflicting_save_keeps_the_model_draft(agent_engine, tmp_path, monkeypatch, close):
     from dataclasses import replace
 
     from textual.widgets import Button
@@ -519,16 +527,23 @@ async def test_escape_during_conflicting_save_keeps_the_model_draft(agent_engine
         with FileLock(models.directory / ".profiles.lock", timeout=2):
             peer = replace(models.get(MAIN_MODEL), name="Peer change")
             path = serializer.save_profile(peer)
-            dialog.query_one("#mc-save", Button).press()
+            save = dialog.query_one("#mc-save", Button)
+            await click_when_settled(session.pilot, save)
             await wait_for(lambda: dialog._editing, description="save started")
-            escape = asyncio.create_task(session.pilot.press("escape"))
-            await wait_for(lambda: dialog._close_after_edit, description="pending dialog close")
-        await escape
+            assert save.disabled
+            assert dialog.query_one("#mc-list").is_disabled
+            await session.pilot.press("enter")
+            assert not dialog._close_after_edit
+            await _close_during_save(session, dialog, close)
         await wait_for(lambda: bool(captured), pilot=session.pilot, description="save conflict")
         await session.pilot.pause()
+        assert len(captured) == 1
         assert "changed on disk" in captured[0][1]
         assert stored_profile(path) == peer
         assert session.app.screen is dialog
+        assert not dialog.query_one("#mc-list").is_disabled
+        assert not save.disabled
+        assert save.has_focus
         assert dialog.query_one("#mc-read-timeout", Input).value == "177"
         await session.pilot.press("escape")
         await wait_for(lambda: session.app.screen is session.main, description="explicit close")

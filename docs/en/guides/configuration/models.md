@@ -2,7 +2,9 @@
 
 A model profile stores the connection settings for a model service. This guide covers creating, cloning, editing, switching, and deleting model profiles in the TUI so you can switch models across tasks without re-entering connection parameters.
 
-If you close F4 during a save, the window waits for the result. A successful save closes the window and reloads the profiles. If the save fails, the window stays open so you can copy or revise your draft. Editing a profile preserves a newer default chosen in another window and a plugin default that is unavailable in this project. If another window edited the same profile and you see a conflict, keep a copy of your changes, reload the profiles and apply your changes to the latest version.
+While F4 saves your changes, you can’t edit the form or switch profiles. If you press **Esc**, click "Close" or click outside the window, F4 waits for the result. A successful save closes the window and reloads the profiles. If the save fails, the window stays open so you can copy or revise your draft.
+
+Editing a profile preserves a newer default chosen in another window and a plugin default that is unavailable in this project. If another window edited the same profile and you see a conflict, keep a copy of your changes, reload the profiles and apply your changes to the latest version.
 
 ## Open the model configuration window
 

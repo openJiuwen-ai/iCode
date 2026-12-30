@@ -2100,9 +2100,9 @@ class ModelConfigScreen(BaseDialog[str]):
             self._update_delete_button()
 
     @on(Button.Pressed, "#mc-save")
-    async def _on_save(self, _event: Button.Pressed) -> None:
+    def _on_save(self, _event: Button.Pressed) -> None:
         """Save the form without changing the runtime-effective pointer."""
-        if self._read_only or self._prompt_cache_offer_open:
+        if self._read_only or self._editing or self._prompt_cache_offer_open:
             return
         errors = self._validate()
         if errors:
@@ -2117,7 +2117,7 @@ class ModelConfigScreen(BaseDialog[str]):
         if self._should_offer_prompt_cache():
             self._offer_prompt_cache()
             return
-        await self._save_and_report()
+        self._save_and_report()
 
     def _notify_save_error(self, exc: Exception) -> None:
         if isinstance(exc, TimeoutError):
@@ -2132,6 +2132,9 @@ class ModelConfigScreen(BaseDialog[str]):
             markup=False,
         )
 
+    # Let the screen process Close and backdrop clicks while the writer waits.
+    # Never cancel a previous save to start another one.
+    @work(group="model-save", exit_on_error=False)
     async def _save_and_report(self) -> None:
         try:
             profile = await self._save_only()
@@ -2170,7 +2173,7 @@ class ModelConfigScreen(BaseDialog[str]):
                 return
             if choice == ADD_AND_SAVE_RESULT:
                 await self._add_prompt_cache_option()
-            await self._save_and_report()
+            self._save_and_report()
 
         self._prompt_cache_offer_open = True
         self.app.push_screen(PromptCacheDialog(locale_controller=widget_locale_controller(self)), callback=_on_choice)
@@ -2226,6 +2229,23 @@ class ModelConfigScreen(BaseDialog[str]):
         finally:
             self._editing = False
             self._close_after_edit = False
+
+    @contextlib.contextmanager
+    def _pause_form_during_save(self):
+        # Keep Close available while protecting the submitted form and selection.
+        controls = [self.query_one("#mc-main")]
+        controls.extend(b for b in self.query("#mc-buttons Button") if b.id != "mc-cancel" and not b.disabled)
+        # Otherwise Textual moves focus from Save to Close, so a second Enter closes the dialog.
+        focused = self.focused
+        self.set_focus(None)
+        for control in controls:
+            control.disabled = True
+        try:
+            yield
+        finally:
+            for control in controls:
+                control.disabled = False
+            self.set_focus(focused, scroll_visible=False)
 
     def _cancel_result(self) -> str:
         """Return the dismiss result from explicit reload requirements.
@@ -2395,12 +2415,10 @@ class ModelConfigScreen(BaseDialog[str]):
 
     async def _save_only(self) -> ModelProfile | None:
         """A committed profile still requires a reload if its default write failed."""
-        if self._read_only:
+        if self._read_only or self._editing or self.dismiss_requested:
             return None
         profile = self._build_profile_from_form()
-        if self._editing:
-            return None
-        with self._edit_in_progress():
+        with self._edit_in_progress(), self._pause_form_during_save():
             result = await asyncio.to_thread(self._edits.save_edit, profile, self._default_selector)
             self._saved_anything = True
             self._default_selector = result.default_id
