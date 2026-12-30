@@ -43,7 +43,7 @@ When a task is stopped or fails, any partial reply stays visible. Click **Contin
 
 When you revert several turns, iCode groups different spellings of the same file when it can verify they refer to one directory entry. The preview shows the last edit and reverting restores the version from before the first selected turn.
 
-If you discard only the conversation and then revert files from an earlier turn, iCode reminds the agent which changes remain on disk at the next request. The reminder survives a session restart.
+If you discard only the conversation and then revert files from an earlier turn, iCode reminds the agent which changes remain on disk at the next request. The reminder survives a session restart. If you revert several turns including the one that received the reminder, iCode reminds the agent again about files that still differ.
 
 If you approve an edit and reject the next edit to the same file, you can discard the rejected turn and still undo the approved edit. iCode protects changes you made to the file in the meantime.
 
@@ -65,7 +65,7 @@ If you retry while a stopped turn is finishing, the retry waits for cleanup. Sto
 
 ## Ask a side question
 
-When switching sessions, iCode keeps completed side answers with their original session. A switch can wait while a save is queued for the session lock. If a save fails after you switch, reopen the original session if available and copy the answer before quitting. If a session contains only side questions, resuming it uses the model and working directory that produced the most recently saved answer.
+When switching sessions, iCode keeps completed side answers with their original session. A switch can wait while a save is queued for the session lock. If a save fails after you switch, reopen the original session if available and copy the answer before quitting. If a session contains only side questions, it resumes with the agent, model and working directory used for the most recently saved answer.
 
 Run `/btw <question>` to ask about the current conversation while the main task keeps running. Side questions use the current model along with existing conversation text and tool results; they cannot read new files, run commands, or call tools. Prompt-submission hooks still apply.
 

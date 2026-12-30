@@ -427,25 +427,59 @@ def test_load_side_questions_rejects_malformed_or_explicit_null_fields(
 
 async def test_side_only_history_refreshes_restore_target_without_reordering(tmp_path: Path) -> None:
     store = JsonFileStateStore(tmp_path)
-    await store.save_side_question("parent", _FIRST, SideQuestionSessionSeed(model_profile_id="old"))
+    old = SideQuestionSessionSeed(
+        agent_profile="Alpha", agent_profile_id="old-agent", agent_display_name="First", model_profile_id="old"
+    )
+    await store.save_side_question("parent", _FIRST, old)
+    await store.update_session_titles("parent", custom_title="Pinned title")
     before = await store.load_session_meta("parent")
+    await store.save_side_question("newer", _FIRST, old)
     seed = SideQuestionSessionSeed(
-        model_profile_id="new", model_id="new-model", primary_cwd=str(tmp_path), working_dirs=(str(tmp_path),)
+        agent_profile="Beta",
+        agent_profile_id="new-agent",
+        agent_display_name="Second",
+        model_profile_id="new",
+        model_id="new-model",
+        primary_cwd=str(tmp_path),
+        working_dirs=(str(tmp_path),),
     )
     assert not await store.save_side_question("parent", _SECOND, seed)
     meta = await store.load_session_meta("parent")
     assert meta is not None and before is not None
+    assert (meta.agent_profile, meta.agent_profile_id, meta.agent_display_name) == ("Beta", "new-agent", "Second")
     assert (meta.model_profile_id, meta.model_id, meta.primary_cwd) == ("new", "new-model", str(tmp_path))
-    assert (meta.title, meta.updated_at) == (before.title, before.updated_at)
+    assert (meta.title, meta.custom_title, meta.updated_at) == (before.title, "Pinned title", before.updated_at)
+    assert await store.load_latest_session_id(chat_only=True) == "newer"
+
+
+async def test_later_side_answer_cannot_replace_the_main_turn_agent(tmp_path: Path) -> None:
+    store = JsonFileStateStore(tmp_path)
+    seed = SideQuestionSessionSeed(agent_profile="Alpha", agent_profile_id="old-agent", model_profile_id="old")
+    await store.save_side_question("parent", _FIRST, seed)
+    await store.save_session(
+        "parent",
+        {"messages": [Message("user", ["Main task"])]},
+        agent_profile="Beta",
+        agent_profile_id="main-agent",
+        model_profile_id="main",
+    )
+    assert not await store.save_side_question("parent", _SECOND, seed)
+    meta = await store.load_session_meta("parent")
+    assert meta is not None
+    assert (meta.agent_profile, meta.agent_profile_id, meta.model_profile_id) == ("Beta", "main-agent", "main")
 
 
 async def test_older_side_save_cannot_move_restore_target_back(tmp_path: Path) -> None:
     store = JsonFileStateStore(tmp_path)
-    await store.save_side_question("parent", _SECOND, SideQuestionSessionSeed(model_profile_id="new"))
-    await store.save_side_question("parent", _FIRST, SideQuestionSessionSeed(model_profile_id="old"))
+    await store.save_side_question(
+        "parent", _SECOND, SideQuestionSessionSeed(agent_profile="Beta", model_profile_id="new")
+    )
+    await store.save_side_question(
+        "parent", _FIRST, SideQuestionSessionSeed(agent_profile="Alpha", model_profile_id="old")
+    )
     assert load_side_questions(store.session_dir("parent"), "parent") == (_FIRST, _SECOND)
     meta = await store.load_session_meta("parent")
-    assert meta is not None and meta.model_profile_id == "new"
+    assert meta is not None and (meta.agent_profile, meta.model_profile_id) == ("Beta", "new")
 
 
 @pytest.mark.parametrize("failure", ["capacity", "metadata"])

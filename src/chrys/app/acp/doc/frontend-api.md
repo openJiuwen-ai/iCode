@@ -536,7 +536,7 @@ until the invocation settles.
 | `profiles/agents/reset` | `name` | Reset a built-in profile while retaining Skills, MCP, Memory, and Extensions settings. System and compaction prompts remain package-owned and are excluded from reset comparisons. Returns `changed: false` when no shadow or resettable changes exist. |
 | `profiles/models/list` | — | Summaries of locally saved model profiles, with secrets omitted. Includes incomplete profiles for editing. Use `availableModels` for session selection. |
 | `profiles/models/read` | `id` | Full model profile. **`api_key` masked as `"***"`.** |
-| `profiles/models/write` | `profile` | A rename preserves changes to other fields on disk. If the profile was removed or another edit conflicts, read it again with `profiles/models/read` before retrying. Each connection tracks the last successful read or write per profile ID. Failed writes and settings reloads leave that editing snapshot unchanged. `api_key` of `""`/`"***"` preserves the stored key. Omitting `stream` or sending `null` streams for a new profile and keeps the stored value on an update; `false` (or another false spelling such as `0` or `""`) turns streaming off. |
+| `profiles/models/write` | `profile` | A rename preserves changes to other fields on disk. If the profile was removed or another edit conflicts, read it again with `profiles/models/read` before retrying. A connection can rename a profile directly from its first listing. Only a successful profile read or write updates that editing snapshot. Listing again or reloading settings preserves open edits. `api_key` of `""`/`"***"` preserves the stored key. Omitting `stream` or sending `null` streams for a new profile and keeps the stored value on an update; `false` (or another false spelling such as `0` or `""`) turns streaming off. |
 | `profiles/models/delete` | `id` | Delete a model profile. |
 | `providers/models/list` | `connection`, optional `profileId` | Fetch model IDs from an unsaved provider connection. See [Model discovery](#model-discovery). |
 | `settings/reload` | `sessionId`, optional `scope` | Reload registries + soft-restart. Awaits the rebuild: a failed reload returns an error, success pushes `chrys/runtime_update`. Without `scope` (also what `session/set_config_option` runs) it returns `{}`, and an MCP server whose configuration is unchanged keeps its connection. `scope: "full"` is described below; any other `scope` is an invalid-params error. |
@@ -681,9 +681,11 @@ A session already using a deleted profile keeps its running client. If only its 
 named the removed profile, a rebuild can use the session default. If the session
 pinned the removed ID, a regular reload rejects the change and keeps the current
 runtime. Select another model or use a full reload with a selectable default.
-If the default still names the missing ID and that ID matches another profile's
-display name, even a full reload fails and keeps the current runtime. Choose a
-new default or explicitly select the replacement by ID before retrying.
+A full reload never uses a display name to recover a missing pinned ID.
+If the default is also unavailable, a name matching the removed pin or the
+default ID previously used by this session cannot take over. The reload
+fails and keeps the current runtime. Choose a new default or explicitly
+select the replacement by ID before retrying.
 Two sessions doing this at once can make one of them fail with a request to try again.
 New sessions start with the `--agent` and `--approval` the server was launched with,
 not `agent.default_profile` or `approval.default_mode`; the report says so when they

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
@@ -448,6 +449,83 @@ class TestRollbackFileRevert:
         notice = changes.take_pending_notice()
         assert notice and notice.count("receipt.txt") == 1
         assert ("post.txt" in notice) == (not revert and not edit_receipt)
+        assert changes.take_pending_notice() is None
+
+    @pytest.mark.parametrize(
+        ("earlier", "later"),
+        [
+            ("none", "read"),
+            ("none", "edit"),
+            ("none", "restore"),
+            ("edit", "restore"),
+            ("edit", "edit"),
+            ("failed", "edit"),
+            ("failed", "restore"),
+        ],
+    )
+    async def test_rollback_past_a_delivered_notice_rechecks_the_original_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier: str, later: str, *, engine_services
+    ) -> None:
+        engine = _make_engine(tmp_path, engine_services=engine_services)
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
+        store = await seed_turns(engine, 3, engine_services=engine_services)
+        monkeypatch.setattr(
+            engine.writer,
+            "save_current_session",
+            create_autospec(engine.writer.save_current_session, return_value=True),
+        )
+        tracker = MutationTracker(SnapshotStore(tmp_path / "mutation_store"))
+        engine.session.mutation_tracker = tracker
+        changes = engine_services(engine).workspace_change_tracker
+        receipt = tmp_path / "receipt.txt"
+        receipt.write_bytes(b"due")
+        tracker.start_turn(2)
+        post = tmp_path / "post.txt"
+        post.write_bytes(b"old")
+        self._record_modify(tracker, post)
+        if earlier == "edit":
+            self._record_modify(tracker, receipt)
+        elif earlier == "failed":
+            attempt = tracker.record(str(receipt), MutationOp.MODIFY, MutationSource.EDIT_FILE, "missing")
+            assert attempt is not None
+            tracker.settle_unexecuted(attempt)
+        original = SnapshotStore.content_hash(receipt.read_bytes())
+        # Retaining the third edit protects older snapshots from overwriting it.
+        saved = tracker.serialize()
+        tracker.start_turn(3)
+        paid = tracker.record(str(receipt), MutationOp.MODIFY, MutationSource.EDIT_FILE, "paid")
+        assert paid is not None
+        receipt.write_bytes(b"paid")
+        tracker.record_after(paid, settled=True)
+        tracker.protect_checkpoint(2, saved["snapshots"])
+        tracker = MutationTracker.deserialize(saved, tracker.store)
+        engine.session.mutation_tracker = tracker
+        changes.queue_safety_notice(
+            "receipt.txt", cwd=str(tmp_path), retained_paths=[str(receipt)], retained_targets={str(receipt): original}
+        )
+        # Only the checkpoint *before* the replacement third turn contains
+        # the notice. The live session already delivered it.
+        path = store.session_dir("rb_test") / "snapshots" / "turn_3.json"
+        checkpoint = json.loads(path.read_text(encoding="utf-8"))
+        checkpoint["state"]["chrys_workspace_baseline"] = changes.serialize()
+        path.write_text(json.dumps(checkpoint), encoding="utf-8")
+        assert changes.take_pending_notice() == "receipt.txt"
+        changes.restore(changes.serialize(), engine.session.workspace)
+        tracker.start_turn(3)
+        if later == "edit":
+            self._record_modify(tracker, receipt)
+        elif later == "restore":
+            receipt.write_bytes(b"due")
+
+        engine.lifecycle.on_session_restore = fake_restore_factory(engine, store, engine_services=engine_services)
+        event = UserRollback(target_turn=1, revert_changes=True)
+        await engine._on_user_rollback(event)
+        assert event.result.error is None and event.result.rollback.reached_target
+        assert not path.exists()
+        assert post.read_bytes() == b"old"
+        notice = changes.take_pending_notice() or ""
+        assert notice.count("receipt.txt") == int(receipt.read_bytes() != b"due")
+        assert "post.txt" not in notice
         assert changes.take_pending_notice() is None
 
     async def test_nonzero_partial_file_rollback_reports_unselected_paths(

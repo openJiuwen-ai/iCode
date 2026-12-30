@@ -818,6 +818,46 @@ async def test_saved_history_reopens_navigates_and_restores_a_btw_only_session(
         assert not panel.display
 
 
+@pytest.mark.parametrize("bound", [True, False])
+async def test_btw_only_restore_follows_the_agent_that_answered_the_latest_thread(
+    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound: bool
+) -> None:
+    calls: list[tuple[str, list[str]]] = []
+
+    async def answer(profile: ModelProfile, *, thread_history: Sequence[SideQuestionEntry], **kwargs) -> str:
+        calls.append((profile.id, [entry.question for entry in thread_history]))
+        return "Answer"
+
+    monkeypatch.setattr(side_questions, "answer_side_question", answer)
+    agents = (make_agent(ALPHA, model=MAIN_MODEL), make_agent(BETA, model=FAST_MODEL if bound else ""))
+    async with running_session(agent_engine, tmp_path, monkeypatch, agents=agents) as session:
+        sid = session.session_id()
+
+        async def ask(question: str, thread_id: str = "") -> None:
+            request = ev.SideQuestionRequested(
+                session_id=sid, request_id=question, question=question, thread_id=thread_id
+            )
+            await session.bus.publish(request)
+            assert request.accepted
+            await asyncio.gather(*tuple(session.engine._side_questions._run_tasks))
+            await asyncio.gather(*tuple(session.engine._side_questions._commit_tasks))
+
+        await ask("first")
+        switch = ev.SessionOnlySwitch(agent=BETA, model_profile="" if bound else FAST_MODEL)
+        await session.bus.publish(switch)
+        assert switch.applied
+        await ask("second")
+        await session.bus.publish(ev.SessionNew())
+        assert session.session_id() != sid
+        await session.bus.publish(ev.SessionRestore(session_id=sid, apply_saved_model=True))
+        assert session.session_id() == sid
+        history = ev.SideQuestionHistoryRequested(session_id=sid)
+        await session.bus.publish(history)
+        assert [entry.question for entry in history.entries] == ["first", "second"]
+        await ask("follow", thread_id=history.entries[-1].thread_id)
+        assert calls == [(MAIN_MODEL, []), (FAST_MODEL, []), (FAST_MODEL, ["second"])]
+
+
 async def test_btw_archive_finishing_after_a_session_switch_appears_in_sidebar(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

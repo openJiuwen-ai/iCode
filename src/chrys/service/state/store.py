@@ -1368,7 +1368,11 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         meta = self._inheritable_meta(session_id, envelope)
         if meta is None or resolve_session_kind(meta) != "chat" or meta.get("message_count"):
             return None
+        # Restore gives the saved agent's own model binding precedence over the session model.
         changes = {
+            "agent_profile": seed.agent_profile,
+            "agent_display_name": seed.agent_display_name,
+            "agent_profile_id": seed.agent_profile_id,
             "primary_cwd": seed.primary_cwd,
             "working_dirs": list(seed.working_dirs),
             "model_provider": seed.model_provider,

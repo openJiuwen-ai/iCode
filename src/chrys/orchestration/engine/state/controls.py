@@ -17,7 +17,7 @@ from chrys.foundation import guard
 from chrys.foundation.config.context import EvalContext
 from chrys.foundation.config.errors import RELOAD_SESSION_CHANGED, ConfigError, ConfigValueError
 from chrys.foundation.config.process_settings import reattribute_command_line, route_restart_settings
-from chrys.foundation.config.runtime_pointer import ModelFileChange
+from chrys.foundation.config.runtime_pointer import ModelFileChange, get_model_pointer
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandle, load_settings
 from chrys.foundation.config.spec import Apply, SettingOrigin, Source, specs_by_field
@@ -822,7 +822,7 @@ class RuntimeControls:
         selected = None
         resources: ReloadResources | None = None
         kept_model = False
-        release_pin = False
+        removed_pin: str | None = None
         old_effective = self._settings_handle.loaded
         old_loaded = self._settings_handle.base
         try:
@@ -889,7 +889,7 @@ class RuntimeControls:
                     ):
                         # A caller's pin (an ACP model switch) names a model whose file is gone:
                         # read again without it, and the pin ends with the install.
-                        release_pin = True
+                        removed_pin = pinned_id
                         unpinned = {name: value for name, value in pins.items() if name not in _MODEL_PIN_KEYS}
                         candidate = dataclasses.replace(
                             await asyncio.to_thread(
@@ -900,19 +900,28 @@ class RuntimeControls:
                             ),
                             confirmed_overrides=confirmed,
                         )
-                        # If the default names the same missing ID, a display-name match
-                        # would silently send the next turn to another profile.
-                        if (
-                            candidate.settings.model_profile == pinned_id
-                            and resolve_selectable_profile(profiles.models, pinned_id) is not None
-                        ):
-                            raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=pinned_id))
                         report.append(_SESSION_MODEL_REMOVED.bind(model=pinned_id))
                     report.append(
                         (_RELOAD_DONE if self._session.agent_profile is not None else _RELOAD_SETTINGS_ONLY).bind()
                     )
                     selected = await self._reload_agent_profile(candidate.settings, profiles, report)
+                    requested_model = candidate.settings.model_profile
                     candidate, kept_model = self._reload_model_default(candidate, profiles, report)
+                    if removed_pin:
+                        # A full reload can either take the default or keep
+                        # the previous pin. Neither ID may turn into a name.
+                        # Saved names have a separate binding from startup.
+                        pointer, origin = get_model_pointer()
+                        settled = candidate.session_default_model
+                        ids = {removed_pin}
+                        if settled:
+                            ids.add(settled.value)
+                        elif origin and origin.layer in (Source.USER, Source.PROCESS_RUNTIME):
+                            ids.add(pointer)
+                        for selector in ids.intersection((requested_model, candidate.settings.model_profile)):
+                            resolved = resolve_selectable_profile(profiles.models, selector)
+                            if resolved and resolved.id != selector:
+                                raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=selector))
                 # Routed after the load, not excluded from it: the reload still has
                 # to report a RESTART value the user typed wrong, it just must not
                 # claim the good ones took effect. The snapshot fields keep the
@@ -1058,7 +1067,7 @@ class RuntimeControls:
                         # including a rebuild that fails after installing it.
                         if consume_fork_selection:
                             guard.clear_fork_selection()
-                        if release_pin:
+                        if removed_pin:
                             self._session.model_profile_pinned = False
                 if resources is not None:
                     report.extend(mcp_refresh_report(resources.mcp))
@@ -1077,7 +1086,7 @@ class RuntimeControls:
                     self._settings_handle.install_prepared(self._settings_handle.prepare(loaded, session=session))
                     if consume_fork_selection:
                         guard.clear_fork_selection()
-                    if release_pin:
+                    if removed_pin:
                         self._session.model_profile_pinned = False
                     if profiles is not None:
                         profiles.install()

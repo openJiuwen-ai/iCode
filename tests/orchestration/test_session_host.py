@@ -324,7 +324,8 @@ async def test_host_reports_the_last_pass_of_a_queued_retry(monkeypatch, tmp_pat
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_retry_refusal_and_stream_stay_with_the_original_session(monkeypatch, tmp_path, cancel):
+@pytest.mark.parametrize("reopen", [False, True])
+async def test_retry_refusal_and_stream_stay_with_the_original_session(monkeypatch, tmp_path, cancel, reopen):
     from chrys.foundation.events.types import SessionNew, UserRetry
     from chrys.sdk import Cancelled, Refused, TurnInputs
     from tests.support.waiting import wait_for
@@ -362,8 +363,11 @@ async def test_retry_refusal_and_stream_stay_with_the_original_session(monkeypat
             if task.done():
                 await task
             assert waiting.is_set()
-            await host.transitions.apply(SessionNew())
-            assert host.session_id != origin
+            if reopen:
+                await host.restore_session(origin)
+            else:
+                await host.transitions.apply(SessionNew())
+                assert host.session_id != origin
             receipt = await TurnInputs(host.event_bus).submit(UserMessage(text="unrelated"))
             assert receipt.status == "started"
             if cancel:
@@ -381,6 +385,67 @@ async def test_retry_refusal_and_stream_stay_with_the_original_session(monkeypat
         else:
             assert isinstance(result, Refused) and result.error.code == "retry_owner_changed"
             assert result.error.session_id == origin
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.parametrize(("action", "reopen"), [("retry", True), ("retry", False), ("prompt", False), ("wait", False)])
+async def test_slow_reader_keeps_the_saved_turn_across_session_changes(monkeypatch, tmp_path, action, reopen):
+    from chrys.foundation.events.types import SessionNew, SessionSaved
+    from chrys.sdk import EndTurn
+
+    retry = action == "retry"
+    answer = MockResponse(text="saved answer")
+    client = ErrorMockChatClient([FrameworkBoom("retry this"), answer] if retry else [answer])
+    clients = [client, MockChatClient(responses=[])]
+    if action == "wait":
+        clients.insert(0, MockChatClient(responses=[]))
+    _patch_runtime(monkeypatch, clients, [])
+    settings, models = _make_settings_and_models()
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    events = []
+
+    async def switch_before_admission(command: UserMessage) -> None:
+        nonlocal origin
+        await host.transitions.apply(SessionNew())
+        origin = host.session_id
+
+    async def observe(event: Event) -> None:
+        events.append(event)
+        if isinstance(event, TurnStarted):
+            # Let the producer save the answer while its final events are still queued.
+            await host.engine.wait_for_run_task()
+            assert not host.engine.can_retry
+            if reopen:
+                await host.restore_session(origin)
+            else:
+                await host.transitions.apply(SessionNew())
+                assert host.session_id != origin
+
+    try:
+        if action == "wait":
+            await host.event_bus.subscribe(UserMessage, switch_before_admission)
+        await host.start()
+        origin = host.session_id
+        assert origin
+        if retry:
+            assert isinstance(await host.turns.prompt("first"), Errored)
+            result = await host.turns.retry("continue", on_event=observe)
+        else:
+            result = await host.turns.prompt("first", on_event=observe)
+        assert result == EndTurn(final_text="saved answer")
+        assert [type(e) for e in events if isinstance(e, TurnStarted | InvocationMessage | SessionSaved)] == [
+            TurnStarted,
+            InvocationMessage,
+            SessionSaved,
+        ]
+        assert all(e.session_id == origin for e in events)
     finally:
         await host.shutdown()
 

@@ -1078,6 +1078,7 @@
         ["wrapper", "await self._files_under_permit(target)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._files_under_permit"]
       ],
       "RollbackController._execute_user_rollback_after_resource_preflight": [
+        ["thread_pool", "await asyncio.to_thread(reminders.recover_deliveries, workspace_cwd, checkpoints)", "rollback-boundary-work"],
         ["thread_pool", "await loop.run_in_executor(None, lambda: coordinator.reclassify(tracker, force=True, fallback_root=workspace_cwd))", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, tracker.get_rollback_plan_for_turns, rollback_turn_ids)", "unresolved"],
         ["thread_pool", "await loop.run_in_executor(None, augment, plan, workspace_cwd)", "unresolved"],

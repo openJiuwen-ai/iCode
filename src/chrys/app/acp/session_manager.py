@@ -605,8 +605,7 @@ class AcpSessionManager:
         self._state_store = state_store or JsonFileStateStore()
         self._agent_registry = agent_registry or AgentProfileRegistry()
         self._model_registry = model_registry or ModelProfileRegistry()
-        # Reloading any session replaces the shared registry. Only a successful
-        # editor read or write gives the client a new basis for its draft.
+        # Editor snapshots outlive the registry shared by all sessions.
         self._model_edit_baselines: dict[str, ModelProfile] = {}
         self._on_successful_turn = on_successful_turn
         # Whether the client answers a failed sub-agent's Retry/Abort, as its
@@ -748,11 +747,16 @@ class AcpSessionManager:
     def list_model_profiles(self, *, selectable_only: bool = False) -> list[dict[str, object]]:
         """Return available model profile summaries."""
         self.load_registries()
-        return [
-            model_profile_summary(profile)
-            for profile in self._model_registry.list_profiles()
-            if not selectable_only or is_model_profile_selectable(profile)
-        ]
+        profiles = self._model_registry.list_profiles()
+        if selectable_only:
+            return [model_profile_summary(p) for p in profiles if is_model_profile_selectable(p)]
+
+        # A rename can start directly from the editor list. Only an explicit
+        # read or write can replace the basis of an already open edit.
+        for profile in profiles:
+            if profile.id not in self._model_edit_baselines:
+                self._model_edit_baselines[profile.id] = replace(profile)
+        return [model_profile_summary(p) for p in profiles]
 
     def get_model_profile(self, profile_id: str) -> ModelProfile:
         """Look up the saved profile used by ACP reads and credential restoration."""

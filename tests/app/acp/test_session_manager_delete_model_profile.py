@@ -266,3 +266,29 @@ async def test_session_reload_does_not_refresh_an_open_model_form(deleted: bool)
     else:
         manager.write_model_profile({"id": "model", "name": "Renamed"})
         assert manager.read_model_profile("model")["model_id"] == "two"
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_rename_from_model_list_preserves_the_original_target_across_reload(deleted: bool) -> None:
+    from chrys.service.profiles.reload import ProfileReload
+
+    peer, _ = _manager_with_model()
+    path = Path(peer.write_model_profile({"name": "Original", "model_id": "one"})["path"])
+    manager, registry = _manager_with_model()
+    registry.load_all()
+    profile_id = next(p["id"] for p in manager.list_model_profiles() if p["name"] == "Original")
+    if deleted:
+        peer.delete_model_profile(profile_id)
+    else:
+        peer.write_model_profile({"id": profile_id, "name": "Independent"})
+
+    await ProfileReload.refresh_bound(None, registry)
+    manager.list_model_profiles()  # A list refresh must not rebase an open rename.
+    with pytest.raises(AcpSessionError, match="changed on disk"):
+        manager.write_model_profile({"id": profile_id, "name": "Renamed"})
+    if deleted:
+        assert not path.exists()
+    else:
+        assert manager.read_model_profile(profile_id)["name"] == "Independent"
+        manager.write_model_profile({"id": profile_id, "name": "Renamed"})
+        assert peer.read_model_profile(profile_id)["name"] == "Renamed"

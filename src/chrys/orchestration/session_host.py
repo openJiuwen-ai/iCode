@@ -790,9 +790,10 @@ class ChrysSessionHost:
             interrupted: bool | None = None
             admitted = False
             receipt: InputReceipt | None = None
+            prompt_session_id: str | None = None
 
             async def produce() -> None:
-                nonlocal admitted, receipt, interrupted
+                nonlocal admitted, receipt, interrupted, prompt_session_id
                 try:
                     if not self._started and not request.cancel_requested:
                         try:
@@ -811,6 +812,10 @@ class ChrysSessionHost:
                         receipt = await self._inputs.submit(request)
                         if receipt.status in ("refused", "cancelled"):
                             return
+                        # A fresh prompt can wait for a restore during admission.
+                        # Its owner is the session that actually started the turn.
+                        if receipt.status == "started":
+                            prompt_session_id = self.session_id
                         await turns.wait_for_run_task(submission if submission.task is not None else None)
                         if submission.task is not None:
                             interrupted = submission.task in lease.interrupted_tasks
@@ -840,12 +845,19 @@ class ChrysSessionHost:
             self._turn_stream = stream
             try:
                 async for event in stream:
+                    # A slow reader may still be draining a saved turn when
+                    # the host restores even the same ID in a new generation.
                     if isinstance(request, UserRetry) and request.retry_owner is not None:
                         if not self._event_belongs_to_session(event, request.session_id):
                             continue
-                        if self._retry_session_changed(request) and not (
-                            isinstance(event, Error) and event.code == "retry_owner_changed"
+                        if (
+                            not request.accepted
+                            and self._retry_session_changed(request)
+                            and not (isinstance(event, Error) and event.code == "retry_owner_changed")
                         ):
+                            continue
+                    elif prompt_session_id is not None:
+                        if event.session_id != prompt_session_id:
                             continue
                     elif not self._event_belongs_to_session(event, self.session_id, self._restore_session_id):
                         continue

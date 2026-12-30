@@ -662,13 +662,25 @@ async def test_a_model_the_user_chose_whose_file_is_gone_gives_way_on_a_full_rel
     assert model_in_use(session) == B
 
 
-@pytest.mark.parametrize("alias", [C, C.upper()])
-async def test_removed_pin_that_was_also_the_default_cannot_be_reinterpreted_as_a_name(acp: Acp, alias: str) -> None:
+@pytest.mark.parametrize(
+    ("default", "alias"), [(C, C), (C, C.upper()), (A, C), (A, C.upper()), (A, A.upper()), (None, A.upper())]
+)
+async def test_removed_pin_cannot_be_reinterpreted_as_a_name_when_the_default_is_gone(
+    acp: Acp, alias: str, default: str | None
+) -> None:
     session = await acp.open("one")
     await acp.server.ext_method("profiles/models/write", {"profile": {"id": C, "name": "Chosen"}})
+    await acp.server.ext_method("profiles/models/write", {"profile": {"id": A, "name": "Primary"}})
     await acp.server.ext_method("profiles/models/write", {"profile": {"id": B, "name": alias}})
-    await acp.set_option(session, "model_profile", C)
+    if default is not None:
+        await acp.set_option(session, "model_profile", default)
+    else:
+        # A fresh ACP process loaded this ID from the saved settings.
+        assert model_in_use(session) == A
+        assert model_source(session) is Source.USER
     await acp.server.set_session_model(model_id=C, session_id=session.session_id)
+    if default != C:
+        await acp.server.ext_method("profiles/models/delete", {"id": A})
     await acp.server.ext_method("profiles/models/delete", {"id": C})
 
     for _ in range(2):
@@ -679,10 +691,24 @@ async def test_removed_pin_that_was_also_the_default_cannot_be_reinterpreted_as_
         assert B not in acp.builds.profiles
 
     # An independently selected default can still be a display name.
-    edit_key(acp.settings, MODEL_POINTER_KEY, A.upper())
+    if default != C:
+        save_model(mock_model(A, "Primary"))
+    edit_key(acp.settings, MODEL_POINTER_KEY, "Primary")
     assert (await acp.full(session))["complete"]
     assert model_in_use(session) == A
     assert not session.host.engine.session.model_profile_pinned
+
+
+async def test_removing_a_pin_preserves_a_default_saved_by_display_name(acp: Acp) -> None:
+    edit_key(acp.settings, MODEL_POINTER_KEY, A.upper())
+    set_model_pointer(A.upper(), origin=SettingOrigin(layer=Source.USER, path=acp.settings))
+    session = await acp.open("one")
+    assert model_in_use(session) == A
+    await acp.server.set_session_model(model_id=C, session_id=session.session_id)
+    await acp.server.ext_method("profiles/models/delete", {"id": C})
+
+    assert (await acp.full(session))["complete"]
+    assert model_in_use(session) == A
 
 
 @pytest.mark.parametrize(("key", "value"), [("model_profile", B), ("theme", "dark")])

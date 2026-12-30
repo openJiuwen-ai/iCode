@@ -40,6 +40,7 @@ from chrys.service.mutations.git_state import canonical_path, entry_path
 from chrys.service.mutations.restore_view import RollbackFiles
 from chrys.service.mutations.rollback_preview import FileEvidence, RollbackPreview, peer_check, preview_plan
 from chrys.service.mutations.snapshot_files import (
+    intermediate_rollback_notices,
     read_rollback_snapshot,
     rollback_snapshot_for_target,
     rollback_snapshot_paths,
@@ -806,6 +807,11 @@ class RollbackController:
         files = None
         workspace_cwd = self._session.workspace_cwd()
         reminders = self._workspace_change_tracker.pending_rollback(workspace_cwd)
+        if discarded_turn_count > 1:
+            checkpoints = intermediate_rollback_notices(
+                self._session.session_dir, sid, target_turn, self._session.turn_number
+            )
+            await asyncio.to_thread(reminders.recover_deliveries, workspace_cwd, checkpoints)
         if event.revert_changes and tracker is not None:
             try:
                 turns = [turn for turn in tracker.get_all_turns() if turn.turn_id > target_turn]
@@ -1307,7 +1313,11 @@ class RollbackController:
         if cwd == prior_cwd or canonical_path(cwd) == canonical_path(prior_cwd):
             warnings.update(reminders.warnings)
             restored = {entry_path(row.path) for row in result.restore_results if row.ok}
-            retained.extend(path for path in reminders.paths if entry_path(path) not in restored)
+            retained.extend(
+                path
+                for path in reminders.paths
+                if path in reminders.delivered_after or entry_path(path) not in restored
+            )
             # A checkpoint can retain a file without knowing its target.
             # A later edit's pre-image cannot fill that gap.
             for path in reminders.targets.keys() - set(checkpoint.paths):

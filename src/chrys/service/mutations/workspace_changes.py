@@ -43,6 +43,8 @@ from chrys.service.mutations.types import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from chrys.foundation.models.workspace import Workspace
     from chrys.service.mutations.tracker import MutationTracker
     from chrys.service.mutations.types import RollbackPlan, TurnMutations
@@ -231,6 +233,27 @@ class RollbackReminders:
     matched: set[str] = field(default_factory=set)
     warnings: set[RollbackFileWarning] = field(default_factory=set)
 
+    # The turn before delivery. Later edits can restore the retained version
+    # itself, which does not prove the earlier target was restored.
+    delivered_after: dict[str, int] = field(default_factory=dict)
+
+    def recover_deliveries(self, cwd: str, checkpoints: Iterable[tuple[int, object]]) -> None:
+        """A jump past the receiving turn must undo its delivery too."""
+        identity = canonical_path(cwd)
+        for turn, value in checkpoints:
+            for chunk in _deserialize_pending_safety(value):
+                if not chunk.is_rollback or _resolve_safety_notice(chunk).canonical_cwd != identity:
+                    continue
+                self.warnings.update(chunk.rollback_warnings)
+                for index, path in enumerate(chunk.retained_paths):
+                    if path in self.delivered_after and self.delivered_after[path] <= turn:
+                        continue
+                    self.delivered_after[path] = turn
+                    self.targets.pop(path, None)
+                    if chunk.retained_targets and (digest := chunk.retained_targets[index]) != "":
+                        self.targets[path] = digest
+        self.paths = tuple(dict.fromkeys((*self.paths, *self.delivered_after)))
+
     def retain_conversation_changes(self, tracker: MutationTracker, target: int) -> None:
         """Keep net edits before the discarded turns disappear from the ledger."""
         turns = [turn for turn in tracker.get_all_turns() if turn.turn_id > target]
@@ -245,20 +268,29 @@ class RollbackReminders:
     ) -> None:
         """The older rollback window supersedes any later pre-image at the same path."""
         snapshots = dict(plan.entries) if plan else {}
-        if self.paths:
-            # An earlier edit may be protected from writing after the first
-            # rollback retained a later version. Its pre-image still tells
-            # us what the model saw at the new target.
-            prior = set(self.paths)
-            seen: set[str] = set()
-            for turn in sorted(turns, key=lambda turn: turn.turn_id):
-                for mutation in turn.mutations:
-                    for path in (mutation.path, mutation.old_path):
-                        if path and path in prior and path not in seen:
-                            seen.add(path)
-                            self.targets.pop(path, None)
-                            if path not in snapshots and (saved := tracker.get_snapshot(path, turn.turn_id)):
-                                snapshots[path] = saved
+        # A protected older version can be absent from the restore plan.
+        # Compare reminders with the first actual change, even if the plan
+        # can only restore a later version of that file.
+        outstanding = set(self.paths)
+        for turn in sorted(turns, key=lambda turn: turn.turn_id):
+            if not outstanding:
+                break
+            for mutation in turn.mutations:
+                if mutation.proves_no_change:
+                    continue
+                for path in (mutation.path, mutation.old_path):
+                    if not path or path not in outstanding:
+                        continue
+                    outstanding.remove(path)
+                    planned = snapshots.pop(path, None)
+                    boundary = self.delivered_after.get(path)
+                    if boundary is not None and turn.turn_id > boundary:
+                        continue
+                    self.targets.pop(path, None)
+                    if planned and planned.period_index == turn.turn_id:
+                        snapshots[path] = planned
+                    elif saved := tracker.get_snapshot(path, turn.turn_id):
+                        snapshots[path] = saved
         for path, saved in snapshots.items():
             if saved.restorable and not saved.is_symlink:
                 self.targets[path] = saved.content_hash
