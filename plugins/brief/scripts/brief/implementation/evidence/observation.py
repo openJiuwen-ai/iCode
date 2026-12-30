@@ -4,18 +4,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 from .actions import (
+    ActionFacts,
     classify_shell,
     contains_test_attempt,
+    extract_files,
     inspect_action,
     is_test_attempt,
     is_test_command,
     pipefail_test_stage,
     printed_test_status,
     split_trailing_check,
+    test_runner_stages,
+    unwrap_subshell,
+    write_destinations,
 )
 from .models import EvidenceKind, evidence_excerpt
 
@@ -37,24 +45,47 @@ class ToolObservation:
     action_input: str = ""
     step: int = 0
     shell_pipefail: bool = False
+    change_only: bool = False
 
 
 async def record_observation(tracker, observation: ToolObservation):
-    """Record one completed tool call; an edit-then-check script is the edit, then the check."""
+    """Keep an edit and the following check distinct, even when they share a tool call."""
     args = observation.arguments
     key = next((name for name in ("cmd", "command", "script") if isinstance(args.get(name), str)), "")
     if observation.tool_kind == "shell" and key:
+        args = {**args, key: unwrap_subshell(args[key])}
+        observation = replace(observation, arguments=args)
         errored = observation.failed or observation.exit_code not in (None, 0)
-        edit, check = split_trailing_check(args[key], succeeded=not errored)
-        if edit:
-            # The script's status and output belong to its last line, the check.
-            await _record(
-                tracker,
-                replace(
-                    observation, arguments={**args, key: edit}, result="", failed=False, exit_code=None, action_input=""
-                ),
+        split = split_trailing_check(
+            args[key], succeeded=not errored and observation.exit_code == 0, working_dir=observation.working_dir
+        )
+        if split:
+            edit = replace(
+                observation,
+                arguments={**args, key: split.edit},
+                result="",
+                failed=False,
+                exit_code=None,
+                action_input="",
             )
-            observation = replace(observation, arguments={**args, key: check}, action_input="")
+            items = await _record(tracker, edit, possible_edit=not split.edit_confirmed)
+            if observation.change_only:
+                if errored:
+                    # The failure belongs to the whole invocation. Keep no unavailable text.
+                    return await _record(tracker, replace(observation, result=""), uncertain_check=True)
+                return items
+            if not split.check_status_known:
+                return await _record(tracker, observation, uncertain_check=True)
+            cwd = observation.working_dir
+            if split.check_directory:
+                cwd = str(Path(cwd) / split.check_directory)
+            observation = replace(observation, arguments={**args, key: split.check}, action_input="", working_dir=cwd)
+            # Keep possible writes local to this invocation. A green check of
+            # its own fixture is not independent repository evidence.
+            return await _record(tracker, observation, possible_sources=frozenset(write_destinations(split.edit)))
+        if observation.change_only:
+            if errored or classify_shell(args[key], working_dir=observation.working_dir) != "change":
+                return tracker.snapshot()
         elif (printed := printed_test_status(args[key], observation.result)) and classify_shell(args[key]) not in {
             "change",
             "environment",
@@ -66,17 +97,49 @@ async def record_observation(tracker, observation: ToolObservation):
     return await _record(tracker, observation)
 
 
-async def _record(tracker, observation: ToolObservation):
+def _recorded_spelling(tracker, facts: ActionFacts, cwd: str) -> ActionFacts:
+    """Reconcile a case variant only if the volume confirms it is the same file."""
+    if not cwd or not facts.files:
+        return facts
+    by_case = {os.path.normpath(os.path.join(cwd, path)).casefold(): path for path in facts.files}
+    aliases = {}
+    for item in reversed(tracker.snapshot()):
+        for name in item.files:
+            previous = os.path.normpath(os.path.join(item.working_dir, name))
+            path = by_case.get(previous.casefold())
+            if not path or path in aliases or previous == os.path.normpath(os.path.join(cwd, path)):
+                continue
+            with suppress(OSError, ValueError):
+                if os.path.samefile(previous, os.path.join(cwd, path)):
+                    aliases[path] = previous if os.path.isabs(path) else os.path.relpath(previous, cwd)
+    if not aliases:
+        return facts
+    return replace(
+        facts,
+        files=tuple(aliases.get(path, path) for path in facts.files),
+        creation_candidates=tuple(aliases.get(path, path) for path in facts.creation_candidates),
+        deleted_files=tuple(aliases.get(path, path) for path in facts.deleted_files),
+    )
+
+
+async def _record(
+    tracker,
+    observation: ToolObservation,
+    *,
+    possible_edit: bool = False,
+    uncertain_check: bool = False,
+    possible_sources: frozenset[str] = frozenset(),
+):
     args = observation.arguments
     tool_name, tool_kind = observation.tool_name, observation.tool_kind
     result, exit_code = observation.result, observation.exit_code
     errored = observation.failed or exit_code not in (None, 0)
     target = _target(args)
     command = _command(args) if tool_kind == "shell" else ""
-    created_paths = tracker.created_paths()
+    created_paths = tracker.created_paths() | possible_sources
     modified_paths = tracker.changed_paths()
     test_attempt = bool(command) and is_test_attempt(command)
-    if test_attempt and observation.working_dir:
+    if test_attempt and observation.working_dir and not uncertain_check:
         # A test file written by a program (python -c, a script) never
         # reaches the tracker; git still sees it as untracked or modified.
         modified_paths |= await _git_dirty_paths(observation.working_dir)
@@ -89,25 +152,47 @@ async def _record(tracker, observation: ToolObservation):
     unverified_test_attempt = bool(
         command and not proven_stage and not is_test_command(command) and contains_test_attempt(command)
     )
-    if unverified_test_attempt:
-        # "ok" still describes the shell tool, not pytest. Do not grant repo-test
-        # grounding (or infer pass/fail) from a successful pipeline's last stage.
+    if uncertain_check or (unverified_test_attempt and shell_class != "change"):
+        # The exit code describes the shell. It cannot establish a stage's success.
         shell_class = "other"
-        kind = "error" if errored else "test"
-    facts = inspect_action(
-        tool_name,
-        tool_kind,
-        args,
-        result,
-        succeeded=not errored,
-        **paths,
+        kind = "test" if contains_test_attempt(command) else "observation"
+        if errored:
+            kind = "error"
+    facts = (
+        ActionFacts()
+        if uncertain_check
+        else inspect_action(
+            tool_name,
+            tool_kind,
+            args,
+            result,
+            succeeded=not errored,
+            **paths,
+        )
     )
+    if kind == "change":
+        facts = _recorded_spelling(tracker, facts, observation.working_dir)
+    runner_sources = ()
+    if command and kind == "test" and shell_class in {"test", "new_test"} and exit_code == 0:
+        if proven_stage:
+            facts = replace(facts, files=extract_files(proven_stage))
+        stages = test_runner_stages(proven_stage or command)
+        if len(stages) > 1:
+            runner_sources = tuple(
+                f"{index}. {classify_shell(stage, **paths)}: {evidence_excerpt(stage, 180)}"
+                for index, stage in enumerate(stages[:16], 1)
+            )
     summary = _summary(tool_name, kind, target, facts.files, shell_class=shell_class)
-    if unverified_test_attempt:
+    if possible_edit:
+        summary = f"possible write; individual command status unknown: {target}"
+        facts = replace(facts, creation_candidates=(), deleted_files=())
+    elif uncertain_check:
+        summary = f"compound command; check execution and status not established: {target}"
+    elif unverified_test_attempt and shell_class == "other":
         summary = f"test attempt; test success not established by command status: {target}"
     items = await tracker.record(
         kind=kind,
-        outcome="error" if errored else "ok",
+        outcome="unknown" if possible_edit else "error" if errored else "ok",
         tool_name=tool_name,
         tool_kind=tool_kind,
         action_class=shell_class,
@@ -131,6 +216,7 @@ async def _record(tracker, observation: ToolObservation):
         creation_candidates=facts.creation_candidates,
         deleted_files=facts.deleted_files,
         raw_result=result,
+        runner_sources=runner_sources,
     )
     return items
 
@@ -201,7 +287,15 @@ async def _git_dirty_paths(cwd: str) -> frozenset[str]:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+        finally:
+            if proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                # A descendant may still own the pipe even after Git exits.
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(proc.communicate(), timeout=0.25)
     except OSError, TimeoutError:
         return frozenset()
     return frozenset(

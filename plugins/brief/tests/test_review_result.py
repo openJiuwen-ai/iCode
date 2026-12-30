@@ -84,11 +84,12 @@ async def test_brief_shows_no_marker_for_the_reviewed_statuses(tmp_path):
     assert gate.latest_brief()["attention_ids"] == ["R2", "R3"]
 
 
-async def test_automatic_mode_marks_the_requirement_without_evidence(tmp_path):
-    gate, _ = await _maintained(tmp_path.resolve(), _model(), automatic=True)
-
-    # A passing repository test settles R1 and R2 by rule; R3 has no Claim.
-    assert _MARKED.findall(gate.latest_brief()["body"]) == [("!", "R3")]
+async def test_automatic_mode_cannot_treat_passing_repository_checks_as_met(tmp_path):
+    model = _model()
+    gate, session = await _maintained(tmp_path.resolve(), model, automatic=True)
+    assert _asked(model.asked[0]) == ["R1", "R2"]
+    assert session.current_claims().state.requirement_status["R2"].status == "partial"
+    assert _MARKED.findall(gate.latest_brief()["body"]) == [("?", "R2"), ("!", "R3")]
 
 
 async def test_review_asks_again_only_for_what_new_evidence_reached(tmp_path):

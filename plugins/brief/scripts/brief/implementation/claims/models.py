@@ -164,6 +164,7 @@ class RequirementStatus:
     about: str = "behaviour"
     diagnosis: str = ""
     needs_assessment: bool = False
+    assessed_seq: int = 0
     test_files: tuple[str, ...] = ()
     test_names: tuple[str, ...] = ()
 
@@ -172,17 +173,6 @@ class RequirementStatus:
         """One current instruction for inspection, refresh and review. Never revive expired support."""
         if self.expired or self.status == "met":
             return ""
-        if self.diagnosis in {"conflicting_evidence", "missing_isolation"}:
-            return (
-                f"{self.check} Separate independence from non-repetition. Reuse already-active and "
-                "explicit dependency checks only for those cases. Inspect the production code now. "
-                "Use one discriminating regression: give the actor its own work with NO dependency on "
-                "the protected subject. Activate only the actor. Assert its work ran AND the unrelated "
-                "subject remains at its initial value. If an existing test asserts the opposite, correct "
-                "that expectation against the contract. If this check fails, edit the implementation "
-                "that selects or activates unrelated work, preserve required dependencies, then rerun "
-                "the same check. Do not finish with a test-only change that blesses the observed behavior."
-            )
         return self.check
 
 
@@ -330,6 +320,19 @@ class ClaimState:
     pending_status_checks: dict[str, bool] = field(default_factory=dict)
     """Pending evidence changes by requirement. True means lost support, False means additional evidence."""
 
+    # Read-only projections from session state and observations, independent of the last verdict.
+    assessment_errors: dict[str, str] = field(default_factory=dict)
+    reruns: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    @property
+    def pending_review(self) -> dict[str, bool]:
+        pending = dict.fromkeys((*self.assessment_errors, *self.reruns), False)
+        pending.update(self.pending_status_checks)
+        for key, row in self.requirement_status.items():
+            if row.expired or row.needs_assessment:
+                pending[key] = row.expired or pending.get(key, False)
+        return pending
+
 
 @dataclass(frozen=True, slots=True)
 class ClaimSnapshot:
@@ -352,9 +355,11 @@ def parse_claims(raw: object) -> ClaimSnapshot:
     claim_projection_cleaned = False
     raw_claims = raw.get("claims")
     if isinstance(raw_claims, list):
-        for entry in raw_claims[:MAX_CLAIMS]:
+        seen: set[str] = set()
+        for entry in raw_claims:
             record = _parse_record(entry)
-            if record is not None and all(item.id != record.id for item in records):
+            if record is not None and record.id not in seen:
+                seen.add(record.id)
                 records.append(record)
                 if "verdict" in entry or entry.get("grounding") != record.grounding:
                     claim_projection_cleaned = True
@@ -653,6 +658,7 @@ def _parse_requirement_status(raw: object) -> dict[str, RequirementStatus]:
                 claim_ids=_strings(row.get("claim_ids")),
                 expired=row.get("expired") is True,
                 needs_assessment=row.get("needs_assessment") is True,
+                assessed_seq=_nonnegative_int(row.get("assessed_seq")),
                 test_files=_strings(row.get("test_files")),
                 test_names=_strings(row.get("test_names")),
                 diagnosis=_text(row.get("diagnosis"))[:40],

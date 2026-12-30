@@ -1,6 +1,6 @@
 plugin_api: 1
 id: icode/brief
-version: 0.2.15-preview.3+0092
+version: 0.2.15-preview.3+0093
 name: Brief
 description: Requirements, evidence, claims and progressive inspection for coding sessions.
 components:
@@ -12,7 +12,7 @@ components:
       tools: [inspect_brief, update_brief_requirements, update_brief, review_brief]
       contexts: [brief_tools]
       after_tool_hooks: [stage]
-      observers: [on_user_input, on_tool_result, before_model, after_model]
+      observers: [on_history_change, on_user_input, on_tool_result, before_model, after_model]
       runtime: build
   shortcut/brief:
     path: shortcuts/brief.md

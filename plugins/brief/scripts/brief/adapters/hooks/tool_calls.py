@@ -68,19 +68,16 @@ def _integrity(event: ObservedResult, matched: MatchedResult) -> str:
     return "complete"
 
 
-def _change_only(kind: str, arguments: dict) -> dict | None:
-    """A confirmed write must still expire stale evidence even if the output was hidden."""
-    if kind == "filesystem.write":
+def _change_only(kind: str, arguments: dict, *, failed: bool) -> dict | None:
+    """Only retain write information for an executed call with unavailable output."""
+    if kind == "filesystem.write" and not failed:
         return arguments
     if kind != "shell":
         return None
     for key in ("command", "cmd", "script"):
         command = arguments.get(key)
         if isinstance(command, str):
-            edit, _ = split_trailing_check(command, succeeded=True)
-            if edit:
-                return {**arguments, key: edit}
-            if classify_shell(command) == "change":
+            if split_trailing_check(command, succeeded=False) or (not failed and classify_shell(command) == "change"):
                 return arguments
             break
     return None
@@ -118,8 +115,8 @@ async def confirm_tool_result(event: ObservedResult) -> None:
         if integrity == "complete":
             evidence_args = arguments
         else:
-            if not failed and integrity in ("withheld", "truncated", "replaced"):
-                evidence_args = _change_only(kind, arguments)
+            if integrity in ("withheld", "truncated", "replaced"):
+                evidence_args = _change_only(kind, arguments, failed=failed)
             disposition = "change_only" if evidence_args is not None else integrity + "_not_evidence"
     requested = arguments.get("workdir") if kind == "shell" else None
     cwd = (
@@ -170,9 +167,10 @@ async def confirm_tool_result(event: ObservedResult) -> None:
             tool_name=event.call.name,
             tool_kind=kind,
             arguments=evidence_args,
+            change_only=disposition == "change_only",
             result=text,
             failed=failed,
-            exit_code=code if integrity == "complete" else None,
+            exit_code=code if integrity == "complete" or failed else None,
             shell_pipefail=shell_pipefail,
             working_dir=cwd,
             phase="icode",

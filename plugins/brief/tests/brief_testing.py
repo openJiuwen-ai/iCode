@@ -134,6 +134,8 @@ class ScriptedModel:
 async def open_gate(root, model):
     options = load_brief_options(root)
     options.pop("delivery_mode")
+    options.pop("turn_budget_calls")
+    options.pop("turn_budget_tokens")
     gate = BriefGate(
         directory=root / "session", cwd=root, session_id="test", model=model, artifacts=Artifacts(), **options
     )

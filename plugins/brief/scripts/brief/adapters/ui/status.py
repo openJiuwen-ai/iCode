@@ -162,7 +162,7 @@ class BriefStatusDialog(BaseDialog[None]):
                 f"{status_counts(s)}\n{s.phase} · Unprocessed evidence: {s.pending_evidence} · Queued observations: {s.queued_observations} · Revision: {s.revision}"
             )
         )
-        self.query_one("#brief-maintain", Button).disabled = self.on_maintain is None or s.phase == "busy"
+        self.query_one("#brief-maintain", Button).disabled = self.on_maintain is None or s.phase in {"busy", "paused"}
 
     @on(OptionList.OptionSelected)
     def inspect_entry(self, event: OptionList.OptionSelected) -> None:

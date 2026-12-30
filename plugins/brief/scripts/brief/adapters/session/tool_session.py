@@ -13,6 +13,7 @@ from chrys.extensions import ToolContext, ToolError
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.orchestration.invoker.origin import current_invocation_origin
 
+from ...implementation.evidence.models import MAX_EVIDENCE_DISPLAY_RECORDS
 from ...implementation.gate.controller import STATE as STATE
 from ...implementation.gate.controller import BriefGate, GateError
 from ...implementation.provenance import dump
@@ -77,6 +78,7 @@ class ToolBrief:
         self.closed = False
         self.attached = False
         self.read_only_invocation: str | None = None
+        self.shortcut_result: str | None = None
         self.capture: ContextProvider | None = None
         self._previous: ToolBrief | None = None
 
@@ -106,6 +108,7 @@ class ToolBrief:
             self.artifacts = Artifacts()
             options = load_brief_options()
             delivery_mode = options.pop("delivery_mode")
+            self.model.configure_budget(options.pop("turn_budget_calls"), options.pop("turn_budget_tokens"))
             self.gate = BriefGate(
                 model=self.model,
                 artifacts=self.artifacts,
@@ -138,10 +141,22 @@ class ToolBrief:
 
     def _diagnostic_state(self):
         session = self.gate.session
+        # The checkpoint owns the full ledger. Avoid duplicating it in every diagnostic.
+        summary = {}
+        if session:
+            rows = session.evidence.snapshot()
+            snapshot = session.claims.snapshot()
+            if len(rows) + len(snapshot.claims) > MAX_EVIDENCE_DISPLAY_RECORDS:
+                summary = {
+                    "evidence_count": len(rows),
+                    "claim_count": len(snapshot.claims),
+                    "revision": snapshot.state.revision,
+                }
         return {
             "session_id": self.session_id,
             "cwd": str(self.cwd),
-            "core": session.contribute_session_state() if session else None,
+            "core": session.contribute_session_state() if session and not summary else None,
+            **summary,
             "maintenance": asdict(session.maintenance_status()) if session else None,
         }
 
@@ -155,20 +170,28 @@ class ToolBrief:
         except GateError as exc:
             raise ToolError(str(exc)) from exc
 
-    async def update_requirements(self) -> str:
+    def _require_maintenance(self) -> None:
+        if self.model.maintenance_notice:
+            raise ToolError(self.model.maintenance_notice)
+
+    async def update_requirements(self) -> dict[str, str]:
+        self._require_maintenance()
         try:
             return await self.gate.update_requirements()
         except GateError as exc:
             raise ToolError(str(exc)) from exc
 
     async def update_brief(self) -> str:
+        self._require_maintenance()
         try:
             return dump(await self.gate.update_brief())
         except GateError as exc:
             raise ToolError(str(exc)) from exc
 
     async def review_brief(self) -> str:
-        return dump(await self.gate.review_brief())
+        self._require_maintenance()
+        with self.model.explicit_review():
+            return dump(await self.gate.review_brief())
 
     async def aclose(self) -> None:
         if not self.attached:

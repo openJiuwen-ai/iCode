@@ -51,8 +51,8 @@ async def test_review_timing(tmp_path, action, automatic):
     gate.confirm_inspection(["R1"])
     await gate.update_brief()
     await gate.finish_turn()
-    # Automatic mode keeps the existing repository-test rule and assesses new tests.
-    expected = automatic and action == "new_test"
+    # The source of a check must not replace the assessment.
+    expected = automatic
     assert bool(session.claims.snapshot().state.requirement_status) == expected
     assert model.calls.count("BriefRequirementAssessment") == int(expected)
     result = await gate.review_brief()

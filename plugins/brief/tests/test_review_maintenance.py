@@ -301,4 +301,4 @@ async def test_missing_reassessment_cannot_reuse_a_verdict_after_an_unprocessed_
     assert result["outcome"] == "review_incomplete"
     assert result["failed_assessment_ids"] == ["R1"]
     assert result["assessment"]["met"] == 0
-    assert result["requirement_statuses"]["unverified"] == ["R1"]
+    assert result["requirement_statuses"]["by_rule"] == ["R1"]

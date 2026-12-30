@@ -13,7 +13,7 @@ def _checkpoint(directory: Path) -> dict:
     if not isinstance(document, dict) or document.get("format") != "brief-session-v1":
         raise ValueError("Unknown Brief checkpoint")
     saved = document["state"]
-    if saved.get("version") != 1:
+    if not isinstance(saved, dict) or type(saved.get("version")) is not int or saved["version"] != 1:
         raise ValueError("Unknown Brief checkpoint")
     return saved
 
@@ -43,12 +43,60 @@ def _find_checkpoint(session: Path) -> dict:
     return found
 
 
+def _verified_core(saved: dict) -> dict:
+    """Check the envelope and its references without importing iCode or executing session code."""
+    envelope = saved.get("core", {})
+    if envelope is None:
+        return {}
+    if not isinstance(envelope, dict):
+        raise ValueError("Invalid Brief state")
+    core = envelope.get("brief")
+    if core is None:
+        return {}
+    if not isinstance(core, dict) or type(core.get("schema_version")) is not int or core["schema_version"] != 1:
+        raise ValueError("Unknown Brief schema")
+    claims = core.get("claims")
+    evidence = core.get("evidence")
+    if not isinstance(claims, dict) or not isinstance(evidence, list) or not isinstance(core.get("goal"), dict):
+        raise ValueError("Invalid Brief payload")
+    rows = claims.get("claims", [])
+    state = claims.get("state", {})
+    if not isinstance(rows, list) or not isinstance(state, dict):
+        raise ValueError("Invalid Brief claims")
+    ids = {row.get("id") for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)}
+    if len(ids) != len(rows):
+        raise ValueError("Invalid Brief claim IDs")
+    seq = [item.get("sequence") for item in evidence if isinstance(item, dict)]
+    if len(seq) != len(evidence) or any(type(n) is not int or n < 1 for n in seq) or seq != sorted(set(seq)):
+        raise ValueError("Invalid Brief evidence")
+    cursor = state.get("processed_evidence_seq", 0)
+    if type(cursor) is not int or not 0 <= cursor <= (seq[-1] if seq else 0):
+        raise ValueError("Invalid Brief evidence cursor")
+    refs = {f"E-{n:03d}" for n in seq}
+
+    def check(values, known):
+        if not isinstance(values, list) or any(not isinstance(v, str) or v not in known for v in values):
+            raise ValueError("Invalid Brief references")
+
+    check(state.get("active_ids", []), ids)
+    for row in rows:
+        check(row.get("evidence_refs", []), refs)
+        check(row.get("supporting_claim_ids", []), ids)
+        check(row.get("conflicts_with", []), ids)
+    return core
+
+
 def snapshot(session: Path) -> dict:
     saved = _find_checkpoint(session)
     delivery = saved.get("delivery", {})
     latest = delivery.get("latest") or {}
-    core = (saved.get("core") or {}).get("brief", {})
+    core = _verified_core(saved)
     state = core.get("claims", {}).get("state", {})
+    pending = dict.fromkeys(core.get("assessment_errors", {}), False)
+    pending.update(state.get("pending_status_checks", {}))
+    for key, row in state.get("requirement_status", {}).items():
+        if row.get("expired") or row.get("needs_assessment"):
+            pending[key] = row.get("expired") or pending.get(key, False)
     return {
         "goal": core.get("goal", {}).get("description", ""),
         "processed_evidence": state.get("processed_evidence_seq", 0),
@@ -58,11 +106,15 @@ def snapshot(session: Path) -> dict:
         "pending_delivery": latest.get("sequence", 0) > delivery.get("requested_sequence", 0),
         "retry_through_seq": saved.get("retry_through_seq"),
         "maintenance_error": state.get("last_maintenance_error", ""),
+        "contract_error": core.get("contract_error", ""),
+        "assessment_errors": core.get("assessment_errors", {}),
+        "pending_review": {key: "support_lost" if lost else "new_evidence" for key, lost in pending.items()},
         "assessments": {
             key: "expired" if item.get("expired") else item["status"]
             for key, item in state.get("requirement_status", {}).items()
         },
         "brief": latest.get("text", ""),
+        "has_brief": bool(latest.get("text")),
     }
 
 

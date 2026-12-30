@@ -222,3 +222,30 @@ async def test_brief_only_reminds_about_unresolved_items_after_review(tmp_path):
     assert result["requirement_statuses"]["unverified"] == ["R2"]
     assert result["next_check"] == "R2: Inspect the caller."
     assert "[R2] has weak evidence" in gate.latest_brief()["body"]
+    details = await gate.inspect(["R2"])
+    assert "Inspect the caller." in details
+    assert "git status" not in details and "rerun" not in details.lower()
+
+
+async def test_skipped_file_is_reported_by_record_id_without_content(tmp_path):
+    model = ScriptedModel([delta(coverage={"R1": []})], [verdict("R1", "met", [])])
+    gate, session = await open_gate(tmp_path.resolve(), model)
+    await set_requirements(session, "Return zero.")
+    (tmp_path / ".env").write_text("PRIVATE_SAMPLE", encoding="utf-8")
+    await record_edit(session, ".env", step=1)
+    result = await gate.review_brief()
+    prompt = json.loads(model.asked[-1])
+    assert prompt["changes"] == {} and prompt["incomplete_changes"] == ["E-001"]
+    assert "PRIVATE_SAMPLE" not in model.asked[-1] and ".env" not in model.asked[-1]
+    assert result["requirement_statuses"]["met"] == ["R1"]
+
+
+def test_workspace_alias_never_authorizes_descendant_links(tmp_path):
+    root = tmp_path.resolve() / "project"
+    root.mkdir()
+    alias = root.parent / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    (root / "a.py").write_text("return_value = 1", encoding="utf-8")
+    (root / "b.py").symlink_to(root / "a.py")
+    record = EvidenceRecord(1, "change", "ok", "edit_file", files=(str(alias / "a.py"), str(alias / "b.py")))
+    assert review_changes(str(alias), (record,)) == {"E-001": {"a.py": "return_value = 1"}}

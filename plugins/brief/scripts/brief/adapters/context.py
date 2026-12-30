@@ -12,8 +12,11 @@ from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import yaml
+
 from chrys.extensions import TurnContext
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.service.prompt_shortcuts.shell import shell_commands
 
 from .session.scope import is_non_main_invocation
 
@@ -72,17 +75,59 @@ def _shortcut_prefixes() -> tuple[str, ...]:
     return _template_prefix(), previous_lookup, legacy, legacy.replace(" 或 `check status`", ""), previous
 
 
+@cache
+def _shortcut_names() -> frozenset[str]:
+    names = {"/brief"}
+    manifest = Path(__file__).parents[3] / "icode.plugin.yaml"
+    try:
+        data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    except OSError, yaml.YAMLError:
+        return frozenset(names)
+    if isinstance(data, dict) and data.get("id") and isinstance(data.get("components"), dict):
+        for key, component in data["components"].items():
+            if str(key).startswith("shortcut/") and isinstance(component, dict) and component.get("alias") == "brief":
+                names.add(f"/{data['id']}:{key}")
+    return frozenset(names)
+
+
 def _argument(text: str) -> str | None:
     """The TUI prepares context with the typed command and records the expanded template later."""
     text = text.strip()
-    if match := re.fullmatch(r"/brief(?:\s+(.*))?", text, re.DOTALL):
-        return match.group(1) or ""
+    parts = text.split(maxsplit=1)
+    if parts and parts[0] in _shortcut_names():
+        return parts[1] if len(parts) > 1 else ""
     for prefix in _shortcut_prefixes():
         if text.startswith(prefix):
             return text[len(prefix) :].strip()
         if text == prefix.rstrip():
             return ""
     return None
+
+
+def typed_shortcut(text: str) -> bool:
+    parts = text.split(maxsplit=1)
+    return bool(parts and parts[0] in _shortcut_names())
+
+
+def original_input(text: str, typed: str | None) -> str | None:
+    """Keep shell output out of tasks, but retain the body of other managed shortcuts."""
+    if not typed:
+        return text
+    if shell_commands(typed):
+        return None if typed_shortcut(typed) else typed
+    if typed_shortcut(typed) and any(
+        text.strip().startswith(prefix) or text.strip() == prefix.rstrip() for prefix in _shortcut_prefixes()
+    ):
+        # The editor may have replaced every argument since context preparation.
+        return text
+    if typed_shortcut(typed) and text.strip() != typed.strip():
+        return None  # A modified or unrecognized template has no trusted argument boundary.
+    if _argument(typed) is not None:
+        return typed
+    if _argument(text) is not None:
+        # Another shortcut cannot dispatch a Brief operation through its expansion.
+        return typed
+    return text
 
 
 def status_requested(text: str) -> bool:

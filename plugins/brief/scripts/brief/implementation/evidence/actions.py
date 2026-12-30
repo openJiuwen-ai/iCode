@@ -10,18 +10,19 @@ classify or validate evidence.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final
 
-from .models import EvidenceActionClass
+from .models import EvidenceActionClass, EvidenceRecord
 
 ActionClass = EvidenceActionClass
 
 _FILE_PATH_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![\w/])([a-zA-Z0-9_./-]+\."
+    r"(?<![\w/])([\w./-]+\."
     r"(?:py|pyx|c|h|cpp|hpp|js|jsx|ts|tsx|md|rst|txt|cfg|toml|yaml|yml|json|sh|ini|csv|html|css|java|go|rs))"
     r"(?![\w/])"
 )
@@ -43,17 +44,6 @@ _SED_RANGE_RE: Final[re.Pattern[str]] = re.compile(r"\bsed\s+-n\s+['\"]?(\d+),(\
 _SED_SINGLE_RE: Final[re.Pattern[str]] = re.compile(r"\bsed\s+-n\s+['\"]?(\d+)p")
 _HEAD_RE: Final[re.Pattern[str]] = re.compile(r"\bhead\s+(?:-n\s*|-)(\d+)")
 _REDIRECT_RE: Final[re.Pattern[str]] = re.compile(r"(?<![0-9>])(?:1)?>>?\s*(\S+\.\w+)")
-_COPY_DEST_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:cp|mv)\s+(?:-\S+\s+)*\S+\s+(\S+\.\w+)")
-_TOUCH_RE: Final[re.Pattern[str]] = re.compile(r"\btouch\s+(\S+\.\w+)")
-_SED_EDIT_RE: Final[re.Pattern[str]] = re.compile(
-    r"\bsed\s+-i\S*\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s+(\S+\.\w+)",
-    re.IGNORECASE,
-)
-_GIT_RESTORE_RE: Final[re.Pattern[str]] = re.compile(
-    r"\bgit\s+(?:checkout|restore)\b[^\n|;&]*\s(\S+\.\w+)",
-    re.IGNORECASE,
-)
-_DELETE_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|[\s;&|])rm\s+([^|;&>\n]*)")
 _SHELL_ASSIGNMENT_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 _HEREDOC_RE: Final[re.Pattern[str]] = re.compile(r"(?<!<)<<(?!<)-?\s*['\"]?(\w+)")
 _ERREXIT_RE: Final[re.Pattern[str]] = re.compile(r"set\s+-[a-z]*e[a-z]*(?:\s+(?:-o\s+)?pipefail)?")
@@ -221,6 +211,200 @@ def phase_name(value: str) -> str:
     return value.strip()
 
 
+def _git_arguments(directory: Path | None, argv: tuple[str, ...]):
+    args = _tail_after_options(argv[1:], value_options=frozenset({"-C", "-c", "--git-dir", "--work-tree"}))
+    options = iter(argv[1 : len(argv) - len(args)])
+    for option in options:
+        if option == "-C":
+            directory = _change_directory(directory, next(options, ""))
+        elif option.startswith("-C"):
+            directory = _change_directory(directory, option[2:])
+        elif option in {"-c", "--git-dir", "--work-tree"}:
+            next(options, None)
+    return directory, args
+
+
+def _git_commands(command: str):
+    for directory, stage, _ in _observation_stages(command):
+        argv = _unwrap_command_argv(stage, attempt_only=True)
+        if argv and _command_basename(argv[0]) == "git":
+            directory, args = _git_arguments(directory, argv)
+            if args:
+                yield directory, args
+
+
+def observes_git_status(command: str) -> bool:
+    return any(args[0] == "status" for _, args in _git_commands(command))
+
+
+def observes_clean_tree(command: str, output: str) -> bool:
+    """A path-limited or dirty status is not a repository-wide clean-tree observation."""
+    # The shell appends metadata even when git printed nothing. The stored output stays intact.
+    output = re.sub(r"(?:^|\n)\[exit_code: 0\]\s*\Z", "", output)
+    for _, args in _git_commands(command):
+        if args[0] != "status" or _tail_after_options(args[1:]):
+            continue
+        if re.search(r"working tree clean|^## [^\n]*\s*\Z", output, re.MULTILINE):
+            return True
+        if not output.strip() and (
+            len(args) == 1
+            or any(
+                arg in {"--short", "-z"}
+                or arg.split("=")[0] == "--porcelain"
+                or re.fullmatch(r"-[a-zA-Z]*s[a-zA-Z]*", arg)
+                for arg in args[1:]
+            )
+        ):
+            return True
+    return False
+
+
+def _git_observed_paths(command: str, output: str) -> tuple[str, ...]:
+    """Use the paths reported by status and diff even without a pathspec."""
+    paths = []
+    for directory, args in _git_commands(command):
+        if directory is None or args[0] not in {"status", "diff"}:
+            continue
+        targets = args[args.index("--") + 1 :] if "--" in args else _tail_after_options(args[1:])
+        paths.extend(str(directory / path) for path in targets if Path(path).suffix)
+        if args[0] == "diff":
+            # Git diff headers are relative to the repository root.
+            for before, after in re.findall(r"(?m)^diff --git a/(.+?) b/(.+)$", output):
+                paths.extend((before, after))
+        else:
+            for line in output.replace("\0", "\n").splitlines():
+                if match := re.match(
+                    r"^(?:[ MADRCUT?!]{1,2} |\s*(?:modified|deleted|new file|renamed):\s+)(.+)$", line
+                ):
+                    paths.extend(str(directory / p.strip('"')) for p in match[1].split(" -> "))
+    return _dedupe(normalize_path(path) for path in paths)
+
+
+def _file_operations(command: str) -> ActionFacts:
+    """Track possible targets in order. A later creation supersedes an earlier removal."""
+    created, edited = [], []
+    deleted = {}
+    opaque = False
+    for directory, stage, redirects in _observation_stages(command):
+        if directory is None:
+            opaque = True
+            continue
+        for output in redirects:
+            if output == "/dev/null":
+                continue
+            if any(char in output for char in "*?[$"):
+                opaque = True
+                continue
+            path = _path_in(directory, output)
+            created.append(path)
+            deleted.pop(path, None)
+        argv = _unwrap_command_argv(stage, attempt_only=True)
+        if not argv:
+            continue
+        name, args = _command_basename(argv[0]), argv[1:]
+        if name == "git":
+            restored, unknown = _git_write_targets(*_git_arguments(directory, argv))
+            opaque |= unknown
+            for path in restored:
+                edited.append(path)
+                deleted.pop(path, None)
+            continue
+        if name in {"cp", "mv", "rm"}:
+            operands = _option_positionals(args)
+            sources = operands if name == "rm" else operands[:-1] if name == "mv" else ()
+            for source in sources:
+                if any(char in source for char in "*?[$"):
+                    opaque = True
+                else:
+                    deleted[_path_in(directory, source)] = None
+            if name == "rm":
+                continue
+            if len(operands) != 2 or not Path(operands[-1]).suffix:
+                opaque = True
+                continue
+            paths, targets = operands[-1:], created
+        elif name == "touch":
+            paths = _option_positionals(args, value_options=frozenset({"-d", "-r", "-t", "--date", "--reference"}))
+            targets = created
+        elif name == "sed" and args and args[0].startswith("-i"):
+            args = args[1:]
+            if args and not args[0]:  # BSD sed -i ''
+                args = args[1:]
+            paths = _option_positionals(args, value_options=frozenset({"-e", "-f", "--expression", "--file"}))
+            if not any(arg in {"-e", "-f", "--expression", "--file"} for arg in args):
+                paths = paths[1:]
+            targets = edited
+        else:
+            continue
+        for operand in paths:
+            if not Path(operand).suffix or any(char in operand for char in "*?[$"):
+                opaque = True
+                continue
+            path = _path_in(directory, operand)
+            targets.append(path)
+            deleted.pop(path, None)
+    return ActionFacts(
+        files=_dedupe([*edited, *created, *deleted]),
+        creation_candidates=_dedupe(created),
+        deleted_files=tuple(deleted),
+        opaque_write=opaque,
+    )
+
+
+def _git_write_targets(directory: Path | None, args: tuple[str, ...]) -> tuple[tuple[str, ...], bool]:
+    """Keep literal paths and flag pathspecs whose scope cannot be enumerated."""
+    if not args or args[0] not in {"checkout", "restore"}:
+        return (), bool(args and args[0] in {"apply", "am"})
+    if "--" in args:
+        targets = args[args.index("--") + 1 :]
+    else:
+        targets = _tail_after_options(args[1:], value_options=frozenset({"-s", "--source"}))
+        if args[0] == "checkout" and not any("." in Path(arg).name for arg in targets):
+            return (), False  # A branch checkout is not a list of files.
+    paths = []
+    opaque = not targets or any(arg.startswith("--pathspec-from-file") for arg in args)
+    for path in targets:
+        if path.startswith("-") and "--" not in args:
+            continue
+        if directory is None or path.startswith(":") or any(c in path for c in "*?[$") or not Path(path).suffix:
+            opaque = True
+        else:
+            paths.append(_path_in(directory, path))
+    return _dedupe(paths), opaque
+
+
+def _file_read(arguments, result: str) -> tuple[tuple[int, int] | None, bool]:
+    """Only credit complete lines returned by the host, never the requested limit."""
+    requested = _line_range(arguments.get("line_range"))
+    truncated = _TRUNCATION_RE.search(result) is not None
+    partial = requested or arguments.get("offset", 1) != 1 or "limit" in arguments or "[Showing lines " in result
+    if truncated or partial:
+        numbers = []
+        header = re.match(r"File: [^\n]+ \((\d+) lines(?:, \d+ chars)?\)\n", result)
+        body = result[header.end() :] if header else result
+        for line in body.splitlines():
+            match = re.match(r"^(\d+)\|", line)
+            if not match or line.endswith("... [truncated]"):
+                break
+            number = int(match[1])
+            if numbers and number != numbers[-1] + 1:
+                break
+            numbers.append(number)
+        if numbers:
+            if header and not truncated and numbers[0] == 1 and numbers[-1] == int(header[1]):
+                return None, True
+            return (numbers[0], numbers[-1]), False
+        if truncated or requested:
+            return (None if truncated else requested), False
+        if footer := re.search(r"(?:^|\n)\[Showing lines (\d+)-(\d+) of \d+[^\n]*\]\s*\Z", result):
+            return _line_range([int(n) for n in footer.groups()]), False
+        offset = arguments.get("offset")
+        if isinstance(offset, int) and offset > 1:
+            return (offset, -1), False
+        return None, False
+    return None, True
+
+
 def inspect_action(
     tool_name: str,
     tool_kind: str,
@@ -241,18 +425,13 @@ def inspect_action(
         if tool_kind == "filesystem.read" and path:
             return ActionFacts(files=(normalize_path(path),))
         if tool_kind == "shell" and classify_shell(command) == "read":
-            return ActionFacts(files=extract_files(command))
+            return ActionFacts(files=_named_files(command))
         return ActionFacts()
 
     path = _argument_text(arguments, "path", "file_path")
     if tool_kind == "filesystem.read" and path and tool_name != "view_image":
-        line_range = _line_range(arguments.get("line_range"))
-        truncated = _TRUNCATION_RE.search(result) is not None
-        return ActionFacts(
-            files=(normalize_path(path),),
-            read_range=line_range if not truncated else None,
-            read_full=line_range is None and not truncated,
-        )
+        line_range, full = _file_read(arguments, result)
+        return ActionFacts(files=(normalize_path(path),), read_range=line_range, read_full=full)
 
     if tool_kind == "filesystem.write" and path:
         normalized = normalize_path(path)
@@ -276,7 +455,13 @@ def inspect_action(
     category = classify_shell(
         command, created_paths=created_paths, modified_paths=modified_paths, working_dir=working_dir
     )
-    command_files = extract_files(command)
+    command_files = _named_files(command, runners=category in {"test", "new_test"})
+    if (
+        "git" in command
+        and category in {"read", "safe"}
+        and any(args[0] in {"diff", "status"} for _, args in _git_commands(command))
+    ):
+        command_files = _git_observed_paths(command, result)
     if category == "read":
         line_range = extract_read_range(command)
         trustworthy_range = line_range is not None and region_read_is_trustworthy(command)
@@ -293,31 +478,14 @@ def inspect_action(
         )
 
     if category == "search":
-        result_files = tuple(normalize_path(item) for item in _RESULT_FILE_RE.findall(result))
+        bases = {base for base, stage, _ in _observation_stages(command) if stage and stage[0] not in _DIRECTORY_MOVES}
+        base = bases.pop() if len(bases) == 1 else None
+        result_files = [_path_in(base, item) for item in _RESULT_FILE_RE.findall(result)] if base else []
         return ActionFacts(files=_dedupe([*command_files, *result_files]))
 
-    created = _dedupe(
-        [
-            *(normalize_path(match) for match in _REDIRECT_RE.findall(_without_program_heredocs(command))),
-            *(normalize_path(match) for match in _COPY_DEST_RE.findall(command)),
-            *(normalize_path(match) for match in _TOUCH_RE.findall(command)),
-        ]
-    )
+    operations = _file_operations(command)
     if category == "change":
-        deleted = extract_deleted_files(command)
-        changed = _dedupe(
-            [
-                *(normalize_path(match) for match in _SED_EDIT_RE.findall(command)),
-                *(normalize_path(match) for match in _GIT_RESTORE_RE.findall(command)),
-                *created,
-            ]
-        )
-        return ActionFacts(
-            files=_dedupe([*changed, *deleted]),
-            opaque_write=not bool(changed or deleted),
-            creation_candidates=created,
-            deleted_files=deleted,
-        )
+        return replace(operations, opaque_write=operations.opaque_write or not operations.files)
 
     # Tests and arbitrary programs can execute repository code and write files
     # without naming every target. Withholding a freshness claim is safer than
@@ -332,7 +500,7 @@ def inspect_action(
     }
     # A check may write its own fixtures or log outside the repository; a later
     # run of such a file is still candidate-authored.
-    return ActionFacts(files=command_files, opaque_write=opaque, creation_candidates=created)
+    return ActionFacts(files=command_files, opaque_write=opaque, creation_candidates=operations.creation_candidates)
 
 
 def classify_shell(
@@ -374,13 +542,22 @@ def classify_shell(
         created_paths = created_paths | frozenset(normalize_path(path) for path in temp_written)
     else:
         temp_written = ()
-    # The body of a heredoc fed to an interpreter is program text: an arrow, "cp" or "rm" in it is
-    # not a shell redirection or command. The inline-writer rule below still reads it as code.
-    if re.search(
-        r"\bsed\s+-i\b|\bgit\s+(?:apply|am)\b|\bpatch\s+-p\d?\b|"
-        r"(?<![0-9>])(?:1)?>>?\s*\S+\.\w+|\b(?:cp|mv|touch)\b|"
-        r"\bgit\s+(?:checkout|restore)\b[^\n|;&]*\s\S+\.\w+|(?:^|[\s;&|])rm\s+",
-        _without_program_heredocs(mutation_command),
+    # Quoted strings and heredoc bodies are data. Inline writers are detected separately.
+    if (
+        re.search(
+            r"\bsed\s+-i\b|\bgit\s+(?:apply|am)\b|\bpatch\s+-p\d?\b|"
+            r"\b(?:cp|mv|touch)\b|"
+            r"(?:^|[\s;&|])rm\s+",
+            _shell_headers(mutation_command),
+        )
+        or (
+            ">" in mutation_command
+            and any(Path(path).suffix for _, _, outputs in _observation_stages(mutation_command) for path in outputs)
+        )
+        or (
+            "git" in mutation_command
+            and any(any(_git_write_targets(directory, args)) for directory, args in _git_commands(mutation_command))
+        )
     ):
         return "change"
     # An inline script that writes files and launches nothing is an edit, not a
@@ -418,7 +595,10 @@ def classify_shell(
     if test_command and (
         executed_created_paths
         or named_created_paths
-        or (not named_files and any(_looks_like_test_source(created) for created in session_test_paths))
+        or (
+            any(_looks_like_test_source(created) for created in session_test_paths)
+            and any(not extract_files(stage) for stage in test_runner_stages(command))
+        )
     ):
         # A green run that includes candidate-authored tests is useful, but it
         # is not equivalent to a repository-owned oracle that predated the fix.
@@ -441,7 +621,7 @@ def classify_shell(
         return "read"
     if re.search(r"\b(?:grep|rg|ag)\b|\bfind\b\s+\S+\s+.*-name", command):
         return "search"
-    if re.search(
+    if ("git" in command and observes_git_status(command)) or re.search(
         r"\b(?:ls|tree|pwd)\b|\bgit\s+(?:status|log|rev-parse|branch|show)\b|^cd\s",
         command,
     ):
@@ -491,21 +671,329 @@ def is_verification_attempt(command: str) -> bool:
     return False
 
 
-def _without_program_heredocs(command: str) -> str:
-    """``command`` without the bodies of heredocs fed to an interpreter (python, node, ruby, perl)."""
-    kept: list[str] = []
-    until = ""
+_DIRECTORY_MOVES: Final[frozenset[str]] = frozenset({"cd", "pushd", "popd"})
+_SHELL_LITERAL = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.""", re.DOTALL)
+
+
+def _script_blocks(command: str):
+    """Group physical lines before examining commands. Heredoc bodies are data."""
+    blocks: list[list[str]] = []
+    delimiters: list[str] = []
+    pending = ""
     for line in command.split("\n"):
-        if until:
-            if line.strip() == until:
-                until = ""
+        if delimiters:
+            blocks[-1].append(line)
+            if line.lstrip("\t") == delimiters[0]:
+                delimiters.pop(0)
             continue
-        kept.append(line)
-        if (match := _HEREDOC_RE.search(line)) and re.search(
-            r"(?:^|[\s;&|/])(?:python[\d.]*|node|ruby|perl)\b[^|;&\n]*$", line[: match.start()]
-        ):
-            until = match.group(1)
-    return "\n".join(kept)
+        line = pending + line
+        pending = ""
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        visible = _SHELL_LITERAL.sub(lambda m: "x" * len(m[0]), line)
+        if visible.endswith("\\"):
+            pending = line[:-1]
+            continue
+        if "'" in visible or '"' in visible:
+            pending = line + "\n"
+            continue
+        blocks.append([line])
+        delimiters = [m[1] for m in _HEREDOC_RE.finditer(line) if visible.startswith("<<", m.start())]
+    return blocks, not (pending or delimiters)
+
+
+def _shell_headers(command: str) -> str:
+    # Keep quoted operands available to shlex. Hide command-like text inside
+    # quotes from the regexes for copies, deletions and output redirections.
+    def operand(match: re.Match[str]) -> str:
+        value = match[0]
+        if not any(c.isspace() or c in ";&|<>" for c in value):
+            return value
+        return "quoted"
+
+    return "\n".join(_SHELL_LITERAL.sub(operand, header) for header, *_ in _script_blocks(command)[0])
+
+
+def write_destinations(command: str) -> tuple[str, ...]:
+    """Possible file creation by redirection, copy or move, excluding in-place edits."""
+    return _file_operations(command).creation_candidates
+
+
+def _change_directory(directory: Path | None, path: str) -> Path | None:
+    if path.startswith(("-", "+", "~")) or any(char in path for char in "*?[$`"):
+        return None
+    if Path(path).is_absolute():
+        return Path(path)
+    # A shell resolves .. against the name it used, not the target of a link.
+    return Path(os.path.normpath(directory / path)) if directory is not None else None
+
+
+def _path_in(directory: Path, name: str) -> str:
+    return normalize_path(os.path.normpath(directory / name))
+
+
+def unwrap_subshell(command: str) -> str:
+    """A command that is one ``( ... )`` group has the status and output of its content."""
+    command = command.strip()
+    visible = _SHELL_LITERAL.sub(lambda m: "x" * len(m[0]), command)
+    depth = 0
+    for index, char in enumerate(visible):
+        depth += (char == "(") - (char == ")")
+        if depth == 0:
+            whole = index and index == len(visible) - 1 and not visible.startswith("((")
+            return unwrap_subshell(command[1:-1]) if whole and visible[0] == "(" else command
+    return command
+
+
+def _named_files(command: str, *, runners: bool = False) -> tuple[str, ...]:
+    """Files the command names, relative to where the tool started. An unknown directory supplies none."""
+    stages = [(directory, stage) for directory, stage, _ in _observation_stages(command) if stage]
+    if all(directory == Path() for directory, _ in stages):
+        return extract_files(_test_invocations(command) if runners else command)
+    return _dedupe(
+        _path_in(directory, name)
+        for directory, stage in stages
+        if directory is not None and stage[0] not in _DIRECTORY_MOVES and (not runners or _argv_is_test(stage, depth=0))
+        for name in extract_files(shlex.join(stage))
+    )
+
+
+def _env_directory(directory: Path | None, tokens: tuple[str, ...]) -> Path | None:
+    """``env -C`` moves only the command it runs."""
+    if not tokens or _command_basename(tokens[0]) != "env":
+        return directory
+    options = iter(tokens[1:])
+    for option in options:
+        if option in {"-C", "--chdir"}:
+            directory = _change_directory(directory, next(options, "-"))
+        elif option.startswith("--chdir="):
+            directory = _change_directory(directory, option.partition("=")[2])
+        elif option in {"-u", "--unset"}:
+            next(options, None)
+        elif not option.startswith("-") and "=" not in option:
+            break
+    return directory
+
+
+def _observation_stages(command: str):
+    """Collect literal operands, without requiring proof of each stage's exit status.
+
+    Each stage carries the directory it runs in. A parenthesis starts or ends a
+    subshell, whose directory changes do not outlive it.
+    """
+    directory = Path()
+    pushed: tuple[Path | None, ...] = ()
+    outer: list[tuple[Path | None, tuple[Path | None, ...]]] = []
+    for header, *_ in _script_blocks(command)[0]:
+        # Mask quoted operators while keeping offsets into the original command.
+        visible = _SHELL_LITERAL.sub(lambda m: "x" * len(m[0]), header)
+        start = 0
+        for boundary in re.finditer(r"(?<![<>])&&?|\|\|?|;|(?<!\S)#.*|[()]|\Z", visible):
+            segment = header[start : boundary.start()]
+            masked = visible[start : boundary.start()]
+            start = boundary.end()
+            # Strip only genuine redirections, preserving quoted operators as arguments.
+            redirects = []
+            cuts = []
+            for match in re.finditer(r"(?<![<>])(?:\b\d+)?>>?\s*(&\d+|[^\s<>]+)", masked):
+                target = segment[match.start(1) : match.end(1)]
+                if not target.startswith("&"):
+                    redirects.append(target.strip("'\""))
+                cuts.append(match.span())
+            for left, right in reversed(cuts):
+                segment = segment[:left] + " " + segment[right:]
+            try:
+                tokens = tuple(shlex.split(segment))
+            except ValueError:
+                tokens = ()
+            if tokens[:1] in {("{",), ("}",)}:
+                tokens = tokens[1:]
+            if tokens and tokens[0] in {"cd", "pushd"}:
+                if tokens[0] == "pushd":
+                    pushed = (*pushed, directory)
+                directory = _change_directory(directory, tokens[1]) if len(tokens) == 2 else None
+            elif tokens and tokens[0] == "popd":
+                directory = pushed[-1] if pushed and len(tokens) == 1 else None
+                pushed = pushed[:-1]
+            if tokens or redirects:
+                yield _env_directory(directory, tokens), tokens, redirects
+            if boundary[0] == "(":
+                outer.append((directory, pushed))
+            elif boundary[0] == ")" and outer:
+                directory, pushed = outer.pop()
+
+
+_RUNNER_PROJECT_OPTIONS: Final = frozenset(
+    {"-C", "--rootdir", "--prefix", "--manifest-path", "--directory", "--project", "--cwd", "--dir"}
+)
+_RUNNER_AUX_OPTIONS: Final = frozenset(
+    {
+        "--junitxml",
+        "--junit-xml",
+        "--basetemp",
+        "-c",
+        "--config",
+        "--config-file",
+        "-coverprofile",
+        "--target-dir",
+        "--cacheDirectory",
+        "--cache-dir",
+        "--output-file",
+    }
+)
+
+
+def _runner_operands(argv: tuple[str, ...], base: Path) -> tuple[Path, ...]:
+    """Reports, caches and configuration files do not identify the suite being run."""
+    paths = [base]
+    # Only the first separator of a forwarding runner introduces child options.
+    forwards = _command_basename(argv[0]) in {"npm", "pnpm", "yarn", "cargo", "tox"}
+    options = True
+    ambiguous = False
+    args = iter(argv[1:])
+    for arg in args:
+        if options and arg == "--":
+            options, forwards, ambiguous = forwards, False, False
+            continue
+        if options and arg.startswith("-"):
+            option, inline, value = arg.partition("=")
+            ambiguous = False
+            if option in _RUNNER_AUX_OPTIONS:
+                if not inline:
+                    next(args, None)
+                continue
+            if option not in _RUNNER_PROJECT_OPTIONS:
+                # A following path could be an unknown option's value or a test target.
+                ambiguous = (
+                    not inline
+                    and option not in {"--quiet", "--verbose", "--disable-warnings", "--runTestsByPath", "-s", "-x"}
+                    and not re.fullmatch("-[qv]+", option)
+                )
+                continue
+            arg = value if inline else next(args, "")
+            if not arg:
+                return ()
+        path = arg.partition("::")[0]
+        if path.startswith(("~", "$")) or "$(" in path:
+            return ()
+        if path and ("/" in path or "\\" in path or path == ".." or (base / path).is_symlink()):
+            if ambiguous and not (base / path).resolve().is_relative_to(base.resolve()):
+                return ()
+            paths.append(base / path)
+        ambiguous = False
+    return tuple(paths)
+
+
+def _runner_locations(command: str, cwd: Path, *, depth: int = 0) -> tuple[Path, ...]:
+    """Resolve runner directories and explicit test paths, including failed invocations."""
+    locations = []
+    for directory, stage, _ in _observation_stages(command):
+        if not stage or not _argv_is_test(stage, depth=0):
+            continue
+        if directory is None:
+            return ()
+        base = cwd / directory
+        argv = _unwrap_command_argv(stage)
+        # Unwrapping removes uv/poetry options before the test command. A directory
+        # switch applies to the entire child command, including nested shells.
+        wrapper = iter(stage[: -len(argv)])
+        uv = False
+        for token in wrapper:
+            if _command_basename(token) in {"uv", "poetry"}:
+                uv = _command_basename(token) == "uv"
+                continue
+            option, inline, value = token.partition("=")
+            if option not in {"--directory", "--project", "-C"}:
+                continue
+            if option == "-C" and _command_basename(stage[0]) == "env":
+                continue  # _observation_stages already applied env -C
+            value = value if inline else next(wrapper, "")
+            if uv and option == "--project":
+                # uv selects the environment here. Only --directory moves the child.
+                continue
+            selected = _change_directory(base, value)
+            if not value or selected is None:
+                return ()
+            if option == "--project":
+                locations.append(selected)
+            else:
+                base = selected
+        if _command_basename(argv[0]) in {"bash", "sh", "zsh"}:
+            if depth >= 3:
+                return ()
+            nested = _runner_locations(_shell_command_string(argv[1:]), base, depth=depth + 1)
+            if not nested:
+                return ()
+            locations.extend(nested)
+            continue
+        operands = _runner_operands(argv, base)
+        if not operands:
+            return ()
+        locations.extend(operands)
+    return tuple(locations)
+
+
+def _read_locations(command: str, cwd: Path, files: tuple[str, ...], *, depth: int = 0) -> tuple[Path, ...]:
+    """Attribute operands to readers, not to another stage printing the same filename."""
+    paths = []
+    for directory, stage, _ in _observation_stages(command):
+        argv = _unwrap_command_argv(stage)
+        if not argv or directory is None:
+            continue
+        name = _command_basename(argv[0])
+        base = cwd / directory
+        if name in {"bash", "sh", "zsh"} and depth < 3:
+            paths.extend(_read_locations(_shell_command_string(argv[1:]), base, files, depth=depth + 1))
+        elif name == "git":
+            git_dir, args = _git_arguments(directory, argv)
+            if git_dir is not None and args[:1] == ("diff",):
+                paths.extend(cwd / git_dir / path for path in files)
+        elif name in {"cat", "head", "tail", "less", "more", "nl", "sed", "grep", "rg", "ag"}:
+            operands = extract_files(shlex.join(argv[1:]))
+            if not operands and name in {"grep", "rg", "ag"}:
+                # Directory searches can supply filenames in the output.
+                paths.extend(cwd / path for path in files)
+            else:
+                paths.extend(base / path for path in operands)
+        elif _PYTHON_EXECUTABLE_RE.fullmatch(name) and "-c" in argv:
+            index = argv.index("-c") + 1
+            if index < len(argv) and re.search(r"\.read(?:_text|_bytes|lines)?\s*\(", argv[index]):
+                paths.extend(base / path for path in extract_files(argv[index]))
+    return tuple(paths)
+
+
+def observation_paths(row: EvidenceRecord, root: Path) -> tuple[Path, ...]:
+    cwd = root / row.working_dir
+    if row.action_class in {"test", "new_test"}:
+        return _runner_locations(row.action_input or row.target, cwd)
+    if row.tool_kind == "shell" and row.kind != "change":
+        return _read_locations(row.action_input or row.target, cwd, row.files)
+    return tuple(cwd / name for name in row.files)
+
+
+def observes_workspace(rows: tuple[EvidenceRecord, ...], root: Path) -> bool:
+    """Require a local observation after a workspace switch, without judging its relevance."""
+    for row in reversed(rows):
+        try:
+            if row.action_class in {"test", "new_test"}:
+                paths = observation_paths(row, root)
+                if paths and all(path.resolve().is_relative_to(root) for path in paths):
+                    return True
+                continue
+            if row.outcome != "ok" or not row.files:
+                continue
+            if row.tool_kind == "search" and not row.excerpt.strip():
+                continue
+            if any(path.resolve().is_relative_to(root) for path in observation_paths(row, root)):
+                return True
+        except OSError, ValueError:
+            # A broken path cannot establish which project was observed.
+            continue
+    return False
+
+
+def _script_control(command: str) -> bool:
+    return bool(_SCRIPT_CONTROL_RE.search(_SHELL_LITERAL.sub("x", command)))
 
 
 def printed_test_status(command: str, output: str) -> tuple[str, int] | None:
@@ -569,25 +1057,70 @@ def printed_test_status(command: str, output: str) -> tuple[str, int] | None:
     return failed or (" && ".join(text for text, _ in statuses), 0)
 
 
-def split_trailing_check(command: str, *, succeeded: bool) -> tuple[str, str]:
-    """Split an edit-then-check script into (the edit, the check on its last line).
+@dataclass(frozen=True, slots=True)
+class EditAndCheck:
+    edit: str
+    check: str
+    edit_confirmed: bool
+    check_status_known: bool
+    check_directory: str = ""
 
-    One record cannot be both a change and the check that followed it. A
-    script's status is its last line's, so that line is judged on its own.
-    Under ``set -e`` a failure may have stopped before the last line, so a
-    failed script stays whole.
+
+def split_trailing_check(command: str, *, succeeded: bool, working_dir: str = "") -> EditAndCheck | None:
+    """Separate write targets from a subsequent check, preserving shell status semantics.
+
+    A failed AND chain may stop before the check. An OR tail can hide either
+    failure. In both cases, keep the possible edit and the whole shell result.
     """
+    if classify_shell(command, working_dir=working_dir) != "change":
+        return None
+    split = _separate_check(command, succeeded=succeeded, working_dir=working_dir)
+    if split:
+        # The directory of a command placed after the edit, not that of its last stage.
+        *_, (directory, _, _) = _observation_stages(split.edit + "\n:")
+        if directory is not None:
+            return replace(split, check_directory="" if directory == Path() else str(directory))
+    # Complex tails can obscure both execution and status. Still retain possible
+    # writes independently of whether a runner started or the shell failed.
+    stages = list(_observation_stages(command))
+    if len(stages) > 1 and any(_argv_is_test(stage, depth=0, allow_pipes=True) for _, stage, _ in stages):
+        return EditAndCheck(command, "", False, False)
+    return None
+
+
+def _separate_check(command: str, *, succeeded: bool, working_dir: str) -> EditAndCheck | None:
     statements = _script_statements(command)
-    if not statements or len(statements[-1]) != 1:
-        return "", command
-    check = statements[-1][0].strip()
-    if not succeeded and any(_ERREXIT_RE.match(statement[0].strip()) for statement in statements):
-        return "", command
-    kind = classify_shell(check)
-    if kind == "change" or (kind not in {"test", "self_script", "reproduce"} and not contains_test_attempt(check)):
-        return "", command
-    edit = "\n".join(line for statement in statements[:-1] for line in statement)
-    return (edit, check) if classify_shell(edit) == "change" else ("", command)
+    if statements and len(statements[-1]) == 1:
+        check = statements[-1][0].strip()
+        edit = "\n".join(line for statement in statements[:-1] for line in statement)
+        errexit = any(_ERREXIT_RE.match(statement[0].strip()) for statement in statements)
+        edit_confirmed = errexit and succeeded
+        check_status_known = not errexit or succeeded
+    else:
+        operators: list[str] = []
+        parts = _status_proving_segments(command, allow_pipes=True, attempt_only=True, operators=operators)
+        if len(parts) < 2 or _script_control(command):
+            return None
+        # Only use top-level operators. Text inside quotes is not shell control flow.
+        kinds = [classify_shell(part, working_dir=working_dir) for part in parts]
+        last_edit = max((i for i, kind in enumerate(kinds) if kind == "change"), default=-1)
+        if last_edit < 0 or last_edit == len(parts) - 1:
+            return None
+
+        def join(start: int, stop: int) -> str:
+            return parts[start] + "".join(f" {operators[i]} {parts[i + 1]}" for i in range(start, stop))
+
+        edit = join(0, last_edit)
+        check = join(last_edit + 1, len(operators))
+        edit_confirmed = succeeded and all(op == "&&" for op in operators)
+        check_status_known = edit_confirmed or operators[last_edit] == ";"
+    if classify_shell(edit, working_dir=working_dir) != "change":
+        return None
+    if classify_shell(check, working_dir=working_dir) == "change":
+        return None
+    if not (contains_test_attempt(check) or is_verification_attempt(check)):
+        return None
+    return EditAndCheck(edit, check, edit_confirmed, check_status_known)
 
 
 def _script_statements(command: str) -> list[list[str]]:
@@ -596,23 +1129,13 @@ def _script_statements(command: str) -> list[list[str]]:
     Empty when a line could skip later lines, sit inside a block or an open
     quote: the script's status then says nothing about any single line.
     """
-    statements: list[list[str]] = []
-    until = ""
-    for line in command.strip().split("\n"):
-        if until:
-            statements[-1].append(line)
-            if line.strip() == until:
-                until = ""
-        elif line.strip() and not line.lstrip().startswith("#"):
-            statements.append([line])
-            if match := _HEREDOC_RE.search(line):
-                until = match.group(1)
+    statements, complete = _script_blocks(command)
     headers = [statement[0] for statement in statements]
     try:
         shlex.split("\n".join(headers))
     except ValueError:
         return []
-    if until or len(statements) < 2 or any(_SCRIPT_CONTROL_RE.search(header) for header in headers):
+    if not complete or len(statements) < 2 or any(_script_control(header) for header in headers):
         return []
     return statements
 
@@ -846,7 +1369,7 @@ def pipefail_test_stage(command: str) -> str:
     stages = _shell_stages(command, allow_pipes=True)
     if not stages or len(stages) != len(segments):
         return ""
-    runner = None
+    runners = []
     for index, stage in enumerate(stages):
         argv = _unwrap_command_argv(stage)
         if not argv:
@@ -854,9 +1377,11 @@ def pipefail_test_stage(command: str) -> str:
         name = _command_basename(argv[0])
         if name in _SHELL_STATE_BUILTINS:
             return ""  # e.g. ``set +o pipefail`` removes the very guarantee relied on here
-        if runner is None and name not in {"bash", "sh", "zsh"} and _argv_is_test(stage, depth=0):
-            runner = index
-        elif runner is None:
+        if name not in {"bash", "sh", "zsh"} and _argv_is_test(stage, depth=0):
+            if runners and operators[index - 1] != "&&":
+                return ""
+            runners.append(segments[index])
+        elif not runners:
             joined = operators[index] if index < len(operators) else ""
             if joined not in {"&&", "|"} and (joined != ";" or name not in {"cd", "ls", "sync"}):
                 return ""
@@ -865,7 +1390,7 @@ def pipefail_test_stage(command: str) -> str:
                 return ""
         elif operators[index - 1] != "&&":
             return ""
-    return segments[runner] if runner is not None else ""
+    return " && ".join(runners)
 
 
 def _is_test_command(command: str, *, depth: int, allow_pipes: bool = False) -> bool:
@@ -893,12 +1418,43 @@ def _errexit_test_lines(command: str) -> tuple[str, ...]:
     )
 
 
-def _test_invocations(command: str) -> str:
-    """The text of a command's test-runner stages only."""
+def test_runner_stages(command: str) -> tuple[str, ...]:
+    """Return the original runner segments, preserving quoting and excluding filters and later reads."""
     lines = (command,) if _shell_stages(command) else _errexit_test_lines(command)
-    return "\n".join(
-        " ".join(stage) for line in lines for stage in _shell_stages(line) if _argv_is_test(stage, depth=0)
+    return tuple(
+        segment
+        for line in lines
+        for segment, stage in zip(_status_proving_segments(line), _shell_stages(line), strict=True)
+        if _argv_is_test(stage, depth=0)
     )
+
+
+def test_output_is_attributable(command: str) -> bool:
+    """Only a runner or a stdin-only filter can contribute named test results."""
+    if "[... output omitted ...]" in command or not _script_blocks(command)[1]:
+        return False
+    seen = False
+    for _, stage, _ in _observation_stages(command):
+        if not stage:
+            continue
+        if stage[0] in _DIRECTORY_MOVES or _ERREXIT_RE.fullmatch(" ".join(stage)):
+            continue
+        if _argv_is_test(stage, depth=0):
+            argv = _unwrap_command_argv(stage)
+            if _command_basename(argv[0]) in {"bash", "sh", "zsh"} and not test_output_is_attributable(
+                _shell_command_string(argv[1:])
+            ):
+                return False
+            seen = True
+            continue
+        if seen and re.fullmatch(r"cat|(?:head|tail)(?: -(?:n\s*)?\d+)?", " ".join(stage)):
+            continue
+        return False
+    return seen
+
+
+def _test_invocations(command: str) -> str:
+    return "\n".join(test_runner_stages(command))
 
 
 def _argv_is_test(tokens: tuple[str, ...], *, depth: int, allow_pipes: bool = False) -> bool:
@@ -1033,6 +1589,8 @@ def _status_proving_segments(
                 if not segment:
                     return ()
                 segments.append(segment)
+                if operators is not None:
+                    operators.append("||")
                 start = index + 2
                 index += 2
                 continue
@@ -1452,16 +2010,6 @@ def region_read_is_trustworthy(command: str) -> bool:
         first, last = stages
         return _FULL_VIEW_STAGE_RE.match(first) is not None and _REGION_STAGE_RE.match(last) is not None
     return False
-
-
-def extract_deleted_files(command: str) -> tuple[str, ...]:
-    deleted: list[str] = []
-    for match in _DELETE_RE.finditer(command):
-        for token in match.group(1).split():
-            if token.startswith("-"):
-                continue
-            deleted.append(normalize_path(token.rstrip("/")))
-    return _dedupe(deleted)
 
 
 def normalize_path(path: str) -> str:

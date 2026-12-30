@@ -252,10 +252,10 @@ index f4c67819..0365ea4b 100644
          """Ask a side question, or reopen this session's completed questions."""
          if self._workflow.workflow_mode or self._state.transition_busy:
 diff --git a/src/chrys/app/tui/screens/main/suggestions.py b/src/chrys/app/tui/screens/main/suggestions.py
-index ad981900..f37afa8d 100644
+index da13b5fa..5fd4b8e3 100644
 --- a/src/chrys/app/tui/screens/main/suggestions.py
 +++ b/src/chrys/app/tui/screens/main/suggestions.py
-@@ -195,6 +195,11 @@ def _prompt_row_value(shortcut: PromptShortcut) -> str:
+@@ -174,6 +174,11 @@ def _prompt_row_value(shortcut: PromptShortcut) -> str:
      return f"/{shortcut.name}"
  
  
@@ -267,7 +267,7 @@ index ad981900..f37afa8d 100644
  class SuggestionHandler:
      """Manages the suggestion list popup lifecycle for /, @, #, and $ triggers.
  
-@@ -294,7 +299,7 @@ def abort_gc_freeze(self) -> None:
+@@ -273,7 +278,7 @@ def abort_gc_freeze(self) -> None:
  
      def dispatch_slash_command(self, text: str, *, draft: ChatDraft | None = None) -> bool:
          """Try to match and execute a slash command. Returns True if handled."""
@@ -276,12 +276,12 @@ index ad981900..f37afa8d 100644
          if slash is None or not slash.name:
              return False
          name = slash.name
-@@ -853,7 +858,7 @@ def resolve_typed_name(self, text: str, *, source_start: int | None = None) -> T
-         argument slice's absolute start.
+@@ -827,7 +832,7 @@ def resolve_typed_name(self, text: str) -> TypedName:
+         name that is no command or skill is ``pending``: acted on now, a
+         shortcut would go to the model as plain text, unexpanded.
          """
-         parsed = text.strip()
--        slash = parse_slash_draft(parsed)
-+        slash = parse_slash_draft(_local_command_text(parsed))
+-        slash = parse_slash_draft(text.strip())
++        slash = parse_slash_draft(_local_command_text(text.strip()))
          if slash is None or not slash.name:
              return TypedName("none")
          name, arguments = slash.name, slash.arguments

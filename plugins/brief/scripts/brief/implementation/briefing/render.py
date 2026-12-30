@@ -71,8 +71,7 @@ def _claims_intro(snapshot: ClaimSnapshot, shown: int, labels=(), *, compact=Fal
 
 
 ASSESSED_NOTE = (
-    "Markers reflect the final review's assessment of each requirement against its cited Evidence; "
-    'inspect_brief(["R1"]) shows the rule-based level.'
+    'Markers reflect the model\'s assessment of each requirement. inspect_brief(["R1"]) shows the rule-based level.'
 )
 
 
@@ -85,16 +84,25 @@ STATUS_ON_REVIEW_NOTE = (
 )
 
 
+def _review_note(snapshot: ClaimSnapshot) -> str:
+    if snapshot.state.assessment_errors or snapshot.state.reruns:
+        return "Pending review. Previous assessments are historical. Call review_brief() to reassess."
+    return STATUS_ON_REVIEW_NOTE
+
+
 def review_label(snapshot: ClaimSnapshot, identity: str) -> str:
     """Describe a saved verdict without applying any pending change to it."""
     state = snapshot.state
     status = state.requirement_status.get(identity)
+    if error := state.assessment_errors.get(identity):
+        previous = f"Last review: {status.status}" if status else "Not yet reviewed"
+        return f"{previous} (pending review, assessment failed: {error})"
     if status is None:
         return "Not yet reviewed"
     if status.expired:
         return f"Previous assessment: {status.status} (expired)"
     # False is a recorded addition, distinct from no pending change.
-    lost = state.pending_status_checks.get(identity)
+    lost = state.pending_review.get(identity)
     change = "no evidence change recorded"
     if lost is not None:
         change = "evidence changed, support lost" if lost else "evidence added"
@@ -108,11 +116,11 @@ def requirement_legend(levels=(), *, compact=False, review_only=False) -> str:
             "Review again after evidence changes."
         )
     return (
-        "Legend (also used below): ! = no strong evidence recorded; "
-        "? = limited support. "
+        "Legend (also used below): ! = unverified or awaiting review. "
+        "? = partial. "
         "Parenthesized C-IDs link related claims, not necessarily proof of completion. "
         'Use inspect_brief(["R1"]) to inspect a requirement and its linked claims.\n'
-        "Unmarked = current repository-original test backing; these markers do not certify completion."
+        "Unmarked = assessed as met by the model."
     )
 
 
@@ -543,20 +551,8 @@ def _status_on_review(snapshot: ClaimSnapshot) -> bool:
 
 
 def _coverage_marker(coverage: RequirementCoverage) -> str:
-    """No marker, ``?`` or ``!``, from the support of the requirement's active Claims only.
-
-    Support whose Claim expired after a later change counts for nothing: the row shows ``!``.
-    A status the final review assessed from cited evidence takes the place of the rule.
-    """
-    if coverage.assessed:
-        return {"met": "", "partial": "? ", "unverified": "! "}[coverage.assessed]
-    if coverage.review_only:
-        return "! "
-    if coverage.level == "repo_test":
-        return ""
-    if coverage.level in {"repo", "new_test"}:
-        return "? "
-    return "! "
+    """Only the model can mark an item met. Evidence strength is separate."""
+    return {"met": "", "partial": "? "}.get(coverage.assessed, "! ")
 
 
 def _append_requirement_section(
@@ -573,7 +569,7 @@ def _append_requirement_section(
     lines.extend(("", title))
     status_on_review = _status_on_review(snapshot)
     if show_legend:
-        lines.append(STATUS_ON_REVIEW_NOTE if status_on_review else requirement_legend())
+        lines.append(_review_note(snapshot) if status_on_review else requirement_legend())
         if not status_on_review and any(
             snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage()).assessed
             for requirement_id, _ in items
@@ -583,6 +579,9 @@ def _append_requirement_section(
         coverage = snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage())
         identifiers = f" ({', '.join(coverage.claim_ids)})" if coverage.claim_ids else ""
         marker = "" if status_on_review else _coverage_marker(coverage)
+        if error := snapshot.state.assessment_errors.get(requirement_id):
+            identifiers += f" [pending review: {error}]"
+            marker = "" if status_on_review else "! "
         lines.append(f"  {marker}{requirement_id}: {_requirement_digest(content, content_chars)}{identifiers}")
 
 
@@ -1035,10 +1034,12 @@ def _render_minimal_brief(
                 row = f"{row} {_requirement_digest(content, requirement_chars)}"
             if coverage.claim_ids:
                 row += f" ({', '.join(coverage.claim_ids)})"
+            if error := snapshot.state.assessment_errors.get(requirement_id):
+                row += f" [pending review: {error}]"
             rows.append(row)
         lines.append(f"{title}:")
         if prefix == "R" or not any(identity.startswith("R") for identity, _ in requirements):
-            lines.append(STATUS_ON_REVIEW_NOTE if status_on_review else requirement_legend(compact=True))
+            lines.append(_review_note(snapshot) if status_on_review else requirement_legend(compact=True))
             if not status_on_review and any(
                 snapshot.state.requirement_coverage.get(identity, RequirementCoverage()).assessed
                 for identity, _ in requirements

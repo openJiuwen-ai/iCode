@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
 from chrys.extensions import Extension
 
 MANIFEST = "icode.plugin.yaml"
@@ -140,9 +141,12 @@ def read_plugin(root: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     return manifest, points
 
 
-def load(root: Path) -> Entry:
-    """Register every extension point the plugin at *root* defines."""
-    manifest, points = read_plugin(root)
+def load_tools(root: Path) -> Extension:
+    """Register only the tools used by the released host entry."""
+    return _tools(*read_plugin(root))
+
+
+def _tools(manifest: dict, points: dict) -> Extension:
     try:
         exports = manifest["components"]["extension/brief"]["exports"]["tools"]
     except (KeyError, TypeError) as exc:
@@ -156,6 +160,13 @@ def load(root: Path) -> Entry:
         spec = _spec(value, f"tools.{name}", frozenset({"requires_approval", "max_result_tokens"}))
         options = {key: spec[key] for key in ("requires_approval", "max_result_tokens") if key in spec}
         extension.tool(name=name, **options)(resolve(spec["call"]))
+    return extension
+
+
+def load(root: Path) -> Entry:
+    """Compatibility entry for hosts that wire each point themselves."""
+    manifest, points = read_plugin(root)
+    extension = _tools(manifest, points)
     for name, value in _mapping(points["contexts"]["contexts"], "contexts").items():
         spec = _spec(value, f"contexts.{name}", frozenset({"timeout"}))
         extension.context(name=name, **{k: spec[k] for k in ("timeout",) if k in spec})(resolve(spec["call"]))

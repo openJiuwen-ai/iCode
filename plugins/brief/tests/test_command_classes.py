@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 from plugins.brief.scripts.brief.adapters.hooks.tool_calls import PIPEFAIL_SHELLS
 from plugins.brief.scripts.brief.implementation.evidence.actions import (
+    EditAndCheck,
     classify_shell,
     extract_files,
     is_test_command,
@@ -28,12 +29,12 @@ _RECOGNIZED_WRITES = [
     "echo x > total.py",
     "git checkout -- total.py",
     "git restore total.py",
+    "git checkout -- .",
     "git apply fix.patch",
 ]
 _UNRECOGNIZED_WRITES = [
     "git reset --hard",
     "git stash",
-    "git checkout -- .",
     "git merge feature",
     "git rebase main",
     "ruff format .",
@@ -117,39 +118,39 @@ def test_files_named_by_a_test_command():
     assert extract_files("python -m pytest tests/test_total.py -k total") == ("tests/test_total.py",)
 
 
-_EDIT_THEN_TEST = "cp fixed.py total.py\npytest test_total.py"
-_UNDER_ERREXIT = "set -e\ncp fixed.py total.py\npytest test_total.py"
+@pytest.mark.parametrize(
+    ("separator", "succeeded", "edit_confirmed", "check_status_known"),
+    [
+        ("\n", True, False, True),
+        ("\n", False, False, True),
+        ("; ", True, False, True),
+        (" && ", True, True, True),
+        (" && ", False, False, False),
+        (" || ", True, False, False),
+    ],
+)
+def test_edit_and_check_statuses_depend_on_shell_control_flow(separator, succeeded, edit_confirmed, check_status_known):
+    edit = "sed -i 's/a/b/' calc.py"
+    check = "python -m unittest tests.test_calc"
+    assert split_trailing_check(edit + separator + check, succeeded=succeeded) == EditAndCheck(
+        edit, check, edit_confirmed, check_status_known
+    )
+
+
+@pytest.mark.parametrize("succeeded", [False, True])
+def test_errexit_can_stop_before_the_last_check(succeeded):
+    edit = "set -e\ncp fixed.py total.py"
+    check = "pytest test_total.py"
+    assert split_trailing_check(f"{edit}\n{check}", succeeded=succeeded) == EditAndCheck(
+        edit, check, succeeded, succeeded
+    )
 
 
 @pytest.mark.parametrize(
-    ("command", "succeeded", "expected"),
-    [
-        (_EDIT_THEN_TEST, True, ("cp fixed.py total.py", "pytest test_total.py")),
-        # Without errexit the status is the last line's, so a failed script is split as well.
-        (_EDIT_THEN_TEST, False, ("cp fixed.py total.py", "pytest test_total.py")),
-        (_UNDER_ERREXIT, True, ("set -e\ncp fixed.py total.py", "pytest test_total.py")),
-        # Under errexit a failure may have stopped before the last line: the script stays whole.
-        (_UNDER_ERREXIT, False, ("", _UNDER_ERREXIT)),
-        # Only a multi-line script is split; one line joined by an operator stays whole.
-        ("cp fixed.py total.py && pytest test_total.py", True, ("", "cp fixed.py total.py && pytest test_total.py")),
-        ("cp fixed.py total.py; pytest test_total.py", True, ("", "cp fixed.py total.py; pytest test_total.py")),
-        # The lines before the check must be a change, and the last line a check.
-        ("ls\npytest test_total.py", True, ("", "ls\npytest test_total.py")),
-        ("cp fixed.py total.py\nls", True, ("", "cp fixed.py total.py\nls")),
-    ],
-    ids=[
-        "passed",
-        "failed",
-        "errexit-passed",
-        "errexit-failed",
-        "and-chain",
-        "semicolon",
-        "no-edit-before",
-        "no-check-last",
-    ],
+    "command", ["ls\npytest test_total.py", "cp fixed.py total.py\nls", "echo 'touch a.py && pytest'", "pytest | tail"]
 )
-def test_edit_then_check_script_is_split_at_its_last_line(command, succeeded, expected):
-    assert split_trailing_check(command, succeeded=succeeded) == expected
+def test_no_edit_or_no_following_check(command):
+    assert split_trailing_check(command, succeeded=True) is None
 
 
 @pytest.mark.parametrize(

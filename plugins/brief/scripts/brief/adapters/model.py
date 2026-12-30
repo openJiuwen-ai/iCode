@@ -1,4 +1,4 @@
-"""Short checks use the current iCode callback model. Long calls keep the selected profile."""
+"""Auxiliary calls, admission and usage reporting for the selected maintenance model."""
 
 from __future__ import annotations
 
@@ -8,13 +8,16 @@ import re
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar, Token
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from chrys.extensions import Model, ModelMessage
-from chrys.foundation.errors import ErrorKind, classify_error
+from chrys.foundation.errors import ErrorKind, ProviderResponseError, classify_error
+from chrys.foundation.models.invocations import current_invocation_origin
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.kernel import Message
+from chrys.service.extension_runtime import current_extension_scope
 from chrys.service.llm.clients import create_client
 from chrys.service.llm.one_shot import get_final_response
 from chrys.service.profiles.models.options import effective_chat_options
@@ -22,17 +25,88 @@ from chrys.service.profiles.models.options import effective_chat_options
 from ..implementation.model_calls.policy import ModelCallError
 from ..implementation.ports import ModelReply
 from ..implementation.provenance import dump
+from .session.config import DEFAULT_TURN_CALLS, DEFAULT_TURN_TOKENS
 from .session.diagnostics import MaintenanceDiagnostics
 
 if TYPE_CHECKING:
     from chrys.service.profiles.models.schema import ModelProfile
 
 
-# Keep one small comparison within an equal share of the host's per-turn
-# extension budget. The host still owns admission across all extensions.
-_REQUEST_SHARE = 65536 // 8
+# Retrieval is optional and can fall back to local keywords.
+_SEARCH_CALLS = 8
+_SEARCH_TOKENS = 65_536
+_MIN_RESERVE = 1_024  # smallest structured reply budget in CallSettings
+_REQUEST_SHARE = _SEARCH_TOKENS // _SEARCH_CALLS
 _TOKENIZER = MixedLanguageTokenizer()
-_DROPPED_OPTIONS = ("tools", "tool_choice", "max_completion_tokens", "max_output_tokens", "reasoning_effort")
+# Retain generation and routing controls only. Neither the top-level request
+# nor SDK extra_body may continue, store or act on the main conversation.
+_GENERATION = frozenset(
+    {
+        "model",
+        "temperature",
+        "top_p",
+        "top_k",
+        "seed",
+        "frequency_penalty",
+        "presence_penalty",
+        "provider",
+        "service_tier",
+    }
+)
+_TRANSPORT = frozenset(
+    {
+        "extra_headers",
+        "stream_requires_finish_reason",
+        "thinking_block_binding",
+        "auto_interleaved_thinking",
+    }
+)
+
+
+@dataclass(slots=True)
+class _ProfileBudget:
+    """Admission is local to Brief. Completed calls report actual costs to iCode."""
+
+    invocation: str = ""
+    max_calls: int = DEFAULT_TURN_CALLS
+    max_tokens: int = DEFAULT_TURN_TOKENS
+    calls: int = 0
+    tokens: int = 0
+    search_calls: int = 0
+    search_tokens: int = 0
+
+    def reserve(self, tokens: int, *, review: bool = False, search: bool = False) -> None:
+        # Only an explicit review (including its prerequisite maintenance) can
+        # spend the final fifth of the turn. Retries cannot reset the counters.
+        calls_limit = self.max_calls if review else self.max_calls * 4 // 5
+        tokens_limit = self.max_tokens if review else self.max_tokens * 4 // 5
+        if self.calls >= calls_limit or self.tokens + tokens > tokens_limit:
+            raise ModelCallError("budget_exhausted")
+        if search:
+            if self.search_calls >= _SEARCH_CALLS or self.search_tokens + tokens > _SEARCH_TOKENS:
+                raise ModelCallError("budget_exhausted")
+            self.search_calls += 1
+            self.search_tokens += tokens
+        self.calls += 1
+        self.tokens += tokens
+
+    def settle(
+        self, reserved: int, usage: Mapping[str, Any], *, reply: str | None, cap: int, search: bool = False
+    ) -> None:
+        actual = usage.get("total_token_count") or (
+            (usage.get("input_token_count") or 0) + (usage.get("output_token_count") or 0)
+        )
+        if type(actual) is int and actual > 0:
+            adjustment = actual - reserved
+        elif reply is not None:
+            # Estimate completed text locally. Do not report an estimate to
+            # iCode or release reservations for unmetered failures.
+            adjustment = _TOKENIZER.count_tokens(reply) - cap
+        else:
+            return
+        self.tokens += adjustment
+        if search:
+            self.search_tokens += adjustment
 
 
 def maintenance_options(profile: ModelProfile, max_output_tokens: int, *, json_mode: bool = True) -> dict[str, Any]:
@@ -47,20 +121,32 @@ def maintenance_options(profile: ModelProfile, max_output_tokens: int, *, json_m
     instructions alone ask for the JSON object, as on the callback transport.
     """
     options = deepcopy(effective_chat_options(profile) or {})
-    for key in _DROPPED_OPTIONS:
-        options.pop(key, None)
-    options["max_tokens"] = max_output_tokens
+    # Provider aliases and extra_body are alternative spellings of the same wire limit.
+    limits = [profile.max_output_tokens, max_output_tokens]
+    for source in (options, options.get("extra_body")):
+        if isinstance(source, dict):
+            for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+                value = source.pop(key, None)
+                if type(value) is int and value > 0:
+                    limits.append(value)
+    body = options.get("extra_body")
+    store = "store" in options or (isinstance(body, dict) and "store" in body)
+    options = {k: v for k, v in options.items() if k in _GENERATION or k in _TRANSPORT}
+    if isinstance(body, dict):
+        options["extra_body"] = {k: v for k, v in body.items() if k in _GENERATION}
+    if store and profile.provider != "anthropic":
+        options["store"] = False
+    options["max_tokens"] = min(limits)
     if profile.provider == "anthropic":
-        # The SDK merges extra_body into the final payload after normal options.
-        extra_body = options.get("extra_body")
-        for key in ("temperature", "response_format", "thinking"):
-            options.pop(key, None)
-            if isinstance(extra_body, dict):
-                extra_body.pop(key, None)
+        options.pop("temperature", None)
+        if "extra_body" in options:
+            options["extra_body"].pop("temperature", None)
         return options
     if json_mode:
         options.update(temperature=0, response_format={"type": "json_object"})
     extra = options["extra_body"] = dict(options.get("extra_body") or {})
+    if json_mode:
+        extra.pop("temperature", None)
     if "openrouter.ai" in profile.base_url:
         extra["reasoning"] = {"enabled": False}
     elif profile.provider == "deepseek-openai":
@@ -125,6 +211,8 @@ def _host_limit(title: str, instructions: str, prompt: str) -> int | None:
 
 
 class SelectedModel:
+    maintenance_notice = ""
+
     def __init__(
         self,
         profile: ModelProfile,
@@ -133,6 +221,12 @@ class SelectedModel:
     ) -> None:
         self.diagnostics = diagnostics
         self.profile = deepcopy(profile)
+        # The structured retry loop owns retries. Unseen SDK retries could
+        # otherwise dispatch more requests than this invocation has reserved.
+        self.profile.http_max_retries = 0
+        self._budget = _ProfileBudget()
+        self._review = ContextVar("brief_explicit_review", default=False)
+        self._slots = asyncio.Semaphore(2)
         self.report_usage = report_usage
         self.client = None
         self.closed = False
@@ -140,6 +234,13 @@ class SelectedModel:
         # Cleared once the endpoint refuses the JSON-mode options; later calls then skip them.
         self._json_mode = True
         self._host: ContextVar[Model | None] = ContextVar("brief_callback_model", default=None)
+
+    def configure_budget(self, calls: int, tokens: int) -> None:
+        self._budget.max_calls = calls
+        self._budget.max_tokens = tokens
+
+    def explicit_review(self) -> Token[bool]:
+        return self._review.set(True)
 
     def bind(self, model: Model | None) -> Token[Model | None]:
         """Caller uses the returned token as a context manager for this callback only."""
@@ -239,28 +340,39 @@ class SelectedModel:
             Message("system", [instructions]),
             Message("user", [user_prompt]),
         ]
+        input_tokens = sum(_TOKENIZER.count_tokens(message.text) + 6 for message in messages)
+        if response_schema.get("title") == "BriefRecordSearch":
+            max_output_tokens = min(max_output_tokens, 1024)
+        plain = maintenance_options(self.profile, max_output_tokens, json_mode=False)
+        options = maintenance_options(self.profile, max_output_tokens, json_mode=self._json_mode)
+        remaining = self.profile.max_context_tokens - input_tokens
+        if remaining < min(options["max_tokens"], _MIN_RESERVE):
+            raise ModelCallError("context_window_exceeded")
+        plain["max_tokens"] = options["max_tokens"] = min(remaining, options["max_tokens"])
+        cost = input_tokens + options["max_tokens"]
         async with self.lock:
             if self.closed:
                 raise RuntimeError("Brief model is closed")
             if self.client is None:
                 self.client = await create_client(self.profile)
-        plain = maintenance_options(self.profile, max_output_tokens, json_mode=False)
-        options = maintenance_options(self.profile, max_output_tokens, json_mode=self._json_mode)
-        # One budget for both requests: a refusal of the options comes back at once.
-        async with asyncio.timeout(timeout_seconds):
+        # Both attempts share a deadline and a slot. Each dispatch counts.
+        async with asyncio.timeout(timeout_seconds), self._slots:
+            if self.closed:
+                raise RuntimeError("Brief model is closed")
             try:
-                response = await self._request(messages, options, response_schema, timeout_seconds)
+                response = await self._request(messages, options, response_schema, timeout_seconds, cost)
             except Exception as exc:
                 if options == plain or not _refused_mode_option(exc, options, plain):
                     raise
                 # The endpoint may refuse the forced temperature or JSON mode (reasoning models
                 # take only their default temperature): ask once more with the profile's own options.
                 options = plain
-                response = await self._request(messages, options, response_schema, timeout_seconds)
-        if self.report_usage and response.usage_details:
-            self.report_usage(response.usage_details)
+                response = await self._request(messages, options, response_schema, timeout_seconds, cost)
         if response.finish_reason == "length":
-            raise ModelCallError("truncated")
+            limited = (
+                options["max_tokens"] < max_output_tokens or options["max_tokens"] >= self.profile.max_output_tokens
+            )
+            raise ModelCallError("truncated", at_limit=limited)
         if response.finish_reason != "stop" or not response.text:
             raise RuntimeError("Brief maintenance response incomplete")
         if options is plain:
@@ -274,8 +386,16 @@ class SelectedModel:
         options: Mapping[str, Any],
         response_schema: Mapping[str, Any],
         timeout_seconds: float,
+        cost: int,
     ) -> Any:
-        """Send one request with *options* and record it; the caller owns the time budget."""
+        """Charge an attempt before dispatch so parallel requests share the same limit."""
+        origin = current_invocation_origin.get()
+        invocation = origin.invocation_id if origin else ""
+        if self._budget.invocation != invocation:
+            self._budget = _ProfileBudget(invocation, self._budget.max_calls, self._budget.max_tokens)
+        budget = self._budget
+        search = response_schema.get("title") == "BriefRecordSearch"
+        budget.reserve(cost, review=self._review.get(), search=search)
         call_id = (
             self.diagnostics.begin(
                 transport="selected_profile",
@@ -292,15 +412,30 @@ class SelectedModel:
             if self.diagnostics is not None
             else None
         )
+        usage = None
+        reply = None
         try:
             with side_call_scope("brief_maintenance"):
                 response = await get_final_response(self.client, messages, stream=False, options=options)
+            usage = response.usage_details
+            reply = response.text
         except BaseException as exc:
+            if isinstance(exc, ProviderResponseError):
+                usage = exc.usage_details
             if call_id is not None:
                 self.diagnostics.response(
                     call_id, stage="request", error_type=type(exc).__name__, error_message=str(exc)
                 )
             raise
+        finally:
+            budget.settle(cost, usage or {}, reply=reply, cap=options["max_tokens"], search=search)
+            if usage:
+                if self.report_usage:
+                    self.report_usage(usage)
+                else:
+                    scope = current_extension_scope.get()
+                    if scope is not None and scope.models is not None:
+                        scope.models.record(usage, "icode/brief", "turn.brief_maintenance")
         if call_id is not None:
             self.diagnostics.response(
                 call_id,

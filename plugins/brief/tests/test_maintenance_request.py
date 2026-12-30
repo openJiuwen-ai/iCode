@@ -240,3 +240,41 @@ async def test_reply_under_json_mode_is_passed_through(monkeypatch):
     model = _model(monkeypatch, _profile(), endpoint)
 
     assert (await _complete(model)).text == '```json\n{"ok":true}\n```'
+
+
+async def test_truncation_stops_when_the_effective_limit_is_reached(monkeypatch):
+    from plugins.brief.scripts.brief.implementation.model_calls.policy import (
+        CallSettings,
+        ModelCallError,
+        structured_call,
+    )
+
+    class Truncated(Endpoint):
+        async def get_final_response(self, *args, **kwargs):
+            response = await super().get_final_response(*args, **kwargs)
+            response.finish_reason = "length"
+            return response
+
+    endpoint = Truncated()
+    profile = _profile()
+    profile.max_output_tokens = 8192
+    model = _model(monkeypatch, profile, endpoint)
+    with pytest.raises(ModelCallError, match="truncated"):
+        await structured_call(
+            model,
+            system_prompt="s",
+            user_prompt="u",
+            response_schema=_SCHEMA,
+            parse=lambda reply: reply,
+            settings=CallSettings(),
+        )
+    assert [row["max_tokens"] for row in endpoint.requests] == [8192]
+
+
+@pytest.mark.parametrize("key", ["max_tokens", "max_completion_tokens", "max_output_tokens"])
+def test_effective_profile_limit_cannot_be_overridden_by_retries(key):
+    profile = _profile(**{key: 2048}, extra_body={"max_tokens": 65536})
+    for budget in (16384, 32768):
+        options = maintenance_options(profile, budget)
+        assert options["max_tokens"] == 2048
+        assert "max_tokens" not in options["extra_body"]

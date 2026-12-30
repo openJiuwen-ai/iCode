@@ -160,7 +160,7 @@ async def test_failed_reassessment_after_change_is_asked_again(tmp_path):
     resumed = await gate.review_brief()
     assert resumed["outcome"] == "review_incomplete"
     assert resumed["failed_assessment_ids"] == ["R1"]
-    assert resumed["requirement_statuses"]["partial"] == ["R1"]
+    assert resumed["requirement_statuses"]["by_rule"] == ["R1"]
     assert resumed["next_action"] == {"tool": "review_brief"}
     assert resumed["assessment_error"] == "timeout"
     assert model.calls.count(_ASSESSMENT) == 2

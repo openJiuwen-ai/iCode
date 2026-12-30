@@ -8,9 +8,11 @@ fail again. Evidence already supplies durable identity and restore semantics.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 from ..claims.models import ClaimSnapshot
 from ..evidence.actions import (
+    contains_test_attempt,
     is_test_attempt,
     is_verification_attempt,
     opaque_command_reports_test_failure,
@@ -29,34 +31,45 @@ COMPLETION_REVIEW = (
 )
 
 
+def review_state(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, ...], errors: dict) -> ClaimSnapshot:
+    """A repeated check can contradict an earlier citation even if maintenance added no Claim."""
+    tests = {}
+    latest = {}
+    for item in evidence:
+        if item.action_class not in {"test", "new_test"} or not item.target:
+            continue
+        key = (item.working_dir, item.action_input or item.target)
+        tests[evidence_id(item.sequence)] = key, item.sequence
+        latest[key] = item
+
+    claims = {claim.id: claim for claim in snapshot.claims}
+    state = snapshot.state
+    reruns = {}
+    for identity, row in state.requirement_status.items():
+        refs = set(row.evidence_refs)
+        coverage = state.requirement_coverage.get(identity)
+        for cid in (*row.claim_ids, *(coverage.claim_ids if coverage else ())):
+            if cid in claims:
+                refs.update(claims[cid].evidence_refs)
+        newer = set()
+        for ref in refs.intersection(tests):
+            key, seq = tests[ref]
+            if latest[key].sequence > max(seq, row.assessed_seq):
+                newer.add(latest[key].sequence)
+        if newer:
+            reruns[identity] = tuple(evidence_id(seq) for seq in sorted(newer))
+    return replace(snapshot, state=replace(state, assessment_errors=dict(errors), reruns=reruns))
+
+
 def failed_check_reviews(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, ...]) -> list[dict]:
     """Keep each original failed observation once, including unclaimed failures.
 
     Claim text is only a legacy fallback when the stored output is empty.
     Staleness, merges and replacement affect the claim projection, not history.
     Recognized reproduction failures remain reviewable without Claim/requirement
-    links. Other self-script errors still require relevance; grep misses and
+    links. Other self-script errors require a recorded Claim; grep misses and
     unrelated patch errors stay out. A reproduction error is not a defect verdict.
     """
-    records = {item.id: item for item in snapshot.claims}
-    pending = [
-        ref
-        for identity, coverage in snapshot.state.requirement_coverage.items()
-        if identity.startswith("R")
-        for ref in coverage.claim_ids
-    ]
-    predecessors: dict[str, list[str]] = {}
-    for claim in snapshot.claims:
-        if claim.superseded_by:
-            predecessors.setdefault(claim.superseded_by, []).append(claim.id)
-    related = set()
-    while pending:
-        identity = pending.pop()
-        if identity in related or identity not in records:
-            continue
-        related.add(identity)
-        pending.extend(records[identity].supporting_claim_ids)
-        pending.extend(predecessors.get(identity, ()))
     claims_by_evidence: dict[str, list] = {}
     for claim in sorted(snapshot.claims, key=lambda item: (item.created_step, item.id)):
         if claim.kind == "observation":
@@ -80,10 +93,11 @@ def failed_check_reviews(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord
         if not (
             item.kind == "test"
             or is_test_attempt(command)
+            or (item.tool_kind == "shell" and contains_test_attempt(command))
             or reported_failure
             or item.action_class == "reproduce"
             or (item.tool_kind == "shell" and is_verification_attempt(command))
-            or (item.action_class == "self_script" and any(c.id in related for c in claims))
+            or (item.action_class == "self_script" and claims)
         ):
             continue
         reviews.append(

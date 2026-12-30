@@ -94,6 +94,7 @@ def _render_previously_read(
         if read.path in exclude_files:
             continue
         marker = {
+            "deleted": "deleted after this read",
             "changed": "edited afterwards — the version on disk is newer",
             "unchanged": "not modified since",
             "unknown": "",

@@ -13,7 +13,7 @@ import plugins.brief as loaded_entry
 import yaml
 from plugins.brief.scripts import brief as manifest_entry
 
-from chrys.extensions import ModelReply, ModelRequest, ObservedResult, UserInput
+from chrys.extensions import HistoryChange, ModelReply, ModelRequest, ObservedResult, UserInput
 from chrys.service.plugins.managed_extensions import observer_events
 from chrys.service.plugins.sources import fetch_source
 
@@ -36,6 +36,7 @@ def test_loaded_entry_registers_every_point():
     assert extension.before_tool_hooks == ()
     assert {observer.event: observer.func.__name__ for observer in extension.observers} == {
         UserInput: "capture",
+        HistoryChange: "reconcile",
         ObservedResult: "confirm_tool_result",
         ModelRequest: "offer",
         ModelReply: "reply",

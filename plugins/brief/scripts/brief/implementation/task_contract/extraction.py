@@ -1136,3 +1136,8 @@ def requirement_entries(goal: GoalState) -> tuple[tuple[str, str], ...]:
         )
     )
     return requirements + constraints
+
+
+def reviewable(goal: GoalState) -> bool:
+    """Both requirements and constraints are reviewed. Background alone is not a contract."""
+    return bool(goal.description.strip() and any(text.strip() for _, text in requirement_entries(goal)))

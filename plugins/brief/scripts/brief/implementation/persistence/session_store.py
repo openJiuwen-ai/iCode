@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import errno
 import json
+import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from ..ports import SessionArtifactStore
 from ..state import STATE_KEY
@@ -23,6 +25,13 @@ class SessionStore:
         self.directory = directory
         self.artifacts = artifacts
         self.path = directory / "session.json"
+        self.ledger = directory / "ledger"
+
+    def switch_workspace(self) -> None:
+        """Keep the prior checkpoint and raw results together, outside the new ledger."""
+        previous = self._read(self.path)
+        self.artifacts.write_text(self.ledger / "session.json", json.dumps(previous, ensure_ascii=False))
+        self.ledger = self.directory / ("ledger-" + uuid4().hex)
 
     def _read(self, path: Path) -> Any:
         with self.artifacts.open_verified_binary(path) as stream:
@@ -60,20 +69,26 @@ class SessionStore:
         if not isinstance(document, dict) or document.get("format") != "brief-session-v1":
             raise ValueError("Invalid Brief session checkpoint format")
         state = self._validate(document.get("state"))
+        name = state.get("ledger", "ledger")
+        if not isinstance(name, str) or not re.fullmatch(r"ledger(?:-[0-9a-f]{32})?", name):
+            raise ValueError("Invalid Brief ledger name")
+        self.ledger = self.directory / name
         envelope = (state.get("core") or {}).get(STATE_KEY)
         if envelope is not None:
-            if not isinstance(envelope, dict) or envelope.get("artifact_directory") != "ledger":
+            if not isinstance(envelope, dict) or envelope.get("artifact_directory") != name:
                 raise ValueError("Invalid Brief checkpoint artifact location")
             # The extension folder is copied on fork; references must follow that copy.
-            envelope["artifact_directory"] = str(self.directory / "ledger")
+            envelope["artifact_directory"] = str(self.ledger)
         return state
 
     def save(self, state: dict[str, Any]) -> None:
         state = deepcopy(self._validate(state))
+        if self.ledger.name != "ledger":
+            state["ledger"] = self.ledger.name
         envelope = (state.get("core") or {}).get(STATE_KEY)
         if envelope is not None:
-            if not isinstance(envelope, dict) or envelope.get("artifact_directory") != str(self.directory / "ledger"):
+            if not isinstance(envelope, dict) or envelope.get("artifact_directory") != str(self.ledger):
                 raise ValueError("Brief checkpoint belongs to a different artifact directory")
-            envelope["artifact_directory"] = "ledger"
+            envelope["artifact_directory"] = self.ledger.name
         payload = json.dumps({"format": "brief-session-v1", "state": state}, ensure_ascii=False)
         self.artifacts.write_text(self.path, payload)

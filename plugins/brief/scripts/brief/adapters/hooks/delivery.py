@@ -129,9 +129,11 @@ class BriefDeliveryMiddleware(ChatMiddleware):
         # Check it before retiring the old target. Already delivered tool results
         # and legacy injections must never be offered again after a mode switch.
         pending = self.gate.pending_brief()
-        if pending is None and (state is None or state.text is None):
+        # A versioned withdrawal is explicit. An absent receipt alone is not a reason to replay.
+        withdrawn = state is not None and state.version > 0 and state.text is None
+        if pending is None and state is None:
             return None
-        brief = await self.gate.prepare_brief_for_request() if pending else self.gate.latest_brief()
+        brief = await self.gate.prepare_brief_for_request() if pending or withdrawn else self.gate.latest_brief()
         if not brief:
             return withdraw(BRIEF_KEY) if state and state.text is not None else None
         text = context_text(brief)
@@ -140,7 +142,7 @@ class BriefDeliveryMiddleware(ChatMiddleware):
                 self.gate.acknowledge_request(brief["sequence"])
             # iCode owns replay and deferral of an already staged target.
             return withdraw(BRIEF_KEY) if self.mode == "tool" else None
-        if self.mode == "tool" or not pending:
+        if self.mode == "tool" or (not pending and not withdrawn):
             return withdraw(BRIEF_KEY) if state and state.text is not None else None
         return ContextUpdate(BRIEF_KEY, text)
 

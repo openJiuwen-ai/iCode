@@ -17,6 +17,7 @@
 | 接口 | 函数 | 用途 |
 | --- | --- | --- |
 | `@extension.runtime` | `start` | 为主会话创建运行实例，会话关闭时释放 |
+| `@extension.on_history_change` | `reconcile` | 移除失效输入，保留已执行工具的记录 |
 | `@extension.on_user_input` | `capture` | 保存用户原话，识别状态查询 |
 | `@extension.context` | `instructions` | 每回合提供工具说明和阅读说明，处理待整理的证据 |
 | `@extension.after_tool` | `stage` | 暂存工具调用与结果，在时限内整理先前已确认的证据 |
@@ -24,7 +25,7 @@
 | `@extension.before_model` | `offer` | 请求模型前投递新版简报 |
 | `@extension.after_model` | `reply` | 保存智能体的回复，标记回合结束时待处理的证据 |
 
-四个工具按 `tools/brief.yaml` 注册。
+四个工具按 `tools/brief.yaml` 注册。正式入口只装配一次扩展，兼容旧宿主的完整注册器在显式访问旧接口时才加载。
 
 除公开接口外，插件还引用了 iCode 的模型客户端、会话与平台工具，以及弹窗使用的终端界面组件。这些内部接口可能随版本变化，集中在 `__init__.py` 和 `scripts/brief/adapters/` 中。升级 iCode 后，请重新运行插件测试，并在实际会话中检查。
 
@@ -39,11 +40,17 @@
 ## 维护请求
 
 - 维护请求通过 iCode 的模型客户端发送，使用模型配置中的服务地址和密钥。
-- 单次请求的输出上限为 16,384 token。
+- Brief 的独立请求每轮默认最多 40 次、合计 655,360 个 token，最多同时进行 2 次。自动维护、普通更新和检索最多使用前 80% 的额度。只有显式复核及其前置整理能使用最后 20%。其中检索本身另限 8 次和 65,536 个 token。这份额度由 Brief 单独管理，不与其他扩展共用。服务返回用量后，插件将其记入 iCode 会话。服务没有返回用量时，成功的请求按收到的文本估算，取消或失败的请求保留预留额度。估算值不计入宿主用量。
+- 发送前预估输入长度，并为输出留出空间。如果模型窗口放不下输入和最小回答，返回 `context_window_exceeded`，不发送该请求。辅助请求不会继承主会话的存储开关或会话续接参数。
+- 首次请求默认最多输出 16,384 个 token，截断后重试的预算最多为 32,768 个 token。两次都受模型配置的输出上限约束。达到上限时，Brief 会报告截断。
 - OpenAI 兼容服务默认使用 `temperature=0` 和 JSON 模式。服务明确拒绝其中一项时，改用模型配置自身的选项重试一次，此后沿用。
 - Anthropic 服务不发送 `temperature`、`response_format` 和 `thinking`，由提示词要求返回 JSON。
 - 使用 OpenRouter 和 `deepseek-openai` 时，维护请求关闭推理。
-- 用户设置中没有可用的当前模型时，改用 iCode 在回调中提供的模型，请求受 iCode 的扩展用量限制。
+- [固定维护模型](usage.md#维护模型)优先。未指定时，TUI 从当前会话的引擎读取生效配置，`icode run` 从当前客户端获取配置 ID 并核对服务地址、请求选项和账户信息。无界面模式依赖 iCode 0.41 的客户端内部结构，无法确认时暂停模型请求，不回退到全局默认模型或 `ctx.model`。
+
+无界面模式通过 `ModelProfileRegistry` 按配置 ID 查找唯一的本地文件。注册表无法确定某次请求使用的连接，因此仍需读取 `wire._request_headers` 和 `wire._observer._connection` 核对会话和配置。核对请求头与账户还依赖 `sdk_client._custom_headers` 以及 `clients` 的 `_build_default_headers`、`_provider_sdk_user_agent` 和 `_resolve_profile_api_key`。凭据只在内存中比较。
+
+升级 iCode 或 SDK 后，运行 `plugins/brief/tests/test_host_flow.py`。请确认用 `-m` 临时切换模型时跟随当前配置，同名模型指向不同服务时选对地址，配置与连接不一致时停止请求。
 
 ## 目录结构
 

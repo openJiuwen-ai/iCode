@@ -21,20 +21,20 @@ async def inspect_brief(
     ctx: ToolContext,
     refs: Annotated[
         list[str],
-        "Any mix of: IDs (goal, R1 requirement, K1 constraint, C-001 claim, E-001 evidence); a repository file path, for the recorded evidence that names it; a question in plain words, to search every recorded Claim and Evidence; claims for all recorded Claims including inactive history; failure_review for all historical failed checks; contract_review for the full requirement/claim comparison records; [] for full Brief",
+        "Any mix of: IDs (goal, R1 requirement, K1 constraint, C-001 claim, E-001 evidence); a repository file path, for the recorded evidence that names it; a question in plain words, to search requirements, constraints and active Claims; claims for all recorded Claims including inactive history; failure_review for all historical failed checks; contract_review for the full requirement/claim comparison records; [] for full Brief",
     ],
 ) -> str:
     """Look up what this session has already recorded: which checks ran and what they showed, which
     results a later edit made stale, and what each requirement currently rests on.
     Use it whenever that history can save a step: before editing code an earlier check covered, before
     repeating a check, or when a one-line Brief row is not enough to decide what to do next.
-    Pass IDs from the Brief, a file path, or a question in plain words such as "was the cycle error
-    message checked after the last edit?". A question searches every recorded Claim and Evidence,
-    including ones the Brief no longer shows, and returns the matching records with their IDs.
+    Pass IDs from the Brief, a file path, or a question such as "Which requirements cover login?".
+    Questions search all requirements, constraints and active Claims, returning up to five matches.
+    Look up constraints by K-ID, Evidence by E-ID or file path and inactive Claims by C-ID.
     Use ["claims"] for all recorded Claims with Evidence IDs, ["failure_review"] for historical failures
     or ["contract_review"] for the full comparison records behind a review; they combine with IDs.
-    Read-only: no extraction or maintenance call. ID and file lookups are instant; a question makes
-    one short search call that only selects which records to show.
+    Read-only: no extraction or maintenance call. ID and file lookups use local records. A single question can make one
+    search call to select records. Questions in a batch use local keyword matching.
     """
     runtime = tool_session(ctx)
     with runtime.model.bind(ctx.model):
@@ -53,12 +53,14 @@ async def update_brief_requirements(ctx: ToolContext) -> str:
     implementation and test evidence.
     Repeated calls skip extraction when user text and repository context are
     unchanged. Existing claims and evidence are preserved.
+    On requirements_incomplete follow next_step and retry at most once. If extraction still fails, continue with the user's task
+    and mention that requirements could not be extracted in the final answer.
     """
     runtime = tool_session(ctx)
     with runtime.model.bind(ctx.model):
-        await runtime.update_requirements()
+        result = await runtime.update_requirements()
     delivery = "before_next_model_request" if runtime.gate.pending_brief() else "already_in_request"
-    return dump({"outcome": "requirements_ready", "delivery": delivery})
+    return dump({**result, "delivery": delivery})
 
 
 async def update_brief(ctx: ToolContext) -> str:
@@ -88,8 +90,10 @@ async def review_brief(ctx: ToolContext) -> str:
     """Review with the Brief before committing/submitting a patch or reporting task completion.
 
     Compare the current code and Claims with each requirement. Suggested links are hints.
+    Call this tool separately after edits and checks finish.
     This tool refreshes the Brief first. Without a Brief or pending work it returns skipped.
-    In review-only mode requirement_statuses groups IDs by met, partial, unverified or by_rule.
+    In review-only mode requirement_statuses groups IDs by the model verdict.
+    The legacy by_rule bucket means no current assessment is available.
     review_ready means the assessment is available. Maintenance diagnostics alone require no further review.
     For open_items, why explains the gap and check suggests a concrete next step.
     Address missing work or report what remains uncertain. Review again only after relevant changes.

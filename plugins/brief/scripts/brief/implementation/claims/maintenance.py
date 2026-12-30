@@ -741,7 +741,6 @@ class ClaimMaintenance:
             started = time.monotonic()
             self._window_input_tokens = 0
             snapshot = self._store.snapshot()
-            previous_evidence = {item.id: frozenset(item.evidence_refs) for item in snapshot.claims}
             previous_brief_step = snapshot.state.last_brief_step
             evidence = self._evidence.snapshot()
             delta_items = tuple(item for item in evidence if item.sequence > snapshot.state.processed_evidence_seq)
@@ -884,24 +883,26 @@ class ClaimMaintenance:
                         repo_path=repo_path,
                     )
                     overflow_actions.append("phase_fold" if fold_scope else "model_fold")
-                # Compare committed changes, not proposed augment operations: rejected,
-                # duplicate-reference and digest-only updates must not schedule a recheck.
-                await self._check_requirements(
-                    client,
-                    [
-                        item.id
-                        for item in self._store.active_claims()
-                        if item.id not in previous_evidence
-                        or frozenset(item.evidence_refs) - previous_evidence[item.id]
-                    ],
-                    phase=phase,
-                    evidence_delta=delta_items,
-                    end_sequence=end_sequence,
-                    end_step=end_step,
-                    brief_renderer=render_brief,
-                    append_brief=append_brief,
-                    repo_path=repo_path,
-                )
+                if not self._store.review_only:
+                    previous_evidence = {item.id: frozenset(item.evidence_refs) for item in snapshot.claims}
+                    # Compare committed changes, not proposed augment operations: rejected,
+                    # duplicate-reference and digest-only updates must not schedule a recheck.
+                    await self._check_requirements(
+                        client,
+                        [
+                            item.id
+                            for item in self._store.active_claims()
+                            if item.id not in previous_evidence
+                            or frozenset(item.evidence_refs) - previous_evidence[item.id]
+                        ],
+                        phase=phase,
+                        evidence_delta=delta_items,
+                        end_sequence=end_sequence,
+                        end_step=end_step,
+                        brief_renderer=render_brief,
+                        append_brief=append_brief,
+                        repo_path=repo_path,
+                    )
                 snapshot = self._store.snapshot()
                 if snapshot.state.revision not in rendered:
                     render_brief(snapshot)
@@ -2049,9 +2050,7 @@ def _closing_scope(
         "stale_claims": [
             {"id": item.id, "statement": item.statement, "evidence_refs": list(item.evidence_refs)} for item in stale
         ],
-        "latest_change_sequence": max(
-            (item.sequence for item in evidence if item.kind == "change" and item.outcome == "ok"), default=0
-        ),
+        "latest_change_sequence": max((item.sequence for item in evidence if item.may_have_changed_files), default=0),
     }
 
 
@@ -2080,6 +2079,7 @@ def _evidence_payload(item: EvidenceRecord) -> dict[str, object]:
         "phase": item.phase,
         "kind": item.kind,
         "action_class": item.action_class,
+        **({"runner_sources": list(item.runner_sources)} if item.runner_sources else {}),
         "outcome": item.outcome,
         "exit_code": item.exit_code,
         "working_dir": item.working_dir,

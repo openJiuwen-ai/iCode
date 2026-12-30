@@ -43,6 +43,8 @@ icode plugin configure icode/brief --consumer Code --attach extensions=extension
 
 从源码运行时，可将 `icode` 换为 `uv run icode`。安装和绑定时选择**同一作用域**。要在其他项目中使用，两次都选 **User global**。确认来源和权限后，重启 iCode。
 
+TUI 和 `icode run` 默认使用当前会话实际选中的模型维护简报，无需额外配置。切换模型后，Brief 也会切换。若要固定使用另一个模型，请参阅[维护模型](docs/usage.md#维护模型)。
+
 ### 验证安装
 
 用 Code Agent 新建会话，输入 `/runtime`。在“工具”页确认已加载 `inspect_brief`、`update_brief_requirements`、`update_brief` 和 `review_brief`。

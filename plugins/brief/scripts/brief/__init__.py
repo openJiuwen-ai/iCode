@@ -1,25 +1,26 @@
-"""Brief bundle entry; package-local imports, no sys.path or global aliases.
+"""Compatibility exports for hosts that wire the manifest points explicitly.
 
-The manifest-driven entry. The released iCode does not load it directly: its
-extension loader imports the plugin root ``__init__.py``, which takes this
-module's tools and registers the other points itself.
-
-First layer: the plugin root holds icode.plugin.yaml and one folder per extension
-point (tools/brief.yaml, hooks/brief.yaml, …). adapters.registry reads them and registers every
-point from adapters/ (the second layer), which converts host objects and calls
-implementation/. ``extension`` uses the existing extension author API;
-``prepare``, ``command_definitions`` and ``dispatch`` are our explicit integration
-seams, not auto-discovered iCode plugin APIs.
+Standard installations use the plugin root. Importing the implementation should
+not construct a second extension or initialize optional host adapters.
 """
+
+from __future__ import annotations
 
 from pathlib import Path
 
-from .adapters.registry import load
-
-_entry = load(Path(__file__).resolve().parents[2])
-extension = _entry.extension
-prepare = _entry.prepare
-command_definitions = _entry.command_definitions
-dispatch = _entry.dispatch
-
 __all__ = ["command_definitions", "dispatch", "extension", "prepare"]
+
+
+def __getattr__(name: str):
+    if name not in __all__:
+        raise AttributeError(name)
+    from .adapters.registry import load
+
+    entry = load(Path(__file__).resolve().parents[2])
+    globals().update(
+        extension=entry.extension,
+        prepare=entry.prepare,
+        command_definitions=entry.command_definitions,
+        dispatch=entry.dispatch,
+    )
+    return globals()[name]

@@ -10,7 +10,17 @@ import re
 from types import SimpleNamespace
 
 import pytest
-from brief_testing import RecordedModel, open_gate, record_test_run
+from brief_testing import (
+    RecordedModel,
+    ScriptedModel,
+    claim,
+    delta,
+    open_gate,
+    record_edit,
+    record_test_run,
+    set_requirements,
+    verdict,
+)
 from plugins.brief.scripts.brief.adapters.hooks.delivery import context_text
 from plugins.brief.scripts.brief.adapters.ui.brief_text import brief_text
 from plugins.brief.scripts.brief.adapters.ui.commands import status_report, status_snapshot
@@ -85,7 +95,7 @@ def _assert_shows_no_status(body):
 
 async def test_inspect_and_dialog_keep_the_verdict_separate_from_live_support(tmp_path):
     gate, session = await _gate(tmp_path.resolve())
-    runtime = SimpleNamespace(gate=gate)
+    runtime = SimpleNamespace(gate=gate, model=SimpleNamespace(maintenance_notice=""))
     await record_test_run(session)
     await gate.automatic_brief()
     assert "Not yet reviewed" in await gate.inspect(["R1"])
@@ -146,8 +156,10 @@ async def test_read_only_checkpoint_and_compact_ui_have_no_status_legend(tmp_pat
     await record_test_run(session)
     await gate.automatic_brief()
     assert not session.current_claims().state.requirement_coverage
-    unloaded = SimpleNamespace(session=None, state=gate.state, lock=gate.lock, auto_update_requirement_status=False)
-    view = status_snapshot(SimpleNamespace(gate=unloaded))
+    unloaded = SimpleNamespace(
+        session=None, state=gate.state, lock=gate.lock, cwd=gate.cwd, auto_update_requirement_status=False
+    )
+    view = status_snapshot(SimpleNamespace(gate=unloaded, model=SimpleNamespace(maintenance_notice="")))
     _assert_shows_no_status(view.brief)
     for budget in (500, 750):
         body = render_active_brief(
@@ -198,19 +210,42 @@ async def test_brief_shows_no_status_before_maintenance_has_run(tmp_path):
     _assert_shows_no_status(session.brief_for_request())
 
 
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_requirement_check_follows_automatic_status_setting(tmp_path, automatic):
+    model = ScriptedModel(
+        [
+            delta(claims=[claim("Implemented total.", ["E-001"], ["total.py"])], coverage={"R1": ["<new:0>"]}),
+            delta(claims=[claim("The total test passed.", ["E-002"], ["test_total.py"])], coverage={"R1": ["<new:0>"]}),
+        ],
+        [verdict("R1", "met", [])],
+    )
+    gate, session = await _gate(tmp_path.resolve(), automatic=automatic, model=model)
+    await set_requirements(session, "Return the total.")
+    await record_edit(session, "total.py", step=1)
+    await gate.update_brief()
+    assert model.calls.count("RequirementCheck") == (1 if automatic else 0)
+
+    await record_test_run(session, step=2)
+    result = await _review(gate)
+    assert model.calls.count("RequirementCheck") == (2 if automatic else 0)
+    assert len(session.claims.snapshot().claims) == 2
+    assert "BriefRequirementAssessment" in model.calls
+    assert result["assessment"]["met"] == 1
+
+
 async def test_automatic_mode_still_marks_requirements(tmp_path):
     gate, session = await _gate(tmp_path.resolve(), automatic=True)
     await record_test_run(session)
     await gate.automatic_brief()
     body = gate.latest_brief()["body"]
-    assert "Legend (also used below): ! = no strong evidence recorded; ? = limited support." in body
+    assert "Legend (also used below): ! = unverified or awaiting review. ? = partial." in body
     assert STATUS_ON_REVIEW_NOTE not in body
     assert "attention_ids" not in gate.latest_brief()
 
     await _edit_test_file(gate, session)
     assert "  ! R1: Return the total." in gate.latest_brief()["body"]
     assert "attention_ids" not in gate.latest_brief()
-    view = status_snapshot(SimpleNamespace(gate=gate))
+    view = status_snapshot(SimpleNamespace(gate=gate, model=SimpleNamespace(maintenance_notice="")))
     assert not view.review_only
     assert "R1 expired" in status_report(view)
     assert "Last review" not in status_report(view)
@@ -287,3 +322,38 @@ def test_shortened_brief_still_keeps_marked_lines():
     kept = context_text(_long_brief(rows))
     assert "  ! R39:" in kept
     assert "  R40:" not in kept
+
+
+async def test_unprocessed_edit_has_one_read_only_view_before_and_after_restore(tmp_path):
+    gate, session = await _gate(tmp_path.resolve())
+    await record_test_run(session)
+    await gate.automatic_brief()
+    await _review(gate)
+    await session.evidence.record(
+        kind="change",
+        outcome="ok",
+        tool_name="edit",
+        step=2,
+        target="test_total.py",
+        summary="changed",
+        files=("test_total.py",),
+    )
+    gate.save()
+    calls = list(gate.model.calls)
+    runtime = SimpleNamespace(gate=gate, model=SimpleNamespace(maintenance_notice=""))
+    live = status_snapshot(runtime)
+    assert "support lost" in await gate.inspect(["R1", "E-002"])
+    runtime.gate = SimpleNamespace(
+        session=None, state=gate.state, lock=gate.lock, cwd=gate.cwd, auto_update_requirement_status=False
+    )
+    disk = status_snapshot(runtime)
+    assert disk.active_claims == live.active_claims == 0
+    assert (
+        disk.claim_snapshot.state.pending_status_checks
+        == live.claim_snapshot.state.pending_status_checks
+        == {"R1": True}
+    )
+    assert calls == gate.model.calls
+    gate.model = DownModel()
+    summary = await gate.inspect(["What remains?"])
+    assert "Open requirements: 0/1" in summary and "Pending review: R1" in summary

@@ -187,3 +187,22 @@ async def test_new_user_input_ends_the_hold(tmp_path):
         await gate.automatic_brief()
     assert model.calls == 2
     assert _retry(gate) == {"failures": 1, "not_before": 1060.0}
+
+
+async def test_first_failed_extraction_does_not_announce_ready(tmp_path):
+    gate, session = await open_gate(tmp_path, DownModel())
+    gate.capture_user_input("m1", "Correct the sum.")
+    result = await gate.update_requirements()
+    assert result["outcome"] == "requirements_incomplete"
+    assert "provider_error" in result["reason"]
+    assert gate.pending_brief()
+    assert gate.requirements_missing(session)
+
+
+async def test_failed_extraction_retry_does_not_request_another_retry(tmp_path):
+    gate, session = await open_gate(tmp_path, DownModel())
+    gate.capture_user_input("m1", "Correct the sum.")
+    assert "Retry once" in (await gate.update_requirements())["next_step"]
+    result = await gate.update_requirements()
+    assert result["outcome"] == "requirements_incomplete" and gate.requirements_missing(session)
+    assert result["next_step"].startswith("Continue the task")

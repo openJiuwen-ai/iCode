@@ -27,6 +27,7 @@ def evidence_status(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, ...
     lines.append("Maintenance processes observations into Claims; it does not re-run tests or re-read files.")
     reads = read_coverage(evidence)
     labels = {
+        "deleted": "deleted after read",
         "changed": "changed after read; re-read before relying on it",
         "unchanged": "no recorded changes since read",
         "unknown": "unknown after a possible untracked write; re-read before relying on it",

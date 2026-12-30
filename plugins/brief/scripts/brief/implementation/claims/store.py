@@ -20,6 +20,7 @@ from ..evidence.actions import (
     extract_files,
     is_read_only_command,
     is_test_command,
+    observes_clean_tree,
     pipefail_test_stage,
 )
 from ..evidence.models import EvidenceRecord
@@ -40,6 +41,7 @@ from .models import (
     RequirementCoverage,
     RequirementStatus,
     claim_id,
+    evidence_id,
     parse_claim_id,
     parse_claims,
     parse_evidence_id,
@@ -363,6 +365,18 @@ class ClaimStore:
         state = replace(state, requirement_status=statuses, pending_status_checks={})
         self._install(replace(self._snapshot, state=state))
         return True
+
+    @classmethod
+    def saved_review(cls, snapshot, evidence, *, repo_path: str, review_only: bool) -> ClaimSnapshot:
+        """Apply the same pending evidence projection before the live session is loaded."""
+        records = {evidence_id(item.sequence): item for item in evidence}
+        store = cls(evidence_lookup=records.get)
+        store.review_only = review_only
+        store._install(snapshot)
+        pending = frozenset(
+            key for key, item in records.items() if item.sequence > snapshot.state.processed_evidence_seq
+        )
+        return store.snapshot_for_review(pending, repo_path=repo_path)
 
     def snapshot_for_review(self, pending_evidence_ids: frozenset[str], *, repo_path: str = "") -> ClaimSnapshot:
         """Apply recorded pending mutations read-only, without advancing maintenance.
@@ -1156,7 +1170,7 @@ class ClaimStore:
                 (
                     row.sequence
                     for ref in evidence_delta_ids
-                    if (row := self._evidence_lookup(ref)) and row.kind == "change" and row.outcome == "ok"
+                    if (row := self._evidence_lookup(ref)) and row.may_have_changed_files
                 ),
                 default=0,
             )
@@ -1190,14 +1204,14 @@ class ClaimStore:
                 )
                 latest = max((parse_evidence_id(ref) or 0 for ref in status.evidence_refs), default=0)
                 fresh = [item for ref in additions if (item := self._evidence_lookup(ref)) and item.sequence > latest]
-                failed = any(_failed_check(item) for item in fresh)
                 direct_change = any(
                     (row := self._evidence_lookup(ref)) and row.kind == "change" for ref in status.evidence_refs
                 )
                 # Without a narrower dependency, a verdict covers the reviewed snapshot.
-                if conflict or failed or ((direct_change or not status.evidence_refs) and last_edit > latest):
+                if conflict or ((direct_change or not status.evidence_refs) and last_edit > latest):
                     statuses[identity] = replace(status, expired=True)
-                elif status.status != "met" and (last_edit or unlinked or fresh or set(linked) - set(previous)):
+                # Updated support can confirm or contradict any verdict. Only the reviewer decides which.
+                elif fresh or set(linked) - set(previous) or (status.status != "met" and (last_edit or unlinked)):
                     statuses[identity] = replace(status, needs_assessment=True)
             coverage = _project_coverage(
                 coverage_ids, records, active_set, tuple(notes), expired=expired_links, statuses=statuses
@@ -2027,14 +2041,7 @@ def _outside_check(
         return False
     if any(not _is_repo_path(str(path), repo_path) for path in paths):
         return False
-    if (
-        change.added_test_case
-        and change.tool_name == "edit_file"
-        and len(paths) == 1
-        and _TEST_FILE.search(next(iter(paths)).name)
-    ):
-        return True
-    if directly_observed or paths.intersection(scope):
+    if directly_observed or any(path.is_relative_to(dependency) for path in paths for dependency in scope):
         return False
     has_source = any(_SOURCE_FILE.fullmatch(p.name) and not _TEST_FILE.search(p.name) for p in scope)
     return all(
@@ -2046,6 +2053,33 @@ def _outside_check(
         )
         for p in paths
     )
+
+
+def _search_covers(item: EvidenceRecord, paths: frozenset[Path], repo_path: str) -> bool:
+    """Negative grep and glob results still depend on matching paths in the search root."""
+    if item.tool_kind != "search" or item.tool_name not in {"grep", "glob"} or item.outcome != "ok":
+        return False
+    try:
+        args = json.loads(item.action_input)
+    except ValueError:
+        return False
+    if not isinstance(args, dict):
+        return False
+    pattern = args.get("glob" if item.tool_name == "grep" else "pattern")
+    directory = args.get("path") or "."
+    if not isinstance(directory, str):
+        return False
+    root = _normalized_path(directory, item.working_dir or repo_path)
+    for path in paths:
+        if not path.is_relative_to(root):
+            continue
+        relative = path.relative_to(root)
+        if not isinstance(pattern, str) or not pattern:
+            return True
+        target = Path(relative.name) if "/" not in pattern else relative
+        if target.full_match(pattern.removeprefix("./").removeprefix("/")):
+            return True
+    return False
 
 
 def _claims_staled_by_changes(
@@ -2066,8 +2100,7 @@ def _claims_staled_by_changes(
                 if parse_evidence_id(evidence_ref) is not None
                 and (evidence := evidence_lookup(evidence_ref)) is not None
                 and evidence.sequence > processed_evidence_seq
-                and evidence.kind == "change"
-                and evidence.outcome == "ok"
+                and evidence.may_have_changed_files
             ),
             key=lambda item: (item[1].sequence, item[0]),
         )
@@ -2075,7 +2108,6 @@ def _claims_staled_by_changes(
     if not changes:
         return {}
     change_paths = {evidence_ref: _evidence_paths(evidence, repo_path) for evidence_ref, evidence in changes}
-    opaque_change_refs = tuple(evidence_ref for evidence_ref, evidence in changes if evidence.opaque_write)
     stale: dict[str, tuple[str, ...]] = {}
     for claim in claims:
         sources = (claim, *(records[item] for item in claim.supporting_claim_ids if item in records))
@@ -2093,7 +2125,10 @@ def _claims_staled_by_changes(
         observed_seq = max(observed_seq, claim.replacement_through)
         evidence_paths = frozenset(path for item in evidence for path in _evidence_paths(item, repo_path))
         related_changes = tuple(
-            evidence_ref for evidence_ref, paths in change_paths.items() if paths.intersection(evidence_paths)
+            evidence_ref
+            for evidence_ref, paths in change_paths.items()
+            if paths.intersection(evidence_paths)
+            or any(_search_covers(item, paths, repo_path) for item in observations)
         )
         test_conclusion = any(item.kind == "test" for item in evidence) or any(
             source.grounding in {"self_check", "new_test", "repo_test"} for source in sources
@@ -2113,12 +2148,10 @@ def _claims_staled_by_changes(
                 )
             )
         elif any(
-            _repository_observation(item)
-            and re.search(r"\bgit\s+status\b", item.action_input or item.target)
-            and re.search(r"working tree clean|^## ", item.excerpt, re.MULTILINE)
+            _repository_observation(item) and observes_clean_tree(item.action_input or item.target, item.excerpt)
             for item in observations
         ):
-            # A clean-tree read-back no longer covers a later edit, including a different file.
+            # Only an observation of a clean repository depends on every tracked path.
             related_changes = _unique(
                 (
                     *related_changes,
@@ -2131,8 +2164,13 @@ def _claims_staled_by_changes(
                     ),
                 )
             )
-        elif opaque_change_refs:
-            related_changes = _unique((*related_changes, *opaque_change_refs))
+        elif any(
+            (item.tool_kind == "filesystem.read" or item.action_class == "read")
+            and any(_is_repo_path(str(path), repo_path) for path in _evidence_paths(item, repo_path))
+            for item in observations
+        ):
+            # A patch without a path list may overlap a previous file read.
+            related_changes = _unique((*related_changes, *(ref for ref, change in changes if change.opaque_write)))
         related_changes = tuple(ref for ref in related_changes if (parse_evidence_id(ref) or 0) > observed_seq)
         if related_changes:
             stale[claim.id] = related_changes

@@ -8,7 +8,9 @@ provenance; it does not encode model-authored hypotheses or truth judgments.
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Final, Literal, get_args
@@ -18,7 +20,7 @@ from ..claims.models import evidence_id
 logger = logging.getLogger(__name__)
 
 EvidenceKind = Literal["observation", "test", "change", "error"]
-EvidenceOutcome = Literal["ok", "error"]
+EvidenceOutcome = Literal["ok", "error", "unknown"]
 EvidenceActionClass = Literal[
     "read",
     "search",
@@ -108,7 +110,7 @@ class EvidenceRecord:
     """Coarse deterministic classification of the executed action."""
 
     outcome: EvidenceOutcome
-    """Whether the tool completed normally or reported an error."""
+    """Whether this action succeeded, failed, or has no independently established outcome."""
 
     tool_name: str
     """Executed tool name."""
@@ -174,10 +176,48 @@ class EvidenceRecord:
     added_test_case: bool = False
     """A standalone test insertion, identified before truncating tool arguments."""
 
+    runner_sources: tuple[str, ...] = ()
+    """Per-stage provenance of a successful combined run, in execution order."""
+
+    @property
+    def may_have_changed_files(self) -> bool:
+        """A possible write invalidates old support without proving that the write succeeded."""
+        return self.kind == "change" and self.outcome in {"ok", "unknown"}
+
 
 def is_passing_test(record: EvidenceRecord) -> bool:
     """A masked command reports the shell's success, even if its output names passing tests."""
     return record.kind == "test" and record.action_class != "other" and record.outcome == "ok" and record.exit_code == 0
+
+
+def _restored_read(entry: dict, tool: str) -> tuple[tuple[int, int] | None, bool]:
+    """Prefer explicit scope and the host's range footer over legacy full-read flags."""
+    lines = _range(entry.get("read_range"))
+    full = entry.get("read_full") is True and lines is None
+    if not full or tool != "read_file":
+        return lines, full
+    text = _text(entry.get("excerpt"))
+    if re.search(r"(?im)^\[(?:Long lines )?truncated\b|\.\.\. \[truncated\]$", text):
+        return None, False
+    if footer := re.search(r"(?m)^\[Showing lines (\d{1,12})-(\d{1,12}) of (\d{1,12})\b[^\n]*\]\s*\Z", text):
+        start, end, total = map(int, footer.groups())
+        return ((start, end) if 1 <= start <= end <= total else None), False
+    if not text or "[Showing lines " in text:
+        return None, False
+    # The ledger can abbreviate an otherwise complete result. A bounded request
+    # alone proves no coverage when its numbered output is no longer available.
+    try:
+        args = json.loads(_text(entry.get("action_input")) or "{}")
+    except ValueError:
+        return None, False
+    if isinstance(args, dict) and (args.get("offset", 1) != 1 or "line_range" in args or "limit" in args):
+        header = re.match(r"File: [^\n]+ \((\d{1,12}) lines(?:, \d+ chars)?\)\n", text)
+        if not header:
+            return None, False
+        count = int(header[1])
+        if count and (not text[header.end() :].startswith("1|") or not re.search(rf"(?m)^{count}\|", text)):
+            return None, False
+    return None, True
 
 
 def parse_evidence(raw: object) -> tuple[EvidenceRecord, ...]:
@@ -210,6 +250,7 @@ def parse_evidence(raw: object) -> tuple[EvidenceRecord, ...]:
             logger.warning("Skipping evidence entry without a tool name: %r", entry)
             continue
 
+        read_range, read_full = _restored_read(entry, tool_name)
         items.append(
             EvidenceRecord(
                 sequence=sequence,
@@ -224,6 +265,7 @@ def parse_evidence(raw: object) -> tuple[EvidenceRecord, ...]:
                 edited_test=entry.get("edited_test") if isinstance(entry.get("edited_test"), str) else "",
                 added_test_case=entry.get("added_test_case") is True,
                 action_input=evidence_excerpt(_text(entry.get("action_input"))),
+                runner_sources=_texts(entry.get("runner_sources")),
                 phase=_text(entry.get("phase")),
                 invocation_id=_text(entry.get("invocation_id")),
                 raw_path=_text(entry.get("raw_path")),
@@ -232,8 +274,8 @@ def parse_evidence(raw: object) -> tuple[EvidenceRecord, ...]:
                 summary=_text(entry.get("summary"))[:MAX_EVIDENCE_SUMMARY_LENGTH],
                 excerpt=evidence_excerpt(_text(entry.get("excerpt"))),
                 files=_texts(entry.get("files")),
-                read_range=_range(entry.get("read_range")),
-                read_full=entry.get("read_full") is True,
+                read_range=read_range,
+                read_full=read_full,
                 opaque_write=entry.get("opaque_write") is True,
                 creation_candidates=_texts(entry.get("creation_candidates")),
                 deleted_files=_texts(entry.get("deleted_files")),
@@ -256,6 +298,7 @@ def serialize_evidence(items: tuple[EvidenceRecord, ...]) -> list[dict[str, obje
             "working_dir": item.working_dir,
             "tool_call_id": item.tool_call_id,
             "action_input": item.action_input,
+            **({"runner_sources": list(item.runner_sources)} if item.runner_sources else {}),
             **({"edited_test": item.edited_test} if item.edited_test else {}),
             **({"added_test_case": True} if item.added_test_case else {}),
             "phase": item.phase,

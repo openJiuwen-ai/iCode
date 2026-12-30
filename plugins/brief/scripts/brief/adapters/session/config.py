@@ -6,6 +6,8 @@ from pathlib import Path
 from chrys.foundation.platform import conventional_config_dir
 
 DEFAULT_BRIEF_BUDGET_CHARS = 15000
+DEFAULT_TURN_CALLS = 40
+DEFAULT_TURN_TOKENS = 655_360
 
 
 def load_brief_budget(config_directory: Path | None = None) -> int | None:
@@ -16,6 +18,8 @@ def load_brief_options(config_directory: Path | None = None) -> dict[str, bool |
     defaults = {
         "brief_budget_chars": DEFAULT_BRIEF_BUDGET_CHARS,
         "delivery_mode": "injection",
+        "turn_budget_calls": DEFAULT_TURN_CALLS,
+        "turn_budget_tokens": DEFAULT_TURN_TOKENS,
         "requirement_excerpt_chars": 80,
         "claim_excerpt_chars": 160,
         "auto_update_requirement_status": False,
@@ -32,6 +36,9 @@ def load_brief_options(config_directory: Path | None = None) -> dict[str, bool |
     value = raw.get("brief_budget_chars", DEFAULT_BRIEF_BUDGET_CHARS)
     if value is not None and (type(value) is not int or value < 1000):
         raise ValueError(f"{path}: brief_budget_chars must be an integer >= 1000, or null for unlimited")
+    for key, minimum in (("turn_budget_calls", 5), ("turn_budget_tokens", 65_536)):
+        if key in raw and (type(raw[key]) is not int or raw[key] < minimum):
+            raise ValueError(f"{path}: {key} must be an integer >= {minimum}")
     for key in ("requirement_excerpt_chars", "claim_excerpt_chars"):
         if key in raw and (type(raw[key]) is not int or raw[key] < 16):
             raise ValueError(f"{path}: {key} must be an integer >= 16")

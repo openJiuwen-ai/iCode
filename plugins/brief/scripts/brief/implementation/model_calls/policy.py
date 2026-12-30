@@ -77,7 +77,8 @@ class CallSettings:
 class ModelCallError(ValueError):
     """Safe metadata only; never persist provider exceptions, prompts or credentials."""
 
-    def __init__(self, code: str, *, output_tokens=0, reasoning_tokens=0):
+    def __init__(self, code: str, *, output_tokens=0, reasoning_tokens=0, at_limit=False):
+        self.at_limit = at_limit
         self.code = code
         counts = f"; output_tokens={output_tokens}; reasoning_tokens={reasoning_tokens}" if output_tokens else ""
         super().__init__(f"{code}{counts}")
@@ -181,6 +182,8 @@ async def structured_call(model, *, system_prompt, user_prompt, response_schema,
         }:
             break
         if error.code == "truncated":
+            if error.at_limit or cap >= settings.retry_output_tokens:
+                break
             cap = min(cap * 2, settings.retry_output_tokens)
         if error.code == "provider_transient" and attempt + 1 < settings.attempts:
             remaining = deadline - time.monotonic()

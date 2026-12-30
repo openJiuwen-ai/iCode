@@ -15,7 +15,7 @@ def inspection_candidates(requirement, status, evidence):
     matches = []
     cited = set(status.evidence_refs) if status else set()
     for item in reversed(evidence):
-        if item.kind == "change" and item.outcome == "ok":
+        if item.may_have_changed_files:
             break
         if item.exit_code != 0 or item.outcome != "ok":
             continue

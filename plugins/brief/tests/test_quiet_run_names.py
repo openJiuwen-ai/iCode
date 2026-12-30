@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""A passing run whose output names no test still tells the assessment which tests it ran."""
+"""Separate source definitions and file summaries from individually identified passes."""
 
 # ruff: noqa: S101 - pytest assertions in the standalone plugin test directory.
 
@@ -17,7 +17,7 @@ _GO_FILE = (
 _GO_OK = "ok  \texample.com/total/pkg\t0.071s\n"
 
 
-async def _shown(root, command, output, files=None, *, then_edit=""):
+async def _shown(root, command, output, files=None, *, then_edit="", working_dir=""):
     """What the assessment is shown of one passing shell call in a repository holding ``files``."""
     for name, text in (files or {}).items():
         (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -33,6 +33,7 @@ async def _shown(root, command, output, files=None, *, then_edit=""):
             exit_code=0,
             step=1,
             shell_pipefail=True,
+            working_dir=working_dir,
         ),
     )
     if then_edit:
@@ -57,8 +58,9 @@ async def test_a_line_for_the_whole_file_is_no_test_name(tmp_path):
         {"packages/core/src/total.test.ts": _VITEST_FILE},
     )
 
-    assert shown["tests"] == ["adds numbers", "keeps an empty total"]
-    assert shown["verified_test_files"] == ["packages/core/src/total.test.ts"]
+    assert not shown["tests"]
+    assert shown["source_definitions"] == ["adds numbers", "keeps an empty total"]
+    assert shown["source_files"] == ["packages/core/src/total.test.ts"]
 
 
 async def test_a_verbose_title_keeps_its_end(tmp_path):
@@ -83,8 +85,9 @@ async def test_a_suite_run_names_the_files_it_reports_with_their_count(tmp_path)
         {"src/total.test.ts": _VITEST_FILE, "src/other.test.ts": _VITEST_FILE, "src/part.test.ts": _VITEST_FILE},
     )
 
-    assert shown["tests"] == ["adds numbers", "keeps an empty total"]
-    assert shown["verified_test_files"] == ["src/total.test.ts"]
+    assert not shown["tests"]
+    assert shown["source_definitions"] == ["adds numbers", "keeps an empty total"]
+    assert shown["source_files"] == ["src/total.test.ts"]
 
 
 @pytest.mark.parametrize(
@@ -97,11 +100,12 @@ async def test_a_suite_run_names_the_files_it_reports_with_their_count(tmp_path)
     ],
     ids=["package", "run-pattern", "current-package", "recursive"],
 )
-async def test_go_package_run_names_its_tests(tmp_path, command, names):
+async def test_go_package_run_identifies_source_definitions(tmp_path, command, names):
     shown = await _shown(tmp_path.resolve(), command, _GO_OK, {"pkg/total_test.go": _GO_FILE, "pkg/total.go": ""})
 
-    assert shown["tests"] == names
-    assert shown["verified_test_files"] == ["pkg/total_test.go"]
+    assert not shown["tests"]
+    assert shown["source_definitions"] == names
+    assert shown["source_files"] == ["pkg/total_test.go"]
 
 
 @pytest.mark.parametrize(
@@ -154,7 +158,8 @@ async def test_node_id_in_a_warning_does_not_make_a_whole_file_run_filtered(tmp_
         {"tests/test_total.py": "def test_sum():\n    pass\n\n\ndef test_empty():\n    pass\n"},
     )
 
-    assert shown["tests"] == ["test_sum", "test_empty"]
+    assert not shown["tests"]
+    assert shown["source_definitions"] == ["test_sum", "test_empty"]
 
 
 _PYTEST_FILE = {"tests/test_total.py": "def test_sum():\n    pass\n\n\ndef test_empty():\n    pass\n"}
@@ -171,7 +176,8 @@ _PYTEST_FILE = {"tests/test_total.py": "def test_sum():\n    pass\n\n\ndef test_
 async def test_only_a_marker_filter_keeps_a_file_run_from_naming_its_tests(tmp_path, command, names):
     shown = await _shown(tmp_path.resolve(), command, "..\n2 passed in 0.01s\n", _PYTEST_FILE)
 
-    assert shown["tests"] == (["test_sum", "test_empty"] if names else [])
+    assert not shown["tests"]
+    assert shown.get("source_definitions", []) == (["test_sum", "test_empty"] if names else [])
 
 
 @pytest.mark.parametrize("then_edit", ["", "packages/core/src/total.test.ts"], ids=["current", "edited-later"])
@@ -185,4 +191,38 @@ async def test_a_file_named_after_cd_is_read_and_checked_from_the_repository_roo
         then_edit=then_edit,
     )
 
-    assert shown["tests"] == ([] if then_edit else ["adds numbers", "keeps an empty total"])
+    assert not shown["tests"]
+    assert shown.get("source_definitions", []) == ([] if then_edit else ["adds numbers", "keeps an empty total"])
+
+
+@pytest.mark.parametrize(("cwd", "prefix"), [("sub", ""), ("", "cd sub && "), ("sub", "cd nested && ")])
+@pytest.mark.parametrize("passed", [1, 2, 3])
+async def test_only_runner_targets_in_actual_directory_supply_source(tmp_path, cwd, prefix, passed):
+    directory = "sub/nested" if "nested" in prefix else "sub"
+    shown = await _shown(
+        tmp_path.resolve(),
+        prefix + "pytest -q test_a.py && cat test_b.py",
+        f"{passed} passed in 0.01s",
+        {
+            "test_a.py": "def test_wrong(): pass",
+            f"{directory}/test_a.py": "def test_real(): pass\nclass Helper:\n    def test_uncollected(self): pass",
+            f"{directory}/test_b.py": "def test_not_run(): pass",
+        },
+        working_dir=cwd,
+    )
+    if passed < 2:
+        assert "source_files" not in shown and "source_definitions" not in shown
+    else:
+        assert shown["source_files"] == [f"{directory}/test_a.py"]
+        assert shown["source_definitions"] == ["test_real", "test_uncollected"]
+    assert not shown["tests"] and "verified_test_files" not in shown
+
+
+async def test_pytest_banner_cannot_claim_more_cases_than_the_reported_count(tmp_path):
+    shown = await _shown(
+        tmp_path.resolve(),
+        "pytest test_a.py",
+        "===== 1 passed in 0.01s =====",
+        {"test_a.py": "def test_one(): pass\ndef test_two(): pass\n"},
+    )
+    assert not shown["tests"] and not shown.get("source_definitions")
