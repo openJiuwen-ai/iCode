@@ -27,8 +27,20 @@ from typing import TYPE_CHECKING
 from chrys.foundation.models.history_markers import HistoryMarkerKind, read_last_words_record
 from chrys.foundation.models.turns import is_human_user_message, sub_agent_notice
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE, TOOL_CALL_KIND_METADATA_KEY
+from chrys.foundation.tool_result_metadata import (
+    TOOL_INTERRUPTED_METADATA_KEY,
+    TOOL_RESULT_METADATA_KEY,
+    tool_result_metadata_failure_state,
+)
 from chrys.kernel import GROUP_ANNOTATION_KEY, SUMMARY_OF_GROUP_IDS_KEY, TOOL_CALL_CONTENT_TYPES
-from chrys.kernel.exchanges import LiveAccessor, iter_exchanges
+from chrys.kernel.exchanges import (
+    EmptyIdPolicy,
+    LiveAccessor,
+    NoneIdPolicy,
+    PairingPolicy,
+    iter_exchanges,
+    pair_results,
+)
 from chrys.service.agent_middleware.system_reminder import escape_system_reminder_tags
 from chrys.service.context.sub_agent_reports import REPORT_LABEL, report_rows
 from chrys.service.context.tool_content import tool_call_name
@@ -158,20 +170,52 @@ def _progress_note(turn: list[Message]) -> str:
     return ""
 
 
+_WRITE_PAIRING = PairingPolicy(
+    call_types=frozenset({"function_call"}),
+    result_types=frozenset({"function_result"}),
+    include_informational_calls=False,
+    none_id=NoneIdPolicy.UNPAIRABLE_OCCURRENCE,
+    empty_id=EmptyIdPolicy.UNPAIRABLE_OCCURRENCE,
+    malformed_id="treat_as_none",
+)
+
+
 def _changed_files(turn: list[Message]) -> list[str]:
-    """Paths the turn's write and edit calls named, first use first."""
+    """Only a successful result in the same exchange can substantiate a write."""
     paths: dict[str, None] = {}
-    for message in turn:
-        for content in message.contents:
-            if content.type != "function_call":
-                continue
-            if content.additional_properties.get(TOOL_CALL_KIND_METADATA_KEY) != KIND_FILESYSTEM_WRITE:
-                continue
-            # A call the kernel refused for its arguments stays in the transcript, whatever shape they had.
-            arguments = content.parse_arguments()
-            path = arguments.get("path") if isinstance(arguments, Mapping) else None
-            if isinstance(path, str) and path:
-                paths.setdefault(escape_system_reminder_tags(path))
+    for exchange in iter_exchanges(turn, _LIVE):
+        pairing = pair_results(turn, exchange, _LIVE, _WRITE_PAIRING)
+        for assignments in pairing.truthy_assignments.values():
+            for call, result in assignments:
+                if result is None:
+                    continue
+                content = turn[call.message_index].contents[call.content_index]
+                if content.additional_properties.get(TOOL_CALL_KIND_METADATA_KEY) != KIND_FILESYSTEM_WRITE:
+                    continue
+                output = turn[result.message_index].contents[result.content_index]
+                metadata = output.additional_properties.get(TOOL_RESULT_METADATA_KEY, {})
+                if not isinstance(metadata, Mapping) or output.exception is not None:
+                    continue
+                text = str(output.result or "").strip()
+                failure = tool_result_metadata_failure_state(metadata)
+                if (
+                    failure is None
+                    and metadata.get("file_bytes_changed") is not True
+                    and not (text.startswith(("Written ", "Replaced ")) or text == "ok")
+                ):
+                    continue
+                if (
+                    failure is True
+                    or metadata.get(TOOL_INTERRUPTED_METADATA_KEY)
+                    or metadata.get("file_bytes_changed") is False
+                    or not text
+                    or text.startswith("Error:")
+                ):
+                    continue
+                arguments = content.parse_arguments()
+                path = arguments.get("path") if isinstance(arguments, Mapping) else None
+                if isinstance(path, str) and path:
+                    paths.setdefault(escape_system_reminder_tags(path))
     return list(paths)
 
 

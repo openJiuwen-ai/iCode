@@ -391,3 +391,15 @@ def test_the_progress_note_of_each_turn_stays_with_its_own_turn() -> None:
 
     assert "Progress note: Rewrote the tokenizer" in first
     assert "Progress note:" not in second
+
+
+@pytest.mark.parametrize(
+    "metadata", [{"failed": True}, {"interrupted": True}, {"file_bytes_changed": False}, {"approval": "user_rejected"}]
+)
+def test_files_changed_requires_success_in_the_same_exchange(metadata) -> None:
+    from chrys.foundation.tool_result_metadata import TOOL_RESULT_METADATA_KEY
+
+    failed = _write("same", "failed.py")
+    failed[1].contents[0].additional_properties[TOOL_RESULT_METADATA_KEY] = metadata
+    turn = [_user("Fix"), *failed, *_write("same", "saved.py"), *_write("next", "missing.py")[:1]]
+    assert "Files changed: saved.py" in build_fold_summary(turn).splitlines()

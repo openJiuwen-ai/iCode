@@ -803,6 +803,7 @@ class RollbackController:
         apply_file_rollback: Callable[[], None] | None = None
         files = None
         workspace_cwd = self._session.workspace_cwd()
+        prior_paths = self._workspace_change_tracker.pending_rollback_paths(workspace_cwd)
         if event.revert_changes and tracker is not None:
             try:
                 turns = [turn for turn in tracker.get_all_turns() if turn.turn_id > target_turn]
@@ -1037,7 +1038,7 @@ class RollbackController:
                     self._workspace_change_tracker.queue_safety_notice(
                         retained_notice, cwd=self._session.workspace_cwd()
                     )
-                self._queue_partial_revert_notice(result)
+                self._queue_partial_revert_notice(result, prior_paths, workspace_cwd)
 
             try:
                 await self._permits.finish_committed_session_step(finish_welcome_rollback)
@@ -1161,11 +1162,13 @@ class RollbackController:
             result.reached_target = True
             result.superseded_turn_ids = superseded_turn_ids
             transition_complete()
-            if event.revert_changes and (event.selected_paths != [] or apply_file_rollback is not None):
+            reverted = event.revert_changes and (event.selected_paths != [] or apply_file_rollback is not None)
+            if reverted:
                 self._workspace_change_tracker.invalidate()
+            if reverted or prior_paths:
                 # After the invalidate: the stale baseline can never rediscover
                 # files the revert retained, so they must be reported directly.
-                self._queue_partial_revert_notice(result)
+                self._queue_partial_revert_notice(result, prior_paths, workspace_cwd)
                 try:
                     result.save_succeeded = False
                     result.save_succeeded = await self._writer.save_current_session()
@@ -1277,11 +1280,18 @@ class RollbackController:
             logger.warning("Failed to settle checkpoint move guards", exc_info=True)
             result.warnings.append(RollbackFileWarning.RESTORE_UNKNOWN)
 
-    def _queue_partial_revert_notice(self, result: RollbackResult) -> None:
+    def _queue_partial_revert_notice(
+        self, result: RollbackResult, prior_paths: tuple[str, ...], prior_cwd: str
+    ) -> None:
         """Report known retained paths separately from an incomplete batch result."""
         cwd = self._session.workspace_cwd()
         retained = [*result.untouched_paths, *(path for path, _ in result.exclusions)]
         retained.extend(row.path for row in result.restore_results if not row.ok)
+        self._workspace_change_tracker.discard_rollback_paths()
+        if cwd == prior_cwd:
+            restored = {row.path for row in result.restore_results if row.ok}
+            retained.extend(path for path in prior_paths if path not in restored)
+        retained = list(dict.fromkeys(retained))
         notice = format_partial_revert_notice(
             retained,
             cwd=cwd,
@@ -1291,7 +1301,7 @@ class RollbackController:
         if RollbackFileWarning.RESTORE_UNKNOWN.reported_in(result.warnings):
             notice = "\n".join(filter(None, (notice, RollbackFileWarning.RESTORE_UNKNOWN)))
         if notice:
-            self._workspace_change_tracker.queue_safety_notice(notice, cwd=cwd)
+            self._workspace_change_tracker.queue_safety_notice(notice, cwd=cwd, retained_paths=retained)
 
     async def _refuse_missing_workspace_primary(self, session_id: str) -> bool:
         workspace = self._session.session_workspace

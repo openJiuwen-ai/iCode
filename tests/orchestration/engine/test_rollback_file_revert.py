@@ -274,6 +274,39 @@ class TestRollbackFileRevert:
         assert second.read_text(encoding="utf-8") == "before-second"
         assert engine_services(engine).workspace_change_tracker.take_pending_notice() is None
 
+    async def test_back_to_back_partial_rollbacks_merge_retained_files(
+        self, tmp_path: Path, *, engine_services
+    ) -> None:
+        engine = _make_engine(tmp_path, engine_services=engine_services)
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
+        store = await seed_turns(engine, 3, engine_services=engine_services)
+        tracker = MutationTracker(SnapshotStore(tmp_path / "mutation_store"))
+        engine.session.mutation_tracker = tracker
+        changes = engine_services(engine).workspace_change_tracker
+        for turn in (2, 3):
+            tracker.start_turn(turn)
+            for role in ("kept", "restored"):
+                path = tmp_path / f"{role}{turn}.txt"
+                path.write_text("before", encoding="utf-8")
+                self._record_modify(tracker, path)
+        restore = fake_restore_factory(engine, store, engine_services=engine_services)
+
+        async def restore_snapshot(*args, **kwargs):
+            changes.reset_for_restart()
+            await restore(*args, **kwargs)
+
+        engine.lifecycle.on_session_restore = restore_snapshot
+        for turn in (3, 2):
+            await engine._on_user_rollback(
+                UserRollback(
+                    target_turn=turn - 1, revert_changes=True, selected_paths=[str(tmp_path / f"restored{turn}.txt")]
+                )
+            )
+        notice = changes.take_pending_notice()
+        assert notice and notice.count("kept3.txt") == notice.count("kept2.txt") == 1
+        assert "restored" not in notice
+        assert changes.take_pending_notice() is None
+
     async def test_nonzero_partial_file_rollback_reports_unselected_paths(
         self, tmp_path: Path, *, engine_services
     ) -> None:

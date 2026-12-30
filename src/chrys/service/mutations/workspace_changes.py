@@ -219,6 +219,7 @@ class _SafetyNotice:
     text: str
     cwd: str | None = None
     canonical_cwd: str | None = None
+    retained_paths: tuple[str, ...] = ()
 
 
 class WorkspaceChangeTracker:
@@ -232,6 +233,9 @@ class WorkspaceChangeTracker:
         self._baseline: WorkspaceBaseline | None = None
         self._pending_boundary_notice: str | None = None
         self._pending_safety: list[_SafetyNotice] = []
+        # One middleware turn can return its exact undelivered text. Keep the
+        # original chunks so requeue never has to parse a display string.
+        self._drained: tuple[str, list[_SafetyNotice], str | None] | None = None
 
     @property
     def baseline(self) -> WorkspaceBaseline | None:
@@ -316,6 +320,7 @@ class WorkspaceChangeTracker:
             self._baseline = None
             self._pending_boundary_notice = None
             self._pending_safety = []
+            self._drained = None
 
     def invalidate(self) -> None:
         """Invalidate the external baseline without clearing safety delivery."""
@@ -495,7 +500,23 @@ class WorkspaceChangeTracker:
         with self._lock:
             self._pending_boundary_notice = None
 
-    def queue_safety_notice(self, notice: str, *, cwd: str | None = None) -> None:
+    def pending_rollback_paths(self, cwd: str) -> tuple[str, ...]:
+        """Keep the full set, including paths omitted by the display budget."""
+        identity = canonical_path(cwd)
+        with self._lock:
+            return tuple(
+                path
+                for chunk in self._pending_safety
+                if chunk.canonical_cwd == identity
+                for path in chunk.retained_paths
+            )
+
+    def discard_rollback_paths(self) -> None:
+        """A restored snapshot cannot decide which rollback notices are still owed."""
+        with self._lock:
+            self._pending_safety = [chunk for chunk in self._pending_safety if not chunk.retained_paths]
+
+    def queue_safety_notice(self, notice: str, *, cwd: str | None = None, retained_paths: Sequence[str] = ()) -> None:
         """Queue an explicit safety warning independently of boundary compute.
 
         ``cwd`` records the base its relative paths were rendered against,
@@ -505,12 +526,19 @@ class WorkspaceChangeTracker:
         if not notice:
             return
         base = str(Path(cwd).absolute()) if cwd else None
-        chunk = _resolve_safety_notice(_SafetyNotice(notice, base))
+        chunk = _resolve_safety_notice(_SafetyNotice(notice, base, retained_paths=tuple(retained_paths)))
         with self._lock:
             self._pending_safety.append(chunk)
 
     def requeue_notice(self, notice: str, *, cwd: str | None = None) -> None:
         """Preserve a notice drained for a pre-executor run that never reached the model."""
+        with self._lock:
+            drained, self._drained = self._drained, None
+            if drained is not None and drained[0] == notice:
+                self._pending_safety.extend(drained[1])
+                if drained[2]:
+                    self.queue_safety_notice(drained[2], cwd=cwd)
+                return
         self.queue_safety_notice(notice, cwd=cwd)
 
     def take_pending_notice(self) -> str | None:
@@ -520,10 +548,16 @@ class WorkspaceChangeTracker:
             boundary = self._pending_boundary_notice
             self._pending_safety = []
             self._pending_boundary_notice = None
-        safety: str | None = None
-        for chunk in safety_chunks:
-            safety = _join_notices(safety, chunk.text)
-        return _join_notices(safety, boundary)
+            safety: str | None = None
+            for chunk in safety_chunks:
+                safety = _join_notices(safety, chunk.text)
+            notice = _join_notices(safety, boundary)
+            self._drained = (
+                (notice, safety_chunks, boundary)
+                if notice and any(chunk.retained_paths for chunk in safety_chunks)
+                else None
+            )
+            return notice
 
     def serialize(self) -> dict[str, Any] | None:
         """Return the versioned payload: baseline plus undelivered safety notices.
@@ -541,7 +575,14 @@ class WorkspaceChangeTracker:
             return None
         payload = _serialize_baseline(baseline) if baseline is not None else {"version": _SERIALIZATION_VERSION}
         if pending_safety:
-            payload["pending_safety"] = [{"text": chunk.text, "cwd": chunk.cwd} for chunk in pending_safety]
+            payload["pending_safety"] = [
+                {
+                    "text": chunk.text,
+                    "cwd": chunk.cwd,
+                    **({"retained_paths": list(chunk.retained_paths)} if chunk.retained_paths else {}),
+                }
+                for chunk in pending_safety
+            ]
         return payload
 
     def restore(
@@ -572,6 +613,7 @@ class WorkspaceChangeTracker:
         with self._lock:
             self._generation += 1
             self._pending_boundary_notice = None
+            self._drained = None
             # Undelivered safety notices are the sole record of their
             # warnings; rehydrate them, pinning the path base exactly as a
             # workspace switch would when the restored cwd differs from
@@ -596,6 +638,7 @@ class WorkspaceChangeTracker:
             self._baseline = baseline
             self._pending_boundary_notice = None
             self._pending_safety = pending_safety
+            self._drained = None
 
     def _install_capture_deadline(self, turn_id: int) -> WorkspaceBaseline:
         with self._lock:
@@ -1510,7 +1553,9 @@ def _deserialize_pending_safety(value: object) -> list[_SafetyNotice]:
         if not isinstance(text, str) or not text:
             continue
         cwd = entry.get("cwd")
-        result.append(_SafetyNotice(text, cwd if isinstance(cwd, str) else None))
+        paths = entry.get("retained_paths")
+        retained = tuple(p for p in paths if isinstance(p, str) and p) if isinstance(paths, list) else ()
+        result.append(_SafetyNotice(text, cwd if isinstance(cwd, str) else None, retained_paths=retained))
     return result
 
 
