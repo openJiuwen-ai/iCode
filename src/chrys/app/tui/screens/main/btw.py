@@ -41,8 +41,16 @@ BTW_BUSY = msg(
 class BtwController:
     """The card has one identity; closing it invalidates answers before cancellation is sent."""
 
-    def __init__(self, *, bus: EventBus, panel: BtwPanel, focus_input: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        *,
+        bus: EventBus,
+        panel: BtwPanel,
+        focus_input: Callable[[], None],
+        current_session_id: Callable[[], str],
+    ) -> None:
         self._bus = bus
+        self._current_session_id = current_session_id
         self.panel = panel
         self._focus_input = focus_input
         self._session_id = ""
@@ -456,7 +464,7 @@ class BtwController:
         if event.kind == "save":
             if event.origin.kind != "side_question":
                 return
-            if event.origin.session_id == self._session_id:
+            if event.origin.session_id == self._current_session_id():
                 self.panel.warn_unsaved()
             elif not self._warned_previous_save:
                 self._warned_previous_save = True

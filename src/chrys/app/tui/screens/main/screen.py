@@ -720,6 +720,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._btw = BtwController(
             bus=self._services.bus,
             panel=BtwPanel(locale_controller=self._locale_controller),
+            current_session_id=self._view_adapter.current_chat_session_id,
             focus_input=lambda: self.query_one(InputBar).focus_input(),
         )
         self._workflow = WorkflowController(

@@ -94,7 +94,7 @@ async def test_save_failure_warns_and_keeps_answer_available_in_current_session(
             assert not session.engine.side_questions_block_takeover
 
 
-@pytest.mark.parametrize("card_action", ["close", "navigate"])
+@pytest.mark.parametrize("card_action", ["close", "navigate", "switch"])
 async def test_save_failure_warns_after_card_moves_on(
     agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, card_action: str
 ) -> None:
@@ -103,6 +103,8 @@ async def test_save_failure_warns_after_card_moves_on(
 
     async def held_save(self, session_id, entry, seed, *, cancelled=None):
         if entry.question == "First?":
+            # A session switch waits until the writer owns the session lock.
+            cancelled.mark_locked()
             entered.set()
             await release.wait()
             raise OSError("storage unavailable")
@@ -135,11 +137,24 @@ async def test_save_failure_warns_after_card_moves_on(
                     lambda: str(panel.query_one("#btw-position", Static).content) == "1/2", pilot=session.pilot
                 )
                 assert shown_answer(panel) == "First answer"
+            elif card_action == "switch":
+                previous = session.session_id()
+                async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+                    await session.bus.publish(ev.SessionNew())
+                assert session.session_id() != previous
             assert panel.request_id != first_request
             assert _SAVE_WARNING not in notices(session.app)
             release.set()
             await commit
-            await wait_for(lambda: _SAVE_WARNING in notices(session.app), pilot=session.pilot)
+            if card_action == "switch":
+                # No side question has been opened in the new session.
+                await wait_for(
+                    lambda: any("could not be saved" in m for _, m in notices(session.app)), pilot=session.pilot
+                )
+                assert _SAVE_WARNING not in notices(session.app)
+                assert any("earlier session" in m for _, m in notices(session.app))
+            else:
+                await wait_for(lambda: _SAVE_WARNING in notices(session.app), pilot=session.pilot)
             assert panel.display is (card_action == "navigate")
             assert not panel.running
         finally:
