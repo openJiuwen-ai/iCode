@@ -148,6 +148,10 @@ async def test_first_cancel_wins_while_the_scheduler_lock_is_held(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str, second: str
 ) -> None:
     patch_runtime(monkeypatch, [MockChatClient(responses=[])])
+    from chrys.orchestration.workflows.worker_client import WorkflowWorkerClient
+
+    dispatch = create_autospec(WorkflowWorkerClient.run_python)
+    monkeypatch.setattr(WorkflowWorkerClient, "run_python", dispatch)
     original = WorkflowRunner._on_state
     tasks: list[asyncio.Task[None]] = []
 
@@ -169,6 +173,7 @@ async def test_first_cancel_wins_while_the_scheduler_lock_is_held(
         assert result.reason == first
         assert result.outcome.value == "cancelled"
         assert len(tasks) == 1 and tasks[0].done()
+        dispatch.assert_not_called()
     finally:
         await host.shutdown()
 
