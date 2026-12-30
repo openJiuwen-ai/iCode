@@ -783,32 +783,10 @@ class AcpSessionManager:
             profile_id = _safe_profile_file_stem(raw_id, field_name="model profile id")
             profile_data["id"] = profile_id
         else:
-            profile_id = ""
-        existing = self._model_registry.get(profile_id) if profile_id else None
-        if existing is not None:
-            merged = jsonable_dataclass(existing)
-            # Skip only absent (None) fields; an explicit "" clears the field (e.g.
-            # base_url, http_headers, chat_options) so stale endpoints/auth don't linger.
-            # api_key is the sole exception: ""/"***"/None all preserve the stored secret.
-            merged.update({key: value for key, value in profile_data.items() if value is not None})
-            if profile_data.get("api_key") in {None, "", "***"}:
-                merged["api_key"] = existing.api_key
-            profile_data = merged
-        else:
-            # No profile to restore the secret from (e.g. read-copy-write with a new
-            # id), so a still-masked api_key would persist literally. Reject it, like
-            # the MCP secret handling in _reject_unresolved_masked_mcp_secrets.
-            if profile_data.get("api_key") == _MASK:
-                msg = (
-                    "Model profile api_key is still masked; re-enter the secret after renaming or copying the profile."
-                )
-                raise AcpSessionError(msg)
-            profile_data.setdefault("id", uuid.uuid4().hex[:12])
-        profile_id = _safe_profile_file_stem(profile_data["id"], field_name="model profile id")
-        profile_data["id"] = profile_id
+            profile_id = uuid.uuid4().hex[:12]
         try:
-            path = ModelProfileEdits(self._model_registry).save(profile_data)
-        except (ModelProfileLoadError, ValueError) as exc:
+            path = ModelProfileEdits(self._model_registry).save_patch(profile_id, profile_data)
+        except (ModelProfileLoadError, OSError, ValueError) as exc:
             raise AcpSessionError(str(exc)) from exc
         profile = self.get_model_profile(profile_id)
         return {"profile": model_profile_summary(profile), "path": str(path)}

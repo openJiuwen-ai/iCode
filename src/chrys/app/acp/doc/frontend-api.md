@@ -536,7 +536,7 @@ until the invocation settles.
 | `profiles/agents/reset` | `name` | Reset a built-in profile while retaining Skills, MCP, Memory, and Extensions settings. System and compaction prompts remain package-owned and are excluded from reset comparisons. Returns `changed: false` when no shadow or resettable changes exist. |
 | `profiles/models/list` | — | Summaries of locally saved model profiles, with secrets omitted. Includes incomplete profiles for editing. Use `availableModels` for session selection. |
 | `profiles/models/read` | `id` | Full model profile. **`api_key` masked as `"***"`.** |
-| `profiles/models/write` | `profile` | Persist. `api_key` of `""`/`"***"` preserves the stored key. Omitting `stream` or sending `null` streams for a new profile and keeps the stored value on an update; `false` (or another false spelling such as `0` or `""`) turns streaming off. |
+| `profiles/models/write` | `profile` | A rename merges with the latest on-disk profile. Reload before retrying a conflicting edit or an edit to a deleted profile. `api_key` of `""`/`"***"` preserves the stored key. Omitting `stream` or sending `null` streams for a new profile and keeps the stored value on an update; `false` (or another false spelling such as `0` or `""`) turns streaming off. |
 | `profiles/models/delete` | `id` | Delete a model profile. |
 | `providers/models/list` | `connection`, optional `profileId` | Fetch model IDs from an unsaved provider connection. See [Model discovery](#model-discovery). |
 | `settings/reload` | `sessionId`, optional `scope` | Reload registries + soft-restart. Awaits the rebuild: a failed reload returns an error, success pushes `chrys/runtime_update`. Without `scope` (also what `session/set_config_option` runs) it returns `{}`, and an MCP server whose configuration is unchanged keeps its connection. `scope: "full"` is described below; any other `scope` is an invalid-params error. |
@@ -615,6 +615,11 @@ constant from `acp.core`). Its default 64 KiB subprocess reader can be too
 small for the complete catalog.
 
 ### Full reload
+
+A regular reload fails if the session's pinned model ID has disappeared. A full
+reload can fall back to the default and reports `controls.reload_session_model_removed`.
+If the process model selection changes during a full reload, retry the reload
+after the selection has settled.
 
 `settings/reload` with `{"sessionId": "…", "scope": "full"}` rereads what the TUI's
 `/reload` rereads for that one session: settings files (strictly, so an unreadable

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from chrys.app.acp.session_manager import AcpSessionManager
+from chrys.app.acp.session_manager import AcpSessionError, AcpSessionManager
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AgentProfile
 from chrys.service.profiles.models import env_bridge, serializer
@@ -173,3 +173,36 @@ def test_model_receipt_matches_reload_after_yaml_whitespace_cleanup() -> None:
     fresh, registry = _manager_with_model()
     registry.load_all()
     assert reply["profile"] == fresh.list_model_profiles()[0]
+
+
+def test_stale_rename_merges_latest_model_and_cannot_recreate_deleted_profile() -> None:
+    manager, registry = _manager_with_model()
+    path = Path(manager.write_model_profile({"id": "model", "name": "Before", "model_id": "one"})["path"])
+    peer, other = _manager_with_model()
+    other.load_all()
+    peer.write_model_profile({"id": "model", "name": "Before", "model_id": "two", "base_url": "https://second.invalid"})
+    manager.write_model_profile({"id": "model", "name": "After"})
+    registry.load_all()
+    current = registry.get("model")
+    assert current is not None and current.name == "After"
+    assert current.model_id == "two" and current.base_url == "https://second.invalid"
+    peer.delete_model_profile("model")
+    with pytest.raises(AcpSessionError, match="changed on disk"):
+        manager.write_model_profile({"id": "model", "name": "Orphan"})
+    assert not path.exists()
+
+
+def test_stale_full_draft_is_rejected_and_duplicate_names_are_checked_on_disk() -> None:
+    manager, registry = _manager_with_model()
+    path = Path(manager.write_model_profile({"id": "model", "name": "Before", "model_id": "one"})["path"])
+    peer, other = _manager_with_model()
+    other.load_all()
+    peer.write_model_profile({"id": "model", "name": "Before", "model_id": "two"})
+    peer.write_model_profile({"id": "other", "name": "Reserved", "model_id": "three"})
+    before = path.read_bytes()
+    with pytest.raises(AcpSessionError, match="changed on disk"):
+        manager.write_model_profile({"id": "model", "name": "Changed", "model_id": "one"})
+    assert registry.get("model").model_id == "two"
+    with pytest.raises(AcpSessionError, match="already exists"):
+        manager.write_model_profile({"id": "model", "name": "reserved"})
+    assert path.read_bytes() == before

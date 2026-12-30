@@ -76,6 +76,7 @@ from chrys.service.profiles.models.options import (
     lacks_anthropic_prompt_cache_option,
     with_anthropic_prompt_cache_option,
 )
+from chrys.service.profiles.models.resolver import canonical_model_id
 from chrys.service.profiles.models.schema import (
     API_STYLE_CHAT_COMPLETIONS,
     API_STYLE_RESPONSES,
@@ -812,13 +813,15 @@ class ModelConfigScreen(BaseDialog[str]):
     ) -> None:
         self._registry = registry
         self._edits = ModelProfileEdits(registry)
-        self._global_default_profile_id = global_default_profile_id
+        self._default_selector = global_default_profile_id
         self._read_only = read_only
         self._selected_profile_id: str = ""
         # A successful Save requires a soft restart even when the global
         # default pointer is unchanged because profile fields may affect
         # the runtime-effective model.
         self._saved_anything = False
+        self._editing = False
+        self._close_after_edit = False
         self._requires_runtime_reload = False
         # Set while the prompt-caching reminder is pushed or showing: a second
         # Save pressed before it mounts would push a second reminder.
@@ -1066,6 +1069,12 @@ class ModelConfigScreen(BaseDialog[str]):
             ol.highlighted = ol.get_option_index(target_id)
         self._load_profile(target_id)
         self._apply_read_only_state()
+
+    @property
+    def _global_default_profile_id(self) -> str:
+        # Keep the file spelling for a guarded save, even when a legacy
+        # name resolves to a differently cased display label.
+        return canonical_model_id(self._registry, self._default_selector)
 
     def _listed_profiles(self) -> list[ModelProfile]:
         """The registry's profiles in the order the sidebar lists them: as a person reads their names."""
@@ -2053,34 +2062,35 @@ class ModelConfigScreen(BaseDialog[str]):
         from chrys.service.profiles.models.schema import ModelProfile
 
         seed = ModelProfile(id=self._next_profile_id(), name="Profile 1") if len(self._listed_profiles()) == 1 else None
-        result = await asyncio.to_thread(
-            self._edits.delete_edit, profile_id, self._global_default_profile_id, seed=seed
-        )
-        self._requires_runtime_reload = True
-        self._global_default_profile_id = result.default_id
-        if result.missing:
-            self.notify(
-                self._render_toast(_MODEL_PROFILE_FILE_MISSING.bind()),
-                title=self._render_toast(_MODEL_SETTINGS_TITLE.bind()),
-                severity="warning",
-                timeout=5,
-                markup=False,
-            )
+        if self._editing:
+            return
+        with self._edit_in_progress():
+            result = await asyncio.to_thread(self._edits.delete_edit, profile_id, self._default_selector, seed=seed)
+            self._requires_runtime_reload = True
+            self._default_selector = result.default_id
+            if result.missing:
+                self.notify(
+                    self._render_toast(_MODEL_PROFILE_FILE_MISSING.bind()),
+                    title=self._render_toast(_MODEL_SETTINGS_TITLE.bind()),
+                    severity="warning",
+                    timeout=5,
+                    markup=False,
+                )
 
-        if (exc := result.default_error) is not None:
-            self.notify(
-                self._render_toast(exc.display) if isinstance(exc, ConfigError) else str(exc),
-                title=self._render_toast(_SAVE_ERROR_TITLE.bind()),
-                severity="error",
-                markup=False,
-            )
-        self._populate_sidebar()
-        first = self._listed_profiles()[0].id
-        ol = self.query_one("#mc-list", OptionList)
-        with contextlib.suppress(OptionDoesNotExist):
-            ol.highlighted = ol.get_option_index(first)
-        self._load_profile(first)
-        self._update_delete_button()
+            if (exc := result.default_error) is not None:
+                self.notify(
+                    self._render_toast(exc.display) if isinstance(exc, ConfigError) else str(exc),
+                    title=self._render_toast(_SAVE_ERROR_TITLE.bind()),
+                    severity="error",
+                    markup=False,
+                )
+            self._populate_sidebar()
+            first = self._listed_profiles()[0].id
+            ol = self.query_one("#mc-list", OptionList)
+            with contextlib.suppress(OptionDoesNotExist):
+                ol.highlighted = ol.get_option_index(first)
+            self._load_profile(first)
+            self._update_delete_button()
 
     @on(Button.Pressed, "#mc-save")
     async def _on_save(self, _event: Button.Pressed) -> None:
@@ -2178,10 +2188,27 @@ class ModelConfigScreen(BaseDialog[str]):
 
     @on(Button.Pressed, "#mc-cancel")
     def _on_cancel(self, _event: Button.Pressed) -> None:
-        self.dismiss(self._cancel_result())
+        self.action_cancel()
+
+    def _dismiss_clicked_outside(self) -> None:
+        self.action_cancel()
 
     def action_cancel(self) -> None:
-        self.dismiss(self._cancel_result())
+        if self._editing:
+            self._close_after_edit = True
+            return
+        self.dismiss_when_topmost(self._cancel_result())
+
+    @contextlib.contextmanager
+    def _edit_in_progress(self):
+        self._editing = True
+        try:
+            yield
+        finally:
+            self._editing = False
+            if self._close_after_edit:
+                self._close_after_edit = False
+                self.call_later(self.action_cancel)
 
     def _cancel_result(self) -> str:
         """Return the dismiss result from explicit reload requirements.
@@ -2354,17 +2381,20 @@ class ModelConfigScreen(BaseDialog[str]):
         if self._read_only:
             return None
         profile = self._build_profile_from_form()
-        result = await asyncio.to_thread(self._edits.save_edit, profile, self._global_default_profile_id)
-        self._saved_anything = True
-        self._global_default_profile_id = result.default_id
-        # Refresh sidebar so a renamed profile's label reflects the new name.
-        self._populate_sidebar()
-        ol = self.query_one("#mc-list", OptionList)
-        with contextlib.suppress(OptionDoesNotExist):
-            ol.highlighted = ol.get_option_index(self._selected_profile_id)
-        if result.default_error is not None:
-            raise result.default_error
-        return profile
+        if self._editing:
+            return None
+        with self._edit_in_progress():
+            result = await asyncio.to_thread(self._edits.save_edit, profile, self._default_selector)
+            self._saved_anything = True
+            self._default_selector = result.default_id
+            # Refresh sidebar so a renamed profile's label reflects the new name.
+            self._populate_sidebar()
+            ol = self.query_one("#mc-list", OptionList)
+            with contextlib.suppress(OptionDoesNotExist):
+                ol.highlighted = ol.get_option_index(self._selected_profile_id)
+            if result.default_error is not None:
+                raise result.default_error
+            return profile
 
     def _notify_unsupported_options(self, profile: ModelProfile | None) -> None:
         """Surface non-blocking warnings for saved-but-unsupported option combos."""

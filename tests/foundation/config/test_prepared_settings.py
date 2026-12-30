@@ -267,16 +267,18 @@ def _session_scoped(model: str, origin: SettingOrigin) -> LoadedSettings:
     )
 
 
-def test_a_session_scoped_load_settles_on_the_session_and_never_touches_or_races_the_pointer() -> None:
+def test_session_scoped_reload_rejects_a_concurrent_selection_and_leaves_the_pointer_alone() -> None:
     origin = SettingOrigin(layer=Source.USER, path=Path("settings.yaml"))
     handle = SettingsHandle(LoadedSettings(settings=Settings(), provenance={}))
     pointer = get_model_pointer()
     prepared = handle.prepare(_session_scoped("from-file", origin))
 
     remember_file_model("another-sessions-write")
-    handle.install_prepared(prepared)
-
-    assert handle.base.session_default_model == SessionDefaultModel("from-file", origin, model_selection_revision())
+    with pytest.raises(StaleModelFileChange):
+        handle.install_prepared(prepared)
+    assert handle.base.session_default_model is None
+    handle.install_prepared(handle.prepare(_session_scoped("new-file", origin)))
+    assert handle.base.session_default_model == SessionDefaultModel("new-file", origin, model_selection_revision())
     assert not handle.base.session_scoped_model
     assert handle.base.manual_model_revision is None
     assert get_model_pointer() == pointer
@@ -290,7 +292,9 @@ def test_a_session_scoped_load_decided_by_a_pin_keeps_what_the_session_settled_o
         session_default_model=settled,
     )
 
-    handle.install_prepared(handle.prepare(pinned))
+    prepared = handle.prepare(pinned)
+    remember_file_model("another-sessions-write")
+    handle.install_prepared(prepared)
 
     assert handle.base.session_default_model is settled
 
@@ -329,7 +333,7 @@ def test_manual_reload_keeps_a_session_local_cli_model_when_the_file_default_is_
     assert loaded.model_edit is None
 
 
-def test_only_a_process_wide_manual_read_races_the_pointer(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_manual_reads_reject_concurrent_model_selection(monkeypatch: pytest.MonkeyPatch) -> None:
     real_read = settings_store._read_file_layers
 
     def read_during_a_write(*args, **kwargs):
@@ -338,6 +342,7 @@ def test_only_a_process_wide_manual_read_races_the_pointer(monkeypatch: pytest.M
 
     monkeypatch.setattr(settings_store, "_read_file_layers", read_during_a_write)
 
-    assert load_settings(manual_reload=True, session_scoped_model=True).session_scoped_model
+    with pytest.raises(StaleModelFileChange):
+        load_settings(manual_reload=True, session_scoped_model=True)
     with pytest.raises(StaleModelFileChange):
         load_settings(manual_reload=True)

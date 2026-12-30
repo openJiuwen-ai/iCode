@@ -464,3 +464,61 @@ async def test_reload_follows_the_user_file_when_a_builtin_is_revealed_and_rejec
         await session.bus.publish(ev.SessionNew(), raise_handler_errors=True)
         assert session.engine.session.agent_profile.name == "Code"
         await ask_after_reload(session, "continue with the fallback")
+
+
+async def test_escape_during_save_waits_for_settings_and_reloads_once(agent_engine, tmp_path, monkeypatch):
+    from textual.widgets import Button
+
+    from chrys.foundation.config.yaml_store import lock_path_for
+    from chrys.foundation.util.lock import FileLock
+    from chrys.service.profiles.models.loader import stored_profile
+
+    models = _models_on_disk()
+    path = models.directory / f"{MAIN_MODEL}.yaml"
+    activate_model_profile(MAIN_MODEL)
+    async with running_session(agent_engine, tmp_path, monkeypatch, models=models) as session:
+        await session.pilot.press("f4")
+        dialog = await models_page(session)
+        dialog.query_one("#mc-read-timeout", Input).value = "177"
+        with FileLock(lock_path_for(settings_path()), timeout=2):
+            dialog.query_one("#mc-save", Button).press()
+            await wait_for(lambda: models.get(MAIN_MODEL).http_read_timeout == 177, description="profile written")
+            escape = asyncio.create_task(session.pilot.press("escape"))
+            await wait_for(lambda: dialog._close_after_edit, description="pending dialog close")
+            assert session.app.screen is dialog
+        await escape
+        await wait_for(
+            lambda: session.seen.of(ev.SettingsReloaded), timeout=ENGINE_TURN_TIMEOUT, description="reload complete"
+        )
+        await ask_after_reload(session, "check model applied")
+        assert (
+            session.engine.current.manifest.active_profile.http_read_timeout
+            == stored_profile(path).http_read_timeout
+            == 177
+        )
+        assert len(session.seen.of(ev.SettingsReloaded)) == 1
+
+
+async def test_editor_pins_legacy_case_insensitive_file_default_on_rename(agent_engine, tmp_path, monkeypatch):
+    from chrys.foundation.config.settings import Settings
+    from chrys.service.profiles.models.env_bridge import get_global_default_profile_id
+
+    settings_path()
+    models = _models_on_disk()
+    activate_model_profile("mAiN")
+    settings = Settings(model_profile="mAiN", workspace_change_notice=False)
+    async with running_session(agent_engine, tmp_path, monkeypatch, models=models, settings=settings) as session:
+        await session.pilot.press("f4")
+        dialog = await models_page(session)
+        assert dialog._selected_profile_id == MAIN_MODEL
+        dialog.query_one("#mc-name", Input).value = "Renamed"
+        await dialog._save_only()
+        assert get_global_default_profile_id() == MAIN_MODEL
+        await session.pilot.press("escape")
+        await wait_for(
+            lambda: session.seen.of(ev.SettingsReloaded),
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="renamed profile reloaded",
+        )
+        await ask_after_reload(session, "same model after rename")
+        assert session.builds.profiles[-1] == MAIN_MODEL

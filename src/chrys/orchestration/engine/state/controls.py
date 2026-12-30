@@ -825,6 +825,14 @@ class RuntimeControls:
                 # The pins are snapshotted before the hand-off, so the load works
                 # from the state that asked for it.
                 pins = self._session_pin_overrides()
+                pinned_id = pins.get("model_profile_override") if self._session.model_profile_pinned else None
+                if (
+                    not event.manual
+                    and pinned_id
+                    and self._model_registry is not None
+                    and self._selectable_model(pinned_id) is None
+                ):
+                    raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=pinned_id))
                 if event.follow_process_model:
                     pins.pop("session_default_model", None)
                 if event.manual:
@@ -855,7 +863,11 @@ class RuntimeControls:
                     if (
                         own_model
                         and not is_managed_model_id(own_model)
-                        and resolve_selectable_profile(profiles.models, own_model) is None
+                        and (
+                            profiles.models is None
+                            or (own := profiles.models.get(own_model)) is None
+                            or not is_model_profile_selectable(own)
+                        )
                     ):
                         session = {}
                         report.append(_SESSION_MODEL_REMOVED.bind(model=own_model))
@@ -863,7 +875,7 @@ class RuntimeControls:
                     if (
                         pinned
                         and profiles.models is not None
-                        and resolve_selectable_profile(profiles.models, pinned) is None
+                        and ((exact := profiles.models.get(pinned)) is None or not is_model_profile_selectable(exact))
                     ):
                         # A caller's pin (an ACP model switch) names a model whose file is gone:
                         # read again without it, and the pin ends with the install.

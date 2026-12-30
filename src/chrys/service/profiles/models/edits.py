@@ -10,13 +10,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from chrys.foundation.config.runtime_pointer import set_model_pointer
+from chrys.foundation.config.settings_store import ModelDefaultChanged
 from chrys.foundation.config.spec import SettingOrigin, Source
 from chrys.foundation.text.reading_order import reading_order
 from chrys.foundation.text.yaml_io import normalized_yaml_string
+from chrys.service.profiles.agents.serializer import profile_directory_lock
 from chrys.service.profiles.models import env_bridge, serializer
-from chrys.service.profiles.models.loader import parse_model_mapping, stored_profile
+from chrys.service.profiles.models.loader import parse_model_mapping, read_profile_dir, stored_profile
 from chrys.service.profiles.models.resolver import (
     canonical_model_id,
+    is_managed_model_id,
+    is_managed_model_route,
     resolve_profile_selector,
     resolve_selectable_profile,
 )
@@ -78,7 +82,63 @@ class ModelProfileEdits:
                 raise ValueError(f"Model profile file {path.name!r} belongs to {owner.id!r}. Reload and retry.")
         return targets
 
+    def save_patch(self, profile_id: str, fields: Mapping[str, object]) -> Path:
+        """Merge an ACP partial edit against the last committed document."""
+        with profile_directory_lock(serializer.user_profiles_dir()):
+            known = self._registry.get(profile_id)
+            sources = self._registry.source_paths(profile_id)
+            self._editable_sources(profile_id, saving=True)
+            scan = read_profile_dir(serializer.user_profiles_dir())
+            if scan.directory_error:
+                raise scan.directory_error
+            matches = [(path, value) for path, value in scan.loaded if value.id == profile_id]
+            canonical = serializer.profile_path(profile_id)
+            current = next((value for path, value in matches if path == canonical), None)
+            if current is None and matches:
+                if len(matches) != 1:
+                    raise ValueError("Multiple files define this model profile. Resolve the conflict and retry.")
+                current = matches[0][1]
+            if current is None and not sources:
+                current = known  # An injected profile can have no file yet.
+            if current != known:
+                self._registry.remove(profile_id)
+                self._registry.register_sources(matches)
+                if (
+                    current is None
+                    or known is None
+                    or any(
+                        key not in {"id", "name"}
+                        and value is not None
+                        and not (key == "api_key" and value in ("", "***"))
+                        for key, value in fields.items()
+                    )
+                ):
+                    raise ValueError("Model profile changed on disk. Reload it before saving.")
+            data = serializer.profile_to_dict(current) if current else {}
+            data.update({key: value for key, value in fields.items() if value is not None})
+            data["id"] = profile_id
+            if current is not None and fields.get("api_key") in (None, "", "***"):
+                data["api_key"] = current.api_key
+            elif fields.get("api_key") == "***":
+                raise ValueError(
+                    "Model profile api_key is still masked; re-enter the secret after renaming or copying the profile."
+                )
+            name = data.get("name")
+            if isinstance(name, str):
+                name = normalized_yaml_string(name)
+            if (
+                isinstance(name, str)
+                and (not current or current.name != name)
+                and any(other.id != profile_id and other.name.casefold() == name.casefold() for _, other in scan.loaded)
+            ):
+                raise ValueError("A model profile with this name already exists.")
+            return self._save(data)
+
     def save(self, profile: ModelProfile | Mapping[str, object]) -> Path:
+        with profile_directory_lock(serializer.user_profiles_dir()):
+            return self._save(profile)
+
+    def _save(self, profile: ModelProfile | Mapping[str, object]) -> Path:
         """Validate a complete draft with the same rules as a later reload."""
         data = serializer.profile_to_dict(profile) if isinstance(profile, ModelProfile) else dict(profile)
         for key, value in data.items():
@@ -92,6 +152,10 @@ class ModelProfileEdits:
         return path
 
     def delete(self, profile_id: str) -> ModelDeletion:
+        with profile_directory_lock(serializer.user_profiles_dir()):
+            return self._delete(profile_id)
+
+    def _delete(self, profile_id: str) -> ModelDeletion:
         # A canonical save may sit alongside the original .yml or differently named file.
         # Every source must go or a reload will resurrect the profile.
         sources = self._editable_sources(profile_id)
@@ -102,8 +166,29 @@ class ModelProfileEdits:
         self._registry.remove(profile_id)
         return ModelDeletion(deleted, not deleted and not any(path.is_file() for path in sources))
 
+    def _expected_defaults(self, selector: str) -> frozenset[str]:
+        # Bind names before mutating the registry. The settings writer
+        # compares these selectors while holding the settings file lock.
+        profile = resolve_profile_selector(self._registry, selector)
+        if (
+            profile is None
+            and selector
+            and any(
+                candidate.name.casefold() == selector.casefold()
+                for candidate in self._registry.list_profiles(include_managed=False)
+            )
+        ):
+            raise ValueError("The default model name is ambiguous. Select a model by ID before editing.")
+        choices = {selector, ""}
+        if profile is not None:
+            choices.add(profile.id)
+            if resolve_profile_selector(self._registry, profile.name) is profile:
+                choices.add(profile.name)
+        return frozenset(choices)
+
     def save_edit(self, profile: ModelProfile, default_id: str) -> ModelEditResult:
         """Preserve a selection by name across a rename. A first save claims a missing default."""
+        expected = self._expected_defaults(default_id)
         default_id = canonical_model_id(self._registry, default_id)
         selector = env_bridge.get_active_profile_id()
         active = resolve_profile_selector(self._registry, selector)
@@ -111,15 +196,18 @@ class ModelProfileEdits:
         if (
             active is not None
             and active.id == profile.id
-            and resolve_profile_selector(self._registry, selector) is None
+            and canonical_model_id(self._registry, selector) != profile.id
         ):
             _set_active(profile.id)
-        if profile.id == default_id or resolve_selectable_profile(self._registry, default_id) is None:
-            return _write_default(default_id, profile.id)
+        if not (is_managed_model_id(default_id) or is_managed_model_route(default_id)) and (
+            profile.id == default_id or resolve_selectable_profile(self._registry, default_id) is None
+        ):
+            return _write_default(default_id, profile.id, expected)
         return ModelEditResult(default_id)
 
     def delete_edit(self, profile_id: str, default_id: str, *, seed: ModelProfile | None = None) -> ModelEditResult:
         """Repair each pointer only if it referred to the deleted profile."""
+        expected = self._expected_defaults(default_id)
         default_id = canonical_model_id(self._registry, default_id)
         active = resolve_profile_selector(self._registry, env_bridge.get_active_profile_id())
         removal = self.delete(profile_id)
@@ -131,7 +219,7 @@ class ModelProfileEdits:
         result = ModelEditResult(default_id)
         if profile_id == default_id:
             fallback = first or (profiles[0] if profiles else None)
-            result = _write_default(default_id, fallback.id if fallback else "")
+            result = _write_default(default_id, fallback.id if fallback else "", expected)
         if active is not None and active.id == profile_id:
             # A dangling or hollow file default cannot replace the runtime model.
             file_default = env_bridge.get_global_default_profile_id()
@@ -140,9 +228,11 @@ class ModelProfileEdits:
         return ModelEditResult(result.default_id, result.default_error, missing=removal.missing)
 
 
-def _write_default(previous: str, selected: str) -> ModelEditResult:
+def _write_default(previous: str, selected: str, expected: frozenset[str]) -> ModelEditResult:
     try:
-        env_bridge.set_global_default_profile_id(selected)
+        env_bridge.set_global_default_profile_id(selected, expected_models=expected)
+    except ModelDefaultChanged as exc:
+        return ModelEditResult(exc.current)
     except (OSError, ValueError) as exc:
         return ModelEditResult(previous, default_error=exc)
     return ModelEditResult(selected)

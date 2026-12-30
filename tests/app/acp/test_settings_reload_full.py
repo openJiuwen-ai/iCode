@@ -638,10 +638,19 @@ async def test_a_display_name_passed_to_another_model_leaves_the_session_on_the_
     assert model_in_use(two) == A
 
 
-async def test_a_model_the_user_chose_whose_file_is_gone_gives_way_on_a_full_reload(acp: Acp) -> None:
+@pytest.mark.parametrize("alias", [None, C, C.upper(), "Model-c"])
+async def test_a_model_the_user_chose_whose_file_is_gone_gives_way_on_a_full_reload(
+    acp: Acp, alias: str | None
+) -> None:
     session = await acp.open("one")
     await acp.server.set_session_model(model_id=C, session_id=session.session_id)
     (acp.settings.parent / "models" / f"{C}.yaml").unlink()
+    if alias is not None:
+        save_model(mock_model(B, alias))
+    assert (await acp.full(await acp.open("peer")))["complete"]
+    with pytest.raises(RequestError):
+        await acp.reload(session)
+    assert model_in_use(session) == C
 
     reply = await acp.full(session)
 

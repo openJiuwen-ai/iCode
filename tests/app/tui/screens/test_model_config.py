@@ -362,9 +362,9 @@ async def test_model_config_save_global_default_is_file_only(monkeypatch: pytest
         io_threads.append(threading.get_ident())
         return save_profile(profile)
 
-    def recording_default(profile_id: str) -> None:
+    def recording_default(profile_id: str, *, expected_models: frozenset[str]) -> None:
         io_threads.append(threading.get_ident())
-        set_global_default_profile_id(profile_id)
+        set_global_default_profile_id(profile_id, expected_models=expected_models)
 
     monkeypatch.setattr("chrys.service.profiles.models.serializer.save_profile", recording_save)
     monkeypatch.setattr(
@@ -424,7 +424,7 @@ async def test_first_save_with_no_global_default_promotes_and_close_adopts() -> 
 async def test_model_save_requests_reload_after_default_write_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     from chrys.service.profiles.models import env_bridge
 
-    def deny_default(_profile_id: str) -> None:
+    def deny_default(_profile_id: str, *, expected_models: frozenset[str]) -> None:
         raise PermissionError("read-only settings")
 
     monkeypatch.setattr(env_bridge, "set_global_default_profile_id", deny_default)

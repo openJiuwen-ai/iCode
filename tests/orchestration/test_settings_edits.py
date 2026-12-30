@@ -12,7 +12,7 @@ from chrys.foundation.config.context import EvalContext
 from chrys.foundation.config.process_env import freeze_process_env
 from chrys.foundation.config.runtime_pointer import MODEL_POINTER_ENV, MODEL_POINTER_KEY
 from chrys.foundation.config.settings import Settings
-from chrys.foundation.config.settings_store import LoadedSettings, PersistResult, SettingsHandle, load_settings
+from chrys.foundation.config.settings_store import LoadedSettings, PersistResult, SettingsHandle, load_settings, persist
 from chrys.foundation.config.spec import SettingOrigin, Source
 from chrys.sdk import ModelProfileEdits, SessionDefaults, SettingsEdits, refresh_edited_models
 from chrys.service.profiles.models import env_bridge
@@ -251,3 +251,23 @@ def test_injected_model_cannot_claim_a_user_file_with_the_same_id() -> None:
         edits.delete("local")
     assert registry.get("local") == injected
     assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("default", ["a", "acme/review-kit:model/review", "acme/review-kit:model/review@abc"])
+def test_model_save_keeps_an_external_or_project_default(default: str) -> None:
+    edits = ModelProfileEdits(ModelProfileRegistry())
+    edits.save(ModelProfile(id="a", name="Alpha", model_id="one"))
+    edits.save(ModelProfile(id="b", name="Beta", model_id="two"))
+    durable = "b" if default == "a" else default
+    persist({MODEL_POINTER_KEY: durable})
+    edits.save_edit(ModelProfile(id="a", name="New", model_id="one"), default)
+    assert env_bridge.get_global_default_profile_id() == durable
+
+
+def test_rename_does_not_retarget_active_name_to_a_case_variant(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(MODEL_POINTER_ENV, "Alpha")
+    edits = ModelProfileEdits(ModelProfileRegistry())
+    edits.save(ModelProfile(id="a", name="Alpha", model_id="one"))
+    edits.save(ModelProfile(id="b", name="alpha", model_id="two"))
+    edits.save_edit(ModelProfile(id="a", name="New", model_id="one"), "b")
+    assert env_bridge.get_active_profile_id() == "a"

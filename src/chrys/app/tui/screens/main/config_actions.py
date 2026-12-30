@@ -305,7 +305,7 @@ class RuntimeConfigController:
             self._view.push_screen(
                 ModelConfigScreen(
                     registry,
-                    canonical_model_id(registry, global_default_profile_id),
+                    global_default_profile_id,
                     read_only=self._config_read_only(),
                 ),
                 _on_result,
