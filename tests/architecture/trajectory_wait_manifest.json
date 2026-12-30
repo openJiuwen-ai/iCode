@@ -785,7 +785,8 @@
       ],
       "AgentEngine._on_session_delete": [
         ["awaitable", "await self._lifecycle.on_session_delete(event)", "unresolved"],
-        ["wrapper", "await self._session_operation('delete the active session', lambda: self._lifecycle.on_session_delete(event))", "unresolved", "chrys.orchestration.engine.engine.AgentEngine._session_operation"]
+        ["awaitable", "await self._bus.publish(Error(code='session_busy', message='The active session is busy.', session_id=event.session_id))", "execution-state-notification"],
+        ["wrapper", "await finish_close(asyncio.create_task(self._session_operation('delete the active session', lambda: self._lifecycle.on_session_delete(event))))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
       "AgentEngine._on_session_fork": [
         ["wrapper", "await self._session_operation('fork the session', lambda: self._lifecycle.on_session_fork(event))", "unresolved", "chrys.orchestration.engine.engine.AgentEngine._session_operation"]
@@ -1399,7 +1400,8 @@
       "TurnCoordinator.on_user_interrupt": [
         ["awaitable", "await self._bus.publish(Warning(code='agent_loading_interrupt_ignored', message='Interrupt ignored while agent infrastructure is loading.', display_message=_COORDINATOR_INTERRUPT_IGNORED_LOADING.bind(), session_id=self._session.session_id))", "unresolved"],
         ["awaitable", "await self._current.loaded.sub_agent_tools.cascade_abort_all()", "unresolved"],
-        ["awaitable", "await executor.backend.abort(handle, AbortCause.USER_CANCEL)", "unresolved"]
+        ["awaitable", "await executor.backend.abort(handle, AbortCause.USER_CANCEL)", "unresolved"],
+        ["awaitable", "await self._bus.publish(Error(code='retry_withdrawn', message='Queued retry cancelled.', session_id=self._session.session_id, note_message_id=withdrawn_note))", "execution-state-notification"]
       ],
       "TurnCoordinator.on_user_message": [
         ["awaitable", "await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id)", "unresolved"],
@@ -1548,6 +1550,8 @@
         ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.REJECTED)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
         ["awaitable", "await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id)", "unresolved"],
         ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.REJECTED)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
+        ["wrapper", "await self._refuse_changed_retry_owner(event)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._refuse_changed_retry_owner"],
+        ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.OWNER_CHANGED)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
         ["awaitable", "await self._bus.publish(Error(code='retry_missing_user_anchor', message='Cannot retry without a real user message in history.', display_message=_RETRY_MISSING_USER_ANCHOR.bind(), recoverable=True, session_id=self._session.session_id))", "unresolved"],
         ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.REJECTED)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
         ["wrapper", "await self._wait_for_pre_admission_gate(self._turn_state.lease.wait_for_prompt_admission_open, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._wait_for_pre_admission_gate"],
@@ -1591,6 +1595,9 @@
       "RetryCoordinator._publish_staged_runtime_skill_refresh": [
         ["awaitable", "await self._skills.publish_committed_refresh(committed, session_id=session_id)", "unresolved"]
       ],
+      "RetryCoordinator._refuse_changed_retry_owner": [
+        ["awaitable", "await self._bus.publish(Error(code='retry_owner_changed', message='The retry target changed. Retry in the original session.', refused_input='retry_note', session_id=self._session.session_id))", "execution-state-notification"]
+      ],
       "RetryCoordinator._reject_retry_images": [
         ["awaitable", "await self._content.reject_retry_images(text, session_id=session_id)", "unresolved"]
       ],
@@ -1612,6 +1619,7 @@
       ],
       "RetryCoordinator.handle_user_retry": [
         ["awaitable", "await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id)", "unresolved"],
+        ["wrapper", "await self._refuse_changed_retry_owner(event)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._refuse_changed_retry_owner"],
         ["wrapper", "await self._start_pre_admission_preparation(preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._start_pre_admission_preparation"],
         ["wrapper", "await self._handle_user_retry(event, interrupt_revision, preparation_tracker=preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._handle_user_retry"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.PREPARATION_FAILED)", "unresolved"]
@@ -1674,7 +1682,8 @@
         ["wrapper", "await self._prepare_request_context(typed)", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._prepare_request_context"],
         ["awaitable", "await preamble.finished(outcome=PreparationOutcome.HANDOFF)", "unresolved"],
         ["wrapper", "await self._run_passes(self._current.require_loaded().bindings.inputs.fresh_request(contents, created_at=created_at, typed_text=typed_text))", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._run_passes"],
-        ["wrapper", "await self.finalize_current_run()", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner.finalize_current_run"]
+        ["wrapper", "await self.finalize_current_run()", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner.finalize_current_run"],
+        ["awaitable", "await self._bus.publish(Error(code='turn_admission_failed', message=str(binding_failure), session_id=self._session.session_id))", "execution-state-notification"]
       ],
       "TurnRunner.run_retry": [
         ["wrapper", "await self.pre_run(reset_batch_id=False, is_retry=True, has_opening_input=retry.guided and (not managed_stale), note_message_id=retry.note_message_id, preparation_scope_operation_id=self._preparation_operation_id(admission_preparation))", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner.pre_run"],
@@ -1688,7 +1697,8 @@
         ["awaitable", "await preamble.finished(outcome=PreparationOutcome.HANDOFF)", "unresolved"],
         ["async_context", "async with self._current.require_loaded().bindings.inputs.retry_request(additional_text=additional_text, created_at=created_at, withdraw=self._withdraw_answer)", "unresolved"],
         ["wrapper", "await self._run_passes(request)", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner._run_passes"],
-        ["wrapper", "await self.finalize_current_run()", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner.finalize_current_run"]
+        ["wrapper", "await self.finalize_current_run()", "unresolved", "chrys.orchestration.engine.run.runner.TurnRunner.finalize_current_run"],
+        ["awaitable", "await self._bus.publish(Error(code='turn_admission_failed', message=str(binding_failure), session_id=self._session.session_id))", "execution-state-notification"]
       ]
     },
     "chrys.orchestration.engine.run.runtime_skills": {
@@ -1916,6 +1926,7 @@
         ["awaitable", "await tasks.close()", "unresolved"]
       ],
       "SessionLifecycle._teardown": [
+        ["awaitable", "await self._side_questions.hand_off_answers()", "side-question-background"],
         ["awaitable", "await self._side_questions.stop_running()", "side-question-background"],
         ["awaitable", "await self._side_questions.quiesce()", "side-question-background"],
         ["awaitable", "await self._current.loaded.bindings.backend.abort(handle, AbortCause.OWNER_CLOSE)", "session-transition-work"],
@@ -1976,12 +1987,21 @@
         ["wrapper", "await self._plan_implicit_new_session(event.session_id)", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._plan_implicit_new_session"],
         ["wrapper", "await self._prepare_fresh_session(profile, plan)", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._prepare_fresh_session"],
         ["wrapper", "await self._restore_resume()", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._restore_resume"],
-        ["wrapper", "await self._delete_session_reporting(event.session_id)", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._delete_session_reporting"],
-        ["awaitable", "await self._permits.finish_committed_session_step(lambda: self._start_fresh_session(prepared, outgoing_id=event.session_id, resume_at=resume_at, after_clear=True))", "session-transition-work"]
+        ["awaitable", "await self._permits.finish_owned_session_step(delete_and_restart)", "unresolved"]
+      ],
+      "SessionLifecycle.on_session_clear.delete_and_restart": [
+        ["wrapper", "await self._delete_session_reporting(outgoing)", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._delete_session_reporting"],
+        ["wrapper", "await self._start_fresh_session(prepared, outgoing_id=event.session_id, resume_at=resume_at, after_clear=True)", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._start_fresh_session"]
       ],
       "SessionLifecycle.on_session_delete": [
+        ["awaitable", "await self._permits.prepare_session_transition_if_current('delete', session_id=self._session.session_id, session_generation=self._permits.session_generation)", "unresolved"],
+        ["awaitable", "await self._bus.publish(Error(code='session_busy', message='The active session changed.', session_id=event.session_id))", "execution-state-notification"],
+        ["awaitable", "await self._permits.finish_owned_session_step(delete_current)", "unresolved"],
         ["wrapper", "await self._delete_session_reporting(event.session_id)", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._delete_session_reporting"],
         ["awaitable", "await self._bus.publish(Error(code=failure.code, message=failure.message, session_id=event.session_id))", "unresolved"]
+      ],
+      "SessionLifecycle.on_session_delete.delete_current": [
+        ["wrapper", "await self._delete_session_reporting(target)", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._delete_session_reporting"]
       ],
       "SessionLifecycle.on_session_fork": [
         ["timeout", "await asyncio.wait_for(self._permits.wait_for_agent_load_idle(), timeout=_SESSION_FORK_AGENT_LOAD_TIMEOUT_SECONDS)", "session-transition-work"],
@@ -2142,7 +2162,7 @@
         ["thread_pool", "await asyncio.to_thread(load_side_questions, directory, session_id)", "side-question-background"]
       ],
       "SideQuestions._persist": [
-        ["awaitable", "await self._store.save_side_question(active.emitter.origin.session_id, entry, active.seed, cancelled=active.writes_cancelled)", "side-question-background"],
+        ["awaitable", "await save", "side-question-background"],
         ["awaitable", "await active.emitter.publish(InvocationSideQuestionFailed(origin=active.emitter.origin, kind='save'))", "execution-state-notification"],
         ["awaitable", "await self._bus.publish(SessionSaved(session_id=active.emitter.origin.session_id))", "execution-state-notification"]
       ],
@@ -2170,7 +2190,12 @@
         ["wrapper", "await self._drop_pending(notify=True, owner_generation=cancelled.generation)", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions._drop_pending"]
       ],
       "SideQuestions.close": [
+        ["gather", "await asyncio.gather(*(asyncio.shield(save) for save in tuple(self._saving)), return_exceptions=True)", "side-question-background"],
+        ["shield", "asyncio.shield(save)", "side-question-background"],
         ["wrapper", "await self.quiesce()", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions.quiesce"]
+      ],
+      "SideQuestions.hand_off_answers": [
+        ["gather", "await asyncio.gather(*(guard.protected.wait() for guard in self._saving.values() if not guard.is_set()))", "side-question-background"]
       ],
       "SideQuestions.has_history": [
         ["wrapper", "await self.read_history(event)", "side-question-background", "chrys.orchestration.engine.side_questions.SideQuestions.read_history"]
@@ -2343,9 +2368,12 @@
         ["wrapper", "await self.prepare_session_transition(operation)", "unresolved", "chrys.orchestration.engine.state.lifecycle_permits.LifecyclePermits.prepare_session_transition"]
       ],
       "LifecyclePermits.finish_committed_session_step": [
+        ["wrapper", "await self.finish_owned_session_step(operation)", "unresolved", "chrys.orchestration.engine.state.lifecycle_permits.LifecyclePermits.finish_owned_session_step"]
+      ],
+      "LifecyclePermits.finish_owned_session_step": [
         ["wrapper", "await finish_close(asyncio.create_task(complete()))", "unresolved", "chrys.foundation.util.once_close.finish_close"]
       ],
-      "LifecyclePermits.finish_committed_session_step.complete": [
+      "LifecyclePermits.finish_owned_session_step.complete": [
         ["awaitable", "await operation()", "unresolved"]
       ],
       "LifecyclePermits.prepare_session_transition": [

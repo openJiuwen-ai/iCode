@@ -844,3 +844,35 @@ async def test_slow_completed_round_does_not_dequeue_pending_owned_by_failed_new
         for event in harness.bus.events
     )
     assert [(entry.question, entry.thread_id) for entry in harness.side._memory_entries] == [("First?", "q1")]
+
+
+async def test_completed_answer_is_saved_before_session_identity_changes(monkeypatch, tmp_path):
+    from chrys.service.session.side_questions import load_side_questions
+    from chrys.service.state.store import JsonFileStateStore
+
+    h = _Harness(monkeypatch)
+    store = JsonFileStateStore(tmp_path)
+    h.side._store = store
+    h.session.guard = SimpleNamespace(owns=lambda session_id: session_id == "s1")
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = store.save_side_question
+
+    async def held(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_side_question", held)
+    assert (await h.submit("first", "root")).accepted
+    await h.settle()
+    await wait_for(entered.is_set, description="answer ready to archive")
+    switching = asyncio.create_task(h.side.hand_off_answers())
+    try:
+        await asyncio.sleep(0)
+        assert not switching.done()
+    finally:
+        release.set()
+    await switching
+    await h.side.quiesce()
+    await h.side.close()
+    assert [item.question for item in load_side_questions(store.session_dir("s1"), "s1")] == ["root"]

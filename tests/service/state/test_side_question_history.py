@@ -423,3 +423,17 @@ def test_load_side_questions_rejects_malformed_or_explicit_null_fields(
     atomic_write_owner_only_text(tmp_path / BTW_FILE_NAME, json.dumps({"session_id": "main", "items": [item]}))
     with pytest.raises(ValueError, match=match):
         load_side_questions(tmp_path, "main")
+
+
+async def test_side_only_history_refreshes_restore_target_without_reordering(tmp_path: Path) -> None:
+    store = JsonFileStateStore(tmp_path)
+    await store.save_side_question("parent", _FIRST, SideQuestionSessionSeed(model_profile_id="old"))
+    before = await store.load_session_meta("parent")
+    seed = SideQuestionSessionSeed(
+        model_profile_id="new", model_id="new-model", primary_cwd=str(tmp_path), working_dirs=(str(tmp_path),)
+    )
+    assert not await store.save_side_question("parent", _SECOND, seed)
+    meta = await store.load_session_meta("parent")
+    assert meta is not None and before is not None
+    assert (meta.model_profile_id, meta.model_id, meta.primary_cwd) == ("new", "new-model", str(tmp_path))
+    assert (meta.title, meta.updated_at) == (before.title, before.updated_at)

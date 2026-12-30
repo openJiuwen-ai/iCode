@@ -192,6 +192,23 @@ class RetryCoordinator:
         if preparation is not None:
             await preparation.finished(outcome=outcome)
 
+    async def _refuse_changed_retry_owner(self, event: UserRetry) -> bool:
+        if event.retry_owner is None:
+            return False
+        lease = self._turn_state.lease
+        current = (self._permits.session_generation, lease.next_run_generation, lease.conversation_revision)
+        if event.session_id == self._session.session_id and event.retry_owner == current and self.can_retry():
+            return False
+        await self._bus.publish(
+            Error(
+                code="retry_owner_changed",
+                message="The retry target changed. Retry in the original session.",
+                refused_input="retry_note",
+                session_id=self._session.session_id,
+            )
+        )
+        return True
+
     async def handle_user_retry(self, event: UserRetry) -> None:
         """Handle retry requests and route them to immediate or pending execution."""
         event.accepted = False
@@ -200,6 +217,8 @@ class RetryCoordinator:
             return
         interrupt_revision = self._turn_state.interrupt_revision
         if await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id):
+            return
+        if await self._refuse_changed_retry_owner(event):
             return
         preparation_tracker = PreAdmissionPreparationTracker()
         try:
@@ -256,7 +275,9 @@ class RetryCoordinator:
         while True:
             await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)
             preparation = preparation_tracker.preparation
-            if self._current.loaded is None:
+            if self._current.loaded is None or (
+                self._session.session_id is None and self._permits.active_session_deleted
+            ):
                 if self._turn_state.lease.prompt_admission_closed:
                     await self._wait_for_pre_admission_gate(
                         self._turn_state.lease.wait_for_prompt_admission_open,
@@ -283,6 +304,9 @@ class RetryCoordinator:
             # A workflow run may have taken the lease while this retry was preparing.
             if await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id):
                 await self._finish_preparation(preparation, PreparationOutcome.REJECTED)
+                return
+            if await self._refuse_changed_retry_owner(event):
+                await self._finish_preparation(preparation, PreparationOutcome.OWNER_CHANGED)
                 return
             if not self._has_real_user_anchor():
                 await self._bus.publish(
@@ -592,14 +616,19 @@ class RetryCoordinator:
         self, retry: RetryInput, *, admission_preparation: PreparationTrace | None = None
     ) -> asyncio.Task[None]:
         """Create a retry task, preserving the validated current retry scope."""
+        # The previous run unbinds in its finally, just after dispatch.
+        # Textual installs an eager task factory, so explicitly defer entry.
         scope_window = self._reuse_or_create_retry_scope_and_window()
         if scope_window is None:
-            return asyncio.create_task(self._retry_and_save(retry, admission_preparation=admission_preparation))
+            return asyncio.create_task(
+                self._retry_and_save(retry, admission_preparation=admission_preparation), eager_start=False
+            )
         scope, window = scope_window
         return asyncio.create_task(
             self._retry_and_save(
                 retry, run_scope=scope, injection_window=window, admission_preparation=admission_preparation
-            )
+            ),
+            eager_start=False,
         )
 
     def _discard_promoted_retry_task(

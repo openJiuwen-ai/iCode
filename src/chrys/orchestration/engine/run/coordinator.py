@@ -465,7 +465,9 @@ class TurnCoordinator:
         while True:
             await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)
             preparation = preparation_tracker.preparation
-            if self._current.loaded is None:
+            if self._current.loaded is None or (
+                self._session.session_id is None and self._permits.active_session_deleted
+            ):
                 if self._turn_state.lease.prompt_admission_closed:
                     await self._wait_for_pre_admission_gate(
                         self._turn_state.lease.wait_for_prompt_admission_open,
@@ -810,6 +812,11 @@ class TurnCoordinator:
         executor = self._current.loaded.bindings if self._current.loaded is not None else None
         interrupt_task = self._turn_state.lease.run_task
         event.accepted = True
+        lease = self._turn_state.lease
+        withdrawn_note = None
+        if lease.pending_retry.owner_admission_id is not None:
+            withdrawn_note = lease.clear_pending_retry(outcome=PreparationOutcome.DROPPED).retry.note_message_id
+            self._fsm.try_transition(Trigger.RETRY_WITHDRAWN)
         self._trajectory_recorder.interrupt_requested_soon()
         if executor is not None:
             # Latched for the run task before any wait: a pass not yet running never starts, and
@@ -828,6 +835,15 @@ class TurnCoordinator:
             and (handle := executor.backend.active_handle) is not None
         ):
             await executor.backend.abort(handle, AbortCause.USER_CANCEL)
+        if withdrawn_note is not None:
+            await self._bus.publish(
+                Error(
+                    code="retry_withdrawn",
+                    message="Queued retry cancelled.",
+                    session_id=self._session.session_id,
+                    note_message_id=withdrawn_note,
+                )
+            )
         self.schedule_user_interrupt_hook()
 
     async def on_user_retry(self, event: UserRetry) -> None:

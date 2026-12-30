@@ -219,6 +219,7 @@ class AgentEngine:
         self._approval_changes_closed = False
         self._release_task: asyncio.Task[None] | None = None
         self._inflight_transitions: set[int] = set()
+        self._deleting_active = False
 
     @property
     def turns(self) -> TurnCoordinator:
@@ -730,6 +731,15 @@ class AgentEngine:
         )
         try:
             lease = self._turns.turn_state.lease
+            if self._deleting_active:
+                transition_complete(
+                    Error(
+                        code="session_busy",
+                        message="Active session deletion is in progress.",
+                        session_id=transition.session_id,
+                    )
+                )
+                return
             if lease.workflow is not None:
                 transition_complete(
                     Error(
@@ -1041,7 +1051,26 @@ class AgentEngine:
         if not self._session.guard.owns(event.session_id):
             await self._lifecycle.on_session_delete(event)
             return
-        await self._session_operation("delete the active session", lambda: self._lifecycle.on_session_delete(event))
+        if (
+            self._deleting_active
+            or self._inflight_transitions
+            or (self.is_turn_lifecycle_active and self._turns.turn_state.lease.workflow is None)
+        ):
+            await self._bus.publish(
+                Error(code="session_busy", message="The active session is busy.", session_id=event.session_id)
+            )
+            return
+        self._deleting_active = True
+        try:
+            await finish_close(
+                asyncio.create_task(
+                    self._session_operation(
+                        "delete the active session", lambda: self._lifecycle.on_session_delete(event)
+                    )
+                )
+            )
+        finally:
+            self._deleting_active = False
 
     async def _on_session_clear(self, event: SessionClear) -> None:
         """Handle clear: delete the active session and start fresh as one fenced transition."""

@@ -265,6 +265,8 @@ class UserRetry(Event):
     """An interrupt arrived while the input was still being dispatched to the engine."""
     admission_cancelled: bool = field(default=False, compare=False)
     """The engine stopped this submission during admission."""
+    retry_owner: tuple[int, int, int] | None = field(default=None, compare=False, repr=False)
+    """Host retry target (session generation, run sequence and conversation revision)."""
 
 
 @dataclass

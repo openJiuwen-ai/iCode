@@ -2322,6 +2322,8 @@ class BackendEventHandler:
             return
         if event.note_message_id is not None and (event.session_id or "") == ui.chat_session_id():
             self._settle_retry_note(event.note_message_id, None)
+        if event.code == "retry_withdrawn":
+            return
         # A classified failure shows what went wrong, then the service's own
         # words as evidence; other producers' display is their message in
         # the current locale, so it stands alone.

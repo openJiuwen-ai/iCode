@@ -15,8 +15,11 @@ from chrys.foundation.config.errors import INVALID_SETTING, ConfigError
 from chrys.foundation.events.types import (
     Error,
     SessionClear,
+    SessionDelete,
     SessionNew,
     SessionRestore,
+    UserMessage,
+    UserRetry,
     UserRollback,
     Warning,
     WorkspaceChange,
@@ -779,3 +782,66 @@ async def test_rollback_empty_selected_paths_reverts_no_files(workspace_case, tm
     assert command.result.rollback.untouched_paths == [str(edited)]
     assert edited.read_text(encoding="utf-8") == "after"
     assert engine.current_turn_number == 1
+
+
+async def test_clear_cancelled_after_disk_deletion_commits_and_reopens(workspace_case, tmp_path, monkeypatch):
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "first")
+    sid = engine.session_id
+    original = workspace_case.store.delete_session
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args, **kwargs):
+        await original(*args, **kwargs)
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(workspace_case.store, "delete_session", create_autospec(original, side_effect=delayed))
+    command = SessionClear(session_id=sid)
+    task = asyncio.create_task(engine.event_bus.publish(command))
+    try:
+        await wait_for(lambda: entered.is_set() or task.done(), description="session removed")
+        assert entered.is_set()
+        task.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert command.result is not None and command.result.committed and command.result.error is None
+    assert engine.session_id and engine.session_id != sid
+    assert await workspace_case.store.load_session(sid) is None
+    await ask(engine, "second")
+
+
+async def test_restore_during_live_delete_is_refused_before_rebinding(workspace_case, tmp_path, monkeypatch):
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "archived")
+    archived = engine.session_id
+    await engine.event_bus.publish(SessionNew())
+    await ask(engine, "current")
+    current = engine.session_id
+    assert current and archived and current != archived
+    hook = engine.lifecycle.fire_session_end_hooks
+    attempted = SessionRestore(session_id=archived)
+
+    async def reentrant():
+        await engine.event_bus.publish(attempted)
+        await hook()
+
+    monkeypatch.setattr(engine.lifecycle, "fire_session_end_hooks", create_autospec(hook, side_effect=reentrant))
+    await engine.event_bus.publish(SessionDelete(session_id=current))
+    assert attempted.result is not None and not attempted.result.committed
+    assert attempted.result.error is not None and attempted.result.error.code == "session_busy"
+    assert await workspace_case.store.load_session(current) is None
+    detached_prompt = UserMessage(text="must not run without an archive")
+    detached_retry = UserRetry(text="also refused")
+    await engine.event_bus.publish(detached_prompt)
+    await engine.event_bus.publish(detached_retry)
+    assert not detached_prompt.started_turn and detached_retry.accepted is False
+    monkeypatch.setattr(engine.lifecycle, "fire_session_end_hooks", hook)
+    restore = SessionRestore(session_id=archived)
+    await engine.event_bus.publish(restore)
+    assert restore.result is not None and restore.result.error is None and engine.session_id == archived
+    await ask(engine, "saved again")
+    assert await workspace_case.store.load_session(archived) is not None

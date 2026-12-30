@@ -759,18 +759,27 @@ class ChrysSessionHost:
     async def _turn_events(self, command: UserMessage | UserRetry) -> AsyncGenerator[Event | TurnOutcome]:
         if self._run_lock.locked():
             raise RuntimeError("Concurrent turns are not supported for a ChrysSessionHost.")
+        request = replace(command, cancel_requested=False, admission_cancelled=False)
+        if isinstance(request, UserRetry):
+            lease = self._engine.turns.turn_state.lease
+            request.session_id = self.session_id
+            request.retry_owner = (
+                self._engine.session_generation,
+                lease.next_run_generation,
+                lease.conversation_revision,
+            )
         async with (
             self._run_lock,
             self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY) as stream,
         ):
             self._last_turn_outcome = None
-            request = replace(command, cancel_requested=False, admission_cancelled=False)
             self._active_input = request
+            interrupted: bool | None = None
             admitted = False
             receipt: InputReceipt | None = None
 
             async def produce() -> None:
-                nonlocal admitted, receipt
+                nonlocal admitted, receipt, interrupted
                 try:
                     if not self._started and not request.cancel_requested:
                         try:
@@ -781,9 +790,13 @@ class ChrysSessionHost:
                     if request.cancel_requested:
                         return
                     admitted = True
-                    request.session_id = self.session_id
+                    if isinstance(request, UserMessage):
+                        request.session_id = self.session_id
                     receipt = await self._inputs.submit(request)
+                    task = self._engine.turn_lifecycle_task
                     await self._engine.wait_for_run_task()
+                    if task is not None and receipt.status in ("started", "retry"):
+                        interrupted = task in self._engine.turns.turn_state.lease.interrupted_tasks
                 finally:
                     stream.finish()
 
@@ -839,7 +852,9 @@ class ChrysSessionHost:
                 final=final,
                 error=error,
                 question=question,
-                cancelled=request.cancel_requested or request.admission_cancelled,
+                cancelled=interrupted
+                if interrupted is not None
+                else request.cancel_requested or request.admission_cancelled,
                 receipt=receipt,
                 retry=isinstance(request, UserRetry),
             )

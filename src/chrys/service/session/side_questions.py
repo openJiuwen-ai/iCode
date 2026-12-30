@@ -7,8 +7,10 @@ See ``SideQuestionPosition`` for context positioning against ``session.json``.
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import json
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,9 +24,21 @@ BTW_FILE_NAME = "btw.json"
 _MAX_HISTORY_BYTES = 32 * 1024 * 1024
 
 
+class SideQuestionWriteGuard(threading.Event):
+    """A queued save can be cancelled until the session write lock protects it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._loop = asyncio.get_running_loop()
+        self.protected = asyncio.Event()
+
+    def mark_locked(self) -> None:
+        self._loop.call_soon_threadsafe(self.protected.set)
+
+
 @dataclass(frozen=True, slots=True)
 class SideQuestionSessionSeed:
-    """Non-secret metadata used only if a side question creates the session's first envelope."""
+    """Non-secret restore metadata for sessions with only side questions."""
 
     agent_profile: str = ""
     agent_display_name: str = ""

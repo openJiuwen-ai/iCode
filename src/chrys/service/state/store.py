@@ -38,7 +38,12 @@ from chrys.foundation.util.session_ids import (
     session_id_key,
 )
 from chrys.kernel import EXCLUDED_KEY
-from chrys.service.session.side_questions import SideQuestionSessionSeed, load_side_questions, write_side_questions
+from chrys.service.session.side_questions import (
+    SideQuestionSessionSeed,
+    SideQuestionWriteGuard,
+    load_side_questions,
+    write_side_questions,
+)
 from chrys.service.state._fork import SessionForkMixin
 from chrys.service.state._session_files import _MRU_SWEEP_SLACK as _MRU_SWEEP_SLACK
 from chrys.service.state._session_files import RAW_HTTP_LOG_FILE_NAME as RAW_HTTP_LOG_FILE_NAME
@@ -1304,11 +1309,12 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         if not session_id:
             raise ValueError("Side questions require a session identity")
         directory = self.session_dir(session_id)
-        # Queue behind main checkpoints like other writers. Session operations never await this
-        # worker, so waiting for the lock cannot block them; they can invalidate a queued save.
+        # Decide whether the side archive still owns the metadata under the main writer lock.
         with FileLock(self._write_lock_path(session_id), timeout=SESSION_WRITE_LOCK_TIMEOUT_SECONDS):
             if cancelled is not None and cancelled.is_set():
                 return False
+            if isinstance(cancelled, SideQuestionWriteGuard):
+                cancelled.mark_locked()
             entries = load_side_questions(directory, session_id)
             created_archive = not session_dir_has_artifacts(directory)
             if created_archive:
@@ -1331,6 +1337,29 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
                 )
                 self._record_mru(session_id, self._envelope_updated_at(data))
                 self._write_session_envelope_unlocked(session_id, data)
+            elif entries and not self._recovery_file(session_id).exists():
+                checkpoint = self._read_committed_checkpoint(
+                    session_id, include_snapshots=False, validate_checkpoint=False
+                )
+                if (
+                    checkpoint is not None
+                    and checkpoint.source == "primary"
+                    and checkpoint.envelope.get("state") == serialize_state({})
+                ):
+                    envelope = checkpoint.envelope
+                    meta = envelope["meta"]
+                    if resolve_session_kind(meta) == "chat" and not meta.get("message_count"):
+                        changes = {
+                            "primary_cwd": seed.primary_cwd,
+                            "working_dirs": list(seed.working_dirs),
+                            "model_provider": seed.model_provider,
+                            "model_api_style": seed.model_api_style,
+                            "model_id": seed.model_id,
+                            "model_profile_id": seed.model_profile_id,
+                        }
+                        if any(meta.get(key) != value for key, value in changes.items()):
+                            meta.update(changes)
+                            self._write_session_envelope_unlocked(session_id, envelope)
             write_side_questions(directory, session_id, (*entries, entry))
             return created_archive
 

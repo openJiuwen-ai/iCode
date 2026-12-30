@@ -247,6 +247,8 @@ class ExecutionLease:
 
     pending_retry_dispatch_disabled_for_session_generation: int | None = None
 
+    interrupted_tasks: WeakSet[asyncio.Task[Any]] = field(default_factory=WeakSet, repr=False, compare=False)
+
     _successfully_saved_run_tasks: WeakSet[asyncio.Task[Any]] = field(
         default_factory=WeakSet,
         repr=False,

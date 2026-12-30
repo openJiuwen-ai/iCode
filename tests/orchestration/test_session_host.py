@@ -251,13 +251,25 @@ async def test_session_host_cancel_between_turns_does_not_cancel_next_turn(
     )
 
     try:
-        first = await host.run_until_final("first prompt", timeout=45)
+        from chrys.foundation.events.types import SessionSaved
+        from chrys.sdk import EndTurn
+
+        saved = False
+
+        async def cancel_after_save(event: Event) -> None:
+            nonlocal saved
+            if isinstance(event, SessionSaved):
+                saved = True
+                await host.turns.cancel()
+
+        first = await host.turns.prompt("first prompt", on_event=cancel_after_save)
+        assert saved
         await host.cancel_current_turn()
         second = await host.run_until_final("second prompt", timeout=45)
     finally:
         await host.shutdown()
 
-    assert first.text == "first"
+    assert first == EndTurn(final_text="first")
     assert second.text == "second"
 
 

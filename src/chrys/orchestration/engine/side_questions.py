@@ -43,6 +43,7 @@ from chrys.service.llm.side_question import (
 from chrys.service.session.history import merge_consumed_injections
 from chrys.service.session.side_questions import (
     SideQuestionSessionSeed,
+    SideQuestionWriteGuard,
     entry_thread_id,
     load_side_questions,
     order_side_questions,
@@ -125,7 +126,6 @@ class SideQuestions:
         self._store = state_store
         self._lease = lease
         self._memory_session = ""
-        self._unsaved_answer_session_id: str | None = None
         self._memory_entries: tuple[SideQuestionEntry, ...] = ()
         self._active: _Question | None = None
         self._pending: _Question | None = None
@@ -136,6 +136,8 @@ class SideQuestions:
         self._commit_tasks: dict[asyncio.Task[None], threading.Event] = {}
         self._closed = False
         self._writes_cancelled = threading.Event()
+        self._saving: dict[asyncio.Task[bool], SideQuestionWriteGuard] = {}
+        self._failed_answers: dict[str, list[SideQuestionEntry]] = {}
 
     @property
     def blocks_takeover(self) -> bool:
@@ -144,10 +146,7 @@ class SideQuestions:
             bool(self._run_tasks)
             or self._writes_cancelled in self._commit_tasks.values()
             or self._pending is not None
-            or (
-                self._unsaved_answer_session_id is not None
-                and self._unsaved_answer_session_id == self._session.session_id
-            )
+            or self._session.session_id in self._failed_answers
         )
 
     async def subscribe(self) -> None:
@@ -320,7 +319,11 @@ class SideQuestions:
                 entries = await asyncio.to_thread(load_side_questions, directory, session_id)
             except Exception:
                 logger.warning("Failed to read side question history", exc_info=True)
-        memory = self._memory_entries if self._memory_session == session_id else ()
+        memory = (
+            self._memory_entries
+            if self._memory_session == session_id
+            else tuple(self._failed_answers.get(session_id, ()))
+        )
         merged = (*entries, *(entry for entry in memory if entry not in entries))
         return tuple(entry for entry in order_side_questions(merged) if entry_thread_id(entry) == thread_id)
 
@@ -375,6 +378,7 @@ class SideQuestions:
             and not active.cancelled
             and not active.writes_cancelled.is_set()
             and not self._closed
+            and not self._session.shutting_down
             and active.emitter.origin.session_id == self._session.session_id
         )
 
@@ -486,13 +490,25 @@ class SideQuestions:
                 )
                 session_id = active.emitter.origin.session_id
                 if self._memory_session != session_id:
-                    self._memory_session, self._memory_entries = session_id, ()
+                    self._memory_session, self._memory_entries = (
+                        session_id,
+                        tuple(self._failed_answers.get(session_id, ())),
+                    )
                 self._memory_entries = order_side_questions((*self._memory_entries, entry))
                 # Present the answer independently of disk I/O. Completed answers remain available
                 # in this session even if best-effort persistence fails.
-                commit = asyncio.create_task(self._persist(active, entry))
-                self._commit_tasks[commit] = active.writes_cancelled
-                commit.add_done_callback(self._commit_tasks.pop)
+                if self._store is not None:
+                    guard = SideQuestionWriteGuard()
+                    save = asyncio.create_task(
+                        self._store.save_side_question(session_id, entry, active.seed, cancelled=guard)
+                    )
+                    self._saving[save] = guard
+                    # Custom stores and failures before taking the lock have
+                    # no earlier handoff point than completion.
+                    save.add_done_callback(lambda _: guard.protected.set())
+                    commit = asyncio.create_task(self._persist(active, entry, save))
+                    self._commit_tasks[commit] = active.writes_cancelled
+                    commit.add_done_callback(self._commit_tasks.pop)
                 projector = ContentProjector(active.emitter, shows_whole_segments=True)
                 await projector.publish_text("answer", answer)
                 if self._is_current(active):
@@ -526,28 +542,31 @@ class SideQuestions:
                 # touching any follow-up queued behind a newer round.
                 await self._drop_pending(notify=True, owner_generation=active.generation)
 
-    async def _persist(self, active: _Question, entry: SideQuestionEntry) -> None:
-        if self._store is None or active.writes_cancelled.is_set():
-            return
+    async def _persist(self, active: _Question, entry: SideQuestionEntry, save: asyncio.Task[bool]) -> None:
+        guard = self._saving[save]
         try:
-            created_archive = await self._store.save_side_question(
-                active.emitter.origin.session_id, entry, active.seed, cancelled=active.writes_cancelled
-            )
+            created_archive = await save
         except Exception:
             logger.warning("Failed to save side question history", exc_info=True)
-            if not active.writes_cancelled.is_set():
-                self._unsaved_answer_session_id = active.emitter.origin.session_id
+            if not guard.is_set():
+                self._failed_answers.setdefault(active.emitter.origin.session_id, []).append(entry)
                 await active.emitter.publish(InvocationSideQuestionFailed(origin=active.emitter.origin, kind="save"))
         else:
             if created_archive:
                 await self._bus.publish(SessionSaved(session_id=active.emitter.origin.session_id))
+        finally:
+            self._saving.pop(save, None)
 
     async def read_history(self, event: SideQuestionHistoryRequested) -> None:
         session_id = self._session.session_id
         if self._closed or self._session.shutting_down or not session_id or event.session_id != session_id:
             return
         event.accepted = True
-        memory = self._memory_entries if self._memory_session == session_id else ()
+        memory = (
+            self._memory_entries
+            if self._memory_session == session_id
+            else tuple(self._failed_answers.get(session_id, ()))
+        )
         if event.presence_only and memory:
             event.entries = memory[:1]
             return
@@ -563,7 +582,11 @@ class SideQuestions:
         if generation.is_set():
             event.accepted = False
             return
-        memory = self._memory_entries if self._memory_session == session_id else ()
+        memory = (
+            self._memory_entries
+            if self._memory_session == session_id
+            else tuple(self._failed_answers.get(session_id, ()))
+        )
         if event.presence_only:
             event.entries = (entries or memory)[:1]
             return
@@ -625,6 +648,14 @@ class SideQuestions:
         await self._drop_pending(notify=False)
         await self._stop(tuple(self._run_tasks))
 
+    def forget_deleted(self, session_id: str) -> None:
+        self._failed_answers.pop(session_id, None)
+
+    async def hand_off_answers(self) -> None:
+        """Only queued writes need the old session lease. Never wait on a SessionSaved subscriber."""
+        if self._saving:
+            await asyncio.gather(*(guard.protected.wait() for guard in self._saving.values() if not guard.is_set()))
+
     async def quiesce(self) -> None:
         """End this session's side work, forgetting answers and invalidating queued writes.
 
@@ -634,11 +665,13 @@ class SideQuestions:
         A commit already holding the lock can then report that it created an archive. Closing
         the engine cancels commit tasks as well.
         """
+        for guard in self._saving.values():
+            if not guard.protected.is_set():
+                guard.set()
         self._writes_cancelled.set()
         self._writes_cancelled = threading.Event()
         self._memory_session, self._memory_entries = "", ()
         self._known_thread_session, self._known_thread_roots = "", set()
-        self._unsaved_answer_session_id = None
         await self._drop_pending(notify=False)
         # A session change lets in-flight commits finish in the background (they hold the
         # retired write-cancel event); only closing the engine cancels them with it.
@@ -662,4 +695,6 @@ class SideQuestions:
 
     async def close(self) -> None:
         self._closed = True
+        if self._saving:
+            await asyncio.gather(*(asyncio.shield(save) for save in tuple(self._saving)), return_exceptions=True)
         await self.quiesce()

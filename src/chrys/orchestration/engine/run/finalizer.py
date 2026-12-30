@@ -94,6 +94,8 @@ class TurnFinalizer:
         loaded = self._current.require_loaded()
         failed = loaded.bindings.state.run_failed or loaded.bindings.state.was_interrupted
         interrupted = loaded.bindings.state.was_interrupted
+        if interrupted and (task := asyncio.current_task()) is not None:
+            self._turn_state.lease.interrupted_tasks.add(task)
         loaded.reminder_middleware.note_auto_memory_turn_finished(failed=failed or interrupted)
         approval_decisions = loaded.bindings.approval.drain_decisions()
         metadata_start_index = _post_compaction_history_start_index(self._turn_state, self._current)

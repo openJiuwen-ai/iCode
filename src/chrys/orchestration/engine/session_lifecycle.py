@@ -1129,6 +1129,8 @@ class SessionLifecycle:
     async def _teardown(self, *, release_lock: bool, close_mcp: bool, keep_side_answers: bool = False) -> None:
         """Gracefully shut down the engine."""
         self._session.mark_closing()
+        if release_lock:
+            await self._side_questions.hand_off_answers()
         if keep_side_answers:
             await self._side_questions.stop_running()
         else:
@@ -2277,21 +2279,33 @@ class SessionLifecycle:
                             )
                         )
                         return
-                    failure = await self._delete_session_reporting(event.session_id)
-                    if failure is not None:
-                        if failure.code != "session_delete_failed":
-                            failure_message = failure.message
-                            failure_display = _CLEAR_SESSION_FAILED.bind(detail=failure_message)
-                    else:
-                        self._permits.commit_session_transition(transition_owner)
-                        await self._permits.finish_committed_session_step(
-                            lambda: self._start_fresh_session(
-                                prepared,
-                                outgoing_id=event.session_id,
-                                resume_at=resume_at,
-                                after_clear=True,
-                            )
+                    outgoing = event.session_id
+                    owner = transition_owner
+
+                    async def delete_and_restart() -> None:
+                        failure = await self._delete_session_reporting(outgoing)
+                        if failure is not None:
+                            if failure.code != "session_delete_failed":
+                                transition_complete(
+                                    Error(
+                                        code="session_clear_failed",
+                                        message=failure.message,
+                                        display_message=_CLEAR_SESSION_FAILED.bind(detail=failure.message),
+                                        session_id=event.session_id,
+                                    )
+                                )
+                            return
+                        self._permits.commit_session_transition(owner)
+                        await self._start_fresh_session(
+                            prepared,
+                            outgoing_id=event.session_id,
+                            resume_at=resume_at,
+                            after_clear=True,
                         )
+                        transition_complete()
+
+                    await self._permits.finish_owned_session_step(delete_and_restart)
+                    return
         finally:
             self._permits.finish_session_transition(transition_owner)
         # The outer handler settles this failure after the fence is released.
@@ -3509,7 +3523,30 @@ class SessionLifecycle:
         """Handle session deletion."""
         if event.session_id is None:
             raise ValueError("This session event requires a session ID.")
-        failure = await self._delete_session_reporting(event.session_id)
+        if self._session.guard.owns(event.session_id):
+            owner = await self._permits.prepare_session_transition_if_current(
+                "delete", session_id=self._session.session_id, session_generation=self._permits.session_generation
+            )
+            if owner is None:
+                await self._bus.publish(
+                    Error(code="session_busy", message="The active session changed.", session_id=event.session_id)
+                )
+                return
+            target = event.session_id
+            failure: _SessionDeleteFailure | None = None
+
+            async def delete_current() -> None:
+                nonlocal failure
+                failure = await self._delete_session_reporting(target)
+                if failure is None:
+                    self._permits.commit_session_transition(owner, deleted=True)
+
+            try:
+                await self._permits.finish_owned_session_step(delete_current)
+            finally:
+                self._permits.finish_session_transition(owner)
+        else:
+            failure = await self._delete_session_reporting(event.session_id)
         if failure is not None:
             await self._bus.publish(
                 Error(code=failure.code, message=failure.message, session_id=event.session_id),
@@ -3559,18 +3596,12 @@ class SessionLifecycle:
             self._session.detach_for_delete()
 
         delete_succeeded = False
-        # Not cancellation-safe on purpose: the delete runs in a thread and keeps
-        # going if this task is cancelled, and ``CancelledError`` skips the restore
-        # branches below, leaving the engine detached with the guard held.  The
-        # only publisher of ``SessionClear``/``SessionDelete`` is a MainScreen
-        # worker, which Textual cancels solely on app exit — and there a detached
-        # engine is exactly right: ``shutdown()`` must not save (resurrect) a
-        # session whose deletion may have just completed.  Restoring ``_session_id``
-        # blindly on cancel would do precisely that; shield-and-reconcile would only
-        # release a guard and publish an ack inside an app that is going away.
+        # The active-session caller owns this step through deletion and
+        # guard release, even when the requesting SDK task is cancelled.
         try:
             await self._persistence.delete_session(session_id, allow_active=release_current_lock)
             delete_succeeded = True
+            self._side_questions.forget_deleted(session_id)
             transition_committed()
         except TimeoutError as exc:
             if release_current_lock:
