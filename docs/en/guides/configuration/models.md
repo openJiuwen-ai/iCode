@@ -2,6 +2,10 @@
 
 A model profile stores the connection settings for a model service. This guide covers creating, cloning, editing, switching, and deleting model profiles in the TUI so you can switch models across tasks without re-entering connection parameters.
 
+While F4 saves your changes, you can’t edit the form or switch profiles. If you press **Esc**, click "Close" or click outside the window, F4 waits for the result. A successful save closes the window and reloads the profiles. If the save fails, the window stays open so you can copy or revise your draft.
+
+Editing a profile preserves a newer default chosen in another window and a plugin default that is unavailable in this project. If another window edited the same profile and you see a conflict, keep a copy of your changes, reload the profiles and apply your changes to the latest version.
+
 ## Open the model configuration window
 
 Open the "Model Configuration" window in any of these ways:
@@ -118,6 +122,10 @@ Deleting a profile removes its local file and **cannot be undone**:
 
 iCode requires at least one profile, so "Delete" is disabled when only one remains. Deleting the active profile automatically switches to another available profile when you close the window.
 
+If another window has changed the profile, F4 stops the deletion. Close F4, run `/reload`, and check the updated profile before deleting it.
+
+F4 checks the current default when you delete a profile. If you delete the default, iCode picks another available profile for new sessions. A different default selected in another window stays in effect.
+
 ## Switch and verify model profiles
 
 ### Switch the current model profile
@@ -179,7 +187,7 @@ iCode automatically attaches `Chrys-Request-Role` (alongside `Chrys-Model-Id`) t
 | `Chrys-Request-Role` | Request |
 | --- | --- |
 | `main_agent` | Main chat agent or workflow node agent |
-| `sub_agent` | Delegated sub-agent |
+| `sub_agent` | Delegated subagent |
 | `compaction` | Context compaction summary |
 | `approval_judge` | Automatic approval review |
 | `pet` | Buddy companion reply |
@@ -189,6 +197,6 @@ iCode automatically attaches `Chrys-Request-Role` (alongside `Chrys-Model-Id`) t
 | `rsi_optimizer` | RSI optimizer request |
 | `model_test` | Model profile **Test** request |
 
-Requests made on behalf of a workflow also carry `Chrys-Request-Scope: workflow` (omitted for non-workflow calls). Combine both headers to target workflow node agents (`main_agent` + `workflow`), or match the scope header alone for all workflow sub-agents, compaction, and approval reviews. Requests sent directly by external ACP agents use those agents' own headers.
+Requests made on behalf of a workflow also carry `Chrys-Request-Scope: workflow` (omitted for non-workflow calls). Combine both headers to target workflow node agents (`main_agent` + `workflow`), or match the scope header alone for all workflow subagents, compaction, and approval reviews. Requests sent directly by external ACP agents use those agents' own headers.
 
 Keep a default gateway route for missing or unfamiliar header values. For stateful Responses calls, keep polls and continuation requests on the upstream holding their state; route compaction requests without rebinding the parent agent's session so cached prompt prefixes can still be reused.

@@ -307,7 +307,7 @@ async def test_agent_config_invalid_mcp_text_change_still_marks_dirty() -> None:
             id="mcp_server",
         ),
         pytest.param(
-            "sub-agents",
+            "subagents",
             {"sub_agents": SubAgentsConfig(agents=[SubAgentRef(profile="Child")])},
             (make_profile("Child", display_name="Child Agent", description="Child agent", sub_agent_only=True),),
             "#sa-cards",
@@ -629,7 +629,7 @@ async def test_agent_config_staged_new_agent_can_be_selected_as_subagent_before_
         await pilot.pause()
         await _wait_for_hydrated(screen, pilot)
 
-        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await _activate_agent_config_tab(screen, pilot, "subagents")
         screen.query_one("#sa-add-btn", Button).press()
         await pilot.pause()
         select = screen.query_one("#sa-profile-0", Select)
@@ -694,7 +694,7 @@ async def test_agent_config_read_only_hides_mutations_and_disables_controls(tmp_
 
     async with open_agent_config(registry, current_profile="Code", read_only=True) as (screen, pilot):
         assert screen.query_one("#bc-display-name", Input).disabled is True
-        assert screen.query_one("#bc-sub-agent-only", Checkbox).disabled is True
+        assert screen.query_one("#bc-subagent-only", Checkbox).disabled is True
         assert screen.query_one("#bc-description", TextArea).read_only is True
         assert screen.query_one("#ac-cancel", Button).display is True
         assert screen.query_one("#ac-cancel", Button).disabled is False
@@ -754,7 +754,7 @@ async def test_agent_config_read_only_applies_to_lazy_tabs(tmp_path: Path) -> No
         await pilot.pause()
         assert screen.query_one("#tc-cat-filesystem-read", Checkbox).disabled is True
 
-        screen.query_one("#ac-tabs", TabbedContent).active = "sub-agents"
+        screen.query_one("#ac-tabs", TabbedContent).active = "subagents"
         await pilot.pause()
         await _wait_for_selectors(screen, pilot, "#sa-profile-0", "#sa-delete-btn-0")
         sub_agent_select = screen.query_one("#sa-profile-0", Select)

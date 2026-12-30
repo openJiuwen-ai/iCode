@@ -165,9 +165,9 @@ def test_load_progress_prose_maps_to_localized_definitions() -> None:
     assert zh("Resolving model profile") == "正在解析模型配置"
     assert zh("Capturing workspace context") == "正在采集工作区上下文"
     assert zh("Finalizing agent") == "正在完成智能体初始化"
-    assert zh("Loading sub-agent tools") == "正在加载子智能体"
-    assert zh("Loading sub-agent review") == "正在加载子智能体 review"
-    assert zh("Skipped sub-agent review: cycle detected") == "已跳过子智能体 review：cycle detected"  # noqa: RUF001
+    assert zh("Loading subagent tools") == "正在加载子智能体"
+    assert zh("Loading subagent review") == "正在加载子智能体 review"
+    assert zh("Skipped subagent review: cycle detected") == "已跳过子智能体 review：cycle detected"  # noqa: RUF001
     assert zh("Connecting MCP server fs") == "正在连接 MCP 服务器 fs"
     assert map_load_progress_prose("Some future prose") is None
 

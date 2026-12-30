@@ -700,7 +700,7 @@ class LiveTranscriptRenderer:
         """Finalize the matching live compaction card, if still tracked.
 
         ``format_violation`` stays in the event payload for surfaces that
-        narrate it (sub-agent lines, the ACP bridge) but is deliberately not
+        narrate it (subagent lines, the ACP bridge) but is deliberately not
         shown on the main card: the compaction succeeded, so the summary
         stands without a lingering warning.
         """

@@ -33,7 +33,7 @@ class ToolCallHost(Protocol):
 
     @property
     def can_request(self) -> bool:
-        """False for sub-agents: they share their parent's grants but can't ask for more."""
+        """False for subagents: they share their parent's grants but can't ask for more."""
         ...
 
     def tool_kind(self, context: Any) -> str: ...

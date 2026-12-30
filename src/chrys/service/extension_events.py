@@ -116,7 +116,7 @@ def _result_status(result: Content | None) -> str:
     failed = tool_result_metadata_failure_state(metadata)
     if failed or result.exception:
         return "failed"
-    # Repaired sub-agent results may carry only replay links, with no execution outcome.
+    # Repaired subagent results may carry only replay links, with no execution outcome.
     if failed is None and TOOL_RESULT_FACTS_KEY not in result.additional_properties:
         return "unknown"
     return "success"

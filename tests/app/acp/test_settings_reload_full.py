@@ -638,10 +638,19 @@ async def test_a_display_name_passed_to_another_model_leaves_the_session_on_the_
     assert model_in_use(two) == A
 
 
-async def test_a_model_the_user_chose_whose_file_is_gone_gives_way_on_a_full_reload(acp: Acp) -> None:
+@pytest.mark.parametrize("alias", [None, C, C.upper(), "Model-c"])
+async def test_a_model_the_user_chose_whose_file_is_gone_gives_way_on_a_full_reload(
+    acp: Acp, alias: str | None
+) -> None:
     session = await acp.open("one")
     await acp.server.set_session_model(model_id=C, session_id=session.session_id)
     (acp.settings.parent / "models" / f"{C}.yaml").unlink()
+    if alias is not None:
+        save_model(mock_model(B, alias))
+    assert (await acp.full(await acp.open("peer")))["complete"]
+    with pytest.raises(RequestError):
+        await acp.reload(session)
+    assert model_in_use(session) == C
 
     reply = await acp.full(session)
 
@@ -651,6 +660,131 @@ async def test_a_model_the_user_chose_whose_file_is_gone_gives_way_on_a_full_rel
     edit_key(acp.settings, MODEL_POINTER_KEY, B)
     await acp.full(session)
     assert model_in_use(session) == B
+
+
+@pytest.mark.parametrize(
+    ("default", "alias"), [(C, C), (C, C.upper()), (A, C), (A, C.upper()), (A, A.upper()), (None, A.upper())]
+)
+async def test_removed_pin_cannot_be_reinterpreted_as_a_name_when_the_default_is_gone(
+    acp: Acp, alias: str, default: str | None
+) -> None:
+    session = await acp.open("one")
+    await acp.server.ext_method("profiles/models/write", {"profile": {"id": C, "name": "Chosen"}})
+    await acp.server.ext_method("profiles/models/write", {"profile": {"id": A, "name": "Primary"}})
+    await acp.server.ext_method("profiles/models/write", {"profile": {"id": B, "name": alias}})
+    if default is not None:
+        await acp.set_option(session, "model_profile", default)
+    else:
+        # A fresh ACP process loaded this ID from the saved settings.
+        assert model_in_use(session) == A
+        assert model_source(session) is Source.USER
+    await acp.server.set_session_model(model_id=C, session_id=session.session_id)
+    if default != C:
+        await acp.server.ext_method("profiles/models/delete", {"id": A})
+    await acp.server.ext_method("profiles/models/delete", {"id": C})
+
+    for _ in range(2):
+        with pytest.raises(RequestError):
+            await acp.full(session)
+        assert model_in_use(session) == C
+        assert session.host.engine.session.model_profile_pinned
+        assert B not in acp.builds.profiles
+
+    # An independently selected default can still be a display name.
+    if default != C:
+        save_model(mock_model(A, "Primary"))
+    edit_key(acp.settings, MODEL_POINTER_KEY, "Primary")
+    assert (await acp.full(session))["complete"]
+    assert model_in_use(session) == A
+    assert not session.host.engine.session.model_profile_pinned
+
+
+async def test_removing_a_pin_preserves_a_default_saved_by_display_name(acp: Acp) -> None:
+    edit_key(acp.settings, MODEL_POINTER_KEY, A.upper())
+    set_model_pointer(A.upper(), origin=SettingOrigin(layer=Source.USER, path=acp.settings))
+    session = await acp.open("one")
+    assert model_in_use(session) == A
+    await acp.server.set_session_model(model_id=C, session_id=session.session_id)
+    await acp.server.ext_method("profiles/models/delete", {"id": C})
+
+    assert (await acp.full(session))["complete"]
+    assert model_in_use(session) == A
+
+
+@pytest.mark.parametrize(("key", "value"), [("model_profile", B), ("theme", "dark")])
+@pytest.mark.parametrize("external", [False, True])
+async def test_removed_pin_rejects_config_changes_before_persisting_them(
+    acp: Acp, key: str, value: str, external: bool
+) -> None:
+    session = await acp.open("one")
+    await acp.server.set_session_model(model_id=C, session_id=session.session_id)
+    if external:
+        (acp.settings.parent / "models" / f"{C}.yaml").unlink()
+        save_model(mock_model(B, C.upper()))
+    else:
+        await acp.server.ext_method("profiles/models/delete", {"id": C})
+        await acp.server.ext_method("profiles/models/write", {"profile": {"id": B, "name": C.upper()}})
+    before = acp.settings.read_bytes()
+
+    with pytest.raises(RequestError):
+        await acp.set_option(session, key, value)
+
+    assert acp.settings.read_bytes() == before
+    assert get_model_pointer()[0] == A
+    assert model_in_use(await acp.open("other")) == A
+    assert model_in_use(session) == C
+    assert session.host.engine.session.model_profile_pinned
+    assert B not in acp.builds.profiles
+
+    assert (await acp.full(session))["complete"]
+    assert (await acp.set_option(session, key, value))["value"] == value
+
+
+@pytest.mark.parametrize("alias", [None, C.upper()])
+async def test_removed_pin_without_a_default_keeps_the_previous_runtime(acp: Acp, alias: str | None) -> None:
+    session = await acp.open("one")
+    await acp.server.set_session_model(model_id=C, session_id=session.session_id)
+    assert persist({}, remove=(MODEL_POINTER_KEY,)).ok
+    (acp.settings.parent / "models" / f"{C}.yaml").unlink()
+    if alias is not None:
+        save_model(mock_model(B, alias))
+    with pytest.raises(RequestError):
+        await acp.full(session)
+    assert model_in_use(session) == C
+    assert session.host.engine.session.model_profile_pinned
+
+
+@pytest.mark.parametrize("pause_at_model", [False, True])
+async def test_model_removed_by_peer_during_rebuild_cannot_transfer_its_pin_to_a_display_name(
+    acp: Acp, pause_at_model: bool
+) -> None:
+    session = await acp.open("one")
+    peer = await acp.open("peer")
+    await acp.server.set_session_model(model_id=C, session_id=session.session_id)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(event: ev.AgentLoadStarted | ev.AgentLoadProgress) -> None:
+        if isinstance(event, ev.AgentLoadProgress) and event.phase != ev.AGENT_LOAD_PHASE_MODEL:
+            return
+        entered.set()
+        await release.wait()
+
+    await session.host.event_bus.subscribe(ev.AgentLoadProgress if pause_at_model else ev.AgentLoadStarted, pause)
+    reload_task = asyncio.create_task(acp.reload(session))
+    try:
+        await wait_for(lambda: entered.is_set() or reload_task.done(), description="rebuilding the pinned session")
+        assert entered.is_set()
+        (acp.settings.parent / "models" / f"{C}.yaml").unlink()
+        save_model(mock_model(B, C.upper()))
+        assert (await acp.full(peer))["complete"]
+    finally:
+        release.set()
+    with pytest.raises(RequestError):
+        await reload_task
+    assert model_in_use(session) == C
+    assert B not in acp.builds.profiles
+    assert (await acp.full(session))["complete"]
+    assert model_in_use(session) == A
 
 
 async def test_a_removed_model_gives_way_after_another_session_already_reloaded(acp: Acp) -> None:

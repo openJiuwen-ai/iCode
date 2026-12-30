@@ -121,7 +121,12 @@ async def _type(pilot: Pilot, text: str) -> None:
 async def _open_list(pilot: Pilot, main: MainScreen, filter_text: str = "") -> None:
     await pilot.press("/")
     await _type(pilot, filter_text)
-    await wait_for(lambda: _list_open(main), pilot=pilot, description="/ list open")
+    # Cached rows are visible before a fuzzy selection can be accepted.
+    await wait_for(
+        lambda: _list_open(main) and main._suggestions._prompt_shortcuts_loading is None,
+        pilot=pilot,
+        description="/ list refreshed",
+    )
 
 
 async def _highlight_shortcut(pilot: Pilot, main: MainScreen, name: str) -> None:
@@ -279,7 +284,7 @@ async def test_numeric_skill_name_can_be_selected_by_its_typed_prefix(
     async with app.run_test(size=(120, 40)) as pilot:
         main, editor, _sent = await _ready(pilot, monkeypatch)
         main._state.runtime.details.skill_details = [RuntimeSkillDetails(name="3d-review")]
-        await pilot.press("/", "3")
+        await _open_list(pilot, main, "3")
         assert "3d-review" in _list(main).render().plain
         await pilot.press("tab")
         assert "/3d-review" in editor.render_line(0).text

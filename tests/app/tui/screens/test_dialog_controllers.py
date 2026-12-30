@@ -885,12 +885,12 @@ def test_agent_load_controller_count_suffix_is_status_driven_for_zero_counts() -
 @pytest.mark.parametrize(
     ("stage", "stage_subject", "stage_status", "expected"),
     [
-        ("mcp", "search", "running", "Loading sub-agent Explore → Connecting MCP server search"),
-        ("mcp", "search", "done", "Loading sub-agent Explore → Connected MCP server search"),
-        ("mcp", "search", "failed", "Loading sub-agent Explore → Failed MCP server search"),
-        ("skills", "", "running", "Loading sub-agent Explore → Loading skills"),
-        ("skills", "", "done", "Loading sub-agent Explore → Skills loaded"),
-        ("skills", "", "failed", "Loading sub-agent Explore → Failed to load skills"),
+        ("mcp", "search", "running", "Loading subagent Explore → Connecting MCP server search"),
+        ("mcp", "search", "done", "Loading subagent Explore → Connected MCP server search"),
+        ("mcp", "search", "failed", "Loading subagent Explore → Failed MCP server search"),
+        ("skills", "", "running", "Loading subagent Explore → Loading skills"),
+        ("skills", "", "done", "Loading subagent Explore → Skills loaded"),
+        ("skills", "", "failed", "Loading subagent Explore → Failed to load skills"),
     ],
 )
 def test_agent_load_controller_preserves_outer_counts_for_child_stages(

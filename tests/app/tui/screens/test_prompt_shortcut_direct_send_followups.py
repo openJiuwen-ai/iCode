@@ -54,6 +54,8 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.main.screen import MainScreen
     from tests.support.engines import AgentEngineFactory
 
+pytestmark = pytest.mark.usefixtures("immediate_shortcut_read")
+
 
 async def _tab_on_empty_command_list(pilot: Pilot, main: MainScreen, text: str) -> None:
     """Open *text*'s command list with no selectable row, press Tab, and let it settle."""

@@ -144,7 +144,7 @@ class FileLock:
     def _open_lock_file(self) -> IO[bytes]:
         """Open the sidecar lock file, refusing anything but a regular file.
 
-        A same-uid but untrusted process (e.g. an ACP sub-agent) can pre-plant
+        A same-uid but untrusted process (e.g. an ACP subagent) can pre-plant
         a symlink or FIFO at the predictable ``.lock`` path. A plain
         ``Path.open("ab")`` would follow the symlink, or — for a FIFO — *block
         indefinitely inside open()*, before the acquire timeout (which only

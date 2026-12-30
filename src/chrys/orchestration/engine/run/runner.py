@@ -265,6 +265,7 @@ class TurnRunner:
                 )
         except (StaleContinuation, OverlappingRun, PreparedClosed, UnsupportedRequest) as exc:
             self._record_admission_failure(exc)
+            binding_failure = exc
         finally:
             if run_scope is not None:
                 self._turn_state.lease.close_injection_admission(run_scope)
@@ -283,8 +284,14 @@ class TurnRunner:
                 item_id=self._opening_item_id,
                 reminder_source=self._current.require_loaded().bindings.inputs.input_properties,
             )
+        if binding_failure is not None and self._current.require_loaded().bindings.state.run_failed:
+            self._current.require_loaded().bindings.state.was_interrupted = False
         self._tag_consumed_profile_switch()
         await self.finalize_current_run()
+        if binding_failure is not None:
+            await self._bus.publish(
+                Error(code="turn_admission_failed", message=str(binding_failure), session_id=self._session.session_id)
+            )
 
     async def run_retry(
         self,
@@ -414,13 +421,19 @@ class TurnRunner:
                             # Exit normally so retry_request restores a bare
                             # retry's popped prompt after its yield.
                             self._record_admission_failure(exc)
+                            binding_failure = exc
         except (StaleContinuation, OverlappingRun, PreparedClosed, UnsupportedRequest) as exc:
             self._record_admission_failure(exc)
+            binding_failure = exc
         finally:
             if run_scope is not None:
                 self._turn_state.lease.close_injection_admission(run_scope)
             self._requeue_undelivered_file_change()
         bindings = self._current.require_loaded().bindings
+        # Preserve the previous interruption through retry_request's prompt
+        # restoration. Only the new failure owns the final receipt.
+        if binding_failure is not None and bindings.state.run_failed:
+            bindings.state.was_interrupted = False
         if retry.guided and (bindings.state.run_failed or bindings.state.was_interrupted):
             # The one place guidance that history has not stored is kept, so
             # the next retry sees it: stopped before it was sent, refused at
@@ -435,6 +448,10 @@ class TurnRunner:
             )
         self._tag_consumed_profile_switch()
         await self.finalize_current_run()
+        if binding_failure is not None:
+            await self._bus.publish(
+                Error(code="turn_admission_failed", message=str(binding_failure), session_id=self._session.session_id)
+            )
 
     async def _run_passes(self, request: RunRequest) -> None:
         """Run the turn's pass and, after each steer, the next one, all in this run task.
@@ -889,7 +906,11 @@ class TurnRunner:
             and task_after_pending_retry is not task_before_pending_retry
             and not task_after_pending_retry.done()
         )
-        if dropped_retry_cwd is not None and not retry_dispatched and self._fsm.state == EngineState.RUNNING:
+        if (
+            (dropped_retry_cwd is not None or task_before_pending_retry is not None)
+            and not retry_dispatched
+            and self._fsm.state == EngineState.RUNNING
+        ):
             # The pass moved PENDING_RETRY to RUNNING for a retry that will not
             # start; end in the state the pass itself reached.
             self._fsm.try_transition(Trigger.RUN_INTERRUPTED if outcome.interrupted else Trigger.RUN_COMPLETED)

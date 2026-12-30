@@ -711,7 +711,7 @@ async def test_a_dollar_pick_drops_the_session_model_and_becomes_the_default(
     _assert_defaults(engine, model=SAVED_MODEL)
 
 
-@pytest.mark.parametrize("change", ["renamed", "deleted", "sub-agent-only"])
+@pytest.mark.parametrize("change", ["renamed", "deleted", "subagent-only"])
 async def test_model_pick_after_rejected_fallback_does_not_adopt_a_reused_agent_name(
     agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: str
 ) -> None:
@@ -720,7 +720,7 @@ async def test_model_pick_after_rejected_fallback_does_not_adopt_a_reused_agent_
     engine = started.engine
     started.agents.register(replace(original, id="0123456789ac", instructions="Someone else's instructions."))
     renamed = replace(
-        original, name="Gamma", instructions="Edited instructions.", sub_agent_only=change == "sub-agent-only"
+        original, name="Gamma", instructions="Edited instructions.", sub_agent_only=change == "subagent-only"
     )
     if change != "deleted":
         started.agents.register(renamed)

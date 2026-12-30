@@ -76,6 +76,7 @@ from chrys.service.profiles.models.options import (
     lacks_anthropic_prompt_cache_option,
     with_anthropic_prompt_cache_option,
 )
+from chrys.service.profiles.models.resolver import canonical_model_id
 from chrys.service.profiles.models.schema import (
     API_STYLE_CHAT_COMPLETIONS,
     API_STYLE_RESPONSES,
@@ -101,6 +102,7 @@ _READ_ONLY_NOTICE = msg(
 
 _MODEL_SETTINGS_TITLE = msg("tui.model_config.title.settings", fallback="Model Settings")
 _VALIDATION_ERROR_TITLE = msg("tui.model_config.title.validation_error", fallback="Validation Error")
+_MODEL_BUSY = msg("tui.model_config.busy", fallback="Model profiles are being updated. Try again shortly.")
 _SAVE_ERROR_TITLE = msg("tui.model_config.title.save_error", fallback="Save Error")
 _MODEL_PROFILE_SAVED = msg("tui.model_config.saved", fallback="Model profile saved")
 _MODEL_PROFILE_FILE_MISSING = msg(
@@ -812,13 +814,15 @@ class ModelConfigScreen(BaseDialog[str]):
     ) -> None:
         self._registry = registry
         self._edits = ModelProfileEdits(registry)
-        self._global_default_profile_id = global_default_profile_id
+        self._default_selector = global_default_profile_id
         self._read_only = read_only
         self._selected_profile_id: str = ""
         # A successful Save requires a soft restart even when the global
         # default pointer is unchanged because profile fields may affect
         # the runtime-effective model.
         self._saved_anything = False
+        self._editing = False
+        self._close_after_edit = False
         self._requires_runtime_reload = False
         # Set while the prompt-caching reminder is pushed or showing: a second
         # Save pressed before it mounts would push a second reminder.
@@ -1066,6 +1070,12 @@ class ModelConfigScreen(BaseDialog[str]):
             ol.highlighted = ol.get_option_index(target_id)
         self._load_profile(target_id)
         self._apply_read_only_state()
+
+    @property
+    def _global_default_profile_id(self) -> str:
+        # Keep the file spelling for a guarded save, even when a legacy
+        # name resolves to a differently cased display label.
+        return canonical_model_id(self._registry, self._default_selector)
 
     def _listed_profiles(self) -> list[ModelProfile]:
         """The registry's profiles in the order the sidebar lists them: as a person reads their names."""
@@ -1929,14 +1939,26 @@ class ModelConfigScreen(BaseDialog[str]):
 
         profile_id = self._next_profile_id()
         profile = ModelProfile(id=profile_id, name=name)
-        await asyncio.to_thread(self._edits.save, profile)
+        await self._save_new_profile(profile)
 
-        self._populate_sidebar()
-        ol = self.query_one("#mc-list", OptionList)
-        with contextlib.suppress(OptionDoesNotExist):
-            ol.highlighted = ol.get_option_index(profile_id)
-        self._load_profile(profile_id)
-        self._update_delete_button()
+    async def _save_new_profile(self, profile: ModelProfile) -> bool:
+        if self._editing:
+            return False
+        with self._edit_in_progress():
+            try:
+                await asyncio.to_thread(self._edits.create, profile)
+            except Exception as exc:
+                if not self._selected_profile_id:
+                    self._set_form_enabled(False)
+                self._notify_save_error(exc)
+                return False
+            self._populate_sidebar()
+            ol = self.query_one("#mc-list", OptionList)
+            with contextlib.suppress(OptionDoesNotExist):
+                ol.highlighted = ol.get_option_index(profile.id)
+            self._load_profile(profile.id)
+            self._update_delete_button()
+            return True
 
     def _next_profile_id(self) -> str:
         """Generate a fresh model profile id."""
@@ -1999,15 +2021,8 @@ class ModelConfigScreen(BaseDialog[str]):
         duplicate = copy.deepcopy(source)
         duplicate.id = self._next_profile_id()
         duplicate.name = self._next_clone_name(source.name)
-        await asyncio.to_thread(self._edits.save, duplicate)
-
-        self._populate_sidebar()
-        ol = self.query_one("#mc-list", OptionList)
-        with contextlib.suppress(OptionDoesNotExist):
-            ol.highlighted = ol.get_option_index(duplicate.id)
-        self._load_profile(duplicate.id)
-        self._update_delete_button()
-        self._notify_unsupported_options(duplicate)
+        if await self._save_new_profile(duplicate):
+            self._notify_unsupported_options(duplicate)
 
     @on(Button.Pressed, "#mc-delete")
     def _on_delete(self, _event: Button.Pressed) -> None:
@@ -2052,40 +2067,42 @@ class ModelConfigScreen(BaseDialog[str]):
             return
         from chrys.service.profiles.models.schema import ModelProfile
 
-        seed = ModelProfile(id=self._next_profile_id(), name="Profile 1") if len(self._listed_profiles()) == 1 else None
-        result = await asyncio.to_thread(
-            self._edits.delete_edit, profile_id, self._global_default_profile_id, seed=seed
-        )
-        self._requires_runtime_reload = True
-        self._global_default_profile_id = result.default_id
-        if result.missing:
-            self.notify(
-                self._render_toast(_MODEL_PROFILE_FILE_MISSING.bind()),
-                title=self._render_toast(_MODEL_SETTINGS_TITLE.bind()),
-                severity="warning",
-                timeout=5,
-                markup=False,
-            )
+        # Another editor may have deleted the other profiles since F4 opened.
+        seed = ModelProfile(id=self._next_profile_id(), name="Profile 1")
+        if self._editing:
+            return
+        with self._edit_in_progress():
+            result = await asyncio.to_thread(self._edits.delete_edit, profile_id, self._default_selector, seed=seed)
+            self._requires_runtime_reload = True
+            self._default_selector = result.default_id
+            if result.missing:
+                self.notify(
+                    self._render_toast(_MODEL_PROFILE_FILE_MISSING.bind()),
+                    title=self._render_toast(_MODEL_SETTINGS_TITLE.bind()),
+                    severity="warning",
+                    timeout=5,
+                    markup=False,
+                )
 
-        if (exc := result.default_error) is not None:
-            self.notify(
-                self._render_toast(exc.display) if isinstance(exc, ConfigError) else str(exc),
-                title=self._render_toast(_SAVE_ERROR_TITLE.bind()),
-                severity="error",
-                markup=False,
-            )
-        self._populate_sidebar()
-        first = self._listed_profiles()[0].id
-        ol = self.query_one("#mc-list", OptionList)
-        with contextlib.suppress(OptionDoesNotExist):
-            ol.highlighted = ol.get_option_index(first)
-        self._load_profile(first)
-        self._update_delete_button()
+            if (exc := result.default_error) is not None:
+                self.notify(
+                    self._render_toast(exc.display) if isinstance(exc, ConfigError) else str(exc),
+                    title=self._render_toast(_SAVE_ERROR_TITLE.bind()),
+                    severity="error",
+                    markup=False,
+                )
+            self._populate_sidebar()
+            first = self._listed_profiles()[0].id
+            ol = self.query_one("#mc-list", OptionList)
+            with contextlib.suppress(OptionDoesNotExist):
+                ol.highlighted = ol.get_option_index(first)
+            self._load_profile(first)
+            self._update_delete_button()
 
     @on(Button.Pressed, "#mc-save")
-    async def _on_save(self, _event: Button.Pressed) -> None:
+    def _on_save(self, _event: Button.Pressed) -> None:
         """Save the form without changing the runtime-effective pointer."""
-        if self._read_only or self._prompt_cache_offer_open:
+        if self._read_only or self._editing or self._prompt_cache_offer_open:
             return
         errors = self._validate()
         if errors:
@@ -2100,19 +2117,31 @@ class ModelConfigScreen(BaseDialog[str]):
         if self._should_offer_prompt_cache():
             self._offer_prompt_cache()
             return
-        await self._save_and_report()
+        self._save_and_report()
 
+    def _notify_save_error(self, exc: Exception) -> None:
+        if isinstance(exc, TimeoutError):
+            message = self._render_toast(_MODEL_BUSY.bind())
+        else:
+            message = self._render_toast(exc.display) if isinstance(exc, ConfigError) else str(exc)
+        self.notify(
+            message,
+            title=self._render_toast(_SAVE_ERROR_TITLE.bind()),
+            severity="error",
+            timeout=5,
+            markup=False,
+        )
+
+    # Let the screen process Close and backdrop clicks while the writer waits.
+    # Never cancel a previous save to start another one.
+    @work(group="model-save", exit_on_error=False)
     async def _save_and_report(self) -> None:
         try:
             profile = await self._save_only()
         except Exception as exc:
-            self.notify(
-                self._render_toast(exc.display) if isinstance(exc, ConfigError) else str(exc),
-                title=self._render_toast(_SAVE_ERROR_TITLE.bind()),
-                severity="error",
-                timeout=5,
-                markup=False,
-            )
+            self._notify_save_error(exc)
+            return
+        if profile is None:
             return
         self.notify(
             self._render_toast(_MODEL_PROFILE_SAVED.bind()),
@@ -2144,7 +2173,7 @@ class ModelConfigScreen(BaseDialog[str]):
                 return
             if choice == ADD_AND_SAVE_RESULT:
                 await self._add_prompt_cache_option()
-            await self._save_and_report()
+            self._save_and_report()
 
         self._prompt_cache_offer_open = True
         self.app.push_screen(PromptCacheDialog(locale_controller=widget_locale_controller(self)), callback=_on_choice)
@@ -2178,10 +2207,45 @@ class ModelConfigScreen(BaseDialog[str]):
 
     @on(Button.Pressed, "#mc-cancel")
     def _on_cancel(self, _event: Button.Pressed) -> None:
-        self.dismiss(self._cancel_result())
+        self.action_cancel()
+
+    def _dismiss_clicked_outside(self) -> None:
+        self.action_cancel()
 
     def action_cancel(self) -> None:
-        self.dismiss(self._cancel_result())
+        if self._editing:
+            self._close_after_edit = True
+            return
+        self.dismiss_when_topmost(self._cancel_result())
+
+    @contextlib.contextmanager
+    def _edit_in_progress(self):
+        self._editing = True
+        try:
+            yield
+            # A failed save must leave the draft available for recovery.
+            if self._close_after_edit:
+                self.call_later(self.action_cancel)
+        finally:
+            self._editing = False
+            self._close_after_edit = False
+
+    @contextlib.contextmanager
+    def _pause_form_during_save(self):
+        # Keep Close available while protecting the submitted form and selection.
+        controls = [self.query_one("#mc-main")]
+        controls.extend(b for b in self.query("#mc-buttons Button") if b.id != "mc-cancel" and not b.disabled)
+        # Otherwise Textual moves focus from Save to Close, so a second Enter closes the dialog.
+        focused = self.focused
+        self.set_focus(None)
+        for control in controls:
+            control.disabled = True
+        try:
+            yield
+        finally:
+            for control in controls:
+                control.disabled = False
+            self.set_focus(focused, scroll_visible=False)
 
     def _cancel_result(self) -> str:
         """Return the dismiss result from explicit reload requirements.
@@ -2351,20 +2415,21 @@ class ModelConfigScreen(BaseDialog[str]):
 
     async def _save_only(self) -> ModelProfile | None:
         """A committed profile still requires a reload if its default write failed."""
-        if self._read_only:
+        if self._read_only or self._editing or self.dismiss_requested:
             return None
         profile = self._build_profile_from_form()
-        result = await asyncio.to_thread(self._edits.save_edit, profile, self._global_default_profile_id)
-        self._saved_anything = True
-        self._global_default_profile_id = result.default_id
-        # Refresh sidebar so a renamed profile's label reflects the new name.
-        self._populate_sidebar()
-        ol = self.query_one("#mc-list", OptionList)
-        with contextlib.suppress(OptionDoesNotExist):
-            ol.highlighted = ol.get_option_index(self._selected_profile_id)
-        if result.default_error is not None:
-            raise result.default_error
-        return profile
+        with self._edit_in_progress(), self._pause_form_during_save():
+            result = await asyncio.to_thread(self._edits.save_edit, profile, self._default_selector)
+            self._saved_anything = True
+            self._default_selector = result.default_id
+            # Refresh sidebar so a renamed profile's label reflects the new name.
+            self._populate_sidebar()
+            ol = self.query_one("#mc-list", OptionList)
+            with contextlib.suppress(OptionDoesNotExist):
+                ol.highlighted = ol.get_option_index(self._selected_profile_id)
+            if result.default_error is not None:
+                raise result.default_error
+            return profile
 
     def _notify_unsupported_options(self, profile: ModelProfile | None) -> None:
         """Surface non-blocking warnings for saved-but-unsupported option combos."""

@@ -191,7 +191,7 @@ async def build_agent(
     succeeds. A failure closes both candidate resource groups before escaping.
     """
     if profile.acp is not None:
-        raise ValueError(f"ACP profile {profile.name!r} is sub-agent-only and cannot be launched as the main agent")
+        raise ValueError(f"ACP profile {profile.name!r} is subagent-only and cannot be launched as the main agent")
 
     batch_counter = ResponseBatchCounter()
     intermediate_texts: dict[int, str] = {}
@@ -296,7 +296,11 @@ async def build_agent(
     from chrys.service.approval.judge import ApprovalJudge
     from chrys.service.llm.route_sessions import derive_llm_route_session_id
     from chrys.service.profiles.agents.registry import is_managed_agent_name
-    from chrys.service.profiles.models.resolver import resolve_for_agent, resolve_judge_profile
+    from chrys.service.profiles.models.resolver import (
+        resolve_for_agent,
+        resolve_judge_profile,
+        selectable_profile_by_id,
+    )
 
     old_coordinator = target.mutation_coordinator
     runtime_workspace = staged.workspace_plan.workspace
@@ -350,7 +354,15 @@ async def build_agent(
             )
             if manager is not staged.hook_manager:
                 staged = replace(staged, hook_manager=manager)
-        judge_fallback = resolve_for_agent(model_registry, staged.loaded.settings, profile)
+        # A peer can refresh the shared registry after the caller checked the
+        # pin. Bind the judge and main client to the same exact profile here.
+        pinned_model = None
+        pinned_id = staged.loaded.settings.model_profile_override
+        if pinned_id and session.model_profile_pinned and model_registry is not None:
+            pinned_model = selectable_profile_by_id(model_registry, pinned_id)
+            if pinned_model is None:
+                raise ValueError(f"Model profile is unavailable: {pinned_id}")
+        judge_fallback = pinned_model or resolve_for_agent(model_registry, staged.loaded.settings, profile)
         judge_profile = resolve_judge_profile(model_registry, staged.loaded.settings, judge_fallback)
         judge_session_id = derive_llm_route_session_id(
             target.session_id,
@@ -369,6 +381,7 @@ async def build_agent(
             profile=profile,
             settings=staged.loaded.settings,
             model_registry=model_registry,
+            pinned_model=pinned_model,
             workspace=runtime_workspace,
             missing_working_dirs=staged.workspace_plan.missing_working_dirs,
             workspace_folders=staged.workspace_plan.workspace_folders,
@@ -406,7 +419,7 @@ async def build_agent(
             # `icode run` holds a reply's text until it knows whether it is the final answer; the TUI and ACP stream it.
             shows_answer_text=session.surface is not SessionSurface.CLI,
             include_managed_skills=session.surface in (SessionSurface.CLI, SessionSurface.TUI),
-            # Only the TUI's chat cards show a sub-agent's answer text; `icode run` and ACP show none of it.
+            # Only the TUI's chat cards show a subagent's answer text; `icode run` and ACP show none of it.
             sub_agent_shows_answer_text=session.surface not in (SessionSurface.CLI, SessionSurface.ACP),
             pause_failed_sub_agents=session.pause_failed_sub_agents,
             async_subagents=session.async_subagents,

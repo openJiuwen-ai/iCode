@@ -205,7 +205,7 @@ def test_workflow_spill_small_quota_eviction_and_safe_degradation(tmp_path: Path
 def test_reconcile_spill_storage_maintains_workflow_catalogs_and_leaves_sub_agents_without_mirror(
     tmp_path: Path,
 ) -> None:
-    """Sub-agent spills stay in the root catalog without mirror files; emptied workflow catalogs are unlinked."""
+    """Subagent spills stay in the root catalog without mirror files; emptied workflow catalogs are unlinked."""
     quota = SpillQuota()
     sub_dir = sub_agent_dropped_turn_relative_path("coder", "scope-reconcile", 1)
     sub_result = write_spill_batch(
@@ -716,7 +716,7 @@ def test_rollback_spill_records_tolerates_projection_io_error_and_fsyncs_directo
 def test_incremental_scoped_catalog_projections_do_not_scan_full_session_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P1-7: Incremental workflow/sub-agent spill writes and rollbacks must use indexed buckets, not live_catalog_records()."""
+    """P1-7: Incremental workflow/subagent spill writes and rollbacks must use indexed buckets, not live_catalog_records()."""
     quota = SpillQuota()
     write_spill_batch(
         tmp_path,

@@ -231,7 +231,7 @@ _InvocationProse = (
     | InvocationContentAbandoned
     | InvocationAnswerWithdrawn
 )
-"""Model output a sub-agent keeps private: only its own invocation's stream shows it."""
+"""Model output a subagent keeps private: only its own invocation's stream shows it."""
 
 WORKSPACE_WARNING_CODES: frozenset[str] = frozenset(
     {
@@ -277,7 +277,7 @@ def allows_workflow_node_event(event: Event) -> bool:
     """Whether a workflow agent node's own activity may reach a headless workflow stream that asked for it.
 
     The complement of what :func:`allows_headless_event` drops for workflow-rooted invocations: tool calls,
-    retries, compaction and sub-agent lifecycle, and the node's own prose. A node's sub-agents keep their prose
+    retries, compaction and subagent lifecycle, and the node's own prose. A node's subagents keep their prose
     private, as a chat turn's do.
     """
     if not isinstance(event, InvocationEvent) or not isinstance(event, _HEADLESS_RUN_EVENT_TYPES):
@@ -718,6 +718,10 @@ class ChrysSessionHost:
         self._workspace_id = None
         self._workspace_snapshot = None
         self._started = True
+        # The first iter_retry_events call can itself drive restoration.
+        # Pin its target before the startup waiters are woken.
+        if isinstance(self._active_input, UserRetry) and self._active_input.retry_owner is None:
+            self._bind_retry_owner(self._active_input)
 
     def iter_run_events(self, message: str | UserMessage) -> AsyncIterator[Event]:
         """Compatibility iterator that raises for unsuccessful outcomes."""
@@ -741,8 +745,23 @@ class ChrysSessionHost:
                 elif raise_for_outcome:
                     self._final_text(item)
 
+    def _bind_retry_owner(self, request: UserRetry) -> None:
+        lease = self._engine.turns.turn_state.lease
+        request.session_id = self.session_id
+        request.retry_owner = (self._engine.session_generation, lease.next_run_generation, lease.conversation_revision)
+
+    def _retry_session_changed(self, request: UserMessage | UserRetry) -> bool:
+        return (
+            isinstance(request, UserRetry)
+            and request.retry_owner is not None
+            and (request.session_id != self.session_id or request.retry_owner[0] != self._engine.session_generation)
+        )
+
     async def cancel_current_turn(self) -> None:
         """Interrupt the active turn without waiting for the admission lock."""
+        if self._active_input is not None and self._retry_session_changed(self._active_input):
+            self._active_input.cancel_requested = True
+            return
         if self._engine.workflows.active_run_id is not None:
             self._engine.workflows.cancel_active()
             return
@@ -759,18 +778,22 @@ class ChrysSessionHost:
     async def _turn_events(self, command: UserMessage | UserRetry) -> AsyncGenerator[Event | TurnOutcome]:
         if self._run_lock.locked():
             raise RuntimeError("Concurrent turns are not supported for a ChrysSessionHost.")
+        request = replace(command, cancel_requested=False, admission_cancelled=False)
+        if isinstance(request, UserRetry) and self._started:
+            self._bind_retry_owner(request)
         async with (
             self._run_lock,
             self._bus.stream(*_HEADLESS_RUN_EVENT_TYPES, capacity=_TURN_EVENT_CAPACITY) as stream,
         ):
             self._last_turn_outcome = None
-            request = replace(command, cancel_requested=False, admission_cancelled=False)
             self._active_input = request
+            interrupted: bool | None = None
             admitted = False
             receipt: InputReceipt | None = None
+            prompt_session_id: str | None = None
 
             async def produce() -> None:
-                nonlocal admitted, receipt
+                nonlocal admitted, receipt, interrupted, prompt_session_id
                 try:
                     if not self._started and not request.cancel_requested:
                         try:
@@ -781,9 +804,21 @@ class ChrysSessionHost:
                     if request.cancel_requested:
                         return
                     admitted = True
-                    request.session_id = self.session_id
-                    receipt = await self._inputs.submit(request)
-                    await self._engine.wait_for_run_task()
+                    if isinstance(request, UserMessage):
+                        request.session_id = self.session_id
+                    turns = self._engine.turns
+                    lease = turns.turn_state.lease
+                    with lease.observe_submission(request) as submission:
+                        receipt = await self._inputs.submit(request)
+                        if receipt.status in ("refused", "cancelled"):
+                            return
+                        # A fresh prompt can wait for a restore during admission.
+                        # Its owner is the session that actually started the turn.
+                        if receipt.status == "started":
+                            prompt_session_id = self.session_id
+                        await turns.wait_for_run_task(submission if submission.task is not None else None)
+                        if submission.task is not None:
+                            interrupted = submission.task in lease.interrupted_tasks
                 finally:
                     stream.finish()
 
@@ -802,7 +837,7 @@ class ChrysSessionHost:
                         await producer
                     return
                 try:
-                    if not self._engine.session.shutting_down:
+                    if not self._engine.session.shutting_down and not self._retry_session_changed(request):
                         await self.cancel_current_turn()
                 finally:
                     await producer
@@ -810,7 +845,21 @@ class ChrysSessionHost:
             self._turn_stream = stream
             try:
                 async for event in stream:
-                    if not self._event_belongs_to_session(event, self.session_id, self._restore_session_id):
+                    # A slow reader may still be draining a saved turn when
+                    # the host restores even the same ID in a new generation.
+                    if isinstance(request, UserRetry) and request.retry_owner is not None:
+                        if not self._event_belongs_to_session(event, request.session_id):
+                            continue
+                        if (
+                            not request.accepted
+                            and self._retry_session_changed(request)
+                            and not (isinstance(event, Error) and event.code == "retry_owner_changed")
+                        ):
+                            continue
+                    elif prompt_session_id is not None:
+                        if event.session_id != prompt_session_id:
+                            continue
+                    elif not self._event_belongs_to_session(event, self.session_id, self._restore_session_id):
                         continue
                     if not allows_headless_event(event) or (isinstance(event, Error) and event.request_id):
                         continue
@@ -839,7 +888,9 @@ class ChrysSessionHost:
                 final=final,
                 error=error,
                 question=question,
-                cancelled=request.cancel_requested or request.admission_cancelled,
+                cancelled=interrupted
+                if interrupted is not None
+                else request.cancel_requested or request.admission_cancelled,
                 receipt=receipt,
                 retry=isinstance(request, UserRetry),
             )
@@ -1316,6 +1367,14 @@ class ChrysSessionHost:
             return Errored(error=self._question_to_error(question))
         if cancelled:
             return Cancelled(reason="Agent run was cancelled.")
+        # A refusal after deleting the live session has no session id, so
+        # the stream deliberately ignores it. The input receipt still owns it.
+        if (
+            receipt is not None
+            and isinstance(receipt.refusal, Error)
+            and receipt.refusal.refused_input in ("prompt", "retry_note")
+        ):
+            return Refused(error=receipt.refusal)
         if error is not None and error.refused_input in ("prompt", "retry_note"):
             return Refused(error=error)
         if error is not None:

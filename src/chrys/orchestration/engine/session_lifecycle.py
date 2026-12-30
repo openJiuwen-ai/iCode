@@ -260,7 +260,7 @@ _RESTORE_SERVICE_USAGE_UNKNOWN = msg(
 )
 _RESTORE_SUB_AGENTS_DISCARDED = msg(
     "restore.sub_agents_discarded",
-    fallback="{discarded} paused sub-agent(s) from a previous session were discarded: {names}",
+    fallback="{discarded} paused subagent(s) from a previous session were discarded: {names}",
 )
 _RESTORE_AGENT_PROFILE_UNRESOLVED_USING_CURRENT = msg(
     "restore.agent_profile_unresolved_using_current",
@@ -1129,6 +1129,8 @@ class SessionLifecycle:
     async def _teardown(self, *, release_lock: bool, close_mcp: bool, keep_side_answers: bool = False) -> None:
         """Gracefully shut down the engine."""
         self._session.mark_closing()
+        if release_lock:
+            await self._side_questions.hand_off_answers()
         if keep_side_answers:
             await self._side_questions.stop_running()
         else:
@@ -1815,6 +1817,7 @@ class SessionLifecycle:
                 if session_dir is not None and session_dir.is_dir():
                     try:
                         _delete_reset_session_files(session_dir)
+                        self._side_questions.forget_deleted(session_id)
                         snap_dir = session_dir / "snapshots"
                         if snap_dir.is_dir():
                             shutil.rmtree(snap_dir, ignore_errors=True)
@@ -2277,21 +2280,35 @@ class SessionLifecycle:
                             )
                         )
                         return
-                    failure = await self._delete_session_reporting(event.session_id)
-                    if failure is not None:
-                        if failure.code != "session_delete_failed":
-                            failure_message = failure.message
-                            failure_display = _CLEAR_SESSION_FAILED.bind(detail=failure_message)
-                    else:
-                        self._permits.commit_session_transition(transition_owner)
-                        await self._permits.finish_committed_session_step(
-                            lambda: self._start_fresh_session(
-                                prepared,
-                                outgoing_id=event.session_id,
-                                resume_at=resume_at,
-                                after_clear=True,
-                            )
+                    outgoing = event.session_id
+                    owner = transition_owner
+
+                    async def delete_and_restart() -> None:
+                        failure = await self._delete_active_session(outgoing)
+                        if failure is not None:
+                            if failure.code != "session_delete_failed":
+                                transition_complete(
+                                    Error(
+                                        code="session_clear_failed",
+                                        message=failure.message,
+                                        display_message=_CLEAR_SESSION_FAILED.bind(detail=failure.message),
+                                        session_id=event.session_id,
+                                    )
+                                )
+                            return
+                        self._permits.commit_session_transition(owner)
+                        await self._start_fresh_session(
+                            prepared,
+                            outgoing_id=event.session_id,
+                            resume_at=resume_at,
+                            after_clear=True,
                         )
+                        transition_complete()
+
+                    # Quiescing side questions and running end hooks already
+                    # have effects before disk deletion. Drain the whole step.
+                    await self._permits.finish_owned_session_step(delete_and_restart)
+                    return
         finally:
             self._permits.finish_session_transition(transition_owner)
         # The outer handler settles this failure after the fence is released.
@@ -3337,7 +3354,7 @@ class SessionLifecycle:
         )
         if artifact_service is not None and self._current.loaded is not None:
             paused_records = artifact_service.drain_paused_records()
-        # Repair dangling sub-agent function_calls even when drain dropped or
+        # Repair dangling subagent function_calls even when drain dropped or
         # quarantined every record (over-cap/corrupt): otherwise the parent
         # assistant call is left with no tool_result and the next turn is
         # provider-invalid. The live tool registry resolves dangling calls whose
@@ -3353,7 +3370,7 @@ class SessionLifecycle:
             if isinstance(tool_name := record.get("tool_name"), str) and tool_name
         }
         # Always attempt injection — never gate it on records/registry being
-        # non-empty. A persisted sub-agent function_call self-identifies via its
+        # non-empty. A persisted subagent function_call self-identifies via its
         # ``_chrys_tool_kind`` marker, so a dangling call must be repaired even
         # when drain lost every record AND the restored profile no longer registers
         # the tool (removed/disabled/depth-skipped). The method self-gates on the
@@ -3364,7 +3381,7 @@ class SessionLifecycle:
         restored_history_changed = restored_history_changed or injected_paused_results > 0
         if paused_records:
             logger.info(
-                "Session restore: loaded %d paused sub-agent record(s), injected %d error tool_result(s)",
+                "Session restore: loaded %d paused subagent record(s), injected %d error tool_result(s)",
                 len(paused_records),
                 injected_paused_results,
             )
@@ -3374,7 +3391,7 @@ class SessionLifecycle:
                 Warning(
                     code="sub_agents_reload_discarded",
                     message=(
-                        f"{len(paused_records)} paused sub-agent(s) from a previous session were discarded: {tool_names}"
+                        f"{len(paused_records)} paused subagent(s) from a previous session were discarded: {tool_names}"
                     ),
                     display_message=_RESTORE_SUB_AGENTS_DISCARDED.bind(
                         discarded=len(paused_records),
@@ -3402,7 +3419,7 @@ class SessionLifecycle:
             if artifact_service is not None:
                 orphaned = artifact_service.reconcile_orphaned_running_logs(self._history.messages, paused_records)
                 if orphaned:
-                    logger.info("Session restore: marked %d sub-agent audit log(s) orphaned", orphaned)
+                    logger.info("Session restore: marked %d subagent audit log(s) orphaned", orphaned)
 
             restored_history_changed = self._history.close_unfinished_turn() or restored_history_changed
             self._restore_terminal_fsm_from_history()
@@ -3416,7 +3433,7 @@ class SessionLifecycle:
             try:
                 saved = await self._writer.save_current_session(raise_on_error=bool(paused_records))
             except Exception:
-                logger.warning("Session restore: failed to save repaired session; preserving paused sub-agent records")
+                logger.warning("Session restore: failed to save repaired session; preserving paused subagent records")
             if saved and paused_records and artifact_service is not None:
                 artifact_service.finalize_restored_paused_records(paused_records)
         elif paused_records and artifact_service is not None:
@@ -3465,7 +3482,7 @@ class SessionLifecycle:
         # already bound the new ``main_usage_source_id`` before classifying it as
         # the session window — otherwise the chat panel keeps stale window tokens
         # from the previous session.  Route through the ordered chain so any
-        # pending sub-agent UsageUpdate that was in-flight before the switch can't
+        # pending subagent UsageUpdate that was in-flight before the switch can't
         # overtake this restored snapshot.
         self._usage_publisher.enqueue_usage_event(self._usage_publisher.make_usage_event(session_id=event.session_id))
         try:
@@ -3509,11 +3526,37 @@ class SessionLifecycle:
         """Handle session deletion."""
         if event.session_id is None:
             raise ValueError("This session event requires a session ID.")
-        failure = await self._delete_session_reporting(event.session_id)
+        if self._session.guard.owns(event.session_id):
+            owner = await self._permits.prepare_session_transition(
+                "delete", expected_owner=(self._session.session_id, self._permits.session_generation)
+            )
+            if owner is None:
+                await self._bus.publish(
+                    Error(code="session_busy", message="The active session changed.", session_id=event.session_id)
+                )
+                return
+            # The engine already drains the live delete on its own task.
+            try:
+                failure = await self._delete_active_session(event.session_id)
+                if failure is None:
+                    self._permits.commit_session_transition(owner, deleted=True)
+            finally:
+                self._permits.finish_session_transition(owner)
+        else:
+            failure = await self._delete_session_reporting(event.session_id)
         if failure is not None:
             await self._bus.publish(
                 Error(code=failure.code, message=failure.message, session_id=event.session_id),
             )
+
+    async def _delete_active_session(self, session_id: str) -> _SessionDeleteFailure | None:
+        # Check under the fence. A prompt still being admitted could otherwise
+        # start a turn while the caller is waiting to delete its archive.
+        lease = self._turn_state.lease
+        if lease.active_admission_count() or lease.execution_busy():
+            return _SessionDeleteFailure(code="session_busy", message="The active session is busy.")
+        with self._permits.deleting_session():
+            return await self._delete_session_reporting(session_id)
 
     async def _delete_session_reporting(self, session_id: str) -> _SessionDeleteFailure | None:
         """Delete *session_id* from disk, detaching the engine first when it is the active session.
@@ -3559,18 +3602,12 @@ class SessionLifecycle:
             self._session.detach_for_delete()
 
         delete_succeeded = False
-        # Not cancellation-safe on purpose: the delete runs in a thread and keeps
-        # going if this task is cancelled, and ``CancelledError`` skips the restore
-        # branches below, leaving the engine detached with the guard held.  The
-        # only publisher of ``SessionClear``/``SessionDelete`` is a MainScreen
-        # worker, which Textual cancels solely on app exit — and there a detached
-        # engine is exactly right: ``shutdown()`` must not save (resurrect) a
-        # session whose deletion may have just completed.  Restoring ``_session_id``
-        # blindly on cancel would do precisely that; shield-and-reconcile would only
-        # release a guard and publish an ack inside an app that is going away.
+        # The active-session caller owns this step through deletion and
+        # guard release, even when the requesting SDK task is cancelled.
         try:
             await self._persistence.delete_session(session_id, allow_active=release_current_lock)
             delete_succeeded = True
+            self._side_questions.forget_deleted(session_id)
             transition_committed()
         except TimeoutError as exc:
             if release_current_lock:
@@ -3611,5 +3648,7 @@ class SessionLifecycle:
                 otel_sink.deactivate()
             except Exception:
                 logger.exception("Failed to deactivate OTel sink after deleting session %s", session_id)
-        await self._bus.publish(SessionDeleted(session_id=session_id))
+        # A listener awaiting a cancelled dependency cannot undo the deletion
+        # or interrupt the handoff to a fresh session.
+        await self._bus.publish(SessionDeleted(session_id=session_id), isolate_handler_cancellation=True)
         return None

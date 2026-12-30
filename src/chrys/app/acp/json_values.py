@@ -7,7 +7,7 @@ fields are dumped in Python mode first), so one value JSON cannot encode fails
 the send, and a failed send inside a prompt fails the whole turn. Typed event
 fields are JSON by construction. Fields typed ``Any`` are not: tool arguments
 come back from validation as whatever the tool's parameter types are (a
-``datetime``, a ``Path``), sub-agent tool-result metadata carries the mutation
+``datetime``, a ``Path``), subagent tool-result metadata carries the mutation
 tracker's dataclasses with enum members and the raw paths of failed tool
 calls, and profile metadata keeps the dates and sets YAML parsed. Every such
 field passes through :func:`to_json_value` on its way into a payload.

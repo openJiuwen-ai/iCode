@@ -48,7 +48,7 @@ type Unbind = Callable[[], None]
 
 
 class SubAgentStatus(Enum):
-    """Lifecycle state of a single sub-agent invocation."""
+    """Lifecycle state of a single subagent invocation."""
 
     IDLE = "idle"
     RUNNING = "running"

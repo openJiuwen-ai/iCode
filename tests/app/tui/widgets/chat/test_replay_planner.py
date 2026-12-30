@@ -669,7 +669,7 @@ def test_planner_preserves_awaiting_sub_agents_marker_text() -> None:
     # text stays visible while nothing tool-shaped leaks from it.
     messages = [
         _assistant(
-            [_text("Waiting for 2 sub-agents")],
+            [_text("Waiting for 2 subagents")],
             **{HistoryMarkerKind.KEY: HistoryMarkerKind.AWAITING_SUB_AGENTS},
         ),
     ]
@@ -677,7 +677,7 @@ def test_planner_preserves_awaiting_sub_agents_marker_text() -> None:
     agent_messages = _planned_agent_messages(messages)
 
     assert _planned_tools(messages) == []
-    assert [[c.get("text") for c in entry.contents] for entry in agent_messages] == [["Waiting for 2 sub-agents"]]
+    assert [[c.get("text") for c in entry.contents] for entry in agent_messages] == [["Waiting for 2 subagents"]]
 
 
 def test_planner_carries_only_recognized_status_codes() -> None:
@@ -715,7 +715,7 @@ def test_planner_carries_only_recognized_status_codes() -> None:
 def test_planner_awaiting_status_count_comes_from_structured_ids() -> None:
     messages = [
         _assistant(
-            [_text("Awaiting 99 sub-agent(s)")],
+            [_text("Awaiting 99 subagent(s)")],
             **{
                 HistoryMarkerKind.KEY: HistoryMarkerKind.AWAITING_SUB_AGENTS,
                 HistoryMarkerKind.STATUS_CODE_KEY: HistoryMarkerKind.STATUS_AWAITING_SUB_AGENTS,
@@ -729,7 +729,7 @@ def test_planner_awaiting_status_count_comes_from_structured_ids() -> None:
     assert len(agent_messages) == 1
     assert agent_messages[0].status_code == HistoryMarkerKind.STATUS_AWAITING_SUB_AGENTS
     assert agent_messages[0].status_count == 3
-    assert agent_messages[0].contents == [_text("Awaiting 99 sub-agent(s)")]
+    assert agent_messages[0].contents == [_text("Awaiting 99 subagent(s)")]
 
 
 def test_marker_carried_file_call_does_not_consume_snapshot_cursor() -> None:

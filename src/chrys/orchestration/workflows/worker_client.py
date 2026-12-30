@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from chrys.foundation.models.ask_user import AskUserAnswer, AskUserQuestion
+from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionValidity
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.process import (
     ManagedStdioProcess,
@@ -345,6 +346,7 @@ class WorkflowWorkerClient:
         ask_handler: AskHandler | None,
         emit_handler: EmitHandler | None,
     ) -> None:
+        self.run_validity: ExecutionValidity = ALWAYS_VALID
         self._process = process
         self._bytecode_cache = bytecode_cache
         self._ask_handler = ask_handler
@@ -772,6 +774,10 @@ class WorkflowWorkerClient:
         await self._transmit(_encode(frame))
 
     async def _transmit(self, data: bytes, *, pending: _Pending | None = None) -> None:
+        # Capacity waits and the deadline task may both outlive admission.
+        # Replies and shutdown/cancel frames must still get through.
+        if pending is not None and pending.method in _ATTEMPT_METHODS:
+            self.run_validity.require_valid()
         self._account(len(data))
         if self._lost is not None:
             raise self._lost_error()

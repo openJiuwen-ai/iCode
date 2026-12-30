@@ -2122,7 +2122,7 @@ class LastWordsGenerator:
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
             # Salt with a short uuid fragment: concurrent Phase-3 rounds
-            # in the same millisecond (e.g. main agent + sub-agent) would
+            # in the same millisecond (e.g. main agent + subagent) would
             # otherwise overwrite each other's log.
             ts = datetime.now(UTC).strftime("%H%M%S_%f")[:-3]
             path = self._log_dir / f"last_words_{ts}_{uuid4().hex[:6]}.log"

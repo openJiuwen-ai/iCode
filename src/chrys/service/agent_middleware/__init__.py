@@ -4,7 +4,7 @@
 
 Provides:
 - ToolEventMiddleware: Publishes InvocationToolCallStart/InvocationToolCallResult on each tool invocation.
-- SubAgentEventMiddleware: Publishes InvocationToolCallStart/InvocationToolCallResult for sub-agent tools.
+- SubAgentEventMiddleware: Publishes InvocationToolCallStart/InvocationToolCallResult for subagent tools.
 - ApprovalMiddleware: Gates tool execution with user approval inside the
   Chrys tool loop (no snapshot/restore needed).
 - InterruptMiddleware: Checks for interrupt signals between tool calls.

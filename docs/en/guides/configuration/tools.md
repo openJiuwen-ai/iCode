@@ -26,7 +26,7 @@ Check the tool kinds your agent needs and click "Save" (changes to the active ag
 | Document Converter (PDF, Office) | Convert PDF, DOCX, PPTX, XLSX, and XLS to Markdown; extracts images from PDF/DOCX/PPTX when Filesystem Read is enabled and the model supports vision | When reading office documents or PDFs |
 | Todo List | Track multi-step tasks with a live checklist | For complex tasks on main agents only |
 
-Every agent also includes the `sleep` tool (pauses up to 3600 seconds; skippable in the TUI), so it is not listed separately. Todo List works only on main agents and should not be enabled for sub-agents or workflow nodes.
+Every agent also includes the `sleep` tool (pauses up to 3600 seconds; skippable in the TUI), so it is not listed separately. Todo List works only on main agents and should not be enabled for subagents or workflow nodes.
 
 Built-in agents ship with Web search and Web fetch off by default. Before enabling them, review [Configure web tools](./web-tools.md) for request destinations, approval behavior, and network limits.
 
@@ -70,5 +70,5 @@ Lifecycle:
 
 - **Main agent**: Commands stay running across turns in TUI and ACP sessions and stop when the session ends—new session (including `/clear`), switching or deleting the session, or quitting iCode normally (the TUI prompts before stopping them). Rolling back turns with `/rollback` stops commands started in discarded turns, but `/rollback` may not restore files a command modified after moving to the background.
 - **Unexpected exit**: On macOS and Linux, background commands may keep running if iCode crashes or is force-killed; the next TUI launch prompts whether to stop leftover commands, while restarting ACP automatically cleans up commands left by previous ACP sessions.
-- **Sub-agents, workflows, and `icode run`**: Background commands stop automatically when the sub-agent, workflow node, or `icode run` invocation finishes.
+- **Subagents, workflows, and `icode run`**: Background commands stop automatically when the subagent, workflow node, or `icode run` invocation finishes.
 - **Interrupts and detached daemons**: Interrupting the agent stops only the foreground command it is waiting on, not existing background commands. Programs that detach themselves (such as services started with `-d`) keep running after the session ends.

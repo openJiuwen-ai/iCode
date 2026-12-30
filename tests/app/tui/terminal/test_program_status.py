@@ -641,7 +641,7 @@ async def test_paused_sub_agent_without_a_name_still_blocks(monkeypatch: pytest.
         ),
     )
 
-    assert writes[-1] == _seq(f"state=blocked:app=iCode:{_msg('sub-agent failed - retry or abort')}")
+    assert writes[-1] == _seq(f"state=blocked:app=iCode:{_msg('subagent failed - retry or abort')}")
 
 
 async def test_two_paused_agents_block_until_both_resolve(monkeypatch: pytest.MonkeyPatch) -> None:

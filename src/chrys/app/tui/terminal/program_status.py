@@ -8,7 +8,7 @@ instead of the last event: ``idle`` at rest, ``working`` while a turn or
 workflow run holds the execution lease, ``blocked`` while any human decision
 is pending, ``done`` when a run finished and ``error`` when it failed. The
 pending decisions are tracked per id (approval and question request ids,
-paused sub-agent invocation ids, workflow node retries), so answering one of
+paused subagent invocation ids, workflow node retries), so answering one of
 several waits keeps the record blocked until the last one is answered, and
 another invocation's traffic cannot mask a wait that is still open. Emission
 is unconditional: feature detection is optional per the spec and benign
@@ -169,7 +169,7 @@ def _question_message(questions: tuple[AskUserQuestion, ...]) -> str:
 
 
 def _pause_message(event: InvocationPaused) -> str:
-    name = event.agent_name or "sub-agent"
+    name = event.agent_name or "subagent"
     return program_status_message(f"{name} failed - retry or abort")
 
 
@@ -177,7 +177,7 @@ class ProgramStatusReporter:
     """Derive the host terminal's root OSC 7501 record from observed facts.
 
     Waits are collected per id, so concurrent approvals, questions, paused
-    sub-agents and workflow retries coexist: the record stays ``blocked``
+    subagents and workflow retries coexist: the record stays ``blocked``
     until the last one clears, and the message always names the same wait as
     the kind. Between waits, the execution lease says ``working``; after it
     releases, a run outcome (``done``/``error``) stands until the session
@@ -275,7 +275,7 @@ class ProgramStatusReporter:
 
     async def on_invocation_message(self, event: InvocationMessage) -> None:
         # Only the chat turn's own final message completes the root record.
-        # Sub-agent finals are fragments of the parent's working turn, and
+        # Subagent finals are fragments of the parent's working turn, and
         # workflow-node traffic belongs to the workflow's record.
         if not event.is_final:
             return
@@ -353,7 +353,7 @@ class ProgramStatusReporter:
         self._refresh()
 
     async def on_invocation_paused(self, event: InvocationPaused) -> None:
-        # The sub-agent's parent tool call waits with it, so the whole run
+        # The subagent's parent tool call waits with it, so the whole run
         # blocks on this decision; kind stays absent because the protocol's
         # ``question`` means the user must type an answer, which this is not.
         self._paused_agents[event.origin] = _pause_message(event)

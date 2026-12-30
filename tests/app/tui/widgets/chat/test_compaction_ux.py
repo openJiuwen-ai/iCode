@@ -10,7 +10,7 @@ Covers the three layers added for live compaction visibility:
   group, completion routing by ``compaction_id``, dangling-card finalization
   when a run ends before ``CompactionFinished`` arrives
 * :class:`ToolGroupRegistry` / :class:`SubAgentToolCall` — the nested
-  "Compacting conversation..." line on sub-agent cards
+  "Compacting conversation..." line on subagent cards
 """
 
 from __future__ import annotations
@@ -249,7 +249,7 @@ async def test_compaction_card_completes_with_summary_collapsed_by_default() -> 
 async def test_compaction_card_success_surfaces_no_format_warning() -> None:
     """An accepted-note violation is deliberately not shown on the main
     card — the compaction succeeded, so no warning line lingers next to
-    the summary (sub-agent lines and the ACP bridge still narrate it)."""
+    the summary (subagent lines and the ACP bridge still narrate it)."""
     async with _CardApp().run_test() as pilot:
         await wait_for(
             lambda: len(pilot.app.query(CompactionCard)) == 1,
@@ -624,7 +624,7 @@ async def test_reset_for_clear_drops_compaction_tracking() -> None:
 
 
 # --------------------------------------------------------------------- #
-# Sub-agent compaction line
+# Subagent compaction line
 # --------------------------------------------------------------------- #
 
 
@@ -647,7 +647,7 @@ async def test_sub_agent_compaction_line_renders_running_then_completed() -> Non
         await wait_for(
             lambda: len(surface.query(CompactionCard)) == 1,
             pilot=pilot,
-            description="running sub-agent compaction detail",
+            description="running subagent compaction detail",
         )
 
         entry = tool._inner_tools["compaction:c-1"]
@@ -688,7 +688,7 @@ async def test_sub_agent_compaction_line_failure_states() -> None:
         await wait_for(
             lambda: len(surface.query(CompactionCard)) == 2,
             pilot=pilot,
-            description="failed and canceled sub-agent compaction details",
+            description="failed and canceled subagent compaction details",
         )
         cards = list(surface.query(CompactionCard))
         assert [card.status for card in cards] == ["failed", "canceled"]
@@ -702,7 +702,7 @@ async def test_sub_agent_compaction_line_failure_states() -> None:
         await wait_for(
             lambda: len(surface.query(CompactionCard)) == 3,
             pilot=pilot,
-            description="third sub-agent compaction detail",
+            description="third subagent compaction detail",
         )
         cards = list(surface.query(CompactionCard))
         assert cards[-1].status == "failed"
@@ -716,7 +716,7 @@ async def test_sub_agent_compaction_card_matches_main_surface_for_accepted_forma
         await wait_for(
             lambda: len(pilot.app.query(SubAgentToolCall)) == 1,
             pilot=pilot,
-            description="sub-agent card mounted",
+            description="subagent card mounted",
         )
         tool = pilot.app.query_one(SubAgentToolCall)
 
@@ -726,7 +726,7 @@ async def test_sub_agent_compaction_card_matches_main_surface_for_accepted_forma
         await wait_for(
             lambda: len(surface.query(CompactionCard)) == 1 and surface.query_one(CompactionCard).status == "ok",
             pilot=pilot,
-            description="completed sub-agent compaction detail",
+            description="completed subagent compaction detail",
         )
 
         card = surface.query_one(CompactionCard)
@@ -811,7 +811,7 @@ def test_registry_routes_committed_signal_to_retired_card_after_end_group() -> N
 
 
 def test_registry_routes_interleaved_parallel_sub_agent_compactions() -> None:
-    """Two same-name sub-agents compacting in parallel must not cross-route.
+    """Two same-name subagents compacting in parallel must not cross-route.
 
     Mirrors the real event order: ``InvocationStarted`` links each
     invocation to its widget before any compaction event exists, so the

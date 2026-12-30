@@ -272,7 +272,7 @@ def _sub_agent_cards(bus: EventBus) -> FunctionMiddleware:
     )
 
 
-@pytest.mark.parametrize("cards", [_main_turn_cards, _sub_agent_cards], ids=["main-turn", "sub-agent"])
+@pytest.mark.parametrize("cards", [_main_turn_cards, _sub_agent_cards], ids=["main-turn", "subagent"])
 @pytest.mark.parametrize(
     ("tools", "model_reads"),
     [

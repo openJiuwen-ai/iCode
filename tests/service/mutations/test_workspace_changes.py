@@ -1290,7 +1290,7 @@ def test_foreign_writes_absorbed_by_baseline_still_reported_as_peer_changes(tmp_
     assert 'modified: "edited.txt"' in notice
     assert 'deleted: "src.txt"' in notice
     assert 'moved: "dst.txt"' in notice
-    assert "Changed by you or your sub-agents:" not in notice
+    assert "Changed by you or your subagents:" not in notice
     assert "Changed outside your tool calls" not in notice
     assert "Re-read externally changed files" in notice
 
@@ -1389,7 +1389,7 @@ def test_retry_boundary_surfaces_contested_row_as_peer_change(tmp_path: Path) ->
     assert notice is not None
     assert "Changed by another session working in this workspace:" in notice
     assert 'modified: "ours.txt"' in notice
-    assert "Changed by you or your sub-agents:" not in notice
+    assert "Changed by you or your subagents:" not in notice
     assert "Re-read externally changed files" in notice
 
 
@@ -1416,7 +1416,7 @@ def test_retry_boundary_surfaces_truncated_detection(tmp_path: Path) -> None:
     )
     assert notice is not None
     assert "Some agent file changes could not be determined completely." in notice
-    assert "Changed by you or your sub-agents:" not in notice
+    assert "Changed by you or your subagents:" not in notice
 
 
 def test_truncated_contested_agent_row_keeps_peer_fallback(tmp_path: Path) -> None:
@@ -1632,7 +1632,7 @@ def test_net_zero_contested_row_surfaces_as_peer_change(tmp_path: Path) -> None:
         latest_agent_turn=1,
     )
     assert notice is not None
-    assert "Changed by you or your sub-agents:" not in notice
+    assert "Changed by you or your subagents:" not in notice
     assert "Changed by another session working in this workspace:" in notice
     assert 'modified: "ours.txt"' in notice
 

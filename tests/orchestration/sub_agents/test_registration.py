@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Which sub-agent references become tools is decided once, for the chat and workflow builders alike."""
+"""Which subagent references become tools is decided once, for the chat and workflow builders alike."""
 
 from __future__ import annotations
 

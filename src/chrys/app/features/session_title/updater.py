@@ -319,7 +319,7 @@ class SessionTitleUpdater:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        task = loop.create_task(self._refresh_generated_title(engine, session_id))
+        task = loop.create_task(self._refresh_generated_title(engine, session_id, engine.session_generation))
         self._task = task
         self._tasks.add(task)
         task.add_done_callback(self._on_task_done)
@@ -444,7 +444,9 @@ class SessionTitleUpdater:
         except Exception:
             return False
 
-    async def _refresh_generated_title(self, engine: AgentEngine, session_id: str) -> None:
+    async def _refresh_generated_title(
+        self, engine: AgentEngine, session_id: str, session_generation: int | None = None
+    ) -> None:
         store = self._state_store
         if store is None:
             return
@@ -455,7 +457,10 @@ class SessionTitleUpdater:
         # the same history manager in place, so neither is sufficient.  The
         # message-count snapshot additionally invalidates on same-session
         # history rewrites.
-        session_generation = engine.session_generation
+        if session_generation is None:
+            session_generation = engine.session_generation
+        if engine.session_generation != session_generation or engine.session_id != session_id:
+            return
         # Pinned with the generation, and for the same reason: the recorder
         # this resolves is rebound by every session switch, and the title
         # call belongs to the session whose transcript it summarizes rather
@@ -476,6 +481,12 @@ class SessionTitleUpdater:
             # handled read failures.  Fail closed: the former cannot persist
             # a generated title, while the latter hides the incumbent title.
             logger.debug("Session metadata unavailable for title refresh: %s", session_id)
+            return
+        if (
+            not self._engine_is_current_and_idle(engine, session_id)
+            or engine.session_generation != session_generation
+            or len(engine.history_messages) != history_length
+        ):
             return
         if meta.custom_title:
             # A custom title disables auto-generated refreshes while set.
@@ -550,6 +561,7 @@ class SessionTitleUpdater:
         from chrys.service.llm.route_sessions import derive_llm_route_session_id
         from chrys.service.profiles.models.options import effective_chat_options
 
+        generation = engine.session_generation
         route_session_id = derive_llm_route_session_id(
             session_id,
             route_kind="session-title",
@@ -567,6 +579,8 @@ class SessionTitleUpdater:
         async with self._leased_client(
             profile, route_session_id=route_session_id, session_id=session_id, session_dir=engine.session_dir
         ) as client:
+            if engine.session_generation != generation or not self._engine_is_current_and_idle(engine, session_id):
+                return ""
             # The title call is a side call of the session: attribute its
             # exchange to the title generator, not the main agent.
             with side_call_scope(ActorRole.TITLE_GEN, context=trajectory):

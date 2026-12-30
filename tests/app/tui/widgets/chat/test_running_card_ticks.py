@@ -400,7 +400,7 @@ async def test_sub_agent_compaction_progress_reaches_its_detail_through_the_bus(
         await wait_for(lambda: bool(detail.query(CompactionCard)))
         card = detail.query_one(CompactionCard)
         title = card.query_one(CompactionCardTitle)
-        await wait_for(lambda: "(125 tokens)" in title.render().plain, description="sub-agent compaction count")
+        await wait_for(lambda: "(125 tokens)" in title.render().plain, description="subagent compaction count")
 
         await bus.publish(
             InvocationCompactionFinished(
@@ -408,7 +408,7 @@ async def test_sub_agent_compaction_progress_reaches_its_detail_through_the_bus(
             ),
             raise_handler_errors=True,
         )
-        await wait_for(lambda: card.status == "ok", description="sub-agent compaction finished")
+        await wait_for(lambda: card.status == "ok", description="subagent compaction finished")
         await bus.publish(progress, raise_handler_errors=True)
         assert card.progress is None
         assert "Conversation summarized" in title.render().plain

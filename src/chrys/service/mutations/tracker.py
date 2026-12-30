@@ -140,6 +140,8 @@ def _latest_entry_write(path: str, newest_first: Iterable[FileMutation]) -> File
     """An intervening write may have used another spelling of this directory entry."""
     key = spelling_key(path)
     for row in newest_first:
+        if _observed_absence_only(row):
+            continue
         if row.path == path or (spelling_key(row.path) == key and same_directory_entry(row.path, path)):
             return row
     return None
@@ -152,7 +154,9 @@ def _prior_version(row: FileMutation | None, original: FileSnapshot | None) -> t
     return (original.content_hash, original.is_symlink) if original else (None, False)
 
 
-def _guarded_landings(log: MutationLog, aliases: dict[str, str], indices: set[int]) -> Iterable[tuple[int, str]]:
+def _guarded_landings(
+    log: MutationLog, aliases: dict[str, str], indices: set[int], store: SnapshotStore
+) -> Iterable[tuple[int, str]]:
     """Guard writes and intervening edits observed by a later no-op file tool."""
     previous: dict[str, ShellEndpoint] = {}
     for period in sorted(log.periods, key=lambda p: p.period_index):
@@ -178,14 +182,22 @@ def _guarded_landings(log: MutationLog, aliases: dict[str, str], indices: set[in
                 if not chat:
                     continue
                 if row.proves_no_change:
-                    # A cancelled edit has no post-write type observation.
-                    # Compare its captured input to the last actual write.
                     prior = previous.get(name)
+                    if prior is None:
+                        continue
                     snap = log.snapshots.get(MutationLog.snapshot_key(row.path, index))
-                    if prior is None or (
+                    if snap is None:
+                        # A rejected edit or a failed publication has no backup
+                        # of any intervening edits. Check the last real output.
+                        current = store.probe(row.path)
+                        if current.skip_reason is None and prior == ShellEndpoint(
+                            current.content_hash, current.is_symlink
+                        ):
+                            continue
+                    elif (
                         prior.digest == row.before_hash
                         and prior.is_symlink == row.before_symlink
-                        and (snap is None or prior.matches(snap))
+                        and prior.matches(snap)
                     ):
                         continue
             yield index, row.path
@@ -616,14 +628,14 @@ class MutationTracker:
             snapshot = self._log.snapshots.get(key)
             if snapshot is not None and not snapshot.existed and not snapshot.from_before_unbacked_move:
                 if fallback is None:
-                    self._drop_missing_snapshot(path, key)
+                    self._drop_unused_snapshot(path, key)
                 else:
                     self._register_snapshot(fallback, key=key)
                     if self._last_known_hash.get(path) is None and self._last_known_skip.get(path) is None:
                         self._last_known_hash[path] = fallback.content_hash
                         self._last_known_skip[path] = fallback.skip_reason
 
-    def _drop_missing_snapshot(self, path: str, key: str) -> None:
+    def _drop_unused_snapshot(self, path: str, key: str) -> None:
         del self._log.snapshots[key]
         self._snapshotted.discard(key)
         self._last_known_hash.pop(path, None)
@@ -932,7 +944,9 @@ class MutationTracker:
                 and key == MutationLog.snapshot_key(s.path, s.period_index)
             }
             discarded = {turn.turn_id for turn in self._log.turns if turn.turn_id > target_turn}
-            landings = {aliases.get(path, path) for _, path in _guarded_landings(self._log, aliases, discarded)}
+            landings = {
+                aliases.get(path, path) for _, path in _guarded_landings(self._log, aliases, discarded, self._store)
+            }
             if permanent or landings:
                 for key, raw in snapshots.items():
                     snap = FileSnapshot.from_dict(raw)
@@ -1112,6 +1126,7 @@ class MutationTracker:
                 timestamp=time.time(),
                 old_path=old_norm,
                 before_symlink=before_symlink,
+                provisional_snapshot=snap if file_tool and not already_snapshotted else None,
                 before_hash=before_hash,
                 before_skip=before_skip,
                 provenance=provenance,
@@ -1129,17 +1144,34 @@ class MutationTracker:
 
             return mutation
 
+    def record_unpublished_file(self, row: FileMutation) -> None:
+        """Retain the tool occurrence without registering a rollback snapshot or changing a shell observation."""
+        with self._state_lock:
+            period = self.current_period
+            if period is None:
+                return
+            row.t_end = time.time()
+            period.mutations.append(row)
+            self._index_parents(row)
+
     def settle_unexecuted(self, mutation: FileMutation) -> None:
         """Keep a replay slot for a file tool that never ran."""
-        self._settle_unwritten_file(mutation, discard_failed_create=False)
+        self._settle_unwritten_file(mutation, failed_publication=False)
 
     def settle_failed_publication(self, mutation: FileMutation) -> None:
-        """Discard a failed exclusive create when it owns the missing baseline."""
-        self._settle_unwritten_file(mutation, discard_failed_create=True)
+        """Release the attempted publication's own baseline, retaining earlier writes."""
+        self._settle_unwritten_file(mutation, failed_publication=True)
 
-    def _settle_unwritten_file(self, mutation: FileMutation, *, discard_failed_create: bool) -> None:
+    def _settle_unwritten_file(self, mutation: FileMutation, *, failed_publication: bool) -> None:
         with self._state_lock:
             self._adopt_shell_captures()
+            if failed_publication and mutation.before_skip is not None:
+                # An atomic replace that never happened proves no change
+                # even when we could not back up the source. Keep only the
+                # replay slot, as for a write withdrawn before publication.
+                mutation.before_hash = None
+                mutation.before_skip = None
+                mutation.before_symlink = False
             mutation.after_hash = mutation.before_hash
             mutation.after_symlink = mutation.before_symlink
             mutation.after_skip = mutation.before_skip
@@ -1148,16 +1180,32 @@ class MutationTracker:
             # A skipped write or edit cannot establish absence for a later
             # edit. A peer may create the file before that edit starts.
             period = self.current_period
-            if period is None or mutation.before_hash is not None or mutation.before_skip is not None:
+            provisional, mutation.provisional_snapshot = mutation.provisional_snapshot, None
+            if period is None or mutation.before_skip is not None:
                 return
             path = mutation.path
             key = MutationLog.snapshot_key(path, period.period_index)
             snapshot = self._log.snapshots.get(key)
-            if snapshot is None or snapshot.existed or snapshot.from_before_unbacked_move:
+            if snapshot is None or snapshot.from_before_unbacked_move:
+                return
+            if snapshot.existed:
+                # Keep the no-op replay row, but let a retry after a conflict
+                # back up the peer's version rather than the rejected one.
+                if (
+                    failed_publication
+                    and snapshot is provisional
+                    and not any(path in capture.before for capture in self._pending_shell_captures)
+                    and not any(
+                        path in (row.path, row.old_path) and not row.proves_no_change for row in period.mutations
+                    )
+                ):
+                    self._drop_unused_snapshot(path, key)
+                return
+            if mutation.before_hash is not None:
                 return
 
             slot = None
-            failed_create = discard_failed_create and mutation.operation is MutationOp.CREATE
+            failed_create = failed_publication and mutation.operation is MutationOp.CREATE
             sole_row = True
             for index, row in enumerate(period.mutations):
                 if row is mutation:
@@ -1168,7 +1216,7 @@ class MutationTracker:
                     sole_row = False
             if slot is None:
                 return
-            self._drop_missing_snapshot(path, key)
+            self._drop_unused_snapshot(path, key)
             if failed_create and sole_row:
                 del period.mutations[slot]
             for capture in self._pending_shell_captures:
@@ -1213,6 +1261,7 @@ class MutationTracker:
         mutation.after_revision = after.revision
         mutation.after_skip = after.skip_reason
         mutation.settled = settled
+        mutation.provisional_snapshot = None
         # A detector's DELETE is a candidate, not proof of absence:
         # refs can move without touching the worktree, and filesystem
         # probes can fail. Only an observed missing endpoint is deleted.
@@ -1624,8 +1673,8 @@ class MutationTracker:
             periods = [period for period in self._log.periods if period.period_index == period_index]
             return self._summarize_periods(periods)
 
-    def get_session_file_summary(self) -> dict[str, FileHashDiff]:
-        """Return per-file ``{path: FileHashDiff}`` aggregated across all turns.
+    def get_session_file_summary(self, *, after_turn: int | None = None) -> dict[str, FileHashDiff]:
+        """Return net changes across the session, or just the chat turns after a checkpoint.
 
         - ``before``: file state at the start of the *first* turn that
           touched the file (i.e. its pre-session state).  ``None`` means
@@ -1655,11 +1704,12 @@ class MutationTracker:
         ``inferred`` badges are set on the surviving entries.
         """
         with self._state_lock:
-            return {
-                path: diff for path, diff in self._summarize_periods(self._log.periods).items() if not diff.is_net_zero
-            }
+            periods = self._log.periods
+            if after_turn is not None:
+                periods = [turn for turn in self._log.turns if turn.turn_id > after_turn]
+            return {path: diff for path, diff in self._summarize_periods(periods).items() if not diff.is_net_zero}
 
-    def _summarize_periods(self, periods: list[MutationPeriod]) -> dict[str, FileHashDiff]:
+    def _summarize_periods(self, periods: Iterable[MutationPeriod]) -> dict[str, FileHashDiff]:
         """One fold for both period and session summaries, including MOVE sources."""
         with self._state_lock:
             result: dict[str, FileHashDiff] = {}
@@ -1700,7 +1750,12 @@ class MutationTracker:
                             before=old_before, after=None, before_skip=old_before_skip
                         )
                         continue
-                    if _observed_absence_only(m):
+                    # A rejected publication can keep its before/after hashes
+                    # for replay while releasing its provisional baseline.
+                    if _observed_absence_only(m) or (
+                        m.proves_no_change
+                        and MutationLog.snapshot_key(m.path, turn.period_index) not in self._log.snapshots
+                    ):
                         continue
                     # A denied or interrupted edit can observe a temporary
                     # version without changing it. Keep the last real change
@@ -1944,6 +1999,15 @@ class MutationTracker:
                         and not previous[path].matches(snap)
                     ):
                         preserve(snap)
+                    elif (
+                        m.source in (MutationSource.WRITE_FILE, MutationSource.EDIT_FILE)
+                        and m.proves_no_change
+                        and m.after_parent is None
+                        and m.restored_endpoint is None
+                    ):
+                        # An unpublished attempt is no proof that the previous
+                        # output is still on disk. Recheck it at restore time.
+                        endpoints.setdefault(path, previous[path])
                 # An unchanged first write can supply the earliest snapshot.
                 # Keep its baseline until a tool actually changes the path.
                 if path not in previous or not m.proves_no_change:
@@ -2152,7 +2216,7 @@ class MutationTracker:
             if omitted:
                 history = _rollback_aliases(self._log.periods)
                 selected = {history.get(path, path): path for path in earliest}
-                for index, raw in _guarded_landings(self._log, history, omitted):
+                for index, raw in _guarded_landings(self._log, history, omitted, self._store):
                     name = selected.get(history.get(raw, raw))
                     if name and earliest[name].period_index < index:
                         unverified.add(name)
@@ -2534,7 +2598,9 @@ class MutationTracker:
                 for key, value in _rollback_aliases(self._log.periods).items()
                 if not reserved(key) and not reserved(value)
             }
-            landings = {path for _, path in _guarded_landings(self._log, aliases, turn_ids) if not reserved(path)}
+            landings = {
+                path for _, path in _guarded_landings(self._log, aliases, turn_ids, self._store) if not reserved(path)
+            }
             results = self._restore_plan(
                 plan, only_paths, blob_contents=blob_contents, discard=True, recovery_paths=recovery_paths
             )

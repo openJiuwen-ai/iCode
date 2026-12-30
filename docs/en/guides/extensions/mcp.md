@@ -119,7 +119,7 @@ If testing or loading fails:
 
 ## Reconnect with /reload
 
-Running `/reload` while idle attempts a fresh connection to every enabled MCP server used by the current agent and its sub-agents, handling each server independently:
+Running `/reload` while idle attempts a fresh connection to every enabled MCP server used by the current agent and its subagents, handling each server independently:
 
 - On success, iCode switches to the new connection, closes the old one, and picks up updated tools, prompt templates, and instructions on the next request. Note that reconnecting starts a new server session, which may reset remote state such as open browser pages or logins.
 - On failure, iCode keeps the existing connection if the server's configuration did not change and the old connection still responds; otherwise the server becomes unavailable and its tools are removed until you fix the issue and run `/reload` again.

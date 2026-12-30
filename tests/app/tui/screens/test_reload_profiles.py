@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from contextlib import contextmanager
 
 import pytest
 from textual.widget import Widget
@@ -464,3 +466,131 @@ async def test_reload_follows_the_user_file_when_a_builtin_is_revealed_and_rejec
         await session.bus.publish(ev.SessionNew(), raise_handler_errors=True)
         assert session.engine.session.agent_profile.name == "Code"
         await ask_after_reload(session, "continue with the fallback")
+
+
+@contextmanager
+def _hold_save_step(monkeypatch, owner, step):
+    """Pause the writer at a known step without racing the profile or settings lock timeout."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    def held(*args, **kwargs):
+        entered.set()
+        if not release.wait(ENGINE_TURN_TIMEOUT):
+            raise TimeoutError(f"Test did not release {step.__name__}")
+        return step(*args, **kwargs)
+
+    monkeypatch.setattr(owner, step.__name__, held)
+    try:
+        yield entered
+    finally:
+        release.set()
+
+
+async def _close_during_save(session, dialog, close):
+    if close == "escape":
+        await session.pilot.press("escape")
+    else:
+        await click_when_settled(session.pilot, "#mc-cancel" if close == "button" else dialog)
+    await wait_for(lambda: dialog._close_after_edit, pilot=session.pilot, description="pending close during save")
+    assert session.app.screen is dialog
+
+
+@pytest.mark.parametrize("close", ["escape", "button", "backdrop"])
+async def test_close_during_save_waits_for_settings_and_reloads_once(agent_engine, tmp_path, monkeypatch, close):
+    from textual.widgets import Button
+
+    from chrys.service.profiles.models import env_bridge
+    from chrys.service.profiles.models.loader import stored_profile
+
+    settings_path()
+    models = _models_on_disk()
+    path = models.directory / f"{MAIN_MODEL}.yaml"
+    activate_model_profile(MAIN_MODEL)
+    async with running_session(agent_engine, tmp_path, monkeypatch, models=models) as session:
+        await session.pilot.press("f4")
+        dialog = await models_page(session)
+        dialog.query_one("#mc-read-timeout", Input).value = "177"
+        with _hold_save_step(monkeypatch, env_bridge, env_bridge.set_global_default_profile_id) as writing_default:
+            dialog.query_one("#mc-save", Button).press()
+            await wait_for(writing_default.is_set, description="settings write started")
+            assert models.get(MAIN_MODEL).http_read_timeout == 177
+            await _close_during_save(session, dialog, close)
+        await wait_for(
+            lambda: session.seen.of(ev.SettingsReloaded), timeout=ENGINE_TURN_TIMEOUT, description="reload complete"
+        )
+        await ask_after_reload(session, "check model applied")
+        assert (
+            session.engine.current.manifest.active_profile.http_read_timeout
+            == stored_profile(path).http_read_timeout
+            == 177
+        )
+        assert len(session.seen.of(ev.SettingsReloaded)) == 1
+
+
+@pytest.mark.parametrize("close", ["escape", "button", "backdrop"])
+async def test_close_during_conflicting_save_keeps_the_model_draft(agent_engine, tmp_path, monkeypatch, close):
+    from dataclasses import replace
+
+    from textual.widgets import Button
+
+    from chrys.service.profiles.models import serializer
+    from chrys.service.profiles.models.loader import stored_profile
+    from tests.app.tui.screens._model_config_support import _capture_notifications
+
+    models = _models_on_disk()
+    activate_model_profile(MAIN_MODEL)
+    async with running_session(agent_engine, tmp_path, monkeypatch, models=models) as session:
+        await session.pilot.press("f4")
+        dialog = await models_page(session)
+        captured = _capture_notifications(dialog)
+        dialog.query_one("#mc-read-timeout", Input).value = "177"
+        with _hold_save_step(monkeypatch, dialog._edits, dialog._edits.save_edit) as saving:
+            save = dialog.query_one("#mc-save", Button)
+            await click_when_settled(session.pilot, save)
+            await wait_for(saving.is_set, description="save started")
+            peer = replace(models.get(MAIN_MODEL), name="Peer change")
+            path = serializer.save_profile(peer)
+            assert save.disabled
+            assert dialog.query_one("#mc-list").is_disabled
+            await session.pilot.press("enter")
+            assert not dialog._close_after_edit
+            await _close_during_save(session, dialog, close)
+        await wait_for(lambda: bool(captured), pilot=session.pilot, description="save conflict")
+        await session.pilot.pause()
+        assert len(captured) == 1
+        assert "changed on disk" in captured[0][1]
+        assert stored_profile(path) == peer
+        assert session.app.screen is dialog
+        assert not dialog.query_one("#mc-list").is_disabled
+        assert not save.disabled
+        assert save.has_focus
+        assert dialog.query_one("#mc-read-timeout", Input).value == "177"
+        await session.pilot.press("escape")
+        await wait_for(lambda: session.app.screen is session.main, description="explicit close")
+        assert not session.seen.of(ev.SettingsReloaded)
+
+
+async def test_editor_pins_legacy_case_insensitive_file_default_on_rename(agent_engine, tmp_path, monkeypatch):
+    from chrys.foundation.config.settings import Settings
+    from chrys.service.profiles.models.env_bridge import get_global_default_profile_id
+
+    settings_path()
+    models = _models_on_disk()
+    activate_model_profile("mAiN")
+    settings = Settings(model_profile="mAiN", workspace_change_notice=False)
+    async with running_session(agent_engine, tmp_path, monkeypatch, models=models, settings=settings) as session:
+        await session.pilot.press("f4")
+        dialog = await models_page(session)
+        assert dialog._selected_profile_id == MAIN_MODEL
+        dialog.query_one("#mc-name", Input).value = "Renamed"
+        await dialog._save_only()
+        assert get_global_default_profile_id() == MAIN_MODEL
+        await session.pilot.press("escape")
+        await wait_for(
+            lambda: session.seen.of(ev.SettingsReloaded),
+            timeout=ENGINE_TURN_TIMEOUT,
+            description="renamed profile reloaded",
+        )
+        await ask_after_reload(session, "same model after rename")
+        assert session.builds.profiles[-1] == MAIN_MODEL

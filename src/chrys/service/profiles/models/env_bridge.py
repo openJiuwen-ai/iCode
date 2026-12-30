@@ -44,11 +44,15 @@ one httpx reads.
 _URL_SCHEME_PREFIX = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 
 
-def _persist_pointer(profile_id: str) -> None:
+def _persist_pointer(profile_id: str, *, expected_models: frozenset[str] | None = None) -> None:
     """Store the durable pointer value; an empty selection removes the key."""
     if ":model/" in profile_id:
         raise ValueError("Select managed models in the session only.")
-    result = persist({MODEL_POINTER_KEY: profile_id}) if profile_id else persist({}, remove=(MODEL_POINTER_KEY,))
+    result = persist(
+        {MODEL_POINTER_KEY: profile_id} if profile_id else {},
+        remove=() if profile_id else (MODEL_POINTER_KEY,),
+        expected_models=expected_models,
+    )
     result.require_saved()
 
 
@@ -58,9 +62,9 @@ def activate_model_profile(profile_id: str) -> None:
     set_model_pointer(profile_id, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))
 
 
-def set_global_default_profile_id(profile_id: str) -> None:
+def set_global_default_profile_id(profile_id: str, *, expected_models: frozenset[str] | None = None) -> None:
     """Persist the process-independent default profile without changing this process."""
-    _persist_pointer(profile_id)
+    _persist_pointer(profile_id, expected_models=expected_models)
 
 
 def get_global_default_profile_id() -> str:

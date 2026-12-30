@@ -33,7 +33,7 @@ from chrys.service.state.serializers import deserialize_state, serialize_message
 from chrys.service.trajectory.state import TurnRecord, turn_records
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
     from chrys.kernel import Message
     from chrys.service.context.providers.history import CompressedBlock
@@ -268,25 +268,57 @@ def _is_legacy_numeric_snapshot_name(path: Path) -> bool:
 
 def snapshot_target(path: Path) -> tuple[int | None, SnapshotAgent | None]:
     """Read both preflight facts in the same scan. Publication rechecks them under the write lock."""
+    return _snapshot_facts(path)[:2]
+
+
+def intermediate_rollback_notices(
+    session_dir: Path | None, session_id: str, target: int, current: int
+) -> Iterator[tuple[int, object]]:
+    """Only reopen intervening checkpoints flagged by the existing target scan."""
+    if current <= target + 1:
+        return
+    for path in rollback_snapshot_paths(session_dir):
+        turn, _, has_notices = _snapshot_facts(path)
+        if not has_notices or turn is None or not target < turn < current:
+            continue
+        try:
+            _, raw = read_session_envelope(path)
+            envelope = validated_checkpoint(raw)
+            if envelope is None or not same_session_id(envelope["meta"].get("session_id"), session_id):
+                continue
+            state = envelope.get("state", {})
+            if _payload_turn(state) == turn:
+                yield turn, state.get("chrys_workspace_baseline")
+        except OSError, ValueError, RecursionError:
+            logger.debug("Cannot recover rollback reminders from %s", path, exc_info=True)
+
+
+def _snapshot_facts(path: Path) -> tuple[int | None, SnapshotAgent | None, bool]:
     try:
         stat = path.stat()
     except OSError:
-        return None, None
+        return None, None, False
     return _cached_snapshot_target(path, stat.st_mtime_ns, stat.st_size)
 
 
 @cache
-def _cached_snapshot_target(path: Path, mtime_ns: int, size: int) -> tuple[int | None, SnapshotAgent | None]:
+def _cached_snapshot_target(path: Path, mtime_ns: int, size: int) -> tuple[int | None, SnapshotAgent | None, bool]:
     # A replaced whole-file snapshot gets a new key, including when its turn number is reused.
     _ = mtime_ns, size
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except ValueError, OSError, RecursionError:
-        return None, None
+        return None, None, False
     if not isinstance(raw, dict):
-        return None, None
+        return None, None, False
     state = raw.get("state")
-    return _payload_turn(state if isinstance(state, dict) else raw), _snapshot_agent(raw.get("meta"), state)
+    baseline = state.get("chrys_workspace_baseline") if isinstance(state, dict) else None
+    has_notices = isinstance(baseline, dict) and bool(baseline.get("pending_safety"))
+    return (
+        _payload_turn(state if isinstance(state, dict) else raw),
+        _snapshot_agent(raw.get("meta"), state),
+        has_notices,
+    )
 
 
 def _payload_turn(state: dict[str, object]) -> int | None:

@@ -630,8 +630,8 @@ async def test_cleanup_empty_session_dir_preserves_restorable_rollback_snapshots
 async def test_cleanup_empty_session_dir_preserves_sub_agent_artifacts(tmp_path: Path, relative_path: str) -> None:
     store = JsonFileStateStore(tmp_path)
     engine = assemble_agent_engine(EventBus(), settings=Settings(), state_store=store)
-    engine.session.session_id = "sub-agent-only"
-    session_dir = store.session_dir("sub-agent-only")
+    engine.session.session_id = "subagent-only"
+    session_dir = store.session_dir("subagent-only")
     artifact = session_dir / relative_path
     artifact.parent.mkdir(parents=True)
     artifact.write_text("{}", encoding="utf-8")

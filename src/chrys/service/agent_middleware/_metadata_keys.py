@@ -61,7 +61,7 @@ _CALL_ID_KEY = "_chrys_call_id"
 """Metadata key carrying the chrys tool-call id.
 
 ``ToolEventMiddleware`` mints the id at the start of every invocation
-and writes it here so downstream middleware (hooks, approval, sub-agent
+and writes it here so downstream middleware (hooks, approval, subagent
 correlation) and persisted ``ToolCallStart`` / ``ToolCallResult``
 events all agree on the same identifier.  Always 12 lower-hex chars
 (see :data:`_SHORT_ID_LEN`).

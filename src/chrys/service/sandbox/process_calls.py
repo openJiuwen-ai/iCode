@@ -5,7 +5,7 @@
 Each call runs in its session's scope: files it opens and programs it starts
 are confined to the workspace and the session's grants. A path the call names
 outside them is either readable for this turn (the person named it in their
-own message), granted after asking (manual approval, not for sub-agents), or
+own message), granted after asking (manual approval, not for subagents), or
 refused before the tool runs. Refusals the kernel made while the tool ran are
 reported afterwards, to the session's trajectory and to the frontends.
 """
@@ -59,7 +59,7 @@ class SandboxToolCalls:
         roots = host.workspace_roots or ([host.workspace_cwd] if host.workspace_cwd else [])
         scope = sandbox_reads.scope_for(host.session_id, roots, host.workspace_cwd)
         call_id = host.tool_call_id(context)
-        # Sub-agents (can_request=False) share their parent's grants and do not
+        # Subagents (can_request=False) share their parent's grants and do not
         # revoke them on end_turn(), so never attach them as independent owners.
         owner_id = self._owner_id if host.can_request else ""
         with (
@@ -132,7 +132,7 @@ class SandboxToolCalls:
     async def _grant_mentions(self, scope: Scope, tool_name: str, validity: ExecutionValidity) -> None:
         """Honor user-selected paths even when the first tool is a shell command."""
         host = self._require_host()
-        if not host.can_request:  # Sub-agents share the parent's grants.
+        if not host.can_request:  # Subagents share the parent's grants.
             return
         messages = host.user_messages()
         if not any("@" in message for message in messages):

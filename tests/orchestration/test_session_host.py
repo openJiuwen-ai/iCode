@@ -79,7 +79,7 @@ pytestmark = pytest.mark.timeout(120)
 
 
 def _hand_out_sub_agent_client(monkeypatch: pytest.MonkeyPatch, client: MockChatClient) -> None:
-    """The parent's delegation creates the child's client through the sub-agent module."""
+    """The parent's delegation creates the child's client through the subagent module."""
 
     async def create_client(
         model_profile: ModelProfile,
@@ -235,6 +235,289 @@ async def test_session_host_auto_start_streams_load_before_final_message(
     assert ordered == [AgentLoadStarted, AgentLoadFinished, InvocationMessage]
 
 
+@pytest.mark.parametrize("withdraw", [False, True])
+@pytest.mark.parametrize("stream_retry", [False, True])
+async def test_host_reports_the_last_pass_of_a_queued_retry(monkeypatch, tmp_path, withdraw, stream_retry):
+    from chrys.foundation.events.types import UserRetry
+    from chrys.kernel import FunctionTool
+    from chrys.sdk import Cancelled, EndTurn, TurnInputs
+    from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
+
+    entered, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def listen() -> str:
+        entered.set()
+        try:
+            await release.wait()
+        finally:
+            closing.set()
+            await release.wait()
+        return "closed"
+
+    client = MockChatClient(
+        responses=[
+            MockResponse(tool_calls=[("listen", "c1", {})]),
+            MockResponse(text="retried"),
+            MockResponse(text="next"),
+        ]
+    )
+    _patch_runtime(monkeypatch, [client], [FunctionTool(func=listen, name="listen", description="Listen")])
+    settings, models = _make_settings_and_models()
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile(approval_default="skip")),
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    inputs = TurnInputs(host.event_bus)
+
+    async def retry_stream():
+        async for _ in host.iter_retry_events("continue"):
+            pass
+        return host.last_turn_outcome
+
+    if stream_retry:
+        await host.start()
+        assert (await inputs.submit(UserMessage(text="first"))).status == "started"
+        task = host.engine.turn_lifecycle_task
+        assert task is not None
+    else:
+        task = asyncio.create_task(host.turns.prompt("first"))
+    try:
+        await wait_for(lambda: entered.is_set() or task.done(), description="tool started", timeout=ENGINE_TURN_TIMEOUT)
+        if task.done():
+            await task
+        assert entered.is_set() and client.call_count == 1
+        assert await inputs.cancel(host.session_id)
+        await wait_for(lambda: closing.is_set() or task.done(), description="tool cleanup", timeout=ENGINE_TURN_TIMEOUT)
+        if task.done():
+            await task
+        assert closing.is_set() and not task.done()
+        if stream_retry:
+            task = asyncio.create_task(retry_stream())
+            lease = host.engine.turns.turn_state.lease
+            await wait_for(
+                lambda: lease.pending_retry.owner_admission_id is not None or task.done(),
+                description="stream retry queued before cleanup completes",
+                timeout=ENGINE_TURN_TIMEOUT,
+            )
+            assert lease.pending_retry.owner_admission_id is not None
+        else:
+            assert (await inputs.submit(UserRetry(text="continue", client_message_id="guided"))).status == "retry"
+        if withdraw:
+            assert await inputs.cancel(host.session_id)
+        release.set()
+        result = await task
+        if withdraw:
+            assert isinstance(result, Cancelled)
+            assert host.engine.can_retry and client.call_count == 1
+            assert await host.turns.retry() == EndTurn(final_text="retried")
+        else:
+            assert result == EndTurn(final_text="retried")
+        assert not host.engine.can_retry and client.call_count == 2
+        assert await host.turns.prompt("another") == EndTurn(final_text="next")
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await host.shutdown()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("reopen", [False, True])
+async def test_retry_refusal_and_stream_stay_with_the_original_session(monkeypatch, tmp_path, cancel, reopen):
+    from chrys.foundation.events.types import SessionNew, UserRetry
+    from chrys.sdk import Cancelled, Refused, TurnInputs
+    from tests.support.waiting import wait_for
+
+    first = ErrorMockChatClient([FrameworkBoom("retry this")])
+    second = MockChatClient(responses=[MockResponse(text="other project")])
+    _patch_runtime(monkeypatch, [first, second], [])
+    settings, models = _make_settings_and_models()
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    waiting, release = asyncio.Event(), asyncio.Event()
+    messages = []
+
+    async def hold_retry(command: UserRetry) -> None:
+        waiting.set()
+        await release.wait()
+
+    async def observe(event: Event) -> None:
+        if isinstance(event, InvocationMessage):
+            messages.append(event.text)
+
+    await host.event_bus.subscribe(UserRetry, hold_retry)
+    try:
+        assert isinstance(await host.turns.prompt("first"), Errored)
+        origin = host.session_id
+        assert origin and host.engine.can_retry
+        task = asyncio.create_task(host.turns.retry("for the original only", on_event=observe))
+        try:
+            await wait_for(lambda: waiting.is_set() or task.done(), description="retry delivery")
+            if task.done():
+                await task
+            assert waiting.is_set()
+            if reopen:
+                await host.restore_session(origin)
+            else:
+                await host.transitions.apply(SessionNew())
+                assert host.session_id != origin
+            receipt = await TurnInputs(host.event_bus).submit(UserMessage(text="unrelated"))
+            assert receipt.status == "started"
+            if cancel:
+                assert host.engine.is_turn_lifecycle_active
+                await host.turns.cancel()
+            await host.engine.wait_for_run_task()
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        result = task.result()
+        assert messages == [] and second.call_count == 1
+        assert not host.engine.can_retry
+        if cancel:
+            assert isinstance(result, Cancelled)
+        else:
+            assert isinstance(result, Refused) and result.error.code == "retry_owner_changed"
+            assert result.error.session_id == origin
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.parametrize(("action", "reopen"), [("retry", True), ("retry", False), ("prompt", False), ("wait", False)])
+async def test_slow_reader_keeps_the_saved_turn_across_session_changes(monkeypatch, tmp_path, action, reopen):
+    from chrys.foundation.events.types import SessionNew, SessionSaved
+    from chrys.sdk import EndTurn
+
+    retry = action == "retry"
+    answer = MockResponse(text="saved answer")
+    client = ErrorMockChatClient([FrameworkBoom("retry this"), answer] if retry else [answer])
+    clients = [client, MockChatClient(responses=[])]
+    if action == "wait":
+        clients.insert(0, MockChatClient(responses=[]))
+    _patch_runtime(monkeypatch, clients, [])
+    settings, models = _make_settings_and_models()
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    events = []
+
+    async def switch_before_admission(command: UserMessage) -> None:
+        nonlocal origin
+        await host.transitions.apply(SessionNew())
+        origin = host.session_id
+
+    async def observe(event: Event) -> None:
+        events.append(event)
+        if isinstance(event, TurnStarted):
+            # Let the producer save the answer while its final events are still queued.
+            await host.engine.wait_for_run_task()
+            assert not host.engine.can_retry
+            if reopen:
+                await host.restore_session(origin)
+            else:
+                await host.transitions.apply(SessionNew())
+                assert host.session_id != origin
+
+    try:
+        if action == "wait":
+            await host.event_bus.subscribe(UserMessage, switch_before_admission)
+        await host.start()
+        origin = host.session_id
+        assert origin
+        if retry:
+            assert isinstance(await host.turns.prompt("first"), Errored)
+            result = await host.turns.retry("continue", on_event=observe)
+        else:
+            result = await host.turns.prompt("first", on_event=observe)
+        assert result == EndTurn(final_text="saved answer")
+        assert [type(e) for e in events if isinstance(e, TurnStarted | InvocationMessage | SessionSaved)] == [
+            TurnStarted,
+            InvocationMessage,
+            SessionSaved,
+        ]
+        assert all(e.session_id == origin for e in events)
+    finally:
+        await host.shutdown()
+
+
+async def test_first_retry_stream_uses_the_requested_restore_session(monkeypatch, tmp_path):
+    first = ErrorMockChatClient([FrameworkBoom("retry this")])
+    restored = MockChatClient(responses=[MockResponse(text="retried")])
+    _patch_runtime(monkeypatch, [first, restored], [])
+    settings, models = _make_settings_and_models()
+    store = JsonFileStateStore(tmp_path / "sessions")
+
+    def make_host(session_id=None):
+        return ChrysSessionHost(
+            profile_name="Headless",
+            session_id=session_id,
+            settings=settings,
+            agent_registry=_make_agent_registry(_make_profile()),
+            model_registry=models,
+            state_store=store,
+        )
+
+    original = make_host()
+    try:
+        assert isinstance(await original.turns.prompt("first"), Errored)
+        source = original.session_id
+        assert source and original.engine.can_retry
+    finally:
+        await original.shutdown()
+
+    host = make_host(source)
+    try:
+        events = [event async for event in host.iter_retry_events("continue")]
+        assert host.session_id == source
+        assert [event.text for event in events if isinstance(event, InvocationMessage)] == ["retried"]
+    finally:
+        await host.shutdown()
+
+
+async def test_later_listener_cancelling_a_new_turn_does_not_change_the_first_result(monkeypatch, tmp_path):
+    from chrys.sdk import EndTurn, TurnInputs
+
+    client = MockChatClient(responses=[MockResponse(text="saved answer")])
+    _patch_runtime(monkeypatch, [client], [])
+    settings, models = _make_settings_and_models()
+    host = ChrysSessionHost(
+        profile_name="Headless",
+        settings=settings,
+        agent_registry=_make_agent_registry(_make_profile()),
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    inputs = TurnInputs(host.event_bus)
+    actions = []
+
+    async def after_admission(command: UserMessage) -> None:
+        if command.text == "first":
+            await host.engine.wait_for_run_task()
+            actions.append((await inputs.submit(UserMessage(text="independent"))).status)
+            actions.append(await inputs.cancel(host.session_id))
+
+    try:
+        await host.start()
+        await host.event_bus.subscribe(UserMessage, after_admission)
+        result = await host.turns.prompt("first")
+        await host.engine.wait_for_run_task()
+        assert actions == ["started", True]
+        assert host.engine.can_retry
+        assert result == EndTurn(final_text="saved answer")
+    finally:
+        await host.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_session_host_cancel_between_turns_does_not_cancel_next_turn(
     monkeypatch: pytest.MonkeyPatch, tmp_path
@@ -251,13 +534,25 @@ async def test_session_host_cancel_between_turns_does_not_cancel_next_turn(
     )
 
     try:
-        first = await host.run_until_final("first prompt", timeout=45)
+        from chrys.foundation.events.types import SessionSaved
+        from chrys.sdk import EndTurn
+
+        saved = False
+
+        async def cancel_after_save(event: Event) -> None:
+            nonlocal saved
+            if isinstance(event, SessionSaved):
+                saved = True
+                await host.turns.cancel()
+
+        first = await host.turns.prompt("first prompt", on_event=cancel_after_save)
+        assert saved
         await host.cancel_current_turn()
         second = await host.run_until_final("second prompt", timeout=45)
     finally:
         await host.shutdown()
 
-    assert first.text == "first"
+    assert first == EndTurn(final_text="first")
     assert second.text == "second"
 
 

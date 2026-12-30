@@ -536,7 +536,7 @@ def test_context_pressure_names_the_agent_from_an_earlier_event() -> None:
 
     lines = _lines(buffer)
     assert lines[1].startswith("  ↳ Explore Warning: ")
-    assert lines[2].startswith("    ↳ sub-agent Warning: ")
+    assert lines[2].startswith("    ↳ subagent Warning: ")
 
 
 def test_sub_agent_prompts_name_the_agent_on_the_parent_tool_line() -> None:

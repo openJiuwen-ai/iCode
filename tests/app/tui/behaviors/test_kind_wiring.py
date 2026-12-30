@@ -73,7 +73,7 @@ def test_build_detail_falls_back_to_rationale_keys_for_unknown_kind() -> None:
     assert _build_detail("totally.unknown", "zsh", {"command": "ls"}) == ""
 
 
-# ── Sub-agent renderer registration via SessionReady ─────────────────────
+# ── Subagent renderer registration via SessionReady ─────────────────────
 
 
 @pytest.fixture(autouse=True)
@@ -98,7 +98,7 @@ def test_session_ready_handler_registers_sub_agent_renderer_via_constant() -> No
     with the ``KIND_SUB_AGENT`` constant, not a string literal.
 
     Regression: a previous version hardcoded the kind string while middleware
-    emitted a different form, so first-session sub-agent calls fell back to
+    emitted a different form, so first-session subagent calls fell back to
     the generic :class:`ToolCall` instead of :class:`SubAgentToolCall`.
     Pinning the constant keeps both sides coupled to ``chrys.foundation.tool_kinds``.
 
@@ -110,7 +110,7 @@ def test_session_ready_handler_registers_sub_agent_renderer_via_constant() -> No
 
     src = inspect.getsource(event_handlers)
     assert "register_kind_renderer(KIND_SUB_AGENT" in src, (
-        "BackendEventHandler must register the sub-agent renderer under "
+        "BackendEventHandler must register the subagent renderer under "
         "the KIND_SUB_AGENT constant (string literals drift)."
     )
     literal = re.search(r'register_kind_renderer\(\s*"', src)
@@ -121,7 +121,7 @@ def test_session_ready_handler_registers_sub_agent_renderer_via_constant() -> No
 
 def test_create_tool_widget_routes_sub_agent_kind_to_sub_agent_widget() -> None:
     """End-to-end: after registration, the factory returns ``SubAgentToolCall``
-    when the event carries the sub-agent kind."""
+    when the event carries the subagent kind."""
     register_kind_renderer(KIND_SUB_AGENT, SubAgentToolCall)
     widget = create_tool_widget(
         call_id="c1",
@@ -271,7 +271,7 @@ def test_profile_switch_registers_sub_agent_exact_tool_names() -> None:
 
     assert isinstance(widget, SubAgentToolCall)
 
-    # A sub-agent name colliding with a builtin must not clobber the builtin
+    # A subagent name colliding with a builtin must not clobber the builtin
     # registration for the rest of the process: after the switch (and after
     # switching away), a real shell call still renders as a shell call.
     from chrys.app.tui.widgets.chat.renderers.execute import ExecuteToolCall
@@ -285,7 +285,7 @@ def test_profile_switch_registers_sub_agent_exact_tool_names() -> None:
     )
     assert isinstance(shell_widget, ExecuteToolCall)
 
-    # The colliding sub-agent itself is unaffected — it routes by kind.
+    # The colliding subagent itself is unaffected — it routes by kind.
     sub_agent_widget = create_tool_widget(
         call_id="c3",
         tool_name="bash",
@@ -325,7 +325,7 @@ def test_create_tool_widget_preserves_separate_name_and_kind_axes() -> None:
 
 
 def test_static_renderer_registration_keeps_name_and_kind_baseline() -> None:
-    """Built-in renderer registration is explicit and includes sub-agent kind fallback."""
+    """Built-in renderer registration is explicit and includes subagent kind fallback."""
     from chrys.app.tui.widgets.chat.renderers.ask_user import AskUserToolCall
     from chrys.app.tui.widgets.chat.renderers.execute import ExecuteToolCall
     from chrys.app.tui.widgets.chat.renderers.file_edit import EditFileToolCall, WriteFileToolCall
@@ -454,9 +454,9 @@ def test_create_tool_widget_legacy_blank_kind_still_resolves_shell_names() -> No
 
 
 def test_create_tool_widget_sub_agent_kind_wins_over_builtin_name() -> None:
-    """A sub-agent whose configurable tool name collides with a builtin
-    (e.g. a profile exposed as ``bash``) must still get the sub-agent
-    renderer — sub-agent linking requires a real ``SubAgentToolCall``."""
+    """A subagent whose configurable tool name collides with a builtin
+    (e.g. a profile exposed as ``bash``) must still get the subagent
+    renderer — subagent linking requires a real ``SubAgentToolCall``."""
     from chrys.app.tui.widgets.chat.renderers.execute import ExecuteToolCall
 
     widget = create_tool_widget(

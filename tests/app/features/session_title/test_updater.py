@@ -991,3 +991,47 @@ async def test_the_title_call_is_traced_against_the_session_it_summarizes(tmp_pa
 
 async def test_sanitize_title_keeps_think_tags_as_written() -> None:
     assert _sanitize_title("<think>plan</think> Fix login bug") == "<think>plan</think> Fix login bug"
+
+
+async def test_switch_during_metadata_read_prevents_title_request(tmp_path: Path, monkeypatch) -> None:
+    from unittest.mock import AsyncMock
+
+    store = await _saved_store(tmp_path)
+    engine = _FakeEngine()
+    updater, _ = _updater(store, engine, monkeypatch)
+    original = store.load_session_meta
+
+    async def switch(*args, **kwargs):
+        meta = await original(*args, **kwargs)
+        engine.session_generation += 1
+        return meta
+
+    monkeypatch.setattr(store, "load_session_meta", switch)
+    send = AsyncMock(return_value="wrong title")
+    monkeypatch.setattr(updater, "_generate_title", send)
+    await updater._refresh_generated_title(engine, "sess1")
+    assert engine.session_generation == 1
+    send.assert_not_awaited()
+
+
+async def test_switch_away_and_back_during_client_lease_skips_title_send(tmp_path: Path, monkeypatch) -> None:
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from chrys.service.llm import one_shot
+
+    store = await _saved_store(tmp_path)
+    engine = _FakeEngine()
+    updater = SessionTitleUpdater(EventBus(), store, engine_getter=lambda: engine)
+    send = AsyncMock()
+
+    @asynccontextmanager
+    async def lease(*args, **kwargs):
+        engine.session_generation += 2
+        yield object()
+
+    monkeypatch.setattr(updater, "_leased_client", lease)
+    monkeypatch.setattr(one_shot, "get_final_response", send)
+    await updater._refresh_generated_title(engine, "sess1")
+    assert engine.session_generation == 2
+    send.assert_not_awaited()

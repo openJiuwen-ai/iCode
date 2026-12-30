@@ -5,7 +5,7 @@
 The list lives in the session's ``TodoTracker``, which the engine owns, saves
 and restores. ``todo_write`` checks a complete new list, replaces the
 tracker's and publishes ``TodoListUpdated`` for the frontends. A build without
-the session's tracker (a sub-agent or workflow node whose profile lists
+the session's tracker (a subagent or workflow node whose profile lists
 ``todo``) gets a ``todo_write`` that reports ``todo_unavailable``.
 """
 

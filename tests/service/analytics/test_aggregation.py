@@ -546,7 +546,7 @@ def test_response_cp_requires_typed_root_to_fence_path_and_deduplicates_fork_ove
 
 
 def test_sub_agent_subgraph_nests_under_its_tool_and_counts_once(tmp_path) -> None:
-    """An in-process sub-agent is the tool's displaced subgraph, not a side call."""
+    """An in-process subagent is the tool's displaced subgraph, not a side call."""
     sub_actor = Actor(kind="agent", role="sub_agent", actor_id="0" * 32)
     call_item_id = "9" * 32
     result_item_id = "a" * 32
@@ -667,9 +667,9 @@ def test_sub_agent_subgraph_nests_under_its_tool_and_counts_once(tmp_path) -> No
     turn = analysis.turns[0]
 
     assert turn.diagnostics == ()
-    # The sub-agent's exchange is real usage of the turn.
+    # The subagent's exchange is real usage of the turn.
     assert (turn.usage_tokens.value, turn.usage_tokens.precision) == (164, Precision.EXACT)
-    # The consumer waited for the whole tool, sub-agent included.
+    # The consumer waited for the whole tool, subagent included.
     assert (turn.compute_cp_ns.value, turn.compute_cp_ns.precision) == (20 * NS, Precision.EXACT)
     # Displacement keeps the nested time counted exactly once.
     assert (turn.exclusive_work_ns.value, turn.exclusive_work_ns.precision) == (20 * NS, Precision.EXACT)

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Controller construction and scripted outcomes shared by sub-agent tests."""
+"""Controller construction and scripted outcomes shared by subagent tests."""
 
 from __future__ import annotations
 

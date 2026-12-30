@@ -1117,7 +1117,7 @@ class TestStreamStallPerChunk:
         awaits tool execution inside the NEXT ``__anext__()``
         call — so the per-chunk watchdog window would otherwise tick
         through the entire tool duration and falsely stall the stream
-        (especially for long-running sub-agents in production).  The
+        (especially for long-running subagents in production).  The
         watchdog must be suspended across tool execution.
         """
         import asyncio as _asyncio

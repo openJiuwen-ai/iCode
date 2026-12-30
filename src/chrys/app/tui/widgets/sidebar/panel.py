@@ -47,7 +47,7 @@ _SIDEBAR_TAB_LABELS: tuple[MessageDef, ...] = (
 )
 SIDEBAR_HOOKS_TAB = "tab-hooks"
 # Workflow runs build their own hook managers, which the run log does not record.
-_WORKFLOW_HIDDEN_TABS = ("tab-workspace", "tab-toc", "tab-sub-agents", "tab-tasks", SIDEBAR_HOOKS_TAB, "tab-context")
+_WORKFLOW_HIDDEN_TABS = ("tab-workspace", "tab-toc", "tab-subagents", "tab-tasks", SIDEBAR_HOOKS_TAB, "tab-context")
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -117,7 +117,7 @@ class SidebarPanel(Widget, can_focus=False):
                 yield WorkspacePanel(locale_controller=self._locale_controller)
             with TabPane(self._localized_content(_SIDEBAR_CHAT.bind()), id="tab-toc"):
                 yield SidebarChatPanel(locale_controller=self._locale_controller)
-            with TabPane(self._localized_content(_SIDEBAR_SUB_AGENTS.bind()), id="tab-sub-agents"):
+            with TabPane(self._localized_content(_SIDEBAR_SUB_AGENTS.bind()), id="tab-subagents"):
                 yield SubAgentList(locale_controller=self._locale_controller)
             with TabPane(self._localized_content(_SIDEBAR_TASKS.bind()), id="tab-tasks"):
                 yield TasksPanel(locale_controller=self._locale_controller).data_bind(

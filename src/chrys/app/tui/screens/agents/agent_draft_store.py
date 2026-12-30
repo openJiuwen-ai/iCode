@@ -604,7 +604,7 @@ def validate_sub_agents_draft(
     *,
     render_message: _RenderMessage = format_message,
 ) -> list[str]:
-    """Validate one profile's sub-agent config after widget state is converted."""
+    """Validate one profile's subagent config after widget state is converted."""
     errors: list[str] = []
     if profile.sub_agents.max_total_concurrency <= 0:
         errors.append(

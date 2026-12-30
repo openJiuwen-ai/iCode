@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Tests for the events middleware package: tool events, hook dispatch, batch numbering, sub-agent events."""
+"""Tests for the events middleware package: tool events, hook dispatch, batch numbering, subagent events."""
 
 from __future__ import annotations
 
@@ -256,7 +256,7 @@ async def test_tool_event_middleware_sub_agent_metadata_uses_provider_and_event_
 async def test_sub_agent_event_middleware_binds_a_nested_delegation_like_the_chat_turn(
     transcript_final_text: str,
 ) -> None:
-    """A workflow node (or a nested sub-agent) delegating to a child binds it through the same
+    """A workflow node (or a nested subagent) delegating to a child binds it through the same
     ContextVars as ToolEventMiddleware, and folds the child's ids into the result the same way."""
     bus = EventBus()
     node = InvocationOrigin("workflow_node", "test", "node-run", None)
@@ -440,7 +440,7 @@ async def test_tool_event_middleware_hook_denial_is_not_public_approval_rejectio
 
 
 async def test_tool_hook_payloads_carry_the_calling_invocation_and_its_ancestry() -> None:
-    """A sub-agent's call names itself and the turn it runs under, so concurrent children stay apart."""
+    """A subagent's call names itself and the turn it runs under, so concurrent children stay apart."""
     turn = InvocationOrigin("turn", "test", "turn-test", None)
     child = InvocationOrigin("sub_agent", "test", "child-a", turn)
     manager = PayloadRecordingHookManager(
@@ -1044,7 +1044,7 @@ async def test_before_tool_extra_context_is_dropped_when_a_later_hook_blocks(tmp
 
 
 async def test_sub_agent_tool_call_gets_before_tool_extra_context(tmp_path) -> None:
-    """A sub-agent's tool call is warned the same way as the main agent's."""
+    """A subagent's tool call is warned the same way as the main agent's."""
     manager = HookManager(
         file=HooksFile(hooks=[_decision_hook("warn", HookEvent.BEFORE_TOOL_CALL, {"extra_context": "before note"})]),
         hooks_dir=tmp_path / "hooks",
@@ -1370,7 +1370,7 @@ async def test_tool_event_middleware_rejected_call_still_carries_context() -> No
 
 
 async def test_sub_agent_event_middleware_resolves_context_from_modified_args() -> None:
-    """The shared final_tool_args helper fixes the sub-agent stale-args path too."""
+    """The shared final_tool_args helper fixes the subagent stale-args path too."""
 
     mw = SubAgentEventMiddleware(
         EventBus(),

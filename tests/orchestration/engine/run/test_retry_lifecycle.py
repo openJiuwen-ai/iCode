@@ -831,15 +831,22 @@ async def test_a_queued_retry_dispatches_with_the_id_of_its_note() -> None:
     ) -> None:
         dispatched.append(retry)
 
-    make_turn_retry(
-        current=host.current,
-        session=host.session,
-        turn_state=host._turn_state,
-        permits=host.permits,
-        fsm=fsm,
-        history=SimpleNamespace(remove_trailing_markers=lambda: None),
-        retry_and_save=_retry_and_save,
-    ).start_pending_retry_if_due()
+    loop = asyncio.get_running_loop()
+    original_factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        make_turn_retry(
+            current=host.current,
+            session=host.session,
+            turn_state=host._turn_state,
+            permits=host.permits,
+            fsm=fsm,
+            history=SimpleNamespace(remove_trailing_markers=lambda: None),
+            retry_and_save=_retry_and_save,
+        ).start_pending_retry_if_due()
+        assert dispatched == []
+    finally:
+        loop.set_task_factory(original_factory)
 
     task = host._turn_state.lease.run_task
     assert task is not None
@@ -1011,3 +1018,34 @@ class TestImmediateRetryEligibility:
         host.session.shutting_down = True
 
         assert self._can_retry(host) is False
+
+
+@pytest.mark.parametrize("change", ["session", "generation", "run", "history"])
+async def test_sdk_retry_is_refused_when_its_origin_changes(change: str) -> None:
+    from chrys.foundation.events.types import Error
+
+    host = _Host([Message("user", ["request"])])
+    host.session.session_id = "active"
+    host.permits.session_generation = 3
+    host._fsm.try_transition(Trigger.START)
+    host._fsm.try_transition(Trigger.RESTORE_INTERRUPTED)
+    lease = host._turn_state.lease
+    event = UserRetry(
+        session_id="previous" if change == "session" else "active",
+        text="only for previous",
+        retry_owner=(
+            3 - int(change == "generation"),
+            lease.next_run_generation - int(change == "run"),
+            lease.conversation_revision - int(change == "history"),
+        ),
+    )
+    errors = []
+
+    async def record(error: Error):
+        errors.append(error.code)
+
+    await host._bus.subscribe(Error, record)
+    await on_user_retry(host, event)
+    assert event.accepted is False
+    assert errors == ["retry_owner_changed"]
+    assert host._fsm.state is EngineState.INTERRUPTED

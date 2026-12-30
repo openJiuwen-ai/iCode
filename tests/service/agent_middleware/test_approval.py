@@ -2,7 +2,7 @@
 
 """Tests for ``ApprovalMiddleware``: auto-approval carve-outs (read-only shell,
 workspace-git writes, session-archive reads), MANUAL/AUTO/BYPASS modes,
-dev-mode sub-agent review, args parsing, user decisions, judge arbitration,
+dev-mode subagent review, args parsing, user decisions, judge arbitration,
 interrupt resolution, and the small helper methods (``set_user_message``,
 ``set_approval_mode``, ``drain_decisions``, ``reset``)."""
 
@@ -332,7 +332,7 @@ async def test_should_not_require_calls_next_immediately() -> None:
 
 
 async def test_dev_mode_requires_sub_agent_and_applies_modified_prompt() -> None:
-    """Developer mode gates sub-agent handoff even when policy default is auto."""
+    """Developer mode gates subagent handoff even when policy default is auto."""
     policy = ApprovalPolicy(ApprovalConfig(default="auto"))
     bus = EventBus()
     mw = ApprovalMiddleware(approval_policy=policy, event_bus=bus, dev_mode=True)
@@ -367,7 +367,7 @@ async def test_dev_mode_requires_sub_agent_and_applies_modified_prompt() -> None
 
 
 async def test_dev_mode_sub_agent_review_runs_in_auto_mode() -> None:
-    """Developer-mode sub-agent handoff review runs in AUTO approval mode."""
+    """Developer-mode subagent handoff review runs in AUTO approval mode."""
     policy = ApprovalPolicy(ApprovalConfig(default="auto"))
     bus = EventBus()
     mw = ApprovalMiddleware(
@@ -394,7 +394,7 @@ async def test_dev_mode_sub_agent_review_runs_in_auto_mode() -> None:
 
 
 async def test_dev_mode_sub_agent_review_skips_bypass_mode() -> None:
-    """BYPASS mode skips developer-mode sub-agent handoff review."""
+    """BYPASS mode skips developer-mode subagent handoff review."""
     policy = ApprovalPolicy(ApprovalConfig(default="auto"))
     bus = EventBus()
     mw = ApprovalMiddleware(
@@ -693,7 +693,7 @@ def _session_archive_read_case(tmp_path: Path) -> tuple[dict[str, Any], MagicMoc
 
 
 def _session_archive_sensitive_component_case(tmp_path: Path) -> tuple[dict[str, Any], MagicMock]:
-    """A sensitive-looking archived component (e.g. a sub-agent tool named
+    """A sensitive-looking archived component (e.g. a subagent tool named
     ``credentials``) is whitelisted inside the archive root instead of gated."""
     archive_root = tmp_path / "compactions"
     record = archive_root / "sub_agents" / "credentials" / "inv1" / "dropped" / "turn001" / "001_fetch_bbbbbbbb.md"

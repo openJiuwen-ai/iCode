@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import ClassVar
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -42,6 +43,7 @@ class _PinnableEngine:
         self.build_generation = 0
         self.session = SimpleNamespace(workspace_plan=None, shutting_down=False)
         self.current = SimpleNamespace(loaded=object())
+        self.controls = SimpleNamespace(check_reload_model_pin=AsyncMock(return_value=None))
         self.permits = SimpleNamespace(gate_lock=asyncio.Lock())
         self.timeout_pinned = False
         self.snapshot: ProfileSwitched | None = None

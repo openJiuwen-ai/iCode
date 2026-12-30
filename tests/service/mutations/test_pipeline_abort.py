@@ -25,7 +25,7 @@ from chrys.service.mutations.pipeline import (
     abort_mutation_tracking,
     prepare_mutation_tracking,
 )
-from chrys.service.mutations.store import SnapshotStore
+from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker, ShellCapture
 from chrys.service.mutations.types import MutationOp, MutationSource
 from tests.support.symlinks import symlink_or_skip
@@ -78,6 +78,58 @@ async def test_rejected_missing_file_does_not_authorize_deleting_a_later_file(
     (result,) = await asyncio.to_thread(tracker.rollback_turns, {1, 2} if next_turn else {1})
     assert result.ok
     assert await asyncio.to_thread(target.read_bytes) == b"peer"
+
+
+@pytest.mark.parametrize("tool", ["edit_file", "write_file", "conflict"])
+@pytest.mark.parametrize("peer", [False, True])
+@pytest.mark.parametrize("rollback", ["together", "chat_first", "files_first"])
+async def test_rejected_file_tool_preserves_earlier_rollback_unless_peer_edited(
+    tmp_path: Path, tool: str, peer: bool, rollback: str
+) -> None:
+    target = tmp_path / "receipt.txt"
+    path = str(target)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    target.write_bytes(b"due")
+    first = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "first")
+    assert first is not None
+    target.write_bytes(b"paid")
+    tracker.record_after(first, settled=True)
+    checkpoint = tracker.serialize()
+
+    tracker.start_turn(2)
+    if tool == "conflict":
+        attempt = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "conflict")
+        if peer:
+            target.write_bytes(b"peer")
+        tracker.settle_failed_publication(attempt)
+    else:
+        ctx = await prepare_mutation_tracking(
+            tracker, tool, {"path": path}, "denied", is_shell=False, capture_at_publication=True
+        )
+        if peer:
+            target.write_bytes(b"peer")
+        abort_mutation_tracking(ctx, None, tracker=tracker, may_have_run=False)
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    replay = ("paid", "paid") if tool == "conflict" else ("", "")
+    assert tracker.get_file_edit_snapshots() == [("due", "paid"), replay]
+    assert tracker.get_snapshot(path, 2) is None
+
+    if rollback == "together":
+        tracker.rollback_turns({1, 2})
+        assert target.read_bytes() == (b"peer" if peer else b"due")
+        return
+
+    # Discard just the rejected turn, either conversation-only or with file restore.
+    if rollback == "chat_first":
+        tracker.protect_checkpoint(1, checkpoint["snapshots"])
+    else:
+        assert not tracker.rollback_turns({2})
+        checkpoint = tracker.serialize()
+    earlier = MutationTracker.deserialize(checkpoint, tracker.store)
+    assert earlier.get_rollback_plan(1).paths == (set() if peer else {path})
+    earlier.rollback_turns({1})
+    assert target.read_bytes() == (b"peer" if peer else b"due")
 
 
 @pytest.mark.parametrize("before", [None, b"peer"])
@@ -691,3 +743,61 @@ async def test_unfinished_copy_cannot_certify_a_later_input(tmp_path: Path, comp
     (root / "source").write_bytes(b"later")
     tracker.rollback_turns({1})
     assert (root / "copy").read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("prior", ["none", "written", "snapshot"])
+@pytest.mark.parametrize("reload", [False, True])
+def test_failed_publication_does_not_take_ownership_of_a_retry(tmp_path: Path, prior: str, reload: bool) -> None:
+    target = tmp_path / "file.txt"
+    path = str(target)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    target.write_bytes(b"start")
+    if prior == "written":
+        first = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "first")
+        target.write_bytes(b"written")
+        tracker.record_after(first, settled=True)
+    elif prior == "snapshot":
+        tracker.pre_snapshot([path])
+
+    failed = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "conflict")
+    target.write_bytes(b"peer")
+    tracker.settle_failed_publication(failed)
+    assert failed.proves_no_change
+    assert tracker.get_rollback_plan(1).paths == ({path} if prior == "written" else set())
+    if reload:
+        tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+
+    retry = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "retry")
+    target.write_bytes(b"edited")
+    tracker.record_after(retry, settled=True)
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    assert tracker.get_file_edit_snapshots()[-1] == ("peer", "edited")
+    tracker.rollback_turns({1})
+    assert target.read_bytes() == (b"peer" if prior == "none" else b"start")
+
+
+def test_rejected_oversized_edit_does_not_block_a_later_backup(tmp_path: Path) -> None:
+    target = tmp_path / "report.csv"
+    path = str(target)
+    store = SnapshotStore(tmp_path / "session", policy=SnapshotPolicy(max_file_bytes=8))
+    tracker = MutationTracker(store)
+    tracker.start_turn(1)
+    target.write_bytes(b"too large for a backup")
+    failed = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "conflict")
+    assert failed is not None and failed.before_skip is not None
+    target.write_bytes(b"peer")
+    tracker.settle_failed_publication(failed)
+    tracker = MutationTracker.deserialize(tracker.serialize(), store)
+    plan = tracker.get_rollback_plan(1)
+    assert not plan.paths and not plan.exclusions
+    assert not tracker.get_session_file_summary()
+    assert tracker.get_snapshot(path, 1) is None
+    (row,) = tracker.get_turn_mutations(1).mutations
+    assert row.proves_no_change
+    retry = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "retry")
+    assert retry is not None
+    target.write_bytes(b"edited")
+    tracker.record_after(retry, settled=True)
+    tracker.rollback_turns({1})
+    assert target.read_bytes() == b"peer"

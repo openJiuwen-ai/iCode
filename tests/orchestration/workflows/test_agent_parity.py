@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""A workflow agent node delegates to sub-agents, sees its skills and reads its memory like the chat agent."""
+"""A workflow agent node delegates to subagents, sees its skills and reads its memory like the chat agent."""
 
 from __future__ import annotations
 
@@ -107,7 +107,7 @@ def _child_profile() -> AgentProfile:
 def _hand_out_child_client(
     monkeypatch: pytest.MonkeyPatch, client: MockChatClient, *, scopes: list[RequestScope | None] | None = None
 ) -> None:
-    """The node's sub-agent registration creates the child's client through the sub-agent module."""
+    """The node's subagent registration creates the child's client through the subagent module."""
 
     async def create_client(
         model_profile: Any,
@@ -810,7 +810,7 @@ async def test_project_skills_reach_every_agent_only_when_the_user_turns_them_on
         await host.shutdown()
 
     assert result.outcome.value == "completed"
-    # The chat agent, its sub-agent and the workflow node each list the project's skill only when it is on.
+    # The chat agent, its subagent and the workflow node each list the project's skill only when it is on.
     for client in (main_client, child_client, node_client):
         (messages, _options) = client.call_history[0]
         assert ("<name>review</name>" in (messages[-1].text or "")) is enabled
@@ -895,7 +895,7 @@ async def test_a_failed_node_child_ends_without_a_pause(tmp_path: Path, monkeypa
 async def test_the_text_a_node_child_wrote_never_stops_its_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No workflow surface shows a node's sub-agent text: a stream dropped after a completed answer segment is
+    """No workflow surface shows a node's subagent text: a stream dropped after a completed answer segment is
     sent again in place, as the chat child's would be had nothing shown."""
     use_fast_sub_agent_policy(monkeypatch)
     node_client = MockChatClient(
@@ -989,7 +989,7 @@ async def test_a_mode_change_during_node_construction_reaches_its_sub_agents(
     built: list[KernelNodeParts] = []
 
     async def create_approval(owner: Conversation, inputs: ApprovalInputs) -> ApprovalMiddleware:
-        # The sub-agent registry captured the launch mode already; the parts do not exist yet.
+        # The subagent registry captured the launch mode already; the parts do not exist yet.
         await host.event_bus.publish(SetApprovalMode(mode="manual"), raise_handler_errors=True)
         return await real_create_approval(owner, inputs)
 

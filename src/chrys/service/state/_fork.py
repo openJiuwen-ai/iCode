@@ -379,9 +379,9 @@ class SessionForkMixin:
             try:
                 if candidate.is_symlink() or candidate.is_junction():
                     candidate.unlink()
-                    logger.warning("Removed linked sub-agent layout entry from fork copy: %s", candidate.name)
+                    logger.warning("Removed linked subagent layout entry from fork copy: %s", candidate.name)
             except OSError:
-                logger.warning("Failed to sanitize fork sub-agent layout entry: %s", candidate.name, exc_info=True)
+                logger.warning("Failed to sanitize fork subagent layout entry: %s", candidate.name, exc_info=True)
 
     @classmethod
     def _secure_copy_sub_agent_artifacts(cls, parent_dir: Path, tmp_dir: Path) -> list[str]:
@@ -398,7 +398,7 @@ class SessionForkMixin:
         # Same trust boundary as the fork-copy sanitizer: never traverse a
         # linked layout the ACP process may have planted in the live session.
         if source_root.is_symlink() or source_root.is_junction() or source_dir.is_symlink() or source_dir.is_junction():
-            logger.warning("Skipping fork copy of linked sub-agent layout: %s", source_root.name)
+            logger.warning("Skipping fork copy of linked subagent layout: %s", source_root.name)
             return []
         if not source_dir.is_dir():
             return []
@@ -414,7 +414,7 @@ class SessionForkMixin:
                 payload = read_owner_verified_bounded(source_dir / name, max_bytes=MAX_SUB_AGENT_AUDIT_BYTES)
                 atomic_write_owner_only_bytes(destination_dir / name, payload)
             except OSError, ValueError:
-                logger.warning("Omitting insecure fork sub-agent artifact: %s", name, exc_info=True)
+                logger.warning("Omitting insecure fork subagent artifact: %s", name, exc_info=True)
             copied.add(name)
 
         # The parent audit dir is same-uid ACP-writable: bound BOTH enumeration
@@ -430,7 +430,7 @@ class SessionForkMixin:
             suffixes=(".json", ".stderr.log"),
         )
         if truncated:
-            logger.warning("Fork sub-agent artifact scan truncated; unreferenced artifacts beyond the cap are omitted")
+            logger.warning("Fork subagent artifact scan truncated; unreferenced artifacts beyond the cap are omitted")
         for source in sources:
             _copy_artifact(source.name)
 
@@ -455,7 +455,7 @@ class SessionForkMixin:
             if name not in copied:
                 _copy_artifact(name)
             # Carry the audit's stderr sibling too (deterministic name); a
-            # missing one is normal (the sub-agent may not have written stderr),
+            # missing one is normal (the subagent may not have written stderr),
             # so only attempt a copy when it is present to avoid log noise.
             stderr_name = f"{name}.stderr.log"
             if stderr_name not in copied and (source_dir / stderr_name).is_file():
@@ -524,14 +524,14 @@ class SessionForkMixin:
                 # RecursionError (not a ValueError): json.loads recurses per
                 # nesting level, so a deeply nested but byte-bounded artifact
                 # blows the stack. Skip that one file rather than abort the fork.
-                logger.warning("Skipping malformed fork sub-agent audit log: %s", path, exc_info=True)
+                logger.warning("Skipping malformed fork subagent audit log: %s", path, exc_info=True)
                 continue
             if not isinstance(envelope, dict):
-                logger.warning("Leaving opaque fork sub-agent artifact untouched: %s", path)
+                logger.warning("Leaving opaque fork subagent artifact untouched: %s", path)
                 continue
             meta = envelope.get("meta")
             if not isinstance(meta, dict):
-                logger.warning("Leaving metadata-free fork sub-agent artifact untouched: %s", path)
+                logger.warning("Leaving metadata-free fork subagent artifact untouched: %s", path)
                 continue
             runner = meta.get("runner", "kernel")
             if runner not in {"kernel", "acp"}:
@@ -540,10 +540,10 @@ class SessionForkMixin:
                 acp_state = envelope.get("acp_state")
                 try:
                     if not isinstance(acp_state, dict):
-                        raise ValueError("ACP sub-agent log is missing ACP state")
+                        raise ValueError("ACP subagent log is missing ACP state")
                     validate_acp_state_file_references(acp_state, parent_session_dir=tmp_dir)
                 except ValueError:
-                    logger.warning("Omitting unsafe ACP fork sub-agent audit log: %s", path, exc_info=True)
+                    logger.warning("Omitting unsafe ACP fork subagent audit log: %s", path, exc_info=True)
                     path.unlink()
                     continue
             meta["parent_session_id"] = new_session_id
@@ -563,7 +563,7 @@ class SessionForkMixin:
                 # carry NaN/Infinity that json.loads accepts but the strict
                 # re-encode rejects. Skip this one file (leave the original,
                 # parent-scoped copy) rather than aborting the entire fork.
-                logger.warning("Leaving non-encodable fork sub-agent artifact untouched: %s", path, exc_info=True)
+                logger.warning("Leaving non-encodable fork subagent artifact untouched: %s", path, exc_info=True)
                 continue
             # A lone surrogate a same-uid child may have planted in the audit is
             # neutralized at the sink (atomic_write_owner_only_text encodes with

@@ -227,7 +227,7 @@ async def test_sidebar_panel_routes_todo_state_to_tasks_tab() -> None:
         assert [pane.id for pane in sidebar.query("TabPane")] == [
             "tab-workspace",
             "tab-toc",
-            "tab-sub-agents",
+            "tab-subagents",
             "tab-tasks",
             "tab-context",
             "tab-hooks",

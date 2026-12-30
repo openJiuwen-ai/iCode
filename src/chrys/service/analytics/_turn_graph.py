@@ -60,7 +60,7 @@ _NEVER_DISPATCHED_TOOL_OUTCOMES: Final = frozenset(
     }
 )
 _MODEL_OPERATION_FAMILIES: Final = frozenset({"model.run", "model.cycle", "model.exchange"})
-# An in-process sub-agent records no model.run: its sub_agent operation is
+# An in-process subagent records no model.run: its sub_agent operation is
 # the run, so a compaction it runs between cycles names that operation as
 # its parent.
 _COMPACTION_PARENT_FAMILIES: Final = _MODEL_OPERATION_FAMILIES | {"sub_agent"}
@@ -510,11 +510,11 @@ def _slice_attributes(node: _ResolvedNode) -> _SliceAttributes | None:
             return _SliceAttributes.waiting("tool sleep")
         return _SliceAttributes.work(WallBucket.TOOLS, "tool")
     if family == "sub_agent":
-        return _SliceAttributes.work(WallBucket.TOOLS, "sub-agent")
+        return _SliceAttributes.work(WallBucket.TOOLS, "subagent")
     if family == "continuation.poll":
         return _SliceAttributes.waiting("continuation poll")
     if family == "turn.suspension":
-        return _SliceAttributes.waiting("sub-agent suspension")
+        return _SliceAttributes.waiting("subagent suspension")
     if family in {"wait", "approval", "retry"}:
         if family == "wait" and _payload_str(node.start.payload, "category") in {
             WaitCategory.INPUT_ADMISSION,
@@ -748,7 +748,7 @@ def _connect_typed_dependencies(
 
     response_source_id: str | None = None
     response_source_operation_id: str | None = None
-    # Sub-agent cycles are inlined in the turn; only the turn's own actor
+    # Subagent cycles are inlined in the turn; only the turn's own actor
     # answers the user, so the response source is its last final exchange.
     cycles_with_final = [
         (node, final_exchange)
@@ -1213,7 +1213,7 @@ def _grouped_cp_contributions(
         _check_cancelled(cancel_event)
         without = dict(response_intervals)
         # A member's contribution spans everything it displaced: the approval
-        # and sub-agent inside a tool left with it, unless the caller keeps them.
+        # and subagent inside a tool left with it, unless the caller keeps them.
         for node_id in node_ids:
             without[node_id] = []
             for descendant in _descendants(node_id, children) - kept:

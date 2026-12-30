@@ -109,7 +109,7 @@ class HookOperation:
         self.session_id = session_id
         self.origin = origin
         self.caller_name = caller_name
-        """The agent profile that wants the operation: the main agent's, a sub-agent's, a node's."""
+        """The agent profile that wants the operation: the main agent's, a subagent's, a node's."""
         self.tool_name = tool_name
         self.tool_kind = tool_kind
         # A copy: the caller's dict is the one hooks and approval edits rewrite in place.

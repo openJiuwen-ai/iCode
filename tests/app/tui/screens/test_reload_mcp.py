@@ -16,6 +16,7 @@ import pytest
 
 import chrys.orchestration.sub_agents.tools as sub_agent_module
 from chrys.app.tui.screens.dialogs.agent_load import AgentLoadDialog
+from chrys.app.tui.widgets.chat import tool_renderers
 from chrys.foundation.events import types as ev
 from chrys.foundation.i18n.formatting import format_message
 from chrys.service.llm.mock import MockChatClient, MockResponse
@@ -129,6 +130,10 @@ async def closed(process: psutil.Process, session) -> None:
 async def test_shared_sub_agent_reload_reports_nested_stages_and_keeps_tools_callable(
     agent_engine, tmp_path, monkeypatch
 ) -> None:
+    # Loading the child agents registers their names as tool renderers.
+    # Other sessions may use "Review" for an ordinary tool.
+    tool_renderers._ensure_loaded()
+    monkeypatch.setattr(tool_renderers, "_REGISTRY", tool_renderers._REGISTRY.copy())
     state = state_dir(tmp_path)
     config = stdio_server(state)
     parent = agent_with(config)
@@ -159,8 +164,8 @@ async def test_shared_sub_agent_reload_reports_nested_stages_and_keeps_tools_cal
         finally:
             await session.bus.unsubscribe(ev.AgentLoadProgress, record)
         assert len(starts(state)) == 2
-        # Sub-agents prepare together, so a nested stage reports how many siblings are
-        # already done: never the sub-agent itself, and never a count that goes back.
+        # Subagents prepare together, so a nested stage reports how many siblings are
+        # already done: never the subagent itself, and never a count that goes back.
         sub_agent_counts = [event.current for event in progress if event.subject in ("Explore", "Review")]
         assert sub_agent_counts == sorted(sub_agent_counts)
         completed_counts = []

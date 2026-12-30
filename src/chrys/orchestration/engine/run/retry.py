@@ -64,7 +64,7 @@ _RETRY_MISSING_USER_ANCHOR = msg(
 )
 _RETRY_SUB_AGENT_PAUSED = msg(
     "retry.sub_agent_paused",
-    fallback="Resolve paused sub-agent(s) first (Retry/Abort on the card) before retrying the main run.",
+    fallback="Resolve paused subagent(s) first (Retry/Abort on the card) before retrying the main run.",
 )
 
 
@@ -192,19 +192,58 @@ class RetryCoordinator:
         if preparation is not None:
             await preparation.finished(outcome=outcome)
 
+    def _retry_pass_is_current(self, event: UserRetry) -> bool:
+        # Only the streaming host binds a particular pass before dispatch.
+        # Interactive clients can also queue behind an in-flight prompt.
+        if event.retry_owner is None:
+            return True
+        lease = self._turn_state.lease
+        current = (self._permits.session_generation, lease.next_run_generation, lease.conversation_revision)
+        # A streaming retry may target a pass started through TurnInputs
+        # that is still unwinding. It queues on that exact pass.
+        can_queue = (
+            self._pending_retry_request_still_accepted()
+            and self._current.loaded is not None
+            and self._current.loaded.bindings.state.running
+            and lease.turn_busy()
+        )
+        return event.retry_owner == current and (self.can_retry() or can_queue)
+
+    async def _refuse_changed_retry_owner(self, event: UserRetry, origin: tuple[str | None, int]) -> bool:
+        current_session = (self._session.session_id, self._permits.session_generation)
+        if origin == current_session and self._retry_pass_is_current(event):
+            return False
+        await self._bus.publish(
+            Error(
+                code="retry_owner_changed",
+                message="The retry target changed. Retry in the original session.",
+                refused_input="retry_note",
+                session_id=origin[0],
+            )
+        )
+        return True
+
     async def handle_user_retry(self, event: UserRetry) -> None:
         """Handle retry requests and route them to immediate or pending execution."""
         event.accepted = False
         event.admission_cancelled = False
         if event.cancel_requested:
             return
+        # Pin even an unaddressed interactive retry before admission can wait.
+        # Keep this local so reusing a command starts a new submission.
+        session_id = event.session_id if event.session_id is not None else self._session.session_id
+        origin = (session_id, self._permits.session_generation)
         interrupt_revision = self._turn_state.interrupt_revision
+        if await self._refuse_changed_retry_owner(event, origin):
+            return
         if await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id):
             return
         preparation_tracker = PreAdmissionPreparationTracker()
         try:
             await self._start_pre_admission_preparation(preparation_tracker)
-            await self._handle_user_retry(event, interrupt_revision, preparation_tracker=preparation_tracker)
+            await self._handle_user_retry(
+                event, interrupt_revision, origin=origin, preparation_tracker=preparation_tracker
+            )
             if not event.accepted and self._turn_state.interrupt_revision != interrupt_revision:
                 event.admission_cancelled = True
         except asyncio.CancelledError:
@@ -246,6 +285,7 @@ class RetryCoordinator:
         event: UserRetry,
         interrupt_revision: int,
         *,
+        origin: tuple[str | None, int],
         preparation_tracker: PreAdmissionPreparationTracker,
     ) -> None:
         """Execute one retry admission under its pre-turn preparation scope."""
@@ -256,7 +296,12 @@ class RetryCoordinator:
         while True:
             await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)
             preparation = preparation_tracker.preparation
-            if self._current.loaded is None:
+            if await self._refuse_changed_retry_owner(event, origin):
+                await self._finish_preparation(preparation, PreparationOutcome.OWNER_CHANGED)
+                return
+            if self._current.loaded is None or (
+                self._session.session_id is None and self._permits.active_session_deleted
+            ):
                 if self._turn_state.lease.prompt_admission_closed:
                     await self._wait_for_pre_admission_gate(
                         self._turn_state.lease.wait_for_prompt_admission_open,
@@ -323,7 +368,7 @@ class RetryCoordinator:
                     Warning(
                         code="sub_agent_paused",
                         message=(
-                            "Resolve paused sub-agent(s) first (Retry/Abort on the card) before retrying the main run."
+                            "Resolve paused subagent(s) first (Retry/Abort on the card) before retrying the main run."
                         ),
                         display_message=_RETRY_SUB_AGENT_PAUSED.bind(),
                         session_id=self._session.session_id,
@@ -376,6 +421,7 @@ class RetryCoordinator:
                 """Transfer admission before publishing any refresh that might yield to finalization."""
                 nonlocal admission_released
                 self._turn_state.lease.upsert_pending_retry_from_admission(admission, retry)
+                self._turn_state.lease.record_admitted_task(event)
                 preparation_tracker.preparation_handed_off = True
                 self._turn_state.lease.release_prompt_admission(admission)
                 admission_released = True
@@ -495,6 +541,7 @@ class RetryCoordinator:
                 ),
             )
             if promotion.outcome == "task":
+                self._turn_state.lease.record_admitted_task(event)
                 admission_released = True
                 preparation_tracker.preparation_handed_off = True
                 # A guided retry can still be refused until its note commits.
@@ -566,8 +613,8 @@ class RetryCoordinator:
             return missing
         self._history.remove_trailing_markers()
         dispatched = self._turn_state.lease.clear_pending_retry(outcome=PreparationOutcome.RETRY_TURN)
-        self._turn_state.lease.run_task = self._create_retry_run_task(
-            dispatched.retry, admission_preparation=dispatched.preparation_trace
+        self._turn_state.lease.install_pending_retry(
+            self._create_retry_run_task(dispatched.retry, admission_preparation=dispatched.preparation_trace)
         )
         return None
 
@@ -592,14 +639,19 @@ class RetryCoordinator:
         self, retry: RetryInput, *, admission_preparation: PreparationTrace | None = None
     ) -> asyncio.Task[None]:
         """Create a retry task, preserving the validated current retry scope."""
+        # The previous run unbinds in its finally, just after dispatch.
+        # Textual installs an eager task factory, so explicitly defer entry.
         scope_window = self._reuse_or_create_retry_scope_and_window()
         if scope_window is None:
-            return asyncio.create_task(self._retry_and_save(retry, admission_preparation=admission_preparation))
+            return asyncio.create_task(
+                self._retry_and_save(retry, admission_preparation=admission_preparation), eager_start=False
+            )
         scope, window = scope_window
         return asyncio.create_task(
             self._retry_and_save(
                 retry, run_scope=scope, injection_window=window, admission_preparation=admission_preparation
-            )
+            ),
+            eager_start=False,
         )
 
     def _discard_promoted_retry_task(

@@ -180,7 +180,7 @@ async def test_loading_indicator_resumed_spinner_animates_after_a_geometry_read_
         assert timer is not None
         await wait_for(lambda: not timer._active.is_set(), pilot=pilot, description="the hidden spinner parks itself")
 
-        # The owner's sequence (ToolGroup, sub-agent card): flip display, then resume.
+        # The owner's sequence (ToolGroup, subagent card): flip display, then resume.
         indicator.display = True
         indicator.resume_animation()
         compositor = pilot.app.screen._compositor

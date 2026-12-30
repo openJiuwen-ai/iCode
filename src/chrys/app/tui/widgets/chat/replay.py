@@ -861,7 +861,7 @@ def _time_turn_answers(entries: list[ReplayEntry]) -> list[ReplayEntry]:
 
     The answer is the last thing the pass showed before its marker, skipping thinking and messages sent mid-turn
     (history may place one after the answer): its text, or the ✓ of its structured output. A pass that ended
-    otherwise (interrupted, failed, awaiting sub-agents) has none to time.
+    otherwise (interrupted, failed, awaiting subagents) has none to time.
     """
     for index, marker in enumerate(entries):
         if not isinstance(marker, ReplayTurnMarker):

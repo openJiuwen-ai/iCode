@@ -46,7 +46,7 @@ class SubAgentDetail(ToolDetailModal):
     """The transcript owns its scroll position. Changes update only the surrounding controls."""
 
     DEFAULT_CSS = """
-    SubAgentDetail #sub-agent-hint {
+    SubAgentDetail #subagent-hint {
         height: auto;
         width: 100%;
         text-align: center;
@@ -95,11 +95,11 @@ class SubAgentDetail(ToolDetailModal):
         modal._raw_input = "\n".join(fields) + "\n\n" + run.prompt
         modal._input_widgets = [build_code_view("text", modal._raw_input)]
         modal._footer_widgets = [
-            Static(id="sub-agent-hint"),
+            Static(id="subagent-hint"),
             DialogButtonRow(
-                DialogButtonSpec(Text(render_str(locale, _RETRY.bind())), id="sub-agent-retry"),
-                DialogButtonSpec(Text(render_str(locale, _STOP.bind())), id="sub-agent-stop", variant="error"),
-                id="sub-agent-buttons",
+                DialogButtonSpec(Text(render_str(locale, _RETRY.bind())), id="subagent-retry"),
+                DialogButtonSpec(Text(render_str(locale, _STOP.bind())), id="subagent-stop", variant="error"),
+                id="subagent-buttons",
             ),
         ]
         return modal
@@ -122,7 +122,7 @@ class SubAgentDetail(ToolDetailModal):
         locale = widget_localizer(self)
         title = f"{one_line(run.alias)} · {run.short_id} · {render_str(locale, run.label)}"
         self.query_one("#tool-view-container").border_title = Text(_shorten(title))
-        hint = self.query_one("#sub-agent-hint", Static)
+        hint = self.query_one("#subagent-hint", Static)
         notice = ""
         if run.state == "pending":
             notice = render_str(locale, (_RETURN if self._from_approval else _APPROVE).bind())
@@ -137,11 +137,11 @@ class SubAgentDetail(ToolDetailModal):
         if notice:
             hint.update(Text(notice))
         hint.display = bool(notice)
-        self.query_one("#sub-agent-buttons").display = run.active
-        retry = self.query_one("#sub-agent-retry", Button)
+        self.query_one("#subagent-buttons").display = run.active
+        retry = self.query_one("#subagent-retry", Button)
         retry.display = run.status == "paused"
         retry.disabled = self._submitted is not None or not run.pause_event_id
-        self.query_one("#sub-agent-stop", Button).disabled = not self._can_stop()
+        self.query_one("#subagent-stop", Button).disabled = not self._can_stop()
         self._raw_output = run.card_text if not run.active else ""
         self._sync_copy()
 
@@ -165,7 +165,7 @@ class SubAgentDetail(ToolDetailModal):
         if self.run.status == "running" and self._submitted is None:
             await self._on_action(self.run_id, "skip_sleep", event.call_id)
 
-    @on(Button.Pressed, "#sub-agent-retry")
+    @on(Button.Pressed, "#subagent-retry")
     async def _retry(self, event: Button.Pressed) -> None:
         event.stop()
         if not self._can_stop() or self.run.status != "paused" or not self.run.pause_event_id:
@@ -173,7 +173,7 @@ class SubAgentDetail(ToolDetailModal):
         self._ticket = self.run.pause_event_id
         await self._submit("retry")
 
-    @on(Button.Pressed, "#sub-agent-stop")
+    @on(Button.Pressed, "#subagent-stop")
     def _stop(self, event: Button.Pressed) -> None:
         event.stop()
         if not self._can_stop() or self._confirmation:

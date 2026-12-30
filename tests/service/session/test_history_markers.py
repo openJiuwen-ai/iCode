@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Tests for the awaiting-sub-agents marker in :class:`SessionHistoryManager`.
+"""Tests for the awaiting-subagents marker in :class:`SessionHistoryManager`.
 
 These exercise the Tier 3 marker lifecycle: insert, update in place,
 remove, and interaction with the other trailing-marker helpers
@@ -44,7 +44,7 @@ def test_upsert_appends_marker_with_compatibility_literal_and_semantics(invocati
     msgs = h.messages
     assert len(msgs) == 2
     assert _awaiting(msgs[-1])
-    assert msgs[-1].text.encode("utf-8") == f"Awaiting {len(invocation_ids)} sub-agent(s)".encode()
+    assert msgs[-1].text.encode("utf-8") == f"Awaiting {len(invocation_ids)} subagent(s)".encode()
     assert msgs[-1].additional_properties[HistoryMarkerKind.STATUS_CODE_KEY] == (
         HistoryMarkerKind.STATUS_AWAITING_SUB_AGENTS
     )
@@ -52,7 +52,7 @@ def test_upsert_appends_marker_with_compatibility_literal_and_semantics(invocati
 
 
 def test_upsert_self_heals_code_and_preserves_stale_compatibility_literal() -> None:
-    marker = Message("assistant", ["Awaiting 1 sub-agent(s)"])
+    marker = Message("assistant", ["Awaiting 1 subagent(s)"])
     marker.additional_properties[HistoryMarkerKind.KEY] = HistoryMarkerKind.AWAITING_SUB_AGENTS
     marker.additional_properties["_invocation_ids"] = ["old"]
     h = _new_history(Message("user", ["hi"]), marker)
@@ -63,7 +63,7 @@ def test_upsert_self_heals_code_and_preserves_stale_compatibility_literal() -> N
     awaiting_msgs = [m for m in msgs if _awaiting(m)]
     assert len(awaiting_msgs) == 1
     assert awaiting_msgs[0] is marker
-    assert marker.text.encode("utf-8") == b"Awaiting 1 sub-agent(s)"
+    assert marker.text.encode("utf-8") == b"Awaiting 1 subagent(s)"
     assert marker.additional_properties["_invocation_ids"] == ["first", "second", "third"]
     assert marker.additional_properties[HistoryMarkerKind.STATUS_CODE_KEY] == (
         HistoryMarkerKind.STATUS_AWAITING_SUB_AGENTS
@@ -166,7 +166,7 @@ def test_explicit_diagnostic_interruption_remains_unstamped() -> None:
         (EXECUTION_INTERRUPTED_MESSAGE, b"Execution interrupted"),
         (EXECUTION_FAILED_MESSAGE, b"Execution failed"),
         (SESSION_CLOSED_MESSAGE, b"Session closed before the turn finished"),
-        (SUB_AGENT_STATE_DISCARDED_MESSAGE, b"Sub-agent state was discarded on reload"),
+        (SUB_AGENT_STATE_DISCARDED_MESSAGE, b"Subagent state was discarded on reload"),
     ],
 )
 def test_fixed_status_definitions_preserve_legacy_literal_bytes(definition, legacy_literal: bytes) -> None:
@@ -176,7 +176,7 @@ def test_fixed_status_definitions_preserve_legacy_literal_bytes(definition, lega
 @pytest.mark.parametrize("count", [1, 2])
 def test_awaiting_definition_preserves_legacy_literal_bytes(count: int) -> None:
     assert format_message(AWAITING_SUB_AGENTS_MESSAGE.bind(count=count)).encode("utf-8") == (
-        f"Awaiting {count} sub-agent(s)".encode()
+        f"Awaiting {count} subagent(s)".encode()
     )
 
 

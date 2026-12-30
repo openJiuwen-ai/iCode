@@ -266,7 +266,7 @@ async def test_the_scrollbar_sits_on_the_panels_edge_and_the_rows_end_with_the_t
 
 
 def test_the_label_is_the_hook_alone_whatever_fired_it() -> None:
-    # The event, tool and sub-agent are in the run's details.
+    # The event, tool and subagent are in the run's details.
     assert run_label(_record("a", hook_id="guard", tool_name="write_file")) == "guard"
     assert run_label(_record("b", hook_id="lint", tool_name="", event="after_turn")) == "lint"
     assert run_label(_record("c", hook_id="protect", tool_name="edit_file", sub_agent="Explore")) == "protect"

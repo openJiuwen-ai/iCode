@@ -111,7 +111,7 @@ async def _write(tools: TodoTools, todos: object) -> Any:
 
 
 async def test_todo_write_without_a_todo_list_records_structured_failure(tool_metadata: dict[str, object]) -> None:
-    """A build without the session's list (a sub-agent's) gets a structured tool_error."""
+    """A build without the session's list (a subagent's) gets a structured tool_error."""
     result = await _write(TodoTools(), [{"content": "x"}])
 
     assert result == "Error: todo tracking is not available in this session."

@@ -80,7 +80,7 @@ def test_standard_pause_note_uses_safe_hint_and_falls_back_to_pause_reason() -> 
         last_error_display=DISPLAY_WITH_HINT.bind(message="Quota exhausted.", hint="Check your balance."),
     )
     [note] = bridge.updates_for_event(event)
-    assert note.raw_output == "Sub-agent Checker paused: Quota exhausted. Check your balance."
+    assert note.raw_output == "Subagent Checker paused: Quota exhausted. Check your balance."
     [stalled] = bridge.updates_for_event(
         InvocationPaused(
             origin=_A,

@@ -3,7 +3,7 @@
 """The wire codecs themselves carry their provider-compatibility repairs.
 
 Every client stack wraps one of these loop-free codec classes, so a repair
-pinned here holds for the main agent, judges, sub-agents and workflow nodes
+pinned here holds for the main agent, judges, subagents and workflow nodes
 alike.
 """
 

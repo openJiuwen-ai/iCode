@@ -3,7 +3,7 @@
 """Unit tests for :mod:`chrys.foundation.retry`.
 
 ``StreamRetryLoop`` is driven by the main ``TurnBindings`` and (after Tier 2)
-by sub-agent controllers, so it must be well-covered in isolation. These
+by subagent controllers, so it must be well-covered in isolation. These
 tests exercise the loop against synthetic attempt callables without
 touching a real ``Agent`` or event bus.
 """
@@ -192,7 +192,7 @@ async def test_stall_exhaustion_restores_state_when_opted_in() -> None:
 
 @pytest.mark.asyncio
 async def test_stall_exhaustion_without_optin_skips_final_rollback() -> None:
-    """Default semantics (sub-agent pause/retry flow): exhaustion must NOT
+    """Default semantics (subagent pause/retry flow): exhaustion must NOT
     discard the failed attempt's state — only mid-loop retries restore."""
     h = _Harness()
     after_restore_calls = 0
@@ -509,7 +509,7 @@ async def test_snapshot_captured_once_and_reused_across_retries() -> None:
 @pytest.mark.asyncio
 async def test_publish_receives_original_exception() -> None:
     """publish_retry_attempt must receive the triggering exception so
-    callers (e.g. sub-agents) can classify failures downstream."""
+    callers (e.g. subagents) can classify failures downstream."""
     seen: list[BaseException] = []
 
     async def publish(message, attempt, max_attempts, delay, exc):

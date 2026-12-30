@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Engine-internal sub-agent pause coordination."""
+"""Engine-internal subagent pause coordination."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ async def on_sub_agent_paused(
     trajectory_recorder: TrajectoryRecorder,
     event: InvocationPaused,
 ) -> None:
-    """Track a newly paused sub-agent and drive FSM / marker.
+    """Track a newly paused subagent and drive FSM / marker.
 
     Idempotent on the paused set — if the same id arrives twice
     (controller re-publishes after retry exhaustion, for example)
@@ -64,7 +64,7 @@ async def on_sub_agent_paused(
     before the parent's task was cancelled and ``_post_run`` ran),
     drop the event silently rather than re-inserting a marker on top
     of an already-terminal ``interrupted``/``error`` marker.  The
-    parent invariant ("parent run ends only after all sub-agents
+    parent invariant ("parent run ends only after all subagents
     resolve") should make this unreachable, but defense in depth
     keeps history well-formed if that invariant ever breaks.
     """
@@ -95,7 +95,7 @@ async def on_sub_agent_unpaused(
 ) -> None:
     """Common handler — retry/abort/cascade all remove the invocation from the paused set.
 
-    FSM transitions only on the N→0 edge (last paused sub-agent
+    FSM transitions only on the N→0 edge (last paused subagent
     resolved).  Marker is updated or stripped accordingly.
     """
     if event.origin.kind != "sub_agent" or event.origin.root.kind == "workflow_node":
@@ -125,6 +125,6 @@ async def on_sub_agent_unpaused(
 
 
 def clear_parent_paused_state(turn_state: TurnRuntimeState, history: SessionHistoryManager) -> None:
-    """Clear engine-side paused sub-agent state after a parent run ends."""
+    """Clear engine-side paused subagent state after a parent run ends."""
     turn_state.paused_sub_agents.clear()
     history.remove_awaiting_sub_agents_marker()

@@ -414,7 +414,7 @@ class TestApprovalAlignmentAfterInvalidCall:
 class TestSubAgentInnerStack:
     @pytest.mark.asyncio
     async def test_inner_stack_folds_metadata_without_controller_persistence(self, tmp_path):
-        """The sub-agent shape: inner middleware carriage reaches the inner transcript natively."""
+        """The subagent shape: inner middleware carriage reaches the inner transcript natively."""
         from chrys.foundation.events.bus import EventBus
         from chrys.kernel import Message
         from chrys.service.agent_middleware.events.sub_agent_events import SubAgentEventMiddleware

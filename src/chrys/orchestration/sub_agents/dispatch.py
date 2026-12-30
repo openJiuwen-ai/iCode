@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Asynchronous entry point for prepared sub-agent profiles."""
+"""Asynchronous entry point for prepared subagent profiles."""
 
 from __future__ import annotations
 

@@ -88,7 +88,7 @@ def child_permission_identity(
         return "", {}
     run_id = origin.invocation_id
     aliases = aliases or {}
-    alias = aliases.get(run_id) or event.caller_name or "Sub-agent"
+    alias = aliases.get(run_id) or event.caller_name or "Subagent"
     short = run_id[:6]
     if any(other != run_id and other.startswith(short) for other in aliases):
         short = run_id

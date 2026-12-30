@@ -256,7 +256,7 @@ def delegation_terminal_update(
         label = "interrupted" if cancel_source == "parent" else "stopped"
     elif status == "unknown":
         label = "status unavailable"
-    title = f"Sub-agent {alias} · {label}" + (" · not included in reply" if unsent else "")
+    title = f"Subagent {alias} · {label}" + (" · not included in reply" if unsent else "")
     text = card_text or ("Status unavailable." if status == "unknown" else "Details unavailable.")
     update = update_tool_call(
         call_id,
@@ -292,7 +292,7 @@ class AcpEventBridge:
         # content field replaces the card's whole collection, so a later
         # status-only update must re-send these or they vanish.
         self._hosted_progress_images: dict[str, list[Any]] = {}
-        # Sub-agent hosted blocks accumulate per invocation and ride EVERY
+        # Subagent hosted blocks accumulate per invocation and ride EVERY
         # parent-card note until the final parent update: all notes share one
         # parent card, so any note that omits them wipes them.
         self._sub_agent_hosted_blocks: dict[str, dict[str, list[Any]]] = {}
@@ -418,7 +418,7 @@ class AcpEventBridge:
         """Restore an open main-agent tool card to ``in_progress`` after permission is allowed.
 
         Returns ``None`` when *call_id* does not name an open main-agent card
-        (sub-agent calls and forwarded ACP permissions own no standard card).
+        (subagent calls and forwarded ACP permissions own no standard card).
         """
         if not call_id or call_id not in self._open_tool_calls:
             return None
@@ -617,7 +617,7 @@ class AcpEventBridge:
             # The final parent update replaces the card's content too: attach
             # the owning invocation's accumulated hosted blocks before
             # dropping it.  call_id alone is ambiguous — per-run counters can
-            # collide across concurrent sub-agents.
+            # collide across concurrent subagents.
             invocation_id = event.metadata.get("sub_agent_invocation_id")
             if isinstance(invocation_id, str) and invocation_id:
                 content_blocks.extend(self._sub_agent_blocks_for_invocation(invocation_id))
@@ -642,12 +642,12 @@ class AcpEventBridge:
             ]
         if isinstance(event, UsageUpdate):
             # Standard ACP UsageUpdate represents the session-window gauge.
-            # Sub-agent UsageUpdates (``usage_source_id`` set to the sub-agent
+            # Subagent UsageUpdates (``usage_source_id`` set to the subagent
             # invocation id rather than the session id) must NOT replace it —
             # otherwise standard ACP clients see the session gauge flicker
-            # between parent and sub-agent contexts.  The richer
+            # between parent and subagent contexts.  The richer
             # ``chrys/usage_update`` extension notification still carries the
-            # sub-agent event for clients that want it.
+            # subagent event for clients that want it.
             if event.usage_source_id and event.usage_source_id != event.session_id:
                 return []
             return [
@@ -687,31 +687,31 @@ class AcpEventBridge:
                 return [self._end_delegation(run_id, card, event)]
             if isinstance(event, InvocationProgress) and event.stopping:
                 card.stopping = True
-                return self._sub_agent_note(run_id, f"Sub-agent {card.alias} stopping.")
+                return self._sub_agent_note(run_id, f"Subagent {card.alias} stopping.")
             if isinstance(event, InvocationStarted):
-                return self._sub_agent_note(run_id, f"Sub-agent {event.agent_name} started.")
+                return self._sub_agent_note(run_id, f"Subagent {event.agent_name} started.")
         if isinstance(event, InvocationStarted):
             self._sub_agent_parents[event.origin.invocation_id] = event.parent_call_id
             return [
                 update_tool_call(
                     event.parent_call_id,
                     status="in_progress",
-                    raw_output=f"Sub-agent {event.agent_name} started.",
-                    content=[_text_tool_content(f"Sub-agent {event.agent_name} started.")],
+                    raw_output=f"Subagent {event.agent_name} started.",
+                    content=[_text_tool_content(f"Subagent {event.agent_name} started.")],
                 )
             ]
         if isinstance(event, InvocationToolCallStart):
             return self._sub_agent_note(
                 event.origin.invocation_id,
-                f"Sub-agent {event.agent_name} started tool {event.tool_name}.",
+                f"Subagent {event.agent_name} started tool {event.tool_name}.",
             )
         if isinstance(event, InvocationToolCallArgsUpdated):
             return self._sub_agent_note(
                 event.origin.invocation_id,
-                f"Sub-agent {event.agent_name} updated tool {event.tool_name} arguments.",
+                f"Subagent {event.agent_name} updated tool {event.tool_name} arguments.",
             )
         if isinstance(event, InvocationToolCallProgress):
-            text = "\n".join(event.lines) or f"Sub-agent {event.agent_name} tool {event.tool_name} is running."
+            text = "\n".join(event.lines) or f"Subagent {event.agent_name} tool {event.tool_name} is running."
             if event.provider_hosted:
                 image_blocks = _hosted_image_blocks(event.image_contents)
                 if image_blocks:
@@ -722,7 +722,7 @@ class AcpEventBridge:
         if isinstance(event, InvocationToolCallStatusUpdated):
             return self._sub_agent_note(
                 event.origin.invocation_id,
-                f"Sub-agent {event.agent_name} tool {event.tool_name}: {event.status}.",
+                f"Subagent {event.agent_name} tool {event.tool_name}: {event.status}.",
             )
         if isinstance(event, InvocationToolCallResult):
             if event.provider_hosted:
@@ -740,7 +740,7 @@ class AcpEventBridge:
             preview = _result_preview(event.result)
             return self._sub_agent_note(
                 event.origin.invocation_id,
-                f"Sub-agent {event.agent_name} completed tool {event.tool_name}" + (f": {preview}" if preview else "."),
+                f"Subagent {event.agent_name} completed tool {event.tool_name}" + (f": {preview}" if preview else "."),
             )
         if isinstance(event, InvocationProgress):
             usage_parts: list[str] = []
@@ -752,31 +752,31 @@ class AcpEventBridge:
             return self._sub_agent_note(
                 event.origin.invocation_id,
                 (
-                    f"Sub-agent {event.agent_name}: {event.tool_call_count} tool call(s), "
+                    f"Subagent {event.agent_name}: {event.tool_call_count} tool call(s), "
                     f"{event.total_tokens} context token(s){usage}."
                 ),
             )
         if isinstance(event, InvocationRetryAttempt):
             return self._sub_agent_note(
                 event.origin.invocation_id,
-                (f"Sub-agent {event.agent_name} retry {event.attempt}/{event.max_attempts}: {event.message}"),
+                (f"Subagent {event.agent_name} retry {event.attempt}/{event.max_attempts}: {event.message}"),
             )
         if isinstance(event, InvocationCompactionStarted):
             return self._sub_agent_note(
                 event.origin.invocation_id,
-                f"Sub-agent {event.agent_name} compacting conversation...",
+                f"Subagent {event.agent_name} compacting conversation...",
             )
         if isinstance(event, InvocationCompactionFinished):
             if event.outcome == "ok":
-                text = f"Sub-agent {event.agent_name} compacted conversation."
+                text = f"Subagent {event.agent_name} compacted conversation."
                 if event.format_violation:
                     text += f" Summary format warning: {event.format_violation}."
             elif event.outcome == "canceled":
-                text = f"Sub-agent {event.agent_name} compaction interrupted."
+                text = f"Subagent {event.agent_name} compaction interrupted."
             elif event.failure_reason:
-                text = f"Sub-agent {event.agent_name} compaction failed ({event.failure_reason})."
+                text = f"Subagent {event.agent_name} compaction failed ({event.failure_reason})."
             else:
-                text = f"Sub-agent {event.agent_name} compaction failed."
+                text = f"Subagent {event.agent_name} compaction failed."
             return self._sub_agent_note(event.origin.invocation_id, text)
         if isinstance(event, InvocationCompactionCommitted):
             # Deliberately silent in the human-facing note stream — the
@@ -793,13 +793,13 @@ class AcpEventBridge:
                     "last_words": "Compaction failed.",
                     "acp_transport": "External ACP transport interrupted.",
                 }.get(event.reason, "Subagent execution failed.")
-            return self._sub_agent_note(run_id, f"Sub-agent {event.agent_name} paused: {reason}")
+            return self._sub_agent_note(run_id, f"Subagent {event.agent_name} paused: {reason}")
         if isinstance(event, InvocationResumed):
-            return self._sub_agent_note(event.origin.invocation_id, f"Sub-agent {event.agent_name} resumed.")
+            return self._sub_agent_note(event.origin.invocation_id, f"Subagent {event.agent_name} resumed.")
         if isinstance(event, InvocationAborted):
             updates = self._sub_agent_note(
                 event.origin.invocation_id,
-                f"Sub-agent {event.agent_name} aborted: {event.last_error}",
+                f"Subagent {event.agent_name} aborted: {event.last_error}",
                 status="failed",
             )
             self._sub_agent_parents.pop(event.origin.invocation_id, None)
@@ -808,7 +808,7 @@ class AcpEventBridge:
         if isinstance(event, InvocationCascadeAborted):
             updates = self._sub_agent_note(
                 event.origin.invocation_id,
-                f"Sub-agent {event.agent_name} cancelled.",
+                f"Subagent {event.agent_name} cancelled.",
                 status="failed",
             )
             self._sub_agent_parents.pop(event.origin.invocation_id, None)
@@ -829,7 +829,7 @@ class AcpEventBridge:
         # Every note replaces the parent card's whole content collection, so
         # the accumulated hosted blocks must ride along or this note wipes
         # them.  Scope strictly to this invocation: parent call_ids are
-        # per-run counters and can collide across concurrent sub-agents.
+        # per-run counters and can collide across concurrent subagents.
         update = update_tool_call(
             parent_call_id,
             status=status,

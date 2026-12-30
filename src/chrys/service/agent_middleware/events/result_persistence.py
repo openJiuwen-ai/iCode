@@ -52,7 +52,7 @@ _RESULT_STATUS_KEYS = frozenset(
         RESULT_SUB_AGENT_INVOCATION_ID_METADATA_KEY,
         RESULT_SUB_AGENT_LOG_FILE_METADATA_KEY,
         RESULT_SUB_AGENT_AUDIT_COMPLETE_METADATA_KEY,
-        # A restored sub-agent card shows its run's counters from this.
+        # A restored subagent card shows its run's counters from this.
         SUB_AGENT_PROGRESS_METADATA_KEY,
         PROCESS_EXIT_CODE_METADATA_KEY,
         PROCESS_TIMED_OUT_METADATA_KEY,
@@ -71,6 +71,8 @@ _RESULT_STATUS_KEYS = frozenset(
 
 PERSISTED_RESULT_METADATA_KEYS = _RESULT_STATUS_KEYS | frozenset(
     {
+        "file_bytes_changed",
+        "file_changed_path",
         SHELL_BACKGROUND_TASK_METADATA_KEY,
         TOOL_ERROR_KIND_METADATA_KEY,
         TOOL_ERROR_MESSAGE_METADATA_KEY,

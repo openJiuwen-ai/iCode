@@ -447,7 +447,7 @@ class TrajectoryRecorder:
         The line takes its sequence here, ahead of the terminals the interrupt
         is about to produce, so the log still reads in the order things
         happened. The acknowledgement is not waited on: everything this
-        interrupt has to reach — the executor, every live sub-agent — comes
+        interrupt has to reach — the executor, every live subagent — comes
         after the call, and a backend that has stopped acknowledging writes
         must not keep tools running while it is waited out.
         """

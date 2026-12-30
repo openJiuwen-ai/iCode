@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Engine-driven: a hook's ``ask`` stops the main agent's and a sub-agent's tool calls and the user's input the same way.
+"""Engine-driven: a hook's ``ask`` stops the main agent's and a subagent's tool calls and the user's input the same way.
 
 The hooks file sits in the per-test config dir, as a user's would; the hooks
 are real subprocesses. A fake frontend on the engine's bus stands in for the
@@ -145,7 +145,7 @@ async def test_an_approved_ask_lets_the_main_agent_s_tool_run(tmp_path, monkeypa
         {"action": "start", "profile": "Explore", "prompt": "look"},
         "delegating",
     )
-    # The main agent's own calls name no invocation; a sub-agent's do.
+    # The main agent's own calls name no invocation; a subagent's do.
     assert request.origin is None
     assert len(child.stream_flags) == 1
     (result,) = events.tool_results("Explore")

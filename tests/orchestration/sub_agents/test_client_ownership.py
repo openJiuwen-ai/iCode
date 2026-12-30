@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""A sub-agent registration's LLM client closes with the registration."""
+"""A subagent registration's LLM client closes with the registration."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ async def test_sub_agent_rebuild_closes_its_registration_client(
 
     await switch_model(started, ALT_MODEL)
 
-    await wait_for(lambda: old_sub.is_closed, timeout=ENGINE_TURN_TIMEOUT, description="old sub-agent client closed")
+    await wait_for(lambda: old_sub.is_closed, timeout=ENGINE_TURN_TIMEOUT, description="old subagent client closed")
     [_, new_sub] = http_client_ledger.for_profile(SUB_MODEL)
     assert not new_sub.is_closed
 
@@ -48,7 +48,7 @@ async def test_sub_agent_acquire_failure_closes_its_client(
     http_client_ledger: HttpClientLedger,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    error = RuntimeError("sub-agent tools failed")
+    error = RuntimeError("subagent tools failed")
     create_packs = tool_packs.create_packs
 
     def fail_the_sub_agent(build: tool_packs.ToolBuild, pack_ids: list[str]) -> list[tuple[str, list[FunctionTool]]]:

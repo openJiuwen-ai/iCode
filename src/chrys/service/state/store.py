@@ -38,7 +38,13 @@ from chrys.foundation.util.session_ids import (
     session_id_key,
 )
 from chrys.kernel import EXCLUDED_KEY
-from chrys.service.session.side_questions import SideQuestionSessionSeed, load_side_questions, write_side_questions
+from chrys.service.session.side_questions import (
+    BTW_FILE_NAME,
+    SideQuestionSessionSeed,
+    SideQuestionWriteGuard,
+    load_side_questions,
+    write_side_questions,
+)
 from chrys.service.state._fork import SessionForkMixin
 from chrys.service.state._session_files import _MRU_SWEEP_SLACK as _MRU_SWEEP_SLACK
 from chrys.service.state._session_files import RAW_HTTP_LOG_FILE_NAME as RAW_HTTP_LOG_FILE_NAME
@@ -1304,13 +1310,15 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         if not session_id:
             raise ValueError("Side questions require a session identity")
         directory = self.session_dir(session_id)
-        # Queue behind main checkpoints like other writers. Session operations never await this
-        # worker, so waiting for the lock cannot block them; they can invalidate a queued save.
+        # Decide whether the side archive still owns the metadata under the main writer lock.
         with FileLock(self._write_lock_path(session_id), timeout=SESSION_WRITE_LOCK_TIMEOUT_SECONDS):
             if cancelled is not None and cancelled.is_set():
                 return False
+            if isinstance(cancelled, SideQuestionWriteGuard):
+                cancelled.mark_locked()
             entries = load_side_questions(directory, session_id)
             created_archive = not session_dir_has_artifacts(directory)
+            data = None
             if created_archive:
                 # A side-question-only session still needs a restorable envelope. Never overwrite
                 # a main turn's primary, recovery, or backup, even if it committed during this call.
@@ -1329,10 +1337,53 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
                     last_surface=seed.last_surface,
                     title=title_from_text(entry.question),
                 )
-                self._record_mru(session_id, self._envelope_updated_at(data))
-                self._write_session_envelope_unlocked(session_id, data)
+            elif entries and datetime.fromisoformat(entry.created_at) >= datetime.fromisoformat(entries[-1].created_at):
+                # Writers race for this lock. An older round arriving late must
+                # still be archived without moving the restore target backwards.
+                data = self._side_question_restore_update(session_id, seed)
+
+            # A failed or oversized answer must not change either restore
+            # envelope. Undo this append if the new restore target cannot commit.
             write_side_questions(directory, session_id, (*entries, entry))
+            if data is not None:
+                try:
+                    if created_archive:
+                        self._record_mru(session_id, self._envelope_updated_at(data))
+                    self._write_session_envelope_unlocked(session_id, data)
+                except Exception:
+                    if entries:
+                        write_side_questions(directory, session_id, entries)
+                    else:
+                        (directory / BTW_FILE_NAME).unlink(missing_ok=True)
+                    raise
             return created_archive
+
+    def _side_question_restore_update(self, session_id: str, seed: SideQuestionSessionSeed) -> dict[str, Any] | None:
+        """Only the empty primary owned by this session can follow side questions."""
+        if self._recovery_file(session_id).exists():
+            return None
+        envelope = self._read_checkpoint_file(self._session_file(session_id))
+        if envelope is None or envelope.get("state") != serialize_state({}):
+            return None
+        meta = self._inheritable_meta(session_id, envelope)
+        if meta is None or resolve_session_kind(meta) != "chat" or meta.get("message_count"):
+            return None
+        # Restore gives the saved agent's own model binding precedence over the session model.
+        changes = {
+            "agent_profile": seed.agent_profile,
+            "agent_display_name": seed.agent_display_name,
+            "agent_profile_id": seed.agent_profile_id,
+            "primary_cwd": seed.primary_cwd,
+            "working_dirs": list(seed.working_dirs),
+            "model_provider": seed.model_provider,
+            "model_api_style": seed.model_api_style,
+            "model_id": seed.model_id,
+            "model_profile_id": seed.model_profile_id,
+        }
+        if all(meta.get(key) == value for key, value in changes.items()):
+            return None
+        meta.update(changes)
+        return envelope
 
     async def save_workflow_session(
         self, session_id: str, state: WorkflowSessionState, *, title: str = ""

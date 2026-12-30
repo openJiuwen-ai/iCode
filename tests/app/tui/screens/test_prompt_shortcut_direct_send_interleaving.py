@@ -68,6 +68,7 @@ async def test_down_enter_burst_previews_b_before_sending(
         )
 
 
+@pytest.mark.usefixtures("immediate_shortcut_read")
 async def test_folded_leading_whitespace_closed_list_tab_previews_like_enter(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -617,6 +618,7 @@ async def test_running_expansion_during_refresh(
         assert not session.seen.of(ev.SessionNew)
 
 
+@pytest.mark.usefixtures("immediate_shortcut_read")
 @pytest.mark.parametrize("gesture", ["type", "paste", "enter_escape", "escape_enter"])
 async def test_shortcut_navigation_in_one_key_burst(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gesture: str
@@ -656,6 +658,35 @@ async def test_shortcut_navigation_in_one_key_burst(
             assert not _list_open(main)
 
 
+async def test_slow_paste_refresh_keeps_the_navigated_shortcut_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loader: _GatedLoader
+) -> None:
+    from tests.app.tui.screens.test_prompt_shortcut_freshness import _STILL_READING, _warnings
+
+    _global_shortcut("zzone", "First body")
+    _global_shortcut("zzonetwo", "Second body")
+    app, published = await _app_with_bus(tmp_path, direct_send=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat = await _sendable(pilot, monkeypatch)
+        handler = main._suggestions
+        await wait_for(lambda: handler._shortcuts() is not None, pilot=pilot, description="startup cache")
+        loader.held = True
+        try:
+            assert app.post_message(events.Paste("/zzone"))
+            assert app.post_message(events.Key("down", None))
+            assert app.post_message(events.Key("enter", None))
+            await wait_for(lambda: _STILL_READING in _warnings(app), pilot=pilot, description="refresh notice")
+            assert chat.text == "/zzone" and not published.events
+            assert _list(main).chosen_value == "/zzonetwo"
+        finally:
+            loader.release.set()
+        await wait_for(lambda: handler._prompt_shortcuts_loading is None, pilot=pilot, description="refresh landed")
+        assert chat.text == "/zzone" and not published.events
+        await pilot.press("enter")
+        assert chat.text == "Second body" and not published.events
+        assert not _list_open(main)
+
+
 @pytest.mark.parametrize(("query", "navigate"), [("/zz", False), ("/zz", True), ("/zzone", True)])
 @pytest.mark.parametrize("retry", [False, True], ids=["send", "continue"])
 async def test_submit_button_previews_the_highlighted_shortcut(
@@ -684,6 +715,7 @@ async def test_submit_button_previews_the_highlighted_shortcut(
         assert not _list_open(main)
 
 
+@pytest.mark.usefixtures("immediate_shortcut_read")
 @pytest.mark.parametrize("key", ["enter", "tab"])
 async def test_shortcut_with_literal_mention_when_no_file_matches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
@@ -739,6 +771,7 @@ async def test_pasting_a_whole_call_refreshes_the_template_before_direct_send(
         assert published.described() == [("UserMessage", ("New " + argument).rstrip())]
 
 
+@pytest.mark.usefixtures("immediate_shortcut_read")
 @pytest.mark.parametrize(
     ("source", "query"), [("paste", "/zzone"), ("paste", "/zz"), ("keys", "/zzone"), ("history", "/zzone")]
 )

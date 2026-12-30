@@ -36,6 +36,8 @@ from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, with_wait_deadline
 if TYPE_CHECKING:
     from tests.support.engines import AgentEngineFactory
 
+pytestmark = pytest.mark.usefixtures("immediate_shortcut_read")
+
 
 def _install_managed_skills(tmp_path: Path) -> None:
     package = tmp_path / "package"

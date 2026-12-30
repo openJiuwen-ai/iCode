@@ -103,18 +103,18 @@ async def test_running_stop_can_cross_a_pause_without_retargeting_the_ticket() -
         await app.push_screen(detail)
         tabs = detail.query_one(TabbedContent)
         await wait_for(lambda: tabs.active == "tool-view-output" and not detail._copy_enabled, pilot=pilot)
-        assert "Close details" in str(detail.query_one("#sub-agent-hint").render())
+        assert "Close details" in str(detail.query_one("#subagent-hint").render())
         assert "previous" in detail._raw_input and run.run_id in detail._raw_input
         assert not detail._copy_enabled
         assert len(detail.query(AgentTranscriptSurface)) == 1
-        await click_when_settled(pilot, "#sub-agent-stop")
+        await click_when_settled(pilot, "#subagent-stop")
         await wait_for(lambda: isinstance(app.screen, ConfirmDialog) and app.screen.is_mounted, pilot=pilot)
         run.status = "paused"
         run.pause_event_id = "ticket"
         detail.update_run(run)
         await click_when_settled(pilot, "#confirm-yes")
         assert actions == [(run.run_id, "stop", "")]
-        assert detail.query_one("#sub-agent-stop", Button).disabled
+        assert detail.query_one("#subagent-stop", Button).disabled
         await pilot.press("escape")
         await wait_for(lambda: not run.journal._subscribers, pilot=pilot)
 
@@ -134,18 +134,18 @@ async def test_repeated_pause_disarms_old_confirmation_then_retry_preserves_tran
         tabs = detail.query_one(TabbedContent)
         await wait_for(lambda: tabs.active == "tool-view-output", pilot=pilot)
         surface = detail.query_one(AgentTranscriptSurface)
-        await click_when_settled(pilot, "#sub-agent-stop")
+        await click_when_settled(pilot, "#subagent-stop")
         await wait_for(lambda: isinstance(app.screen, ConfirmDialog) and app.screen.is_mounted, pilot=pilot)
         run.pause_event_id = "second"
         detail.update_run(run)
         await wait_for(lambda: app.screen is detail, pilot=pilot)
         assert actions == []
-        await click_when_settled(pilot, "#sub-agent-retry")
+        await click_when_settled(pilot, "#subagent-retry")
         assert actions == [(run.run_id, "retry", "second")]
-        assert detail.query_one("#sub-agent-retry", Button).disabled
+        assert detail.query_one("#subagent-retry", Button).disabled
         run.status, run.pause_event_id = "running", ""
         detail.update_run(run)
-        await click_when_settled(pilot, "#sub-agent-stop")
+        await click_when_settled(pilot, "#subagent-stop")
         await wait_for(lambda: isinstance(app.screen, ConfirmDialog) and app.screen.is_mounted, pilot=pilot)
         run.status = "completed"
         run.card_text = "Reviewed answer"
@@ -153,7 +153,7 @@ async def test_repeated_pause_disarms_old_confirmation_then_retry_preserves_tran
         detail.update_run(run)
         await wait_for(lambda: app.screen is detail and bool(surface.query(AgentMessage)), pilot=pilot)
         assert actions == [(run.run_id, "retry", "second")]
-        assert not detail.query_one("#sub-agent-buttons").display
+        assert not detail.query_one("#subagent-buttons").display
         assert detail._raw_output == surface.query_one(AgentMessage).text == run.card_text
         assert detail._copy_enabled
         assert tabs.active == "tool-view-output"
@@ -192,8 +192,8 @@ async def test_terminal_detail_copies_only_the_reviewed_card_or_marks_missing(mo
             pilot=pilot,
         )
         assert loaded == ["done.json"]
-        assert not detail.query_one("#sub-agent-buttons").display
-        assert detail.query_one("#sub-agent-hint").display is (not card_text)
+        assert not detail.query_one("#subagent-buttons").display
+        assert detail.query_one("#subagent-hint").display is (not card_text)
         await pilot.press("c")
         assert copied == ([card_text] if card_text else [])
         if card_text:

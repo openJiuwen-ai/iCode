@@ -69,7 +69,7 @@ def test_child_result_is_its_final_segment(messages: list[Message], main: str, c
         (["Drawing. ", _hosted_image(), "Here it is."], FinalSegment("Here it is.", "Here it is.")),
         (["Drawing. ", _hosted_image()], FinalSegment("Drawing. ", "")),
         # A textless hosted result gets a neutral result the transcript shows too.
-        ([_hosted_image()], FinalSegment("Sub-agent returned image output.", "Sub-agent returned image output.")),
+        ([_hosted_image()], FinalSegment("Subagent returned image output.", "Subagent returned image output.")),
     ],
     ids=["trailing-text", "no-trailing-text", "no-text"],
 )

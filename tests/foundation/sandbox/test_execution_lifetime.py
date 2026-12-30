@@ -439,7 +439,7 @@ async def test_parallel_siblings_reuse_shared_and_nested_turn_grants_until_all_f
         await mw_a.process(_ctx("read_file", "filesystem.read", {"path": str(file_a)}), lambda: _run_tag("a1"))
         assert len(asked) == 1
 
-        # B and a sub-agent reuse the shared folder without prompting; B claims co-ownership, sub-agent does not.
+        # B and a subagent reuse the shared folder without prompting; B claims co-ownership, subagent does not.
         approve_next = False
         await mw_b.process(_ctx("read_file", "filesystem.read", {"path": str(file_b)}), lambda: _run_tag("b1"))
         await sub.process(_ctx("read_file", "filesystem.read", {"path": str(file_b)}), lambda: _run_tag("sub1"))
@@ -453,7 +453,7 @@ async def test_parallel_siblings_reuse_shared_and_nested_turn_grants_until_all_f
         assert len(asked) == 1
         assert ran == ["a1", "b1", "sub1", "b2"]
 
-        # Ending B releases the last live owner (sub-agent must not pin it), so the next read prompts and fails.
+        # Ending B releases the last live owner (subagent must not pin it), so the next read prompts and fails.
         mw_b.end_turn()
         assert [g for g in rt.grants.entries("shared-dir-session") if g.kind == "turn"] == []
         declined_ctx = _ctx("read_file", "filesystem.read", {"path": str(file_b)})

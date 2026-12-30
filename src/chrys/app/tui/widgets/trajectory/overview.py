@@ -105,7 +105,7 @@ _SESSION_INFO_OPEN_FOLDER = msg("tui.trajectory.session_info.open_folder", fallb
 _SESSION_INFO_ON_DISK = msg("tui.trajectory.session_info.on_disk", fallback="on disk")
 _SESSION_INFO_MUTATIONS = msg("tui.trajectory.session_info.mutations", fallback="diff backups")
 _SESSION_INFO_SNAPSHOTS = msg("tui.trajectory.session_info.snapshots", fallback="rollback snapshots")
-_SESSION_INFO_SUB_AGENTS = msg("tui.trajectory.session_info.sub_agents", fallback="sub-agent sessions")
+_SESSION_INFO_SUB_AGENTS = msg("tui.trajectory.session_info.sub_agents", fallback="subagent sessions")
 _SESSION_INFO_FIRST_MESSAGE = msg("tui.trajectory.session_info.first_message", fallback="first message")
 _SESSION_INFO_LAST_REPLY = msg("tui.trajectory.session_info.last_reply", fallback="last reply")
 _SESSION_INFO_SPAN = msg("tui.trajectory.session_info.span", fallback="first → last")

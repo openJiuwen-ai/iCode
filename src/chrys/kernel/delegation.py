@@ -175,7 +175,7 @@ class Delegations:
             return None
         task = redact_single_line_log_text(prompt, max_chars=120)
         with current_delegations.set(None):
-            child = asyncio.create_task(worker(), name=f"sub-agent-{run_id}", eager_start=False)
+            child = asyncio.create_task(worker(), name=f"subagent-{run_id}", eager_start=False)
             run = ActiveRun(run_id, profile, task, child)
             self.active[run_id] = run
             run.settled = asyncio.create_task(self._settle(run), name=f"settle-{run_id}", eager_start=False)

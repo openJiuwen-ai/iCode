@@ -66,9 +66,9 @@ _HOSTED_TITLE_BY_FAMILY: dict[str, MessageDef] = {
 }
 
 # Kinds whose tool names are foreign- or user-chosen (MCP server tools,
-# sub-agent profiles, and every extension's ``extension.<id>``): the
+# subagent profiles, and every extension's ``extension.<id>``): the
 # chrys-owned name registry must not resolve them —
-# a sub-agent or MCP tool legitimately named e.g. "bash" is not our shell
+# a subagent or MCP tool legitimately named e.g. "bash" is not our shell
 # tool. KIND_SHELL stays name-first: its names are chrys-stamped and the kind
 # is deliberately split across renderers (execute vs. list_workspace_dirs).
 _NAME_OPAQUE_KINDS = frozenset({KIND_MCP, KIND_SUB_AGENT})
@@ -125,7 +125,7 @@ def register_dynamic_renderer(tool_name: str, cls: _ToolRendererFactory) -> None
     """Register a renderer for a runtime-discovered, user-chosen tool name.
 
     Unlike :func:`register_renderer`, never overwrites an existing
-    registration — a sub-agent profile exposed as e.g. ``bash`` must not
+    registration — a subagent profile exposed as e.g. ``bash`` must not
     hijack the builtin shell renderer for the rest of the process.
     """
     _ensure_loaded()

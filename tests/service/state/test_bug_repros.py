@@ -36,7 +36,7 @@ from tests.support.gc_isolation import earlier_tests_heap_frozen
 
 
 def _awaiting_marker() -> Message:
-    marker = Message("assistant", ["Awaiting 1 sub-agent(s)"])
+    marker = Message("assistant", ["Awaiting 1 subagent(s)"])
     marker.additional_properties[HistoryMarkerKind.KEY] = HistoryMarkerKind.AWAITING_SUB_AGENTS
     marker.additional_properties["_invocation_ids"] = ["inv-1"]
     return marker
@@ -151,7 +151,7 @@ async def test_engine_start_refuses_session_active_in_another_instance(
 
 @pytest.mark.asyncio
 async def test_awaiting_sub_agent_marker_does_not_inflate_session_message_count(tmp_path: Path) -> None:
-    """The paused-sub-agent marker is internal status, not a user-visible message."""
+    """The paused-subagent marker is internal status, not a user-visible message."""
     store = JsonFileStateStore(tmp_path)
     await store.save_session(
         "paused",

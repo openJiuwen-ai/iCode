@@ -190,7 +190,7 @@ class LoopRecorder:
     **Reset contract**: :meth:`reset` must be called before each fresh run.
 
     **Delivery**: per-run via ``client_kwargs["loop_recorder"]`` — parallel
-    sub-agent invocations share one client stack, so the recorder must never
+    subagent invocations share one client stack, so the recorder must never
     be attached to the layer itself.
     """
 

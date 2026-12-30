@@ -83,6 +83,8 @@ from tests.support.waiting import (
 if TYPE_CHECKING:
     from tests.support.engines import AgentEngineFactory
 
+pytestmark = pytest.mark.usefixtures("immediate_shortcut_read")
+
 POSIX_ONLY = pytest.mark.skipif(
     sys.platform == "win32", reason="the shortcut's commands are POSIX shell (a loop on a marker file, a redirect)"
 )

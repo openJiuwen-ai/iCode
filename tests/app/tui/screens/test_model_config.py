@@ -221,6 +221,27 @@ async def test_model_config_input_ctrl_a_selects_and_deletes_text() -> None:
         assert model_input.value == ""
 
 
+@pytest.mark.parametrize("button", ["mc-new", "mc-clone"])
+async def test_model_config_create_lock_failure_keeps_current_selection(
+    button: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry, original = single_profile_registry()
+    async with open_model_config(registry) as (screen, pilot):
+        captured = _capture_notifications(screen)
+
+        def locked(_profile: ModelProfile) -> None:
+            raise TimeoutError("models directory busy")
+
+        monkeypatch.setattr(screen._edits, "create", locked)
+        screen.query_one(f"#{button}", Button).press()
+        await wait_for(lambda: bool(captured), pilot=pilot, description="model lock failure")
+        assert captured == [("error", "Model profiles are being updated. Try again shortly.")]
+        assert pilot.app.screen is screen
+        assert screen._selected_profile_id == original.id
+        assert registry.list_ids() == [original.id]
+        assert screen._cancel_result() == ""
+
+
 async def test_model_config_clone_saves_copy_with_new_id(
     tmp_path: Path,
 ) -> None:
@@ -362,9 +383,9 @@ async def test_model_config_save_global_default_is_file_only(monkeypatch: pytest
         io_threads.append(threading.get_ident())
         return save_profile(profile)
 
-    def recording_default(profile_id: str) -> None:
+    def recording_default(profile_id: str, *, expected_models: frozenset[str]) -> None:
         io_threads.append(threading.get_ident())
-        set_global_default_profile_id(profile_id)
+        set_global_default_profile_id(profile_id, expected_models=expected_models)
 
     monkeypatch.setattr("chrys.service.profiles.models.serializer.save_profile", recording_save)
     monkeypatch.setattr(
@@ -382,7 +403,7 @@ async def test_model_config_save_global_default_is_file_only(monkeypatch: pytest
     # save path itself performed the file write.
     assert get_global_default_profile_id() == ""
 
-    async with open_model_config(registry, global_default_profile_id=global_default.id) as (screen, _pilot):
+    async with open_model_config(registry, global_default_profile_id="") as (screen, _pilot):
         saved = await screen._save_only()
         result = screen._cancel_result()
 
@@ -424,7 +445,7 @@ async def test_first_save_with_no_global_default_promotes_and_close_adopts() -> 
 async def test_model_save_requests_reload_after_default_write_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     from chrys.service.profiles.models import env_bridge
 
-    def deny_default(_profile_id: str) -> None:
+    def deny_default(_profile_id: str, *, expected_models: frozenset[str]) -> None:
         raise PermissionError("read-only settings")
 
     monkeypatch.setattr(env_bridge, "set_global_default_profile_id", deny_default)

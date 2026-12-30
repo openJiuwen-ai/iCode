@@ -1161,9 +1161,9 @@ async def test_retirement_preserves_caller_cancellation() -> None:
 async def test_sub_agents_sharing_one_failing_server_connect_once(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Eight sub-agents on one broken MCP server cost one connect attempt, not eight waits.
+    """Eight subagents on one broken MCP server cost one connect attempt, not eight waits.
 
-    The count is the assertion: while the handshake is held open every sub-agent must be
+    The count is the assertion: while the handshake is held open every subagent must be
     parked on the same in-flight connect, which only a concurrent registration reaches.
     """
     cache = MCPConnectionCache()
@@ -1211,21 +1211,21 @@ async def test_sub_agents_sharing_one_failing_server_connect_once(
         await wait_for(
             lambda: all_arrived.is_set() or batch.done(),
             timeout=ENGINE_TURN_TIMEOUT,
-            description="every sub-agent waiting on the one connect attempt",
+            description="every subagent waiting on the one connect attempt",
         )
         release.set()
         await batch
 
     assert factory.call_count == 1
     assert fake.enter_count == 1
-    # A failed server costs its tools, never the sub-agent: all eight still register.
+    # A failed server costs its tools, never the subagent: all eight still register.
     assert sub_agent_tools.tool_names() == [entry[1].name for entry in entries]
     await sub_agent_tools.cleanup()
     await cache.close_all()
 
 
 async def test_sub_agents_sharing_one_failing_server_warn_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Concurrent sub-agents that share one failed attempt also share its one warning."""
+    """Concurrent subagents that share one failed attempt also share its one warning."""
     cache = MCPConnectionCache()
     bus = EventBus()
     warnings: list[WarningEvent] = []
@@ -1342,7 +1342,7 @@ async def test_a_failing_sub_agent_cancels_the_others_and_keeps_the_error(
         await wait_for(
             lambda: entered.is_set() or batch.done(),
             timeout=ENGINE_TURN_TIMEOUT,
-            description="a sub-agent holding the connection while its sibling fails",
+            description="a subagent holding the connection while its sibling fails",
         )
         with pytest.raises(RuntimeError, match="registration failed"):
             await asyncio.wait_for(batch, timeout=ENGINE_TURN_TIMEOUT)

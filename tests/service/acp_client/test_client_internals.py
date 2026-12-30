@@ -1022,7 +1022,7 @@ async def test_session_announcement_requires_a_capped_result_and_bounded_id(tmp_
 
 def test_update_payloads_ride_the_notification_caps(monkeypatch: pytest.MonkeyPatch) -> None:
     updates = client_mod._ObserverBuffer()
-    # A sub-agent streaming a large file: one string past every response cap.
+    # A subagent streaming a large file: one string past every response cap.
     long_text = {
         "sessionId": "sess",
         "update": {

@@ -57,7 +57,7 @@ class RuntimeEnvSource:
         self._runtime = runtime
         self._session_tmp_dir = session_tmp_dir
         self._shell_tool_enabled = shell_tool_enabled
-        # Only the main agent reads its workspace here; a sub-agent gets no workspace
+        # Only the main agent reads its workspace here; a subagent gets no workspace
         # context, just the workspace folders it may work in, listed as working directories.
         self._workspace_section = workspace_section
 

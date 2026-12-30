@@ -291,7 +291,7 @@ class ToolViewRequested(Message):
 
 @dataclass
 class _NestedToolActivity:
-    """Latest presentation state for one tool running inside a sub-agent."""
+    """Latest presentation state for one tool running inside a subagent."""
 
     tool_name: str
     tool_kind: str
@@ -1916,7 +1916,7 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         """Switch to the count title once this group reaches a non-tool boundary.
 
         A still-running record continues to win until it actually finishes;
-        this matters for sub-agents whose group can close while their work is
+        this matters for subagents whose group can close while their work is
         still routed to the detached card.
         """
         if self._activity_header_finalized:
@@ -2137,7 +2137,7 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         args: dict[str, Any] | None = None,
         status: str | None = None,
     ) -> None:
-        """Update presentation-only state for a tool running inside a sub-agent."""
+        """Update presentation-only state for a tool running inside a subagent."""
         record = self._tool_records.get(parent_call_id)
         if record is None or record.status != "running":
             return
@@ -2172,7 +2172,7 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         self._update_title()
 
     def update_sub_agent_activity(self, parent_call_id: str, activity: _ToolActivity | None) -> None:
-        """Replace a running sub-agent's latest assistant/tool activity; None shows the agent's own."""
+        """Replace a running subagent's latest assistant/tool activity; None shows the agent's own."""
         record = self._tool_records.get(parent_call_id)
         if record is None or record.status != "running" or record.tool_kind != KIND_SUB_AGENT:
             return
@@ -2367,7 +2367,7 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
 
     @property
     def tool_tally(self) -> ToolTally:
-        """How many calls of each kind this group made, not counting its sub-agents' own, and how they ended."""
+        """How many calls of each kind this group made, not counting its subagents' own, and how they ended."""
         records = [record for record in self._tool_records.values() if record is not None]
         return ToolTally.of(
             (
@@ -2627,7 +2627,7 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
         # SubAgentToolCall owns presentation state that _ToolRecord does not
         # snapshot (progress totals, compaction counts, and retry/pause
         # history). Pruning is currently all-or-nothing for the content
-        # subtree, so retain the whole mixed group until sub-agent cards gain
+        # subtree, so retain the whole mixed group until subagent cards gain
         # a complete compact-display-state protocol.
         if not self._completed_widget_pruning_supported():
             return
@@ -2799,7 +2799,7 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
             result = record.result
             if record.canonical_status == "interrupted":
                 # Replay result renderers retain specialized interruption state
-                # (notably sub-agents). Supply an authoritative failure marker
+                # (notably subagents). Supply an authoritative failure marker
                 # so an empty interrupted result cannot become a success card.
                 metadata = {**(metadata or {}), TOOL_INTERRUPTED_METADATA_KEY: True, TOOL_ERRORED_METADATA_KEY: True}
                 result = result or "interrupted"
@@ -2980,7 +2980,7 @@ class ToolGroup(GuideFoldMixin, ToolCopyExcludedMixin, FoldGap, ProcessMember):
                 call_id,
                 result_text,
                 # A function call a status completes is one whose result lost the race with its parent's (a
-                # sub-agent's settling its calls as it ends): it ran until then. A hosted call shows no time.
+                # subagent's settling its calls as it ends): it ran until then. A hosted call shows no time.
                 ran_ms if ran_ms is not None and not record.provider_hosted else 0,
                 image_contents=record.image_contents,
                 metadata=record.metadata,

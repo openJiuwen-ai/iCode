@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 # Persisted status-marker writer audit (closed set): fixed semantic statuses are
 # interruption/failure fallbacks, checkpoint closure, and reload discard; dynamic
-# diagnostic detail is ``last_error``; awaiting sub-agents is dynamic semantic
+# diagnostic detail is ``last_error``; awaiting subagents is dynamic semantic
 # status carried by ``_invocation_ids``.
 EXECUTION_INTERRUPTED_MESSAGE = msg(
     "history_markers.execution_interrupted",
@@ -32,12 +32,12 @@ SESSION_CLOSED_MESSAGE = msg(
 )
 SUB_AGENT_STATE_DISCARDED_MESSAGE = msg(
     "history_markers.sub_agent_state_discarded",
-    fallback="Sub-agent state was discarded on reload",
+    fallback="Subagent state was discarded on reload",
 )
 AWAITING_SUB_AGENTS_MESSAGE = msg(
     "history_markers.awaiting_sub_agents",
-    fallback="Awaiting {count} sub-agent(s)",
-    plural_fallback="Awaiting {count} sub-agent(s)",
+    fallback="Awaiting {count} subagent(s)",
+    plural_fallback="Awaiting {count} subagent(s)",
 )
 
 ANTHROPIC_THINKING_STRIPPED_KEY: Final[str] = "_chrys_anthropic_thinking_stripped"

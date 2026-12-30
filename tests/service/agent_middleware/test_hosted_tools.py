@@ -1410,7 +1410,7 @@ class TestSubAgentHostedPresentation:
         assert events[-1].result == "found"
 
     async def test_a_sub_agent_hosted_call_counts_alike_live_and_in_the_totals_a_reopened_run_shows(self) -> None:
-        """A sub-agent card or workflow node shows the live count while it runs, and the kept totals once reopened."""
+        """A subagent card or workflow node shows the live count while it runs, and the kept totals once reopened."""
         bus = EventBus()
         progress: list[InvocationProgress] = []
 
@@ -1431,7 +1431,7 @@ class TestSubAgentHostedPresentation:
         assert stats.totals().tool_calls == 1
 
     async def test_sub_agent_hosted_passes_never_share_a_generation(self) -> None:
-        # Each sub-agent call builds a fresh middleware; its cards must not reuse an earlier call's ids.
+        # Each subagent call builds a fresh middleware; its cards must not reuse an earlier call's ids.
         def middleware(invocation_id: str) -> SubAgentEventMiddleware:
             return SubAgentEventMiddleware(
                 EventBus(), "Explore", invocation_id, origin=InvocationOrigin("sub_agent", "", invocation_id, None)
@@ -1537,7 +1537,7 @@ class TestSubAgentHostedPresentation:
 
 
 def test_artifact_descriptor_twins_stay_in_sync() -> None:
-    # The executor and the sub-agent middleware each build artifact
+    # The executor and the subagent middleware each build artifact
     # descriptors from the same view; the two copies must not drift.
     from chrys.orchestration.engine.run.bindings import TurnBindings
 

@@ -228,7 +228,7 @@ def test_colliding_local_and_imported_child_names(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    with pytest.raises(ManifestError, match="sub-agent tool name"):
+    with pytest.raises(ManifestError, match="subagent tool name"):
         plan_install(directory, str(source), scope="user")
 
 

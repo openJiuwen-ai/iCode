@@ -111,7 +111,7 @@ def _is_string_keyed_dict(value: object) -> TypeGuard[dict[str, Any]]:
 
 
 # Retry/backoff knobs mirror TurnBindings's streaming retry budget so the UX
-# feels the same between main-agent and sub-agent failures. The sub-agent
+# feels the same between main-agent and subagent failures. The subagent
 # retry loop uses the same schedule and cap.
 _DEFAULT_MAX_RETRIES = 5
 _DEFAULT_STREAM_ATTEMPT_TIMEOUT = 300.0
@@ -123,7 +123,7 @@ def _is_last_words_error(exc: BaseException) -> bool:
 
 
 def _service_retry_reason(exc: BaseException) -> str:
-    """Closed trajectory reason for a sub-agent whole-run retry."""
+    """Closed trajectory reason for a subagent whole-run retry."""
     if isinstance(exc, StreamStall | StreamStallExhausted):
         return RetryReason.STREAM_STALL
     return RetryReason.TRANSIENT_ERROR
@@ -201,10 +201,10 @@ class KernelSubAgentPolicy:
         self._bus = event_bus
         self._session_id = session_id
         # The ``Content.call_id`` of the parent assistant function_call
-        # that invoked this sub-agent.  Persisted so reload-recovery can
+        # that invoked this subagent.  Persisted so reload-recovery can
         # pair a paused record back to its dangling function_call by id
         # rather than by name+appearance-order, which mis-matches when
-        # the same sub-agent tool is invoked concurrently.
+        # the same subagent tool is invoked concurrently.
         self._parent_call_id = parent_call_id
         self._parent_event_call_id = parent_event_call_id
         self._sub_agent_log_file = sub_agent_log_file
@@ -336,7 +336,7 @@ class KernelSubAgentPolicy:
             self._sleep_middleware.bind_validity(resources.execution_binding.validity)
         if self._hook_commit_middleware is not None:
             self._hook_commit_middleware.bind_validity(resources.execution_binding.validity)
-        # Sub-agent views show each answer segment whole once it completes.
+        # Subagent views show each answer segment whole once it completes.
         # Keep stream repair and metering, but publish only the reviewed child answer.
         content_emitter = BoundEmitter(None, self.origin) if self._shell.delegated else self._emitter
         self._projector = ContentProjector(content_emitter, agent_name=self._agent_name, shows_whole_segments=True)
@@ -412,7 +412,7 @@ class KernelSubAgentPolicy:
             )
             self._failure_reason = SubAgentFailureReason.STREAM_STALL
             logger.warning(
-                "Sub-agent '%s' (inv=%s) stalled after %d retries — pausing",
+                "Subagent '%s' (inv=%s) stalled after %d retries — pausing",
                 self._tool_name,
                 self._invocation_id,
                 self._max_retries,
@@ -422,7 +422,7 @@ class KernelSubAgentPolicy:
             self._last_error = clean_error_message(exc) or "Stream stalled"
             self._failure_reason = SubAgentFailureReason.STREAM_STALL
             logger.warning(
-                "Sub-agent '%s' (inv=%s) stalled — pausing: %s",
+                "Subagent '%s' (inv=%s) stalled — pausing: %s",
                 self._tool_name,
                 self._invocation_id,
                 format_exception_log_summary(exc),
@@ -436,7 +436,7 @@ class KernelSubAgentPolicy:
                 self._failure_reason = SubAgentFailureReason.FRAMEWORK_EXC
             self._last_error = clean_error_message(e)
             logger.warning(
-                "Sub-agent '%s' (inv=%s) failed with %s — pausing: %s",
+                "Subagent '%s' (inv=%s) failed with %s — pausing: %s",
                 self._tool_name,
                 self._invocation_id,
                 self._failure_reason.value,
@@ -681,14 +681,14 @@ class KernelSubAgentPolicy:
             except Exception as exc:
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
-                        "sub-agent audit log update failed for invocation %s: %s",
+                        "subagent audit log update failed for invocation %s: %s",
                         self._invocation_id,
                         format_exception_log_summary(exc),
                     )
             if not ended:
                 return False
         logger.warning(
-            "sub-agent audit log terminal write failed for invocation %s; inner history may be incomplete on reload",
+            "subagent audit log terminal write failed for invocation %s; inner history may be incomplete on reload",
             self._invocation_id,
         )
         return False
@@ -710,7 +710,7 @@ class KernelSubAgentPolicy:
         )
 
     def _seed_input(self) -> list[Any]:
-        """Build the run input that starts (or restarts) the sub-agent from its prompt.
+        """Build the run input that starts (or restarts) the subagent from its prompt.
 
         Handing Agent.run a ready ``Message`` instead of the bare string
         lets the analytics item id ride along: Agent.run would
@@ -782,7 +782,7 @@ class KernelSubAgentPolicy:
             )
         except OSError as exc:
             logger.warning(
-                "Failed to persist paused sub-agent %s: %s", self._invocation_id, format_exception_log_summary(exc)
+                "Failed to persist paused subagent %s: %s", self._invocation_id, format_exception_log_summary(exc)
             )
 
     def _queue_persisted_cleanup_if_terminal(self) -> None:
@@ -820,11 +820,11 @@ class KernelSubAgentPolicy:
                 has_images = has_images or bool(view.image_contents)
                 has_artifacts = has_artifacts or bool(view.artifacts)
         if has_images and has_artifacts:
-            note = "Sub-agent returned image and artifact output."
+            note = "Subagent returned image and artifact output."
         elif has_images:
-            note = "Sub-agent returned image output."
+            note = "Subagent returned image output."
         elif has_artifacts:
-            note = "Sub-agent returned artifact output."
+            note = "Subagent returned artifact output."
         else:
             return segment
         return FinalSegment(note, note)
@@ -840,7 +840,7 @@ class KernelSubAgentPolicy:
                 response = None
             else:
                 if not isinstance(outcome, Ok):
-                    raise TypeError("A completed sub-agent pass must have an Ok or Failed outcome.")
+                    raise TypeError("A completed subagent pass must have an Ok or Failed outcome.")
                 response = cast(AgentResponse[Any], outcome.backend_payload)
             if response is not None:
                 segment = self._final_segment(response)
@@ -854,7 +854,7 @@ class KernelSubAgentPolicy:
                 if not text.strip():
                     error_text = tool_error(
                         "sub_agent_empty_output",
-                        f"sub-agent '{self._tool_name}' returned no output",
+                        f"subagent '{self._tool_name}' returned no output",
                         details={"tool_name": self._tool_name, "invocation_id": self._invocation_id},
                     )
                     self._shell.set_status(
@@ -883,7 +883,7 @@ class KernelSubAgentPolicy:
         return None
 
     async def prepare_pause(self) -> None:
-        await self._reject_hosted_attempt(self._last_error or "Sub-agent execution paused")
+        await self._reject_hosted_attempt(self._last_error or "Subagent execution paused")
         self._repair_paused_history()
 
     async def record_pause(self) -> None:
@@ -933,13 +933,13 @@ class KernelSubAgentPolicy:
             status = "aborted"
             text = tool_error(
                 "sub_agent_aborted",
-                f"sub-agent '{self._tool_name}' aborted by user after failure — {self._last_error}",
+                f"subagent '{self._tool_name}' aborted by user after failure — {self._last_error}",
                 details=details,
             )
         else:
             status = "failed"
             text = tool_error(
-                "sub_agent_failed", f"sub-agent '{self._tool_name}' failed — {self._last_error}", details=details
+                "sub_agent_failed", f"subagent '{self._tool_name}' failed — {self._last_error}", details=details
             )
         await self._write_log(status=status, result=text, failure_reason=reason, ended=True)
         return text
@@ -961,7 +961,7 @@ class KernelSubAgentPolicy:
 
     async def finalize_cancellation(self) -> None:
         if self._tool_event_middleware is not None:
-            await self._tool_event_middleware.reject_hosted_attempt("Sub-agent execution interrupted")
+            await self._tool_event_middleware.reject_hosted_attempt("Subagent execution interrupted")
         self._repair_paused_history()
         if self._shell.cascade_requested and not self._shell.delegated:
             await self._shell.publish_cascade_event()

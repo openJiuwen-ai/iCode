@@ -192,11 +192,11 @@ _SIDE_CALL_EMPTY_SHELLS = msg(
 _UNIDENTIFIED_MEMBERSHIP = msg(
     "tui.trajectory.diagnostics.unidentified_membership",
     fallback=(
-        "{value} context snapshot carried an item without analytics identity (e.g. a sub-agent's"
+        "{value} context snapshot carried an item without analytics identity (e.g. a subagent's"
         " seed prompt); token re-send cost is unknown for such items, timing is unaffected."
     ),
     plural_fallback=(
-        "{value} context snapshots carried items without analytics identity (e.g. sub-agent"
+        "{value} context snapshots carried items without analytics identity (e.g. subagent"
         " seed prompts); token re-send cost is unknown for such items, timing is unaffected."
     ),
 )

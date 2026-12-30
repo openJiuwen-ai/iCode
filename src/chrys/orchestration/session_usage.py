@@ -200,10 +200,10 @@ class SessionUsagePublisher:
     async def drain(self) -> None:
         """Await all pending UsageUpdate publish tasks.
 
-        Sub-agent ``_invoke`` calls this in its ``finally`` so the sub-agent's
+        Subagent ``_invoke`` calls this in its ``finally`` so the subagent's
         trailing UsageUpdate is delivered before the parent's ToolCallResult.
         Without it a slow subscriber can let the parent tool result overtake
-        the sub-agent's last usage event.
+        the subagent's last usage event.
         """
         tail = self._usage_publish_tail
         if tail is None:

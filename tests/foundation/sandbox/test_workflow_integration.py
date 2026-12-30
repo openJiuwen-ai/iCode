@@ -687,7 +687,7 @@ Path(payload["note"]).write_text(payload["event"])
         async with asyncio.timeout(20):
             while not list((hooks / "outbox" / "done").glob("*.json")):
                 if list((hooks / "outbox" / "failed").glob("*.json")):
-                    raise AssertionError("sub-agent hook failed")
+                    raise AssertionError("subagent hook failed")
                 await asyncio.sleep(0.02)
 
 asyncio.run(main())

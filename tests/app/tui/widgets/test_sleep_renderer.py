@@ -32,7 +32,7 @@ async def _wait_for_nested_sleep(card: SubAgentToolCall, call_id: str, pilot: ob
     await wait_for(
         lambda: surface.is_mounted and len(surface.query(ToolGroup)) == 1,
         pilot=pilot,
-        description="sub-agent sleep detail mounted",
+        description="subagent sleep detail mounted",
     )
     group = surface.query_one(ToolGroup)
     matched: list[SleepToolCall] = []

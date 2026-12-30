@@ -36,9 +36,11 @@ from chrys.orchestration.engine.transitions import (
     transition_exception,
     transition_rollback,
 )
+from chrys.service.mutations.git_state import canonical_path, entry_path
 from chrys.service.mutations.restore_view import RollbackFiles
 from chrys.service.mutations.rollback_preview import FileEvidence, RollbackPreview, peer_check, preview_plan
 from chrys.service.mutations.snapshot_files import (
+    intermediate_rollback_notices,
     read_rollback_snapshot,
     rollback_snapshot_for_target,
     rollback_snapshot_paths,
@@ -79,8 +81,9 @@ if TYPE_CHECKING:
     from chrys.orchestration.engine.trajectory import TrajectoryRecorder
     from chrys.service.mutations.snapshot_files import RollbackSnapshot
     from chrys.service.mutations.store import SnapshotStore
+    from chrys.service.mutations.tracker import MutationTracker
     from chrys.service.mutations.types import FileSnapshot, RollbackPlan, RollbackSelection
-    from chrys.service.mutations.workspace_changes import WorkspaceChangeTracker
+    from chrys.service.mutations.workspace_changes import RollbackReminders, WorkspaceChangeTracker
     from chrys.service.session.history import SessionHistoryManager
     from chrys.service.state.store import StateStore
 
@@ -803,6 +806,12 @@ class RollbackController:
         apply_file_rollback: Callable[[], None] | None = None
         files = None
         workspace_cwd = self._session.workspace_cwd()
+        reminders = self._workspace_change_tracker.pending_rollback(workspace_cwd)
+        if discarded_turn_count > 1:
+            checkpoints = intermediate_rollback_notices(
+                self._session.session_dir, sid, target_turn, self._session.turn_number
+            )
+            await asyncio.to_thread(reminders.recover_deliveries, workspace_cwd, checkpoints)
         if event.revert_changes and tracker is not None:
             try:
                 turns = [turn for turn in tracker.get_all_turns() if turn.turn_id > target_turn]
@@ -914,6 +923,12 @@ class RollbackController:
                         try:
                             # Restore files under the same scope as the tool calls.
                             with guard.current().session_scope(rollback_session_id, rollback_roots, workspace_cwd):
+                                try:
+                                    reminders.capture(tracker, turns, plan)
+                                except Exception:
+                                    # Advisory evidence must never stop an approved restore.
+                                    reminders.targets.clear()
+                                    logger.warning("Could not capture prior rollback targets", exc_info=True)
                                 result.restore_results = tracker.rollback_turns(
                                     rollback_turn_ids,
                                     only_paths=only_paths,
@@ -988,6 +1003,14 @@ class RollbackController:
                 # Propagate the guard context without blocking the event loop.
                 await asyncio.to_thread(apply_file_rollback)
                 result.files_reverted = sum(row.changed for row in result.restore_results)
+            elif target_turn > 0 and not event.revert_changes and tracker is not None:
+                # A subsequent file rollback can invalidate the restored workspace
+                # baseline before any model request has seen these changes.
+                try:
+                    await asyncio.to_thread(reminders.retain_conversation_changes, tracker, target_turn)
+                except Exception:
+                    logger.warning("Could not verify retained conversation changes", exc_info=True)
+                    reminders.warnings.add(RollbackFileWarning.DETECTION_INCOMPLETE)
 
         if target_turn == 0:
             # Keep the old registry for the audit record: a successful reset
@@ -1037,7 +1060,7 @@ class RollbackController:
                     self._workspace_change_tracker.queue_safety_notice(
                         retained_notice, cwd=self._session.workspace_cwd()
                     )
-                self._queue_partial_revert_notice(result)
+                await self._queue_partial_revert_notice(result, reminders, workspace_cwd, tracker)
 
             try:
                 await self._permits.finish_committed_session_step(finish_welcome_rollback)
@@ -1161,11 +1184,13 @@ class RollbackController:
             result.reached_target = True
             result.superseded_turn_ids = superseded_turn_ids
             transition_complete()
-            if event.revert_changes and (event.selected_paths != [] or apply_file_rollback is not None):
+            reverted = event.revert_changes and (event.selected_paths != [] or apply_file_rollback is not None)
+            if reverted:
                 self._workspace_change_tracker.invalidate()
+            if reverted or reminders.paths or reminders.warnings:
                 # After the invalidate: the stale baseline can never rediscover
                 # files the revert retained, so they must be reported directly.
-                self._queue_partial_revert_notice(result)
+                await self._queue_partial_revert_notice(result, reminders, workspace_cwd, tracker)
                 try:
                     result.save_succeeded = False
                     result.save_succeeded = await self._writer.save_current_session()
@@ -1277,21 +1302,57 @@ class RollbackController:
             logger.warning("Failed to settle checkpoint move guards", exc_info=True)
             result.warnings.append(RollbackFileWarning.RESTORE_UNKNOWN)
 
-    def _queue_partial_revert_notice(self, result: RollbackResult) -> None:
+    async def _queue_partial_revert_notice(
+        self, result: RollbackResult, reminders: RollbackReminders, prior_cwd: str, tracker: MutationTracker | None
+    ) -> None:
         """Report known retained paths separately from an incomplete batch result."""
         cwd = self._session.workspace_cwd()
         retained = [*result.untouched_paths, *(path for path, _ in result.exclusions)]
+        checkpoint = self._workspace_change_tracker.pending_rollback(cwd)
+        warnings = {w for w in RollbackFileWarning if w.reported_in(result.warnings)}
+        if cwd == prior_cwd or canonical_path(cwd) == canonical_path(prior_cwd):
+            warnings.update(reminders.warnings)
+            restored = {entry_path(row.path) for row in result.restore_results if row.ok}
+            retained.extend(
+                path
+                for path in reminders.paths
+                if path in reminders.delivered_after or entry_path(path) not in restored
+            )
+            # A checkpoint can retain a file without knowing its target.
+            # A later edit's pre-image cannot fill that gap.
+            for path in reminders.targets.keys() - set(checkpoint.paths):
+                checkpoint.targets[path] = reminders.targets[path]
+        # Undoing the turn that received a reminder also undoes its delivery.
+        # Restoring a later edit can put back the very version it warned about.
+        retained.extend(checkpoint.paths)
+        warnings.update(checkpoint.warnings)
+        if retained and tracker is not None:
+            checkpoint.paths = tuple(dict.fromkeys(retained))
+            try:
+                await asyncio.to_thread(checkpoint.check_prior, tracker, cwd)
+            except Exception:
+                logger.warning("Could not verify prior rollback targets", exc_info=True)
+            matched = {entry_path(path) for path in checkpoint.matched}
+            retained = [path for path in retained if entry_path(path) not in matched]
+        self._workspace_change_tracker.discard_rollback_notices()
         retained.extend(row.path for row in result.restore_results if not row.ok)
+        retained = list(dict.fromkeys(retained))
         notice = format_partial_revert_notice(
             retained,
             cwd=cwd,
             max_entries=self._settings_handle.settings.workspace_change_notice_max_entries,
-            detection_incomplete=RollbackFileWarning.DETECTION_INCOMPLETE.reported_in(result.warnings),
+            detection_incomplete=RollbackFileWarning.DETECTION_INCOMPLETE in warnings,
         )
-        if RollbackFileWarning.RESTORE_UNKNOWN.reported_in(result.warnings):
+        if RollbackFileWarning.RESTORE_UNKNOWN in warnings:
             notice = "\n".join(filter(None, (notice, RollbackFileWarning.RESTORE_UNKNOWN)))
         if notice:
-            self._workspace_change_tracker.queue_safety_notice(notice, cwd=cwd)
+            self._workspace_change_tracker.queue_safety_notice(
+                notice,
+                cwd=cwd,
+                retained_paths=retained,
+                retained_targets=checkpoint.targets,
+                rollback_warnings=sorted(warnings),
+            )
 
     async def _refuse_missing_workspace_primary(self, session_id: str) -> bool:
         workspace = self._session.session_workspace

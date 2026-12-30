@@ -40,7 +40,7 @@ def _longest_interval_path(
     edge nor a concurrent-hook fork) depends on the container *completing*, so
     the walk carries the container's displaced descendants across that edge:
     a consumer that waits on a tool also waited for the approval and the
-    sub-agent the tool displaced.
+    subagent the tool displaced.
 
     Interval unions make the exact problem combinatorial, so a max-sum walk
     runs first: when the best-sum path's intervals are pairwise disjoint its

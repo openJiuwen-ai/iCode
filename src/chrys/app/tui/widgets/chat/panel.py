@@ -2952,7 +2952,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         )
 
     def add_sub_agent_answer(self, agent_name: str, invocation_id: str, segment_id: str, text: str) -> None:
-        """Add one whole answer segment of a sub-agent to its nested transcript."""
+        """Add one whole answer segment of a subagent to its nested transcript."""
         self._tool_registry.add_sub_agent_answer(agent_name, invocation_id, segment_id, text)
 
     async def add_sub_agent_tool_start(
@@ -2994,7 +2994,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         )
 
     def update_sub_agent_tool_args(self, invocation_id: str, call_id: str, args: dict[str, Any]) -> None:
-        """Update one nested sub-agent tool's arguments."""
+        """Update one nested subagent tool's arguments."""
         self._tool_registry.update_sub_agent_tool_args(invocation_id, call_id, args)
 
     def update_sub_agent_tool_status(
@@ -3006,7 +3006,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         metadata: dict[str, Any] | None = None,
         provider_status: str = "",
     ) -> None:
-        """Apply one nested sub-agent tool lifecycle status."""
+        """Apply one nested subagent tool lifecycle status."""
         self._tool_registry.update_sub_agent_tool_status(
             invocation_id,
             call_id,
@@ -3025,7 +3025,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         snapshot_metadata: dict[str, Any] | None = None,
         provider_status: str = "",
     ) -> None:
-        """Update one nested sub-agent tool progress snapshot."""
+        """Update one nested subagent tool progress snapshot."""
         self._tool_registry.update_sub_agent_tool_progress(
             invocation_id,
             call_id,
@@ -3089,7 +3089,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         max_attempts: int,
         delay_seconds: int,
     ) -> None:
-        """Dispatch a sub-agent auto-retry banner to the correct card."""
+        """Dispatch a subagent auto-retry banner to the correct card."""
         self._tool_registry.sub_agent_retry_attempt(invocation_id, message, attempt, max_attempts, delay_seconds)
 
     def sub_agent_paused(
@@ -3116,7 +3116,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         self._tool_registry.sub_agent_resumed_after_pause(invocation_id)
 
     def sub_agent_answer_withdrawn(self, invocation_id: str, segment_ids: tuple[str, ...]) -> None:
-        """Dispatch the answer a sub-agent's retry dropped to its card."""
+        """Dispatch the answer a subagent's retry dropped to its card."""
         self._tool_registry.sub_agent_answer_withdrawn(invocation_id, segment_ids)
 
     def sub_agent_cascade_aborted(self, invocation_id: str) -> None:
@@ -3129,7 +3129,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         Clears the paused banner as soon as ``InvocationAborted`` arrives,
         independent of the trailing parent ``ToolCallResult``.  The card
         ends in the ``-aborted`` style (distinct from ``-error`` so the
-        user can tell their own Abort click from a sub-agent crash).
+        user can tell their own Abort click from a subagent crash).
         """
         self._tool_registry.sub_agent_aborted(invocation_id, last_error)
 
@@ -3179,7 +3179,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         self._live_renderer.show_compaction_retry(message, attempt, max_attempts, delay_seconds)
 
     def add_sub_agent_compaction_start(self, agent_name: str, invocation_id: str, compaction_id: str) -> None:
-        """Show a live compaction line on the matching sub-agent card."""
+        """Show a live compaction line on the matching subagent card."""
         self._tool_registry.add_sub_agent_compaction_start(agent_name, invocation_id, compaction_id)
 
     def complete_sub_agent_compaction(
@@ -3192,7 +3192,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         format_violation: str = "",
         failure_reason: str = "",
     ) -> None:
-        """Flip the compaction line on the matching sub-agent card."""
+        """Flip the compaction line on the matching subagent card."""
         self._tool_registry.complete_sub_agent_compaction(
             invocation_id,
             compaction_id,
@@ -3203,7 +3203,7 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         )
 
     def record_sub_agent_compaction_committed(self, invocation_id: str, compaction_id: str) -> None:
-        """Bump the compaction counter on the matching sub-agent card."""
+        """Bump the compaction counter on the matching subagent card."""
         self._tool_registry.record_sub_agent_compaction_committed(invocation_id, compaction_id)
 
     async def add_system(self, text: str, *, key: str | None = None) -> None:
@@ -3267,12 +3267,12 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         The backend's :class:`StreamRetryLoop` rolls ``chrys_history`` back
         to the pre-attempt snapshot before the next attempt, so every
         intermediate widget mounted during the failed run (assistant
-        intermediate text, its tool group, any sub-agent cards still
+        intermediate text, its tool group, any subagent cards still
         running inside it) is now disconnected from the authoritative
         history.  Without cleanup, the next attempt's fresh intermediate
         text would create a NEW widget while ``_current_tool_group`` and
         friends still point at the OLD one — causing subsequent
-        ``ToolCallStart`` events to mount sub-agent cards under the
+        ``ToolCallStart`` events to mount subagent cards under the
         wrong assistant block.
 
         This method:

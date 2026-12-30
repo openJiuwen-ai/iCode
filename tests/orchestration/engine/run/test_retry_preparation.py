@@ -240,13 +240,16 @@ async def test_retry_preparation_handoff_is_scoped_per_call_and_guarded_on_cance
     coordinator._turn_state = TurnRuntimeState()
     coordinator._bus = object()
     coordinator._session = SimpleNamespace(session_id="sess-1")
+    coordinator._permits = SimpleNamespace(session_generation=1)
 
     preps = [_FakePrep(), _FakePrep(), _FakePrep()]
     prep_iter = iter(preps)
     monkeypatch.setattr(coordinator, "_open_pre_turn_preparation", lambda: next(prep_iter))
 
     # 1) First retry hands off its preparation and returns normally.
-    async def _handoff_ok(_event: UserRetry, _interrupt_revision: int, *, preparation_tracker: object) -> None:
+    async def _handoff_ok(
+        _event: UserRetry, _interrupt_revision: int, *, origin: tuple[str | None, int], preparation_tracker: object
+    ) -> None:
         preparation_tracker.preparation_handed_off = True
 
     monkeypatch.setattr(coordinator, "_handle_user_retry", _handoff_ok)
@@ -255,8 +258,10 @@ async def test_retry_preparation_handoff_is_scoped_per_call_and_guarded_on_cance
     assert preps[0].finished_soon_outcomes == []
 
     # 2) Second retry returns without handing off: its unfinished preparation must still be finalized.
-    async def _no_handoff(_event: UserRetry, _interrupt_revision: int, *, preparation_tracker: object) -> None:
-        _ = preparation_tracker
+    async def _no_handoff(
+        _event: UserRetry, _interrupt_revision: int, *, origin: tuple[str | None, int], preparation_tracker: object
+    ) -> None:
+        assert origin == ("sess-1", 1)
 
     monkeypatch.setattr(coordinator, "_handle_user_retry", _no_handoff)
     await coordinator.handle_user_retry(UserRetry())
@@ -264,7 +269,7 @@ async def test_retry_preparation_handoff_is_scoped_per_call_and_guarded_on_cance
 
     # 3) Third retry is cancelled AFTER handoff: must not mark the handed-off preparation as CANCELLED.
     async def _cancel_after_handoff(
-        _event: UserRetry, _interrupt_revision: int, *, preparation_tracker: object
+        _event: UserRetry, _interrupt_revision: int, *, origin: tuple[str | None, int], preparation_tracker: object
     ) -> None:
         preparation_tracker.preparation_handed_off = True
         raise asyncio.CancelledError

@@ -4,9 +4,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -273,6 +275,258 @@ class TestRollbackFileRevert:
         assert first.read_text(encoding="utf-8") == "before-first"
         assert second.read_text(encoding="utf-8") == "before-second"
         assert engine_services(engine).workspace_change_tracker.take_pending_notice() is None
+
+    @pytest.mark.parametrize("chat_only_first", [False, True])
+    async def test_back_to_back_partial_rollbacks_merge_retained_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chat_only_first: bool, *, engine_services
+    ) -> None:
+        engine = _make_engine(tmp_path, engine_services=engine_services)
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
+        store = await seed_turns(engine, 3, engine_services=engine_services)
+        monkeypatch.setattr(
+            engine.writer,
+            "save_current_session",
+            create_autospec(engine.writer.save_current_session, return_value=True),
+        )
+        tracker = MutationTracker(SnapshotStore(tmp_path / "mutation_store"))
+        engine.session.mutation_tracker = tracker
+        changes = engine_services(engine).workspace_change_tracker
+        for turn in (2, 3):
+            tracker.start_turn(turn)
+            if turn == 3:
+                tracker.mark_detection_truncated()
+            for role in ("kept", "restored"):
+                path = tmp_path / f"{role}{turn}.txt"
+                path.write_text("before", encoding="utf-8")
+                self._record_modify(tracker, path)
+        restore = fake_restore_factory(engine, store, engine_services=engine_services)
+
+        async def restore_snapshot(*args, **kwargs):
+            changes.reset_for_restart()
+            if chat_only_first and tracker.get_turn_mutations(3):
+                # A real restore replaces the ledger with the target checkpoint.
+                tracker.remove_turn(3)
+            await restore(*args, **kwargs)
+
+        engine.lifecycle.on_session_restore = restore_snapshot
+        for turn in (3, 2):
+            chat_only = turn == 3 and chat_only_first
+            event = UserRollback(
+                target_turn=turn - 1,
+                revert_changes=not chat_only,
+                selected_paths=None if chat_only else [str(tmp_path / f"restored{turn}.txt")],
+            )
+            await engine._on_user_rollback(event)
+            assert event.result.error is None and event.result.rollback.reached_target
+        notice = changes.take_pending_notice()
+        assert notice and notice.count("kept3.txt") == notice.count("kept2.txt") == 1
+        assert notice.count("could not be determined completely") == 1
+        assert "restored2.txt" not in notice
+        assert ("restored3.txt" in notice) is chat_only_first
+        assert changes.take_pending_notice() is None
+
+    @pytest.mark.parametrize("chat_only_first", [False, True])
+    @pytest.mark.parametrize("final_content", ["due", "paid"])
+    async def test_repeated_partial_rollback_rechecks_retained_file_against_earlier_target(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        final_content: str,
+        chat_only_first: bool,
+        *,
+        engine_services,
+    ) -> None:
+        engine = _make_engine(tmp_path, engine_services=engine_services)
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
+        store = await seed_turns(engine, 3, engine_services=engine_services)
+        monkeypatch.setattr(
+            engine.writer,
+            "save_current_session",
+            create_autospec(engine.writer.save_current_session, return_value=True),
+        )
+        tracker = MutationTracker(SnapshotStore(tmp_path / "mutation_store"))
+        engine.session.mutation_tracker = tracker
+        changes = engine_services(engine).workspace_change_tracker
+        receipt = tmp_path / "receipt.txt"
+        receipt.write_text("due", encoding="utf-8")
+        for turn, content in ((2, "mailed"), (3, final_content)):
+            tracker.start_turn(turn)
+            mutation = tracker.record(str(receipt), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+            assert mutation is not None
+            receipt.write_text(content, encoding="utf-8")
+            tracker.record_after(mutation, settled=True)
+            other = tmp_path / f"other{turn}.txt"
+            other.write_text("before", encoding="utf-8")
+            self._record_modify(tracker, other)
+            if turn == 2:
+                checkpoint = tracker.serialize()
+        restore = fake_restore_factory(engine, store, engine_services=engine_services)
+
+        async def restore_snapshot(*args, **kwargs):
+            changes.reset_for_restart()
+            await restore(*args, **kwargs)
+
+        engine.lifecycle.on_session_restore = restore_snapshot
+        for turn in (3, 2):
+            chat_only = turn == 3 and chat_only_first
+            event = UserRollback(
+                target_turn=turn - 1,
+                revert_changes=not chat_only,
+                selected_paths=None if chat_only else [str(tmp_path / f"other{turn}.txt")],
+            )
+            await engine._on_user_rollback(event)
+            assert event.result.error is None and event.result.rollback.reached_target
+            assert receipt.read_text(encoding="utf-8") == final_content
+            if turn == 3:
+                if chat_only:
+                    tracker.protect_checkpoint(2, checkpoint["snapshots"])
+                    engine.session.mutation_tracker = MutationTracker.deserialize(checkpoint, tracker.store)
+                # A restart must preserve the undelivered target, not just its rendered path.
+                changes.restore(changes.serialize(), engine.session.workspace)
+                assert changes.pending_rollback(str(tmp_path)).targets[str(receipt)] == SnapshotStore.content_hash(
+                    b"mailed"
+                )
+        # The second rollback cannot write the previously retained file.
+        # It may, however, already be byte-identical to the earlier target.
+        assert (str(receipt), "move_poisoned") in event.result.rollback.exclusions
+        notice = changes.take_pending_notice()
+        assert (notice or "").count("receipt.txt") == int(final_content == "paid")
+        assert (notice or "").count("other3.txt") == int(chat_only_first)
+        if final_content == "due" and not chat_only_first:
+            assert notice is None
+
+    @pytest.mark.parametrize(("edit_receipt", "known_target"), [(False, True), (True, True), (True, False)])
+    @pytest.mark.parametrize("revert", [False, True])
+    async def test_undoing_the_turn_that_received_a_reminder_restores_it(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        edit_receipt: bool,
+        known_target: bool,
+        revert: bool,
+        *,
+        engine_services,
+    ) -> None:
+        engine = _make_engine(tmp_path, engine_services=engine_services)
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
+        store = await seed_turns(engine, 2, engine_services=engine_services)
+        monkeypatch.setattr(
+            engine.writer,
+            "save_current_session",
+            create_autospec(engine.writer.save_current_session, return_value=True),
+        )
+        changes = engine_services(engine).workspace_change_tracker
+        receipt = tmp_path / "receipt.txt"
+        receipt.write_bytes(b"paid")
+        # The checkpoint remembers "due", or lacks a verified target (e.g. an
+        # excluded file). A previous rollback kept "paid" in either case.
+        changes.queue_safety_notice(
+            "receipt.txt",
+            cwd=str(tmp_path),
+            retained_paths=[str(receipt)],
+            retained_targets={str(receipt): SnapshotStore.content_hash(b"due")} if known_target else None,
+        )
+        checkpoint = changes.serialize()
+        assert changes.take_pending_notice() == "receipt.txt"
+        tracker = MutationTracker(SnapshotStore(tmp_path / "mutation_store"))
+        engine.session.mutation_tracker = tracker
+        tracker.start_turn(2)
+        post = tmp_path / "post.txt"
+        post.write_bytes(b"old")
+        self._record_modify(tracker, receipt if edit_receipt else post)
+        restore = fake_restore_factory(engine, store, engine_services=engine_services)
+
+        async def restore_snapshot(*args, **kwargs):
+            changes.restore(checkpoint, engine.session.workspace)
+            await restore(*args, **kwargs)
+
+        engine.lifecycle.on_session_restore = restore_snapshot
+        event = UserRollback(target_turn=1, revert_changes=revert)
+        await engine._on_user_rollback(event)
+        assert event.result.error is None and event.result.rollback.reached_target
+        if revert:
+            assert receipt.read_bytes() == b"paid"
+        notice = changes.take_pending_notice()
+        assert notice and notice.count("receipt.txt") == 1
+        assert ("post.txt" in notice) == (not revert and not edit_receipt)
+        assert changes.take_pending_notice() is None
+
+    @pytest.mark.parametrize(
+        ("earlier", "later"),
+        [
+            ("none", "read"),
+            ("none", "edit"),
+            ("none", "restore"),
+            ("edit", "restore"),
+            ("edit", "edit"),
+            ("failed", "edit"),
+            ("failed", "restore"),
+        ],
+    )
+    async def test_rollback_past_a_delivered_notice_rechecks_the_original_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier: str, later: str, *, engine_services
+    ) -> None:
+        engine = _make_engine(tmp_path, engine_services=engine_services)
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
+        store = await seed_turns(engine, 3, engine_services=engine_services)
+        monkeypatch.setattr(
+            engine.writer,
+            "save_current_session",
+            create_autospec(engine.writer.save_current_session, return_value=True),
+        )
+        tracker = MutationTracker(SnapshotStore(tmp_path / "mutation_store"))
+        engine.session.mutation_tracker = tracker
+        changes = engine_services(engine).workspace_change_tracker
+        receipt = tmp_path / "receipt.txt"
+        receipt.write_bytes(b"due")
+        tracker.start_turn(2)
+        post = tmp_path / "post.txt"
+        post.write_bytes(b"old")
+        self._record_modify(tracker, post)
+        if earlier == "edit":
+            self._record_modify(tracker, receipt)
+        elif earlier == "failed":
+            attempt = tracker.record(str(receipt), MutationOp.MODIFY, MutationSource.EDIT_FILE, "missing")
+            assert attempt is not None
+            tracker.settle_unexecuted(attempt)
+        original = SnapshotStore.content_hash(receipt.read_bytes())
+        # Retaining the third edit protects older snapshots from overwriting it.
+        saved = tracker.serialize()
+        tracker.start_turn(3)
+        paid = tracker.record(str(receipt), MutationOp.MODIFY, MutationSource.EDIT_FILE, "paid")
+        assert paid is not None
+        receipt.write_bytes(b"paid")
+        tracker.record_after(paid, settled=True)
+        tracker.protect_checkpoint(2, saved["snapshots"])
+        tracker = MutationTracker.deserialize(saved, tracker.store)
+        engine.session.mutation_tracker = tracker
+        changes.queue_safety_notice(
+            "receipt.txt", cwd=str(tmp_path), retained_paths=[str(receipt)], retained_targets={str(receipt): original}
+        )
+        # Only the checkpoint *before* the replacement third turn contains
+        # the notice. The live session already delivered it.
+        path = store.session_dir("rb_test") / "snapshots" / "turn_3.json"
+        checkpoint = json.loads(path.read_text(encoding="utf-8"))
+        checkpoint["state"]["chrys_workspace_baseline"] = changes.serialize()
+        path.write_text(json.dumps(checkpoint), encoding="utf-8")
+        assert changes.take_pending_notice() == "receipt.txt"
+        changes.restore(changes.serialize(), engine.session.workspace)
+        tracker.start_turn(3)
+        if later == "edit":
+            self._record_modify(tracker, receipt)
+        elif later == "restore":
+            receipt.write_bytes(b"due")
+
+        engine.lifecycle.on_session_restore = fake_restore_factory(engine, store, engine_services=engine_services)
+        event = UserRollback(target_turn=1, revert_changes=True)
+        await engine._on_user_rollback(event)
+        assert event.result.error is None and event.result.rollback.reached_target
+        assert not path.exists()
+        assert post.read_bytes() == b"old"
+        notice = changes.take_pending_notice() or ""
+        assert notice.count("receipt.txt") == int(receipt.read_bytes() != b"due")
+        assert "post.txt" not in notice
+        assert changes.take_pending_notice() is None
 
     async def test_nonzero_partial_file_rollback_reports_unselected_paths(
         self, tmp_path: Path, *, engine_services
@@ -593,8 +847,6 @@ async def test_missing_backups_refuse_before_commit_and_keep_later_turn_recovera
     engine.lifecycle.on_session_restore = fake_restore_factory(engine, store, engine_services=engine_services)
     # The fake only rebinds history, so no live backend exists for the
     # post-restore save of the retained-file notice.
-    from unittest.mock import create_autospec
-
     save = create_autospec(engine.writer.save_current_session, return_value=True)
     monkeypatch.setattr(engine.writer, "save_current_session", save)
     snapshots = SnapshotStore(tmp_path / "mutation_store")
@@ -655,10 +907,10 @@ async def test_missing_backups_refuse_before_commit_and_keep_later_turn_recovera
 
     assert transition_command.result is not None
     if selection == "conversation":
-        if target_turn == 0:
-            save.assert_awaited_once()
-        else:
-            save.assert_not_awaited()
+        # The discarded ledger is gone. Persist the reminder even on a nonzero restart.
+        save.assert_awaited_once()
+        notice = engine_services(engine).workspace_change_tracker.take_pending_notice()
+        assert notice and "b.txt" in notice and destination.name in notice
         assert transition_command.result.error is None
         assert engine.session.turn_number == target_turn
         assert destination.read_text(encoding="utf-8") == "A1"

@@ -3,7 +3,7 @@
 """Reusable run-retry loop.
 
 Shared by :class:`chrys.orchestration.invoker.attempts.AttemptRunner` so the main agent and
-sub-agents can share one implementation of:
+subagents can share one implementation of:
 
 - per-attempt retry on :class:`StreamStall` and caller-defined transient errors
 - exponential backoff with interruptible sleep
@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 TRANSIENT_RETRY_BACKOFF_SECONDS: tuple[int, ...] = (3, 7, 15, 30, 60, 120, 240, 600)
 """Seconds before each transient retry of a model request, a whole run or an ACP connection; later
-retries wait the last value. Chat, sub-agents and workflow nodes all default to it, so they back off alike."""
+retries wait the last value. Chat, subagents and workflow nodes all default to it, so they back off alike."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +143,7 @@ class StreamRetryLoop[T]:
     """Run an attempt with retry, backoff, and rollback.
 
     All policy is injected via callbacks so the same loop drives both the
-    main :class:`~chrys.orchestration.engine.run.bindings.TurnBindings` path and the per-sub-agent runner.
+    main :class:`~chrys.orchestration.engine.run.bindings.TurnBindings` path and the per-subagent runner.
     ``may_retry`` vetoes a retry that would repeat work the failed attempt
     already committed or showed.
     """
@@ -230,7 +230,7 @@ class StreamRetryLoop[T]:
                     # The main AttemptRunner policy replaces an exhausted stream with a
                     # blocking request and opts into one final rollback so the
                     # replacement starts clean. Other callers (notably the
-                    # sub-agent pause/retry flow) retain their historical stall
+                    # subagent pause/retry flow) retain their historical stall
                     # semantics and do not discard completed attempt work.
                     if self._restore_on_stall_exhaustion:
                         self._restore_attempt(snapshot)

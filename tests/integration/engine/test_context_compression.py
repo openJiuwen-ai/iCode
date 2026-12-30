@@ -696,14 +696,14 @@ async def test_engine_crash_after_compress_preserves_state(agent_engine, monkeyp
 
 
 # ---------------------------------------------------------------------------
-# Compression in single-round / sub-agent scenarios
+# Compression in single-round / subagent scenarios
 # ---------------------------------------------------------------------------
 
 
 def test_compress_with_no_markers_raises():
     """compress_context fails gracefully when there are no turn markers.
 
-    In a single-round sub-agent, no turn markers are inserted (they're
+    In a single-round subagent, no turn markers are inserted (they're
     inserted by the engine after each run, not during).  If the model
     calls compress_context with a bogus marker_id, it should get a clean
     error, not crash.
@@ -731,7 +731,7 @@ def test_list_compressed_no_markers():
 def test_context_manager_without_context_management():
     """ContextManager with include_context_management=False excludes compression tools.
 
-    Sub-agents should not have compress_context, recall_context, or
+    Subagents should not have compress_context, recall_context, or
     list_compressed_contexts tools injected — they are single-turn.
     """
     from chrys.service.context.manager import ContextManager
@@ -745,7 +745,7 @@ def test_context_manager_without_context_management():
     provider_types = [type(p).__name__ for p in ctx_with.providers]
     assert "ContextManagementProvider" in provider_types
 
-    # Sub-agent mode: excludes context management
+    # Subagent mode: excludes context management
     ctx_without = ContextManager(profile, include_context_management=False)
     assert ctx_without.context_mgmt_provider is None
     provider_types = [type(p).__name__ for p in ctx_without.providers]

@@ -1816,15 +1816,19 @@ def test_background_tasks_have_declared_owners() -> None:
     """Each task creation belongs to an explicitly reviewed lifetime owner."""
     root = SRC / "orchestration" / "engine"
     declared = {
-        ("state/lifecycle_permits", "LifecyclePermits", "finish_committed_session_step"): (
+        ("state/lifecycle_permits", "LifecyclePermits", "finish_owned_session_step"): (
             1,
-            "the committed transition drains the restore before releasing admission",
+            "the transition drains its owned deletion or restore before releasing admission",
         ),
         ("build/construction", "", "build_agent._on_injection_batch_consumed"): (
             1,
             "loader injection notification set",
         ),
         ("engine", "AgentEngine", "_release"): (1, "engine release task"),
+        ("engine", "AgentEngine", "_on_session_delete"): (
+            1,
+            "the active delete drains with finish_close before allowing another session transition",
+        ),
         ("engine", "AgentEngine", "shutdown"): (
             1,
             "a shutdown cancelled before the release returns the sandbox claim, drained with finish_close",
@@ -1907,8 +1911,11 @@ def test_background_tasks_have_declared_owners() -> None:
             "tracked request; user cancellation, rollback or session end cancels it with a bounded cleanup grace period",
         ),
         ("side_questions", "SideQuestions", "_run"): (
-            1,
-            "separately tracked commit; quiesce invalidates queued writes under the session write lock",
+            2,
+            (
+                "the session hands off the storage task under the write lock and tracks its notification separately. "
+                "A reset invalidates queued saves and shutdown drains storage before stopping notifications"
+            ),
         ),
         ("workspaces", "_StopGate", "__init__"): (
             1,

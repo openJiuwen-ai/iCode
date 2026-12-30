@@ -61,7 +61,7 @@ class UsageCall:
     profile: str
     """The id of the model profile the request went through; empty when the log does not say or the profile is gone."""
     source: str
-    """``actor.role``: the main agent, a sub-agent, a workflow node or a side call."""
+    """``actor.role``: the main agent, a subagent, a workflow node or a side call."""
     workdir: str
     """The working folder the request ran in; empty when no saved session still names it."""
     new_input: int

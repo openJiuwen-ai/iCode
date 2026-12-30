@@ -269,8 +269,8 @@ def _approval_exclusions(
     return excluded_keys, falsy_failure
 
 
-# Sub-agent repair's pairing row: local function calls and results only.
-# None-id calls are IGNORED (sub-agent calls carry minted persisted ids, so
+# Subagent repair's pairing row: local function calls and results only.
+# None-id calls are IGNORED (subagent calls carry minted persisted ids, so
 # an id-less call is not repair's to answer); empty-id calls pair
 # positionally against empty-id results; malformed ids pair by string form
 # while record lookups and synthetic results keep the original value.
@@ -573,7 +573,7 @@ class SessionHistoryManager:
         Used to detect restored sessions that ended with a failure,
         where the FSM has been reset to IDLE but the history still
         carries the error state.  ``awaiting_sub_agents`` counts as an
-        error marker too: a session that reloaded while sub-agents were
+        error marker too: a session that reloaded while subagents were
         paused should be treated the same as an interrupted run for the
         purposes of the user's next message.
 
@@ -653,7 +653,7 @@ class SessionHistoryManager:
         self._trim_turn_tail(_trailing_marker_start(messages), abandon_pending=False)
 
     # ------------------------------------------------------------------
-    # Sub-agent pause marker
+    # Subagent pause marker
     # ------------------------------------------------------------------
 
     def upsert_awaiting_sub_agents_marker(self, invocation_ids: list[str]) -> None:
@@ -704,7 +704,7 @@ class SessionHistoryManager:
     def remove_awaiting_sub_agents_marker(self) -> None:
         """Strip every ``awaiting_sub_agents`` marker from history.
 
-        Called when the paused-invocation set empties (last sub-agent
+        Called when the paused-invocation set empties (last subagent
         resolved) or when the parent run transitions past AWAITING_SUB_AGENTS
         into IDLE/INTERRUPTED/FAILED (the marker is superseded by those
         terminal markers).
@@ -792,7 +792,7 @@ class SessionHistoryManager:
         return True
 
     def remove_all_status_markers(self) -> None:
-        """Remove ALL interrupted/error/awaiting-sub-agents markers from history.
+        """Remove ALL interrupted/error/awaiting-subagents markers from history.
 
         Covers every ephemeral status marker class.  ``turn`` markers are
         structural (they drive compression boundaries) and stay put.
@@ -1160,28 +1160,28 @@ class SessionHistoryManager:
         records: list[dict[str, Any]],
         sub_agent_tool_names: set[str],
     ) -> int:
-        """Insert synthetic error tool-results for dangling sub-agent function_calls.
+        """Insert synthetic error tool-results for dangling subagent function_calls.
 
-        ``records`` is a list of serialized paused-sub-agent dicts
+        ``records`` is a list of serialized paused-subagent dicts
         (as produced by :meth:`SubAgentSessionArtifactService.drain_paused_records`) and
-        ``sub_agent_tool_names`` is the current registry of sub-agent
+        ``sub_agent_tool_names`` is the current registry of subagent
         tool names.  For each assistant message with unmatched
-        sub-agent function_calls (no corresponding ``function_result``),
+        subagent function_calls (no corresponding ``function_result``),
         we append a tool message carrying an ``Error:`` result.
 
         **Pairing policy** (two-pass):
 
         1. Prefer direct pairing by ``parent_call_id`` — records that
            carry it identify the exact framework call_id of the
-           assistant function_call that invoked the sub-agent, so we
+           assistant function_call that invoked the subagent, so we
            can reattach each record to its own call even when the same
-           sub-agent tool was invoked concurrently.
+           subagent tool was invoked concurrently.
         2. Fall back to tool_name + appearance order for records
            without a usable ``parent_call_id`` (older saved sessions
            or edge cases where the field is empty).
 
         Dangling calls that have no matching record (e.g. profile
-        removed the sub-agent) get a generic error so history stays
+        removed the subagent) get a generic error so history stays
         well-formed.  Returns the number of error results injected.
         """
         state = self._state
@@ -1202,7 +1202,7 @@ class SessionHistoryManager:
             # Match by current/record tool_name OR by the call's OWN persisted
             # kind marker. A profile change can drop the tool from the registry
             # AND drain can lose every record (over-cap/corrupt/missing), yet
-            # the persisted function_call still self-identifies as a sub-agent
+            # the persisted function_call still self-identifies as a subagent
             # via ``_chrys_tool_kind``. Repair it regardless, or the parent
             # assistant call is left dangling and the next provider request
             # rejects the history. This is why there is no early return on an
@@ -1258,11 +1258,11 @@ class SessionHistoryManager:
 
         def _format_err(name: str, record: dict[str, Any] | None) -> str:
             if record is None:
-                msg = f"Error: sub-agent '{name}' was paused when the session was saved; state discarded on reload."
+                msg = f"Error: subagent '{name}' was paused when the session was saved; state discarded on reload."
             else:
                 last_error = record.get("last_error") or "unknown"
                 msg = (
-                    f"Error: sub-agent '{name}' was paused when the session was saved; "
+                    f"Error: subagent '{name}' was paused when the session was saved; "
                     f"state discarded on reload — {last_error}"
                 )
             # This string is injected into provider-visible repaired history; a restored
@@ -1303,7 +1303,7 @@ class SessionHistoryManager:
                     else:
                         direct_ambiguous = True
                         logger.warning(
-                            "Sub-agent reload found ambiguous parent_call_id=%s for '%s'; "
+                            "Subagent reload found ambiguous parent_call_id=%s for '%s'; "
                             "injecting generic repair and preserving pending records.",
                             original_id,
                             content.name,
@@ -1313,7 +1313,7 @@ class SessionHistoryManager:
                 if record is None and not direct_ambiguous and name_pool.get(content.name):
                     record = name_pool[content.name].popleft()
                     logger.warning(
-                        "Sub-agent reload paired '%s' via tool_name+order fallback "
+                        "Subagent reload paired '%s' via tool_name+order fallback "
                         "(call_id=%s); re-save the session to persist parent_call_id "
                         "for precise recovery on next reload.",
                         content.name,
@@ -1383,7 +1383,7 @@ class SessionHistoryManager:
 
             if HistoryMarkerKind.KEY in msg.additional_properties:
                 # Assistant role alone does not make a message a response
-                # sibling. In particular, the awaiting-sub-agents marker is
+                # sibling. In particular, the awaiting-subagents marker is
                 # a deliberate shield for its dangling parent call until
                 # reload repair can answer it.
                 break

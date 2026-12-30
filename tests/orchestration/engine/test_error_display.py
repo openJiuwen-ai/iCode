@@ -2,7 +2,7 @@
 
 """Failure events from a real engine carry what the error means to the user, beside the raw text.
 
-The main agent and its sub-agent run real OpenAI clients against a loopback
+The main agent and its subagent run real OpenAI clients against a loopback
 provider; DNS answers are scripted per lookup and the route probe sees a
 routing table with no way out, so every surface also carries the offline
 hint.
@@ -256,7 +256,7 @@ async def test_a_paused_sub_agent_says_what_went_wrong(
             paused = await capture_events(started.bus, InvocationPaused)
 
             await started.bus.publish(UserMessage(text="delegate"))
-            await wait_for(lambda: bool(paused), timeout=ENGINE_TURN_TIMEOUT, description="sub-agent pause")
+            await wait_for(lambda: bool(paused), timeout=ENGINE_TURN_TIMEOUT, description="subagent pause")
             [pause] = paused
             await started.bus.publish(InvocationAbortRequested(invocation_id=pause.origin.invocation_id))
             await wait_for(lambda: _final_answers(messages) == 1, timeout=ENGINE_TURN_TIMEOUT, description="answer")
@@ -323,7 +323,7 @@ async def test_a_paused_sub_agent_over_a_smaller_server_window_says_which_window
             paused = await capture_events(started.bus, InvocationPaused)
 
             await started.bus.publish(UserMessage(text="delegate"))
-            await wait_for(lambda: bool(paused), timeout=ENGINE_TURN_TIMEOUT, description="sub-agent pause")
+            await wait_for(lambda: bool(paused), timeout=ENGINE_TURN_TIMEOUT, description="subagent pause")
             [pause] = paused
             await started.bus.publish(InvocationAbortRequested(invocation_id=pause.origin.invocation_id))
             await wait_for(lambda: _final_answers(messages) == 1, timeout=ENGINE_TURN_TIMEOUT, description="answer")

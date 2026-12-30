@@ -211,7 +211,7 @@ def admit_manifest(
 
     Agent nodes name a profile by selector (id, name or display name); a node
     that names a model resolves it as a selectable profile, otherwise the
-    profile's own model binding applies exactly as it does for a sub-agent.
+    profile's own model binding applies exactly as it does for a subagent.
     ACP profiles use their remote model id unless the node explicitly overrides
     it with a selectable Chrys model profile; no kernel client is constructed.
 
@@ -388,7 +388,7 @@ def admit_manifest(
                     if ":agent/" in ref.profile.casefold():
                         raise AdmissionError(
                             REJECT_AGENT_PROFILE_MISSING,
-                            f"Node {node_id!r} requires plugin sub-agent {ref.profile!r}, which requires a workflow directory.",
+                            f"Node {node_id!r} requires plugin subagent {ref.profile!r}, which requires a workflow directory.",
                             node_id=node_id,
                         )
                     child = agent_registry.get(ref.profile)

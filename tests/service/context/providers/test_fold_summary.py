@@ -37,7 +37,11 @@ def _result(call_id: str, text: str = "ok") -> Message:
 
 
 def _write(call_id: str, path: str, name: str = "edit_file") -> list[Message]:
-    return [_call(call_id, name, {"path": path, "content": "..."}, kind=KIND_FILESYSTEM_WRITE), _result(call_id)]
+    receipt = f"Written 3 chars (1 lines) to {path}." if name == "write_file" else f"Replaced 1 occurrence in {path}."
+    return [
+        _call(call_id, name, {"path": path, "content": "..."}, kind=KIND_FILESYSTEM_WRITE),
+        _result(call_id, receipt),
+    ]
 
 
 def _marker(turn: int) -> Message:
@@ -131,7 +135,7 @@ def test_write_call_arguments_sent_as_json_text_name_the_file_too() -> None:
     turn = [
         _user("Write it"),
         _call("w1", "write_file", '{"path": "notes.md", "content": "x"}', kind=KIND_FILESYSTEM_WRITE),
-        _result("w1"),
+        _result("w1", "Written 1 chars (1 lines) to notes.md."),
     ]
 
     assert "Files changed: notes.md" in build_fold_summary(turn)
@@ -391,3 +395,67 @@ def test_the_progress_note_of_each_turn_stays_with_its_own_turn() -> None:
 
     assert "Progress note: Rewrote the tokenizer" in first
     assert "Progress note:" not in second
+
+
+@pytest.mark.parametrize(
+    "metadata", [{"failed": True}, {"interrupted": True}, {"file_bytes_changed": False}, {"approval": "user_rejected"}]
+)
+def test_files_changed_requires_success_in_the_same_exchange(metadata) -> None:
+    from chrys.foundation.tool_result_metadata import TOOL_RESULT_METADATA_KEY
+
+    failed = _write("same", "failed.py")
+    failed[1].contents[0].additional_properties[TOOL_RESULT_METADATA_KEY] = metadata
+    turn = [_user("Fix"), *failed, *_write("same", "saved.py"), *_write("next", "missing.py")[:1]]
+    assert "Files changed: saved.py" in build_fold_summary(turn).splitlines()
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_changed_files_use_the_completed_write_target_after_hook_redirection(large: bool) -> None:
+    from chrys.foundation.tool_execution_stamp import EXECUTION_STAMP_KEY, build_execution_stamp
+    from chrys.foundation.tool_result_metadata import TOOL_RESULT_METADATA_KEY
+
+    call, result = _write("id", "requested.py")
+    props = result.contents[0].additional_properties
+    props[EXECUTION_STAMP_KEY] = build_execution_stamp(
+        {"content": "x" * (4096 if large else 10), "path": "actual.py"}, outcome="ok"
+    )
+    # Older sessions have only the stamp. An incomplete one must not be
+    # interpreted as a claim for the originally requested file.
+    turn = [_user("Write"), call, result]
+    first = build_fold_summary(turn)
+    assert "requested.py" not in first
+    assert ("Files changed: actual.py" in first) is not large
+    props[TOOL_RESULT_METADATA_KEY] = {"file_bytes_changed": True, "file_changed_path": "actual.py"}
+    result.contents[0].result = "Error: replaced by the display hook"
+    assert "Files changed: actual.py" in build_fold_summary(turn).splitlines()
+
+
+def test_withheld_or_failed_tool_results_cannot_claim_a_file_from_their_text() -> None:
+    from chrys.foundation.tool_execution_stamp import EXECUTION_STAMP_KEY, build_execution_stamp
+    from chrys.foundation.tool_result_metadata import TOOL_RESULT_FACTS_KEY
+
+    failed = _write("fail", "failed.py")
+    failed[1].contents[0].additional_properties[EXECUTION_STAMP_KEY] = build_execution_stamp(
+        {"path": "failed.py"}, outcome="error"
+    )
+    withheld = _write("held", "withheld.py")
+    withheld[1].contents[0].additional_properties[TOOL_RESULT_FACTS_KEY] = {"withheld": True}
+    assert "Files changed:" not in build_fold_summary([_user("Write"), *failed, *withheld])
+
+
+@pytest.mark.parametrize("text", ["ok", "no changes", "Replaced 0 occurrences in file.txt."])
+@pytest.mark.parametrize("metadata", [{}, {"failed": False}])
+def test_generic_success_is_not_evidence_of_a_file_change(text, metadata):
+    from chrys.foundation.tool_result_metadata import TOOL_RESULT_METADATA_KEY
+
+    call, result = _write("a", "file.txt")
+    result.contents[0].result = text
+    result.contents[0].additional_properties[TOOL_RESULT_METADATA_KEY] = metadata
+    assert "Files changed:" not in build_fold_summary([_user("Save"), call, result])
+
+
+def test_duplicate_call_ids_preserve_first_use_order_within_an_exchange():
+    pairs = [_write("a", "first"), _write("b", "second"), _write("a", "third")]
+    calls = Message("assistant", [call.contents[0] for call, _ in pairs])
+    results = Message("tool", [result.contents[0] for _, result in pairs])
+    assert "Files changed: first, second, third" in build_fold_summary([_user("Write"), calls, results])

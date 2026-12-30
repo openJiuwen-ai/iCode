@@ -428,7 +428,7 @@ async def test_collapsed_complete_prune_rebuild_preserves_file_diff_golden() -> 
 
 @pytest.mark.asyncio
 async def test_collapsed_completed_sub_agent_keeps_unsnapshotted_presentation_state() -> None:
-    """Sub-agent cards stay mounted until their full display state is serializable."""
+    """Subagent cards stay mounted until their full display state is serializable."""
     async with _ToolGroupApp().run_test() as pilot:
         group = pilot.app.query_one(ToolGroup)
         group.collapsed = True
@@ -461,7 +461,7 @@ async def test_collapsed_completed_sub_agent_keeps_unsnapshotted_presentation_st
         await wait_for(
             lambda: group.get_tool("parent") is tool and tool.status == "complete",
             pilot=pilot,
-            description="retained completed sub-agent card expansion",
+            description="retained completed subagent card expansion",
         )
         assert tool._total_inner_calls == 1
         assert tool._compaction_count == 1

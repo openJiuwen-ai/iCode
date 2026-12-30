@@ -163,13 +163,13 @@ class SubAgentToolShell:
     @property
     def policy(self) -> SubAgentPolicy:
         if self._policy is None:
-            raise RuntimeError("The sub-agent policy has not been attached.")
+            raise RuntimeError("The subagent policy has not been attached.")
         return self._policy
 
     def attach_policy(self, policy: SubAgentPolicy) -> None:
         """Install the invocation recipe once, without changing its owner."""
         if self._policy is not None:
-            raise RuntimeError("The sub-agent policy is already attached.")
+            raise RuntimeError("The subagent policy is already attached.")
         self._policy = policy
         if self._owner_close_cause is not None:
             policy.latch_abort(self._owner_close_cause)
@@ -195,12 +195,12 @@ class SubAgentToolShell:
 
     def attach_operation(self, operation: OperationLifetime) -> None:
         if self._operation is not None:
-            raise RuntimeError("The sub-agent operation is already attached.")
+            raise RuntimeError("The subagent operation is already attached.")
         self._operation = operation
 
     def _require_operation(self) -> OperationLifetime:
         if self._operation is None:
-            raise RuntimeError("The sub-agent operation has not been attached.")
+            raise RuntimeError("The subagent operation has not been attached.")
         return self._operation
 
     @property

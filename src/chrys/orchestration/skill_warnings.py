@@ -22,7 +22,7 @@ async def publish_skill_warnings(
     session_id: str | None,
     request_id: str = "",
 ) -> None:
-    """Sub-agents share the chat or workflow session, even when their model requests use a separate route."""
+    """Subagents share the chat or workflow session, even when their model requests use a separate route."""
     if bus is None:
         return
     for warning in warnings:

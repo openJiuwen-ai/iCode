@@ -849,7 +849,7 @@ def parse_agent_mapping(data: dict[str, Any], path: Path) -> AgentProfile:
         if not acp_present:
             return profile
         if not profile.sub_agent_only:
-            logger.warning("ACP profile %s must be sub-agent-only; forcing sub_agent_only=true", profile.name)
+            logger.warning("ACP profile %s must be subagent-only; forcing sub_agent_only=true", profile.name)
         profile.sub_agent_only = True
 
         conflicting: list[str] = []

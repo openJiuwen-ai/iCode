@@ -102,7 +102,7 @@ In an editor connected over ACP, the same request offers **Allow once**, **Allow
 
 Files and folders you name yourself with `@` in your message are readable for that turn without asking, and images you attach that way are attached even when they are outside the working folders. Naming a whole home folder (`@~`) doesn't open everything in it, and credentials stay unreadable. The sandbox cannot grant access to a single file with multiple hard links by name. Mentioning it leaves access to other files unchanged.
 
-With automatic approval, and in `icode run`, nobody is there to ask, so such reads are refused; the model is told to work inside the workspace or to ask you to add the folder as a working directory. Sub-agents use the grants of the session that started them but can't ask for new ones.
+With automatic approval, and in `icode run`, nobody is there to ask, so such reads are refused; the model is told to work inside the workspace or to ask you to add the folder as a working directory. Subagents use the grants of the session that started them but can't ask for new ones.
 
 ## Workflow workspaces and Python environments
 

@@ -451,7 +451,7 @@ async def test_tool_group_collapse_during_inline_diff_mount_keeps_diff_deferred(
         cp = pilot.app.query_one(ChatPanel)
         cp.set_tool_kinds({"edit_file": KIND_FILESYSTEM_WRITE, "explore_agent": KIND_SUB_AGENT})
         await cp.add_user_message("edit")
-        # A sub-agent sibling keeps the group unprunable, so expanding must
+        # A subagent sibling keeps the group unprunable, so expanding must
         # rebuild the diff through the card itself rather than via replay.
         await cp.add_tool_start("sa1", "explore_agent", KIND_SUB_AGENT, args={"prompt": "verify"})
         await cp.add_tool_result("sa1", "explore_agent", "ok", 5)

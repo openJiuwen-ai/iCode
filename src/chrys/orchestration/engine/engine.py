@@ -219,6 +219,7 @@ class AgentEngine:
         self._approval_changes_closed = False
         self._release_task: asyncio.Task[None] | None = None
         self._inflight_transitions: set[int] = set()
+        self._deleting_active = False
 
     @property
     def turns(self) -> TurnCoordinator:
@@ -353,7 +354,7 @@ class AgentEngine:
         predicate admits the retry when the request actually arrives. Nothing
         moves the FSM here — see :meth:`RetryCoordinator.can_retry`.
         """
-        return self._turns.can_retry
+        return not self._permits.active_session_deleted and self._turns.can_retry
 
     @property
     def turn_lifecycle_task(self) -> asyncio.Task[None] | None:
@@ -730,6 +731,15 @@ class AgentEngine:
         )
         try:
             lease = self._turns.turn_state.lease
+            if self._deleting_active or self._permits.in_active_delete_callback:
+                transition_complete(
+                    Error(
+                        code="session_busy",
+                        message="Active session deletion is in progress.",
+                        session_id=transition.session_id,
+                    )
+                )
+                return
             if lease.workflow is not None:
                 transition_complete(
                     Error(
@@ -864,15 +874,35 @@ class AgentEngine:
         """Return a partial startup restore to a clean, unlocked baseline."""
         await self._lifecycle.reset_after_failed_startup_restore(reload_settings=reload_settings)
 
+    async def _refuse_input_during_delete_callback(self, event: UserMessage | UserRetry) -> bool:
+        # Inline listeners must return before the deletion can reopen admission.
+        # Independent callers still wait at the normal prompt gate.
+        if not self._permits.in_active_delete_callback:
+            return False
+        if isinstance(event, UserRetry):
+            event.accepted = False
+        else:
+            event.started_turn = event.queued = False
+        await self._bus.publish(
+            Error(
+                code="not_ready",
+                message="Active session deletion is in progress.",
+                session_id=self._session.session_id,
+                refused_input="retry_note" if isinstance(event, UserRetry) else "prompt",
+            )
+        )
+        return True
+
     async def _on_user_message(self, event: UserMessage) -> None:
         """Handle a user message by running the executor as an async task."""
-        await self._turns.on_user_message(event)
+        if not await self._refuse_input_during_delete_callback(event):
+            await self._turns.on_user_message(event)
 
     async def _on_user_interrupt(self, _event: UserInterrupt) -> None:
         """Handle user interrupt.
 
-        Cascades to every live sub-agent controller first so paused
-        sub-agents resolve via the cascade-abort branch (otherwise their
+        Cascades to every live subagent controller first so paused
+        subagents resolve via the cascade-abort branch (otherwise their
         ``pending_decision`` future would keep their ``_invoke``
         coroutine pinned forever and the subsequent task cancel below
         would leak). The interrupt is bound to the exact run task before that
@@ -891,7 +921,7 @@ class AgentEngine:
         await self._turns.on_sub_agent_abort(event)
 
     async def _on_sub_agent_paused(self, event: InvocationPaused) -> None:
-        """Track a newly paused sub-agent and drive FSM / marker.
+        """Track a newly paused subagent and drive FSM / marker.
 
         Idempotent on the paused set — if the same id arrives twice
         (controller re-publishes after retry exhaustion, for example)
@@ -902,7 +932,7 @@ class AgentEngine:
         before the parent's task was cancelled and ``_post_run`` ran),
         drop the event silently rather than re-inserting a marker on top
         of an already-terminal ``interrupted``/``error`` marker.  The
-        parent invariant ("parent run ends only after all sub-agents
+        parent invariant ("parent run ends only after all subagents
         resolve") should make this unreachable, but defense in depth
         keeps history well-formed if that invariant ever breaks.
         """
@@ -914,7 +944,7 @@ class AgentEngine:
     ) -> None:
         """Common handler — retry/abort/cascade all remove the invocation from the paused set.
 
-        FSM transitions only on the N→0 edge (last paused sub-agent
+        FSM transitions only on the N→0 edge (last paused subagent
         resolved).  Marker is updated or stripped accordingly.
         """
         await self._turns.on_sub_agent_unpaused(event)
@@ -927,7 +957,8 @@ class AgentEngine:
         becomes the mid-turn continuation prompt, replacing the
         executor's default ``"continue"`` placeholder.
         """
-        await self._turns.on_user_retry(event)
+        if not await self._refuse_input_during_delete_callback(event):
+            await self._turns.on_user_retry(event)
 
     async def _on_user_inject(self, event: UserInject) -> None:
         """Handle user injection (prompt inserted before next model call)."""
@@ -1041,7 +1072,27 @@ class AgentEngine:
         if not self._session.guard.owns(event.session_id):
             await self._lifecycle.on_session_delete(event)
             return
-        await self._session_operation("delete the active session", lambda: self._lifecycle.on_session_delete(event))
+        if (
+            self._deleting_active
+            or self._inflight_transitions
+            or self._turns.turn_state.lease.active_admission_count()
+            or (self.is_turn_lifecycle_active and self._turns.turn_state.lease.workflow is None)
+        ):
+            await self._bus.publish(
+                Error(code="session_busy", message="The active session is busy.", session_id=event.session_id)
+            )
+            return
+        self._deleting_active = True
+        try:
+            await finish_close(
+                asyncio.create_task(
+                    self._session_operation(
+                        "delete the active session", lambda: self._lifecycle.on_session_delete(event)
+                    )
+                )
+            )
+        finally:
+            self._deleting_active = False
 
     async def _on_session_clear(self, event: SessionClear) -> None:
         """Handle clear: delete the active session and start fresh as one fenced transition."""

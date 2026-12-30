@@ -85,7 +85,7 @@ def assemble_agent_engine(
     *record_hook_runs* keeps every main-session hook run since the engine was
     built, with its input and output, for the TUI's Hooks panel.
     *pause_failed_sub_agents* says whether the frontend can answer a failed
-    sub-agent's Retry or Abort; without it a failed sub-agent ends at once.
+    subagent's Retry or Abort; without it a failed subagent ends at once.
     """
     bus = event_bus
     if loaded_settings is not None and settings is not None and settings is not loaded_settings.settings:

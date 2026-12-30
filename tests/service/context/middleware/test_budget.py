@@ -839,7 +839,7 @@ def test_sub_agent_tip_lists_sub_agents_only_when_available() -> None:
     tip = SubAgentsSource(["Explore", "General"]).snapshot()
 
     assert tip is not None
-    assert tip.startswith("TIP: Sub-agents are available (`Explore`, `General`).")
+    assert tip.startswith("TIP: Subagents are available (`Explore`, `General`).")
     assert SubAgentsSource([]).snapshot() is None
     assert SubAgentsSource(None).snapshot() is None
 

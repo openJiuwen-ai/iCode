@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import codecs
 import json
@@ -1859,3 +1860,113 @@ def test_atomic_write_skips_fchmod_on_windows(tmp_path: Path, monkeypatch) -> No
 
     assert target.read_text(encoding="utf-8") == "after"
     fchmod.assert_not_called()
+
+
+@pytest.mark.parametrize("external_change", [False, True])
+async def test_cancel_waits_for_started_edit_and_preserves_intervening_bytes(tmp_path, monkeypatch, external_change):
+    from chrys.service.tools.builtins import filesystem
+    from tests.support.waiting import wait_for
+
+    target = tmp_path / "records.csv"
+    target.write_bytes(b"before")
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    original = filesystem._atomic_write
+
+    def held(*args, **kwargs):
+        loop.call_soon_threadsafe(entered.set)
+        if not release.wait(10):
+            raise TimeoutError("publication not released")
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(filesystem, "_atomic_write", held)
+    task = asyncio.create_task(
+        edit_file.invoke(arguments={"path": str(target), "old_string": "before", "new_string": "after"})
+    )
+    try:
+        await wait_for(lambda: entered.is_set() or task.done(), description="edit planned")
+        assert entered.is_set()
+        if external_change:
+            target.write_bytes(b"external")
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with target.open("ab") as stream:
+        stream.write(b"+later")
+        stream.flush()
+        os.fsync(stream.fileno())
+    assert target.read_bytes() == (b"external+later" if external_change else b"after+later")
+
+
+async def test_cancel_before_executor_dispatch_withdraws_the_write(tmp_path, monkeypatch):
+    from tests.support.waiting import wait_for
+
+    target = tmp_path / "queued.txt"
+    loop = asyncio.get_running_loop()
+    pending = loop.create_future()
+    calls = []
+
+    def enqueue(executor, func, *args):
+        calls.append((func, args))
+        return pending
+
+    monkeypatch.setattr(loop, "run_in_executor", enqueue)
+    task = asyncio.create_task(write_file.invoke(arguments={"path": str(target), "content": "withdrawn"}))
+    await wait_for(lambda: bool(calls) or task.done(), description="write queued")
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    ((func, args),) = calls
+    pending.set_result(func(*args))
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("overwrite", [True, False])
+def test_new_file_never_overwrites_concurrent_creator(tmp_path, monkeypatch, overwrite):
+    from chrys.service.tools.builtins import filesystem
+
+    target = tmp_path / "new.txt"
+    original = filesystem._atomic_write
+
+    def create_first(*args, **kwargs):
+        target.write_bytes(b"external")
+        original(*args, **kwargs)
+
+    monkeypatch.setattr(filesystem, "_atomic_write", create_first)
+    result = write_file(str(target), "ours", overwrite=overwrite)
+    assert "failed to write file" in result
+    assert target.read_bytes() == b"external"
+
+
+@pytest.mark.skipif(_WINDOWS, reason="POSIX named pipes require a matching reader and writer")
+@pytest.mark.parametrize("swap", [True, False], ids=["before-replace", "initial-read"])
+def test_edit_does_not_wait_for_a_pipe_peer(tmp_path: Path, monkeypatch, swap: bool) -> None:
+    from chrys.service.tools.builtins import filesystem
+
+    target = tmp_path / "report"
+    if swap:
+        target.write_bytes(b"before")
+        replace = filesystem.replace_with_retry
+
+        def change_entry(*args, **kwargs):
+            target.unlink()
+            os.mkfifo(target)
+            replace(*args, **kwargs)
+
+        monkeypatch.setattr(filesystem, "replace_with_retry", change_entry)
+    else:
+        os.mkfifo(target)
+
+    results = []
+    writer = threading.Thread(target=lambda: results.append(edit_file(str(target), "before", "after")), daemon=True)
+    writer.start()
+    writer.join(5)
+    assert not writer.is_alive()
+    assert target.is_fifo()
+    assert results and results[0].startswith("Error:")

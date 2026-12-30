@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""AcpUpdateTranslator: remote-update translation into sub-agent events, tool-call accounting, and result text."""
+"""AcpUpdateTranslator: remote-update translation into subagent events, tool-call accounting, and result text."""
 
 from __future__ import annotations
 

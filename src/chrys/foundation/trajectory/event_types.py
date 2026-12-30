@@ -89,7 +89,7 @@ class EventType:
     COMPACTION_THRASH_DETECTED = "compaction.thrash.detected"
     PROMPT_CACHE_MISSED = "prompt_cache.missed"
 
-    # Sub-agents, waits, hooks, mutation summary.
+    # Subagents, waits, hooks, mutation summary.
     SUB_AGENT_STARTED = "sub_agent.started"
     SUB_AGENT_FINISHED = "sub_agent.finished"
     WAIT_STARTED = "wait.started"

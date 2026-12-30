@@ -278,8 +278,8 @@ def test_a_call_left_without_an_end_hides_repeats_only_in_its_own_turn(open_call
 
 
 def test_repeated_read_rule_reports_repeats_inside_a_sub_agent() -> None:
-    # The call that started the sub-agent spans its reads; it does not count
-    # against them, while another sub-agent running beside them does.
+    # The call that started the subagent spans its reads; it does not count
+    # against them, while another subagent running beside them does.
     parent_call = _action(1, tool_kind="sub_agent", end_sequence=20)
     sibling_call = _action(2, tool_kind="sub_agent", end_sequence=19)
     first, repeated = (
@@ -303,7 +303,7 @@ def test_repeated_read_rule_needs_same_agent_turn_tool_arguments_and_successful_
     assert "repeated-read" not in _rule_ids(_evaluate(actions=(first, replace(repeat, argument_fingerprint="other"))))
     assert "repeated-read" not in _rule_ids(_evaluate(actions=(first, replace(repeat, tool_name="glob"))))
     assert "repeated-read" not in _rule_ids(_evaluate(actions=(first, replace(repeat, tool_name=None))))
-    assert "repeated-read" not in _rule_ids(_evaluate(actions=(first, replace(repeat, actor_id="sub-agent"))))
+    assert "repeated-read" not in _rule_ids(_evaluate(actions=(first, replace(repeat, actor_id="subagent"))))
     assert "repeated-read" not in _rule_ids(_evaluate(actions=(first, replace(repeat, turn_id="other-turn"))))
     assert "repeated-read" not in _rule_ids(_evaluate(actions=(replace(first, outcome="failed"), repeat)))
     # A declined or failed repeat fetched nothing, and the next one still
@@ -854,7 +854,7 @@ def test_least_precision_takes_the_least_precise_value(values: tuple[Precision, 
 
 
 def test_a_sub_agent_s_reads_record_the_call_that_started_it(tmp_path: Path) -> None:
-    # The recorded parent chain runs read → child cycle → sub-agent → the
+    # The recorded parent chain runs read → child cycle → subagent → the
     # parent's tool call, so the analyzer can tell that call encloses the
     # reads and does not count it as a change between them.
     child = Actor(kind="agent", role="sub_agent", actor_id="c" * 32)

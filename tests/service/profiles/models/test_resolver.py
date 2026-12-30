@@ -134,7 +134,7 @@ def test_override_missing_falls_back_to_active(
 
 
 def test_override_missing_falls_back_to_fallback(registry: ModelProfileRegistry, settings: Settings) -> None:
-    """Sub-agent path: missing override → fallback (parent), not active."""
+    """Subagent path: missing override → fallback (parent), not active."""
     parent = _make_profile("parent-id", "Parent Profile")
     agent = AgentProfile(name="sub", model=ModelConfig(profile_id="deleted-id"))
     profile = resolve_for_agent(registry, settings, agent, fallback=parent)
@@ -142,7 +142,7 @@ def test_override_missing_falls_back_to_fallback(registry: ModelProfileRegistry,
 
 
 def test_fallback_used_when_no_override(registry: ModelProfileRegistry, settings: Settings) -> None:
-    """Sub-agent without override inherits fallback, not active."""
+    """Subagent without override inherits fallback, not active."""
     parent = _make_profile("parent-id", "Parent Profile")
     agent = AgentProfile(name="sub")
     profile = resolve_for_agent(registry, settings, agent, fallback=parent)

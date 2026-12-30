@@ -424,7 +424,7 @@ async def test_restored_awaiting_sub_agents_status_folds_the_turn_and_stays_outs
     history.append(
         Message(
             "assistant",
-            [Content.from_text("Awaiting 2 sub-agents")],
+            [Content.from_text("Awaiting 2 subagents")],
             additional_properties={
                 HistoryMarkerKind.KEY: HistoryMarkerKind.AWAITING_SUB_AGENTS,
                 **({HistoryMarkerKind.STATUS_CODE_KEY: status_code} if status_code is not None else {}),

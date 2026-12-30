@@ -17,7 +17,7 @@ from chrys.foundation import guard
 from chrys.foundation.config.context import EvalContext
 from chrys.foundation.config.errors import RELOAD_SESSION_CHANGED, ConfigError, ConfigValueError
 from chrys.foundation.config.process_settings import reattribute_command_line, route_restart_settings
-from chrys.foundation.config.runtime_pointer import ModelFileChange
+from chrys.foundation.config.runtime_pointer import ModelFileChange, get_model_pointer
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandle, load_settings
 from chrys.foundation.config.spec import Apply, SettingOrigin, Source, specs_by_field
@@ -89,6 +89,7 @@ from chrys.service.profiles.models.resolver import (
     model_for_agent,
     resolve_for_agent,
     resolve_selectable_profile,
+    selectable_profile_by_id,
 )
 from chrys.service.profiles.models.schema import is_model_profile_selectable
 from chrys.service.profiles.reload import ProfileReload
@@ -507,7 +508,7 @@ class RuntimeControls:
                 return
         model: ModelProfile | None = None
         if event.model_profile:
-            model = self._selectable_model(event.model_profile)
+            model = selectable_profile_by_id(self._model_registry, event.model_profile)
             if model is None:
                 await self._publish_missing_model(event.model_profile)
                 return
@@ -733,7 +734,10 @@ class RuntimeControls:
         try:
             # Recheck after waiting for the turn. An explicit choice must not
             # fall back to the placeholder used when loading old settings.
-            if self._model_registry is not None and self._selectable_model(event.profile_id) is None:
+            if (
+                self._model_registry is not None
+                and selectable_profile_by_id(self._model_registry, event.profile_id) is None
+            ):
                 await self._publish_missing_model(event.profile_id)
                 return
             try:
@@ -758,6 +762,22 @@ class RuntimeControls:
     def _session_pin_overrides(self) -> dict[str, Any]:
         """Snapshot the per-session pins every re-load must carry (:func:`session_pin_overrides`)."""
         return session_pin_overrides(self._session, self._settings_handle.base)
+
+    async def check_reload_model_pin(self, *, before_save: bool = False) -> None:
+        """An ordinary settings reload must be able to keep the caller's pinned model."""
+        pinned_id = self._session_pin_overrides().get("model_profile_override")
+        models = self._model_registry
+        if not pinned_id or models is None:
+            return
+        if before_save:
+            # A different process can delete the pin. Preview the same bound
+            # files the reload will use without installing any new definitions.
+            profiles = ProfileReload(None, models)
+            await asyncio.to_thread(profiles.scan, read_only=True, bound_only=True)
+            profiles.check_versions()
+            models = profiles.models
+        if selectable_profile_by_id(models, pinned_id) is None:
+            raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=pinned_id))
 
     def _reload_eval_context(self) -> EvalContext:
         """The launch mode's retry policy, passed *into* the load.
@@ -802,7 +822,7 @@ class RuntimeControls:
         selected = None
         resources: ReloadResources | None = None
         kept_model = False
-        release_pin = False
+        removed_pin: str | None = None
         old_effective = self._settings_handle.loaded
         old_loaded = self._settings_handle.base
         try:
@@ -825,6 +845,8 @@ class RuntimeControls:
                 # The pins are snapshotted before the hand-off, so the load works
                 # from the state that asked for it.
                 pins = self._session_pin_overrides()
+                if not event.manual:
+                    await self.check_reload_model_pin()
                 if event.follow_process_model:
                     pins.pop("session_default_model", None)
                 if event.manual:
@@ -850,24 +872,24 @@ class RuntimeControls:
                     await asyncio.to_thread(profiles.scan, bound_only=event.bound_profiles)
                     profiles.check_versions()
                     report.extend(profiles.report)
+                    pinned_id = pins.get("model_profile_override")
                     own_model = self._settings_handle.session_model
                     # A bound agent can temporarily mask a session's original plugin source.
                     if (
                         own_model
                         and not is_managed_model_id(own_model)
-                        and resolve_selectable_profile(profiles.models, own_model) is None
+                        and selectable_profile_by_id(profiles.models, own_model) is None
                     ):
                         session = {}
                         report.append(_SESSION_MODEL_REMOVED.bind(model=own_model))
-                    pinned = pins.get("model_profile_override") if self._session.model_profile_pinned else None
                     if (
-                        pinned
+                        pinned_id
                         and profiles.models is not None
-                        and resolve_selectable_profile(profiles.models, pinned) is None
+                        and selectable_profile_by_id(profiles.models, pinned_id) is None
                     ):
                         # A caller's pin (an ACP model switch) names a model whose file is gone:
                         # read again without it, and the pin ends with the install.
-                        release_pin = True
+                        removed_pin = pinned_id
                         unpinned = {name: value for name, value in pins.items() if name not in _MODEL_PIN_KEYS}
                         candidate = dataclasses.replace(
                             await asyncio.to_thread(
@@ -878,12 +900,28 @@ class RuntimeControls:
                             ),
                             confirmed_overrides=confirmed,
                         )
-                        report.append(_SESSION_MODEL_REMOVED.bind(model=pinned))
+                        report.append(_SESSION_MODEL_REMOVED.bind(model=pinned_id))
                     report.append(
                         (_RELOAD_DONE if self._session.agent_profile is not None else _RELOAD_SETTINGS_ONLY).bind()
                     )
                     selected = await self._reload_agent_profile(candidate.settings, profiles, report)
+                    requested_model = candidate.settings.model_profile
                     candidate, kept_model = self._reload_model_default(candidate, profiles, report)
+                    if removed_pin:
+                        # A full reload can either take the default or keep
+                        # the previous pin. Neither ID may turn into a name.
+                        # Saved names have a separate binding from startup.
+                        pointer, origin = get_model_pointer()
+                        settled = candidate.session_default_model
+                        ids = {removed_pin}
+                        if settled:
+                            ids.add(settled.value)
+                        elif origin and origin.layer in (Source.USER, Source.PROCESS_RUNTIME):
+                            ids.add(pointer)
+                        for selector in ids.intersection((requested_model, candidate.settings.model_profile)):
+                            resolved = resolve_selectable_profile(profiles.models, selector)
+                            if resolved and resolved.id != selector:
+                                raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=selector))
                 # Routed after the load, not excluded from it: the reload still has
                 # to report a RESTART value the user typed wrong, it just must not
                 # claim the good ones took effect. The snapshot fields keep the
@@ -950,7 +988,7 @@ class RuntimeControls:
                             and not candidate.model_edit.value
                             and not effective.model_profile_override
                             and not selected.model.profile_id
-                            and resolve_selectable_profile(profiles.models, previous_model.id) is not None
+                            and selectable_profile_by_id(profiles.models, previous_model.id) is not None
                         )
                         # Private plugin models are resolved on the build-local registry.
                         private_model = is_private_model(selected.model.profile_id)
@@ -1029,7 +1067,7 @@ class RuntimeControls:
                         # including a rebuild that fails after installing it.
                         if consume_fork_selection:
                             guard.clear_fork_selection()
-                        if release_pin:
+                        if removed_pin:
                             self._session.model_profile_pinned = False
                 if resources is not None:
                     report.extend(mcp_refresh_report(resources.mcp))
@@ -1048,7 +1086,7 @@ class RuntimeControls:
                     self._settings_handle.install_prepared(self._settings_handle.prepare(loaded, session=session))
                     if consume_fork_selection:
                         guard.clear_fork_selection()
-                    if release_pin:
+                    if removed_pin:
                         self._session.model_profile_pinned = False
                     if profiles is not None:
                         profiles.install()
@@ -1269,15 +1307,11 @@ class RuntimeControls:
         session = self._settings_handle.session_values
         model_id = self._settings_handle.session_model
         if model_id and (
-            model_chosen or (not is_managed_model_id(model_id) and self._selectable_model(model_id) is None)
+            model_chosen
+            or (not is_managed_model_id(model_id) and selectable_profile_by_id(self._model_registry, model_id) is None)
         ):
             return {}
         return session
-
-    def _selectable_model(self, profile_id: str) -> ModelProfile | None:
-        registry = self._model_registry
-        profile = registry.get(profile_id) if registry is not None else None
-        return profile if profile is not None and is_model_profile_selectable(profile) else None
 
     async def _publish_settings_reloaded(self, report: tuple[MessageRef, ...] = (), *, manual: bool = False) -> None:
         await self._bus.publish(

@@ -495,7 +495,7 @@ class AcpConversation:
                         return self._terminal(
                             AcpExecutionResult.failure(
                                 "sub_agent_empty_output",
-                                f"sub-agent '{self._tool_name}' returned no output",
+                                f"subagent '{self._tool_name}' returned no output",
                             ),
                             pass_validity=pass_validity,
                         )

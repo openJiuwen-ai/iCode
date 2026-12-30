@@ -19,7 +19,7 @@ tools:
   builtins: [filesystem.read, search, web_search, web_fetch]
 ```
 
-Web tools are configured per agent; sub-agents use them only if enabled in their own profiles. Editing and saving a built-in agent in the TUI saves your personal override (see [Override built-in agents](../../reference/agent-profile.md#override-built-in-agents)).
+Web tools are configured per agent; subagents use them only if enabled in their own profiles. Editing and saving a built-in agent in the TUI saves your personal override (see [Override built-in agents](../../reference/agent-profile.md#override-built-in-agents)).
 
 ### Turn a web tool off
 

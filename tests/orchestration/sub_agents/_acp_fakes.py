@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Shared doubles and builders for the ACP sub-agent translator, permission-broker, and controller tests."""
+"""Shared doubles and builders for the ACP subagent translator, permission-broker, and controller tests."""
 
 from __future__ import annotations
 

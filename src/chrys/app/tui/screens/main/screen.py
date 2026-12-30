@@ -720,6 +720,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self._btw = BtwController(
             bus=self._services.bus,
             panel=BtwPanel(locale_controller=self._locale_controller),
+            current_session_id=self._view_adapter.current_chat_session_id,
             focus_input=lambda: self.query_one(InputBar).focus_input(),
         )
         self._workflow = WorkflowController(
@@ -3984,7 +3985,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         self.app.push_screen(confirm_stopping(tasks, self, note=note, exiting=exiting), settle)
         return await answer
 
-    # -- Per-sub-agent retry/abort bridging ---------------------------
+    # -- Per-subagent retry/abort bridging ---------------------------
     #
     # The :class:`SubAgentToolCall` renderer posts widget-level Textual
     # ``Message`` subclasses when the user clicks its Retry/Abort buttons.

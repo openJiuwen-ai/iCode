@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Tests for the sub-agents configuration panel and its cards."""
+"""Tests for the subagents configuration panel and its cards."""
 
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ async def _wait_for_card_count(panel: SubAgentsConfigPanel, pilot: Pilot, count:
 
 @contextlib.asynccontextmanager
 async def _open_subagents_panel(*refs: SubAgentRef) -> AsyncIterator[tuple[SubAgentsConfigPanel, Pilot]]:
-    """Mount a sub-agents panel seeded with *refs* and wait for one card per ref."""
+    """Mount a subagents panel seeded with *refs* and wait for one card per ref."""
     app = PlaceholderHostApp()
     async with app.run_test(size=(120, 40)) as pilot:
         panel = SubAgentsConfigPanel(
@@ -68,7 +68,7 @@ async def _open_subagents_panel(*refs: SubAgentRef) -> AsyncIterator[tuple[SubAg
             current_profile_name="Code",
         )
         await app.mount(panel)
-        await _wait_for_card_count(panel, pilot, len(refs), description="initial sub-agent cards")
+        await _wait_for_card_count(panel, pilot, len(refs), description="initial subagent cards")
         yield panel, pilot
 
 
@@ -101,7 +101,7 @@ async def test_agent_config_subagent_select_mount_race_does_not_crash(monkeypatc
 
     monkeypatch.setattr(SelectCurrent, "update", flaky_update)
 
-    async with open_agent_config(registry, current_profile="Code", initial_tab="sub-agents", hydrated=False) as (
+    async with open_agent_config(registry, current_profile="Code", initial_tab="subagents", hydrated=False) as (
         screen,
         pilot,
     ):
@@ -109,7 +109,7 @@ async def test_agent_config_subagent_select_mount_race_does_not_crash(monkeypatc
             lambda: str(screen.query_one("#sa-profile-0", Select).query_one(SelectCurrent).label) == "Explore Agent",
             pilot=pilot,
             timeout=_DEFAULT_WAIT_TIMEOUT,
-            description="sub-agent profile select visual sync",
+            description="subagent profile select visual sync",
         )
 
         select = screen.query_one("#sa-profile-0", Select)
@@ -136,7 +136,7 @@ async def test_agent_config_subagent_select_overlay_mount_race_does_not_crash(
 
     monkeypatch.setattr(Select, "_setup_options_renderables", flaky_setup)
 
-    async with open_agent_config(registry, current_profile="Code", initial_tab="sub-agents", hydrated=False) as (
+    async with open_agent_config(registry, current_profile="Code", initial_tab="subagents", hydrated=False) as (
         screen,
         pilot,
     ):
@@ -155,7 +155,7 @@ async def test_agent_config_subagent_select_overlay_mount_race_does_not_crash(
 async def test_agent_config_subagent_add_empty_card_uses_valid_blank_selection() -> None:
     registry = _registry()
 
-    async with open_agent_config(registry, current_profile="Explore", initial_tab="sub-agents", hydrated=False) as (
+    async with open_agent_config(registry, current_profile="Explore", initial_tab="subagents", hydrated=False) as (
         screen,
         pilot,
     ):
@@ -204,7 +204,7 @@ def test_subagents_get_config_falls_back_to_seed_when_cards_have_not_mounted() -
 async def test_add_subagent_inserts_new_card_before_existing_refs() -> None:
     async with _open_subagents_panel(SubAgentRef(profile="Explore")) as (panel, pilot):
         panel.query_one("#sa-add-btn", Button).press()
-        await _wait_for_card_count(panel, pilot, 2, description="new sub-agent card")
+        await _wait_for_card_count(panel, pilot, 2, description="new subagent card")
         await _wait_for_selectors(panel, pilot, "#sa-profile-0", "#sa-profile-1")
 
         cards = list(panel.query(SubAgentCard))
@@ -222,7 +222,7 @@ async def test_add_subagent_preserves_invalid_existing_max_concurrency() -> None
             lambda: next(iter(panel.query(SubAgentCard))).has_profile,
             pilot=pilot,
             timeout=_DEFAULT_WAIT_TIMEOUT,
-            description="initial sub-agent profile selection",
+            description="initial subagent profile selection",
         )
 
         cards = list(panel.query(SubAgentCard))
@@ -231,13 +231,13 @@ async def test_add_subagent_preserves_invalid_existing_max_concurrency() -> None
 
         panel.query_one("#sa-add-btn", Button).press()
 
-        await _wait_for_card_count(panel, pilot, 2, description="new sub-agent card")
+        await _wait_for_card_count(panel, pilot, 2, description="new subagent card")
         await _wait_for_selectors(panel, pilot, "#sa-profile-0", "#sa-profile-1", "#sa-max-conc-1")
         await wait_for(
             lambda: len(list(panel.query(SubAgentCard))) == 2 and list(panel.query(SubAgentCard))[1].has_profile,
             pilot=pilot,
             timeout=_DEFAULT_WAIT_TIMEOUT,
-            description="existing sub-agent profile selection after add",
+            description="existing subagent profile selection after add",
         )
 
         cards = list(panel.query(SubAgentCard))
@@ -253,7 +253,7 @@ async def test_remove_subagent_preserves_edits_in_remaining_refs() -> None:
             lambda: list(panel.query(SubAgentCard))[1].query_one("#sa-profile-1", Select).value == "General",
             pilot=pilot,
             timeout=_DEFAULT_WAIT_TIMEOUT,
-            description="surviving sub-agent profile selection",
+            description="surviving subagent profile selection",
         )
 
         cards = list(panel.query(SubAgentCard))
@@ -262,13 +262,13 @@ async def test_remove_subagent_preserves_edits_in_remaining_refs() -> None:
         cards[1].query_one("#sa-max-conc-1", Input).value = "5"
         cards[0].query_one("#sa-delete-btn-0", Button).press()
 
-        await _wait_for_card_count(panel, pilot, 1, description="remaining sub-agent card")
+        await _wait_for_card_count(panel, pilot, 1, description="remaining subagent card")
         await _wait_for_selectors(panel, pilot, "#sa-profile-0", "#sa-tool-name-0", "#sa-tool-desc-0")
         await wait_for(
             lambda: next(iter(panel.query(SubAgentCard))).query_one("#sa-profile-0", Select).value == "General",
             pilot=pilot,
             timeout=_DEFAULT_WAIT_TIMEOUT,
-            description="remaining sub-agent profile selection after remove",
+            description="remaining subagent profile selection after remove",
         )
 
         remaining = next(iter(panel.query(SubAgentCard)))
@@ -291,7 +291,7 @@ async def test_remove_subagent_preserves_invalid_existing_max_concurrency() -> N
             lambda: list(panel.query(SubAgentCard))[1].has_profile,
             pilot=pilot,
             timeout=_DEFAULT_WAIT_TIMEOUT,
-            description="surviving sub-agent profile selection",
+            description="surviving subagent profile selection",
         )
 
         cards = list(panel.query(SubAgentCard))
@@ -300,13 +300,13 @@ async def test_remove_subagent_preserves_invalid_existing_max_concurrency() -> N
 
         cards[0].query_one("#sa-delete-btn-0", Button).press()
 
-        await _wait_for_card_count(panel, pilot, 1, description="remaining sub-agent card")
+        await _wait_for_card_count(panel, pilot, 1, description="remaining subagent card")
         await _wait_for_selectors(panel, pilot, "#sa-profile-0", "#sa-max-conc-0")
         await wait_for(
             lambda: next(iter(panel.query(SubAgentCard))).has_profile,
             pilot=pilot,
             timeout=_DEFAULT_WAIT_TIMEOUT,
-            description="remaining sub-agent profile selection after remove",
+            description="remaining subagent profile selection after remove",
         )
 
         remaining = next(iter(panel.query(SubAgentCard)))

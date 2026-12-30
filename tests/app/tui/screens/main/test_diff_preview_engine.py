@@ -58,7 +58,7 @@ def _display_keys(rows: Sequence[DiffFileEntry]) -> tuple[str, ...]:
         pytest.param(True, False, False, False, id="revert-files"),
         pytest.param(None, False, False, False, id="clear"),
         pytest.param(False, True, False, False, id="interrupted"),
-        pytest.param(False, False, True, False, id="sub-agent"),
+        pytest.param(False, False, True, False, id="subagent"),
         pytest.param(True, False, False, True, id="reference-folder-external-discard"),
     ],
 )

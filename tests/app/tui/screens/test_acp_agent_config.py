@@ -548,9 +548,9 @@ async def test_agent_type_switch_sanitizes_hidden_sections_and_mounts_only_acp_t
         assert draft.profile.model == ModelConfig()
 
         assert tabs.get_tab("acp").display is True
-        for tab_id in ("instructions", "tools", "plugins", "sub-agents", "skills", "mcp", "memory", "compaction"):
+        for tab_id in ("instructions", "tools", "plugins", "subagents", "skills", "mcp", "memory", "compaction"):
             assert tabs.get_tab(tab_id).display is False
-        assert screen.query_one("#bc-sub-agent-only").disabled is True
+        assert screen.query_one("#bc-subagent-only").disabled is True
         model_section = list(screen.query(".bc-model-section"))
         assert len(model_section) == 4  # separator, title, desc, row
         for section_widget in model_section:
@@ -600,7 +600,7 @@ async def test_sub_agent_profile_select_marks_external_profiles_with_acp_suffix(
         await wait_for(
             lambda: bool(list(panel.query("#sa-profile-0"))),
             pilot=pilot,
-            description="sub-agent profile select",
+            description="subagent profile select",
         )
         select = panel.query_one("#sa-profile-0", Select)
         labels = [str(label) for label, _value in select._options]

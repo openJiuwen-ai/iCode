@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Full engine wiring for external ACP sub-agent profiles."""
+"""Full engine wiring for external ACP subagent profiles."""
 
 from __future__ import annotations
 

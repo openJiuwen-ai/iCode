@@ -70,12 +70,12 @@ _PROFILE_CHANGED = msg(
 )
 _PLUGIN_BINDINGS = msg(
     "tui.agent_config.plugins.bound",
-    fallback="Detach the plugin bindings for {agent} before renaming, deleting, changing its role or removing a bound sub-agent. Other agents may lose access too.\n{plugins}",
+    fallback="Detach the plugin bindings for {agent} before renaming, deleting, changing its role or removing a bound subagent. Other agents may lose access too.\n{plugins}",
     multiline=True,
 )
 _TAB_PLUGINS = msg("tui.agent_config.tab.plugins", fallback="Plugins")
 _TAB_TOOLS = msg("tui.agent_config.tab.tools", fallback="Tools")
-_TAB_SUB_AGENTS = msg("tui.agent_config.tab.sub_agents", fallback="Sub-Agents")
+_TAB_SUB_AGENTS = msg("tui.agent_config.tab.sub_agents", fallback="Subagents")
 _TAB_SKILLS = msg("tui.agent_config.tab.skills", fallback="Skills")
 _TAB_MCP = msg("tui.agent_config.tab.mcp", fallback="MCP")
 _TAB_MEMORY = msg("tui.agent_config.tab.memory", fallback="Memory")
@@ -120,7 +120,7 @@ _LAST_MAIN_AGENT = msg(
 _AGENT_STILL_REFERENCED = msg(
     "tui.agent_config.still_referenced",
     fallback=(
-        "Cannot remove '{name}' — still used as a sub-agent by: {preview}{suffix}. Unlink it from those agents first."
+        "Cannot remove '{name}' — still used as a subagent by: {preview}{suffix}. Unlink it from those agents first."
     ),
 )
 _AGENT_MORE_SUFFIX = msg("tui.agent_config.more_suffix", fallback=" (+{extra_count} more)")
@@ -154,7 +154,7 @@ class _AgentDraft:
 
     @property
     def reference(self) -> str:
-        """Stable sub-agent reference until this batch is saved."""
+        """Stable subagent reference until this batch is saved."""
         return self.original_name or self.key
 
 
@@ -181,7 +181,7 @@ class AgentsConfigScreen(BaseDialog[str]):
     Left sidebar lists all agent profiles; selecting one loads its
     configuration in the tabbed right panel.
 
-    Tabs: Basic, Instructions, Tools, Sub-Agents, Skills, MCP, Compaction.
+    Tabs: Basic, Instructions, Tools, Subagents, Skills, MCP, Compaction.
 
     Dismiss result:
       - ``""`` — user cancelled, nothing to reload.
@@ -200,7 +200,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         "instructions",
         "tools",
         "plugins",
-        "sub-agents",
+        "subagents",
         "skills",
         "mcp",
         "memory",
@@ -307,7 +307,7 @@ class AgentsConfigScreen(BaseDialog[str]):
                         pass
                     with TabPane(render_str(localizer, _TAB_PLUGINS.bind()), id="plugins"):
                         pass
-                    with TabPane(render_str(localizer, _TAB_SUB_AGENTS.bind()), id="sub-agents"):
+                    with TabPane(render_str(localizer, _TAB_SUB_AGENTS.bind()), id="subagents"):
                         pass
                     with TabPane(render_str(localizer, _TAB_SKILLS.bind()), id="skills"):
                         pass
@@ -546,7 +546,7 @@ class AgentsConfigScreen(BaseDialog[str]):
 
     def _configure_tabs_for_profile(self, profile: AgentProfile) -> None:
         tabs = self.query_one("#ac-tabs", TabbedContent)
-        builtin_tabs = ("instructions", "tools", "plugins", "sub-agents", "skills", "mcp", "memory", "compaction")
+        builtin_tabs = ("instructions", "tools", "plugins", "subagents", "skills", "mcp", "memory", "compaction")
         if profile.acp is not None:
             for tab_id in builtin_tabs:
                 tabs.hide_tab(tab_id)
@@ -567,7 +567,7 @@ class AgentsConfigScreen(BaseDialog[str]):
             self._mount_tools_tab(profile)
         elif tab_id == "plugins":
             self._mount_plugins_tab(profile)
-        elif tab_id == "sub-agents":
+        elif tab_id == "subagents":
             self._mount_subagents_tab(profile)
         elif tab_id == "skills":
             self._mount_skills_tab(profile)
@@ -650,7 +650,7 @@ class AgentsConfigScreen(BaseDialog[str]):
                     exc_info=True,
                 )
         # Clear the hydration guard only after the next refresh. Field-change
-        # events (e.g. a sub-agent Select.Changed) queued while the panels were
+        # events (e.g. a subagent Select.Changed) queued while the panels were
         # mounting are still in the message queue; draining them before the guard
         # drops keeps _mark_selected_dirty gated for that settle traffic. Clearing
         # synchronously let those queued events land after the guard cleared and
@@ -747,7 +747,7 @@ class AgentsConfigScreen(BaseDialog[str]):
     def _mount_subagents_tab(self, profile) -> None:
         from chrys.app.tui.screens.agents.panels.subagents import SubAgentsConfigPanel
 
-        pane = self.query_one("#sub-agents", TabPane)
+        pane = self.query_one("#subagents", TabPane)
         pane.remove_children()
         profiles, self._sub_agent_references = self._sub_agent_choices()
         option = {ref: name for name, ref in self._sub_agent_references.items()}
@@ -840,7 +840,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         )
 
     def _mcp_reuse_choices(self) -> MCPChoices:
-        """Offer the latest other drafts, including unsaved and sub-agent-only profiles."""
+        """Offer the latest other drafts, including unsaved and subagent-only profiles."""
         from chrys.app.tui.screens.agents.mcp_choices import collect_mcp_choices
 
         return collect_mcp_choices(
@@ -848,7 +848,7 @@ class AgentsConfigScreen(BaseDialog[str]):
         )
 
     def _selected_sub_agent_tool_names(self) -> set[str]:
-        """Return live sub-agent names reserved by the selected draft."""
+        """Return live subagent names reserved by the selected draft."""
         draft = self._drafts.get(self._selected_draft_key)
         if draft is None:
             return set()
@@ -1083,7 +1083,7 @@ class AgentsConfigScreen(BaseDialog[str]):
             draft.profile = self._build_profile_from_mounted_panels(draft)
         except _AgentConfigPanelsNotReady:
             # Panels are still mounting/settling — a transient read must not flip
-            # the dirty flag. A field-change event (e.g. a sub-agent Select.Changed)
+            # the dirty flag. A field-change event (e.g. a subagent Select.Changed)
             # firing in the post-hydration settle window, after _hydrating clears
             # but before the panels are queryable, would otherwise force a spurious
             # dirty that sticks and wrongly enables Save. Leave dirty untouched; the
@@ -1420,9 +1420,9 @@ class AgentsConfigScreen(BaseDialog[str]):
         # Block deleting the last main-eligible profile (i.e.
         # one that can serve as the active main agent — not
         # ``sub_agent_only``).  The engine must always be bound to a
-        # real main-agent profile; sub-agent-only profiles cannot fill
-        # that slot.  Sub-agent-only profiles themselves may be freely
-        # deleted (having zero sub-agents is a valid state) — as long
+        # real main-agent profile; subagent-only profiles cannot fill
+        # that slot.  Subagent-only profiles themselves may be freely
+        # deleted (having zero subagents is a valid state) — as long
         # as the general guard above still permits it.
         target = draft.original_profile or draft.profile
         if not target.sub_agent_only:
@@ -1439,7 +1439,7 @@ class AgentsConfigScreen(BaseDialog[str]):
                 return
 
         # Block deleting an agent that is still referenced as a
-        # sub-agent by other profiles.  Without this guard the registry
+        # subagent by other profiles.  Without this guard the registry
         # would silently strip the reference from every parent profile
         # and re-save them — a dangerous action to take without the
         # user's explicit consent.  Make the user unlink manually first.
@@ -1785,7 +1785,7 @@ class AgentsConfigScreen(BaseDialog[str]):
                 ("basic", BasicConfigPanel),
                 ("instructions", InstructionsConfigPanel),
                 ("tools", ToolsConfigPanel),
-                ("sub-agents", SubAgentsConfigPanel),
+                ("subagents", SubAgentsConfigPanel),
                 ("skills", SkillsConfigPanel),
                 ("mcp", MCPConfigPanel),
                 ("memory", MemoryConfigPanel),
@@ -1945,7 +1945,7 @@ class AgentsConfigScreen(BaseDialog[str]):
                 lambda p, cfg: setattr(p, "instructions", cfg),
             ),
             ("tools", _TAB_TOOLS, ToolsConfigPanel, _apply_tool_selection),
-            ("sub-agents", _TAB_SUB_AGENTS, SubAgentsConfigPanel, lambda p, cfg: setattr(p, "sub_agents", cfg)),
+            ("subagents", _TAB_SUB_AGENTS, SubAgentsConfigPanel, lambda p, cfg: setattr(p, "sub_agents", cfg)),
             ("skills", _TAB_SKILLS, SkillsConfigPanel, lambda p, cfg: setattr(p, "skills", cfg)),
             ("mcp", _TAB_MCP, MCPConfigPanel, lambda p, cfg: setattr(p.tools, "mcp", cfg)),
             ("memory", _TAB_MEMORY, MemoryConfigPanel, lambda p, cfg: setattr(p, "memory", cfg)),
@@ -2003,7 +2003,7 @@ class AgentsConfigScreen(BaseDialog[str]):
             raise RuntimeError(self._render_toast(_PANELS_READ_ERROR.bind(details=DisplayBlock("\n".join(failures)))))
         for applier, cfg in collected:
             applier(updated, cfg)
-        if "sub-agents" in self._mounted_tabs:
+        if "subagents" in self._mounted_tabs:
             # Bind a temporary spelling while the picker still knows who
             # owns it. Another draft may reuse the spelling before save.
             retarget_children(updated, self._sub_agent_references)
@@ -2074,7 +2074,7 @@ class AgentsConfigScreen(BaseDialog[str]):
 
         # A save can retire the session-active profile from main duty (the
         # External ACP conversion forces ``sub_agent_only``). The engine must
-        # never be pointed at a sub-agent-only profile — reload rejects an ACP
+        # never be pointed at a subagent-only profile — reload rejects an ACP
         # main and the next startup would refuse the persisted config — so
         # promote a remaining main-eligible profile, exactly like delete does.
         # This runs after the rename notification above so its queued switch

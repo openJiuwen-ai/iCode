@@ -6,8 +6,8 @@ The engine binds a :class:`TrajectoryContext` for the duration of a model run;
 the kernel loop, the LLM wire client, tool middleware and side calls
 read it back through :func:`current_trajectory` and narrow it (cycle, actor)
 with :func:`bind_trajectory`. Propagation rides on :mod:`contextvars`, so a
-task spawned for a parallel tool call or an in-process sub-agent inherits the
-binding it was created under, while a sub-agent that rebinds its own actor
+task spawned for a parallel tool call or an in-process subagent inherits the
+binding it was created under, while a subagent that rebinds its own actor
 never leaks into its parent.
 
 Every producer treats a missing context as "trajectory disabled" and does
@@ -70,9 +70,9 @@ def derive_actor_id(session_id: str, role: str, *, invocation_id: str | None = N
     """Derive the stable ``actor_id`` of one logical actor.
 
     The id is a deterministic function of the session and the actor's role
-    (plus the invocation for sub-agents), so it survives writer restarts
+    (plus the invocation for subagents), so it survives writer restarts
     without being stored anywhere: the same main agent keeps one id across
-    every runtime of its session, and each sub-agent invocation gets exactly
+    every runtime of its session, and each subagent invocation gets exactly
     one. Nothing secret goes in — ``session_id`` already appears on every
     event line — so a plain digest is enough.
     """
@@ -239,7 +239,7 @@ def side_call_scope(role: str, *, context: TrajectoryContext | None = None) -> t
 def current_tool_operation_id() -> str | None:
     """The tool operation whose body is executing in this task, if any.
 
-    Tool bodies that open nested work (a sub-agent delegation) read it to
+    Tool bodies that open nested work (a subagent delegation) read it to
     hang their boundary under the right operation without the invocation
     context being threaded through the tool signature.
     """

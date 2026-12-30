@@ -2,7 +2,7 @@
 
 """Tests for ``build_agent`` partial-build resource cleanup.
 
-When a resource (MCP adapter, sub-agent tools, entered Agent) is allocated
+When a resource (MCP adapter, subagent tools, entered Agent) is allocated
 and then a subsequent step fails, ``build_agent`` must roll back the
 already-allocated resources in reverse order so the caller never ends up
 with orphaned MCP subprocesses or an un-exited Agent.
@@ -1077,7 +1077,7 @@ async def test_build_agent_wires_side_call_usage_to_last_words_generator() -> No
 
 
 async def test_sub_agent_progress_counts_after_register_completes() -> None:
-    """Sub-agent progress must not report 1/1 until registration finishes."""
+    """Subagent progress must not report 1/1 until registration finishes."""
     profile = AgentProfile(
         name="test",
         sub_agents=SubAgentsConfig(agents=[SubAgentRef(profile="Explore")]),
@@ -1145,10 +1145,10 @@ async def test_sub_agent_progress_counts_after_register_completes() -> None:
         )
 
     assert timeline[:4] == [
-        ("Loading sub-agent tools", 0, 1, AGENT_LOAD_STATUS_RUNNING, "", "", ""),
-        ("Loading sub-agent Explore", 0, 1, AGENT_LOAD_STATUS_RUNNING, "Explore", "", "Explore"),
+        ("Loading subagent tools", 0, 1, AGENT_LOAD_STATUS_RUNNING, "", "", ""),
+        ("Loading subagent Explore", 0, 1, AGENT_LOAD_STATUS_RUNNING, "Explore", "", "Explore"),
         "register",
-        ("Loaded sub-agent Explore", 1, 1, AGENT_LOAD_STATUS_DONE, "Explore", "", "Explore"),
+        ("Loaded subagent Explore", 1, 1, AGENT_LOAD_STATUS_DONE, "Explore", "", "Explore"),
     ]
     assert sub_agent_tools_cls.call_args.kwargs["max_transient_retries"] == 8
     assert sub_agent_tools_cls.call_args.kwargs["allow_user_interaction"] is False
@@ -1220,10 +1220,10 @@ async def test_sub_agent_progress_reaches_the_total_when_some_are_skipped() -> N
 @pytest.mark.parametrize(
     ("sub_profile", "expected_message", "expected_detail"),
     [
-        (None, "Skipped sub-agent External", ""),
+        (None, "Skipped subagent External", ""),
         (
             AgentProfile(name="External", acp=AcpAgentConfig(command="")),
-            "Skipped sub-agent External: empty ACP command",
+            "Skipped subagent External: empty ACP command",
             "empty ACP command",
         ),
     ],

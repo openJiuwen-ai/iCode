@@ -335,7 +335,7 @@ def _depth(origin: InvocationOrigin) -> int:
 
 
 class InvocationActivity:
-    """Renders ``Invocation*`` facts: tools, sub-agents, retries, compaction, pressure and commentary.
+    """Renders ``Invocation*`` facts: tools, subagents, retries, compaction, pressure and commentary.
 
     ``prefix(origin)`` returns the lead every line for that origin starts with
     (``""`` for a chat turn, ``"  [node] "`` for a workflow node), or ``None``
@@ -376,7 +376,7 @@ class InvocationActivity:
                     self._settled(terminal)
             case InvocationDelegationReminder():
                 self._flush_answer(origin, lead)
-                self._status(lead, f"Sub-agents · {event.running} running · {event.paused} paused", nested=nested)
+                self._status(lead, f"Subagents · {event.running} running · {event.paused} paused", nested=nested)
             case InvocationToolCallStart():
                 self._flush_answer(origin, lead)
                 self._tool_start(event, lead, nested=nested)
@@ -444,7 +444,7 @@ class InvocationActivity:
         invocation_id = event.origin.invocation_id
         if isinstance(event, _NAMED_EVENTS) and event.agent_name.strip():
             self._names[invocation_id] = _scalar(event.agent_name, 60)
-        return self._names.get(invocation_id, "sub-agent")
+        return self._names.get(invocation_id, "subagent")
 
     def _status(self, lead: str, text: str, *, nested: bool) -> None:
         if nested:

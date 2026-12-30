@@ -1,14 +1,14 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""End-to-end integration tests for sub-agent pause / retry / abort.
+"""End-to-end integration tests for subagent pause / retry / abort.
 
 These tests drive the full pipeline through :class:`MockChatClient` for
-both the parent and the sub-agent, exercising the complete chain:
+both the parent and the subagent, exercising the complete chain:
 
     UserMessage → Engine → TurnBindings → main agent.run()
-                → MockChatClient (parent) emits tool_call for sub-agent
+                → MockChatClient (parent) emits tool_call for subagent
                 → SubAgentTools._invoke → SubAgentToolShell.run()
-                → sub-agent.run() → MockChatClient (sub) raises / succeeds
+                → subagent.run() → MockChatClient (sub) raises / succeeds
                 → retry loop / pause / resume / abort
                 → parent continues with tool_result
 
@@ -237,7 +237,7 @@ async def test_sub_agent_gates_runtime_skill_script_under_parent_auto_default(
     fast_sub_agent_controller: None,
     agent_engine,
 ) -> None:
-    """Sub-agent provider tools retain KIND_SKILL through the real kernel loop."""
+    """Subagent provider tools retain KIND_SKILL through the real kernel loop."""
     sub_skills = SkillsConfig(
         inline=[SkillConfig(name="review", description="Review files", instructions="Review carefully.")],
         auto_load_user_agents_skills=False,
@@ -256,7 +256,7 @@ async def test_sub_agent_gates_runtime_skill_script_under_parent_auto_default(
                     )
                 ]
             ),
-            MockResponse(text="Sub-agent handled rejection"),
+            MockResponse(text="Subagent handled rejection"),
         ],
         sub_skills=sub_skills,
         agent_engine=agent_engine,
@@ -271,7 +271,7 @@ async def test_sub_agent_gates_runtime_skill_script_under_parent_auto_default(
         assert request.tool_kind == KIND_SKILL
 
         await ctx.bus.publish(
-            ApprovalResponse(request_id=request.request_id, approved=False, reason="untrusted sub-agent skill")
+            ApprovalResponse(request_id=request.request_id, approved=False, reason="untrusted subagent skill")
         )
         await ctx.wait_for_idle()
 
@@ -292,11 +292,11 @@ async def test_auto_retry_succeeds_without_pausing(
         tmp_path,
         main_outcomes=[
             _sub_tool_call("explore please"),
-            MockResponse(text="Final summary after sub-agent."),
+            MockResponse(text="Final summary after subagent."),
         ],
         sub_outcomes=[
             APIConnectionError("peer closed connection"),
-            MockResponse(text="sub-agent result"),
+            MockResponse(text="subagent result"),
         ],
         agent_engine=agent_engine,
     )
@@ -313,14 +313,14 @@ async def test_auto_retry_succeeds_without_pausing(
         assert len(retries) >= 1
         assert retries[0].origin.invocation_id  # non-empty
 
-        # Parent received the sub-agent's result as a ToolCallResult and
+        # Parent received the subagent's result as a ToolCallResult and
         # produced a final assistant message.
         finals = [
             e for e in ctx.events if (isinstance(e, InvocationMessage) and e.origin.kind == "turn") and e.is_final
         ]
         assert any("Final summary" in f.text for f in finals)
 
-        # Sub-agent was called twice (error + success); parent twice
+        # Subagent was called twice (error + success); parent twice
         # (tool_call dispatch + final summary).
         assert ctx.sub_client.call_count == 2
         assert ctx.main_client.call_count == 2
@@ -336,15 +336,15 @@ async def test_auto_retry_succeeds_without_pausing(
 async def test_sub_agent_uses_model_profile_stream_setting(
     tmp_path: Path, fast_sub_agent_controller: None, agent_engine
 ) -> None:
-    """A sub-agent pinned to a streaming model profile should call its LLM with ``stream=True``."""
+    """A subagent pinned to a streaming model profile should call its LLM with ``stream=True``."""
     ctx = await _make_ctx(
         tmp_path,
         main_outcomes=[
             _sub_tool_call("explore with streaming"),
-            MockResponse(text="Final summary after sub-agent."),
+            MockResponse(text="Final summary after subagent."),
         ],
         sub_outcomes=[
-            MockResponse(text="streamed sub-agent result"),
+            MockResponse(text="streamed subagent result"),
         ],
         sub_stream=True,
         agent_engine=agent_engine,
@@ -360,7 +360,7 @@ async def test_sub_agent_uses_model_profile_stream_setting(
             for e in ctx.events
             if (isinstance(e, InvocationToolCallResult) and e.origin.kind == "turn") and e.tool_name == "Explore"
         ]
-        assert tool_results and "streamed sub-agent result" in tool_results[-1].result
+        assert tool_results and "streamed subagent result" in tool_results[-1].result
     finally:
         await ctx.cleanup()
 
@@ -372,16 +372,16 @@ async def test_sub_agent_usage_updates_flow_before_parent_tool_finishes(
     agent_engine,
     engine_services,
 ) -> None:
-    """Sub-agent usage publishes live UsageUpdate events and cumulative card progress."""
+    """Subagent usage publishes live UsageUpdate events and cumulative card progress."""
     ctx = await _make_ctx(
         tmp_path,
         main_outcomes=[
             _sub_tool_call("explore with live usage"),
-            MockResponse(text="Parent saw sub-agent usage."),
+            MockResponse(text="Parent saw subagent usage."),
         ],
         sub_outcomes=[
             MockResponse(
-                tool_calls=[("sleep", "sleep-1", {"seconds": 1, "reason": "hold the sub-agent open"})],
+                tool_calls=[("sleep", "sleep-1", {"seconds": 1, "reason": "hold the subagent open"})],
                 usage_details={"input_token_count": 10, "output_token_count": 2, "total_token_count": 12},
             ),
             MockResponse(
@@ -389,7 +389,7 @@ async def test_sub_agent_usage_updates_flow_before_parent_tool_finishes(
                 usage_details={"input_token_count": 30, "output_token_count": 4, "total_token_count": 34},
             ),
             MockResponse(
-                text="sub-agent result",
+                text="subagent result",
                 usage_details={"input_token_count": 8, "output_token_count": 3, "total_token_count": 11},
             ),
         ],
@@ -465,7 +465,7 @@ async def test_sub_agent_usage_updates_flow_before_parent_tool_finishes(
 
 
 async def _narrated_sub_agent_ctx(tmp_path: Path, agent_engine) -> _SubAgentPipelineCtx:
-    """A sub-agent that narrates one tool call, then answers."""
+    """A subagent that narrates one tool call, then answers."""
     return await _make_ctx(
         tmp_path,
         main_outcomes=[_sub_tool_call("explore"), MockResponse(text="Parent done.")],
@@ -485,7 +485,7 @@ async def _narrated_sub_agent_ctx(tmp_path: Path, agent_engine) -> _SubAgentPipe
 async def test_parent_receives_the_final_segment_not_the_narration(
     tmp_path: Path, fast_sub_agent_controller: None, agent_engine
 ) -> None:
-    """Text written between the sub-agent's tool calls stays in its transcript."""
+    """Text written between the subagent's tool calls stays in its transcript."""
     ctx = await _narrated_sub_agent_ctx(tmp_path, agent_engine)
     try:
         await ctx.bus.publish(UserMessage(text="go"))
@@ -864,7 +864,7 @@ async def test_pause_then_user_retry_recovers(
     tmp_path: Path, fast_sub_agent_controller: None, agent_engine, *, engine_services
 ) -> None:
     """Non-retryable error exhausts auto-retry budget → InvocationPaused.
-    User publishes InvocationRetryRequested → sub-agent is re-run and succeeds;
+    User publishes InvocationRetryRequested → subagent is re-run and succeeds;
     the parent receives the successful tool_result and completes normally."""
     ctx = await _make_ctx(
         tmp_path,
@@ -898,7 +898,7 @@ async def test_pause_then_user_retry_recovers(
         await ctx.wait_for_event(InvocationResumed)
         await ctx.wait_for_idle()
 
-        # Sub-agent called 2x (1 boom + 1 success); parent 2x.
+        # Subagent called 2x (1 boom + 1 success); parent 2x.
         assert ctx.sub_client.call_count == 2
         assert ctx.main_client.call_count == 2
 
@@ -932,12 +932,12 @@ async def test_pause_retry_continues_after_completed_sub_agent_tool(
     fast_sub_agent_controller: None,
     agent_engine,
 ) -> None:
-    """A paused sub-agent retry should continue after completed inner tool work."""
+    """A paused subagent retry should continue after completed inner tool work."""
     ctx = await _make_ctx(
         tmp_path,
         main_outcomes=[
             _sub_tool_call("try with tool"),
-            MockResponse(text="Parent saw resumed sub-agent."),
+            MockResponse(text="Parent saw resumed subagent."),
         ],
         sub_outcomes=[
             MockResponse(tool_calls=[("sleep", "sleep-1", {"seconds": 0, "reason": "integration test"})]),
@@ -1046,12 +1046,12 @@ async def test_repeated_pause_retry_preserves_sub_agent_tool_order(
     fast_sub_agent_controller: None,
     agent_engine,
 ) -> None:
-    """Repeated sub-agent retries should append new tool work after earlier completed work."""
+    """Repeated subagent retries should append new tool work after earlier completed work."""
     ctx = await _make_ctx(
         tmp_path,
         main_outcomes=[
             _sub_tool_call("try multiple tools"),
-            MockResponse(text="Parent saw repeated resumed sub-agent."),
+            MockResponse(text="Parent saw repeated resumed subagent."),
         ],
         sub_outcomes=[
             MockResponse(tool_calls=[("sleep", "sleep-1", {"seconds": 0, "reason": "first"})]),
@@ -1111,7 +1111,7 @@ async def test_store_true_pause_retry_replays_local_history_without_stale_conver
         tmp_path,
         main_outcomes=[
             _sub_tool_call("try with stored tool"),
-            MockResponse(text="Parent saw stored resumed sub-agent."),
+            MockResponse(text="Parent saw stored resumed subagent."),
         ],
         sub_outcomes=[
             MockResponse(
@@ -1174,7 +1174,7 @@ async def test_streaming_store_true_pause_retry_replays_completed_tool_work(
         tmp_path,
         main_outcomes=[
             _sub_tool_call("try streamed stored tool"),
-            MockResponse(text="Parent saw streamed stored resumed sub-agent."),
+            MockResponse(text="Parent saw streamed stored resumed subagent."),
         ],
         sub_outcomes=[
             MockResponse(
@@ -1241,7 +1241,7 @@ async def test_store_true_repeated_pause_retry_clears_each_stale_conversation(
         tmp_path,
         main_outcomes=[
             _sub_tool_call("try multiple stored tools"),
-            MockResponse(text="Parent saw repeated stored resumed sub-agent."),
+            MockResponse(text="Parent saw repeated stored resumed subagent."),
         ],
         sub_outcomes=[
             MockResponse(
@@ -1322,7 +1322,7 @@ async def test_retry_that_polls_an_empty_background_response_never_creates_its_h
     tmp_path: Path, fast_sub_agent_controller: None, agent_engine, after_automatic_retry: bool
 ) -> None:
     """Retry polls the response the failed pass left running; when the poll comes back empty, a new request would
-    run the response's hosted call again, so the sub-agent pauses again instead. An automatic retry before the
+    run the response's hosted call again, so the subagent pauses again instead. An automatic retry before the
     response started replaces the request options, and the poll still counts as resuming that response."""
     leading: list[MockResponse | BaseException] = (
         [ConnectionResetError("connection reset by peer")] if after_automatic_retry else []
@@ -1414,7 +1414,7 @@ async def test_a_retry_after_an_ended_background_response_keeps_its_transient_re
 async def test_pause_then_user_abort_returns_error_to_parent(
     tmp_path: Path, fast_sub_agent_controller: None, agent_engine
 ) -> None:
-    """User abort on a paused sub-agent: the tool call returns an
+    """User abort on a paused subagent: the tool call returns an
     ``Error:`` string to the parent, the parent produces a final
     response acknowledging the failure, and the run completes IDLE
     with no dangling paused state."""
@@ -1447,9 +1447,9 @@ async def test_pause_then_user_abort_returns_error_to_parent(
             for e in ctx.events
             if (isinstance(e, InvocationToolCallResult) and e.origin.kind == "turn") and e.tool_name == "Explore"
         ]
-        assert tool_results, "Parent never received a tool_result for the sub-agent"
+        assert tool_results, "Parent never received a tool_result for the subagent"
         result_text = tool_results[-1].result
-        assert result_text.startswith("Error: sub-agent 'Explore' aborted by user")
+        assert result_text.startswith("Error: subagent 'Explore' aborted by user")
         assert "cannot connect to service" in result_text
 
         # Parent proceeded to its final response.
@@ -1469,8 +1469,8 @@ async def test_pause_then_user_abort_returns_error_to_parent(
 async def test_cascade_abort_via_user_interrupt(
     tmp_path: Path, fast_sub_agent_controller: None, agent_engine, *, engine_services
 ) -> None:
-    """Global interrupt while a sub-agent is paused: the engine cascades,
-    the sub-agent's controller emits InvocationCascadeAborted, and the
+    """Global interrupt while a subagent is paused: the engine cascades,
+    the subagent's controller emits InvocationCascadeAborted, and the
     parent run transitions to INTERRUPTED with an interrupted marker."""
     ctx = await _make_ctx(
         tmp_path,
@@ -1492,7 +1492,7 @@ async def test_cascade_abort_via_user_interrupt(
         invocation_id = paused[0].origin.invocation_id
         assert ctx.engine.state is EngineState.AWAITING_SUB_AGENTS
 
-        # Global UserInterrupt — cascades to every live sub-agent.
+        # Global UserInterrupt — cascades to every live subagent.
         await ctx.bus.publish(UserInterrupt())
         cascades = await ctx.wait_for_event(InvocationCascadeAborted)
         assert any(ev.origin.invocation_id == invocation_id for ev in cascades)
@@ -1540,7 +1540,7 @@ async def test_background_commands_a_sub_agent_started_stop_when_it_finishes(
 
         result = _explore_result(ctx).result
         assert re.fullmatch(
-            r"Served\.\n\n\[Background commands this sub-agent started were stopped when it finished: "
+            r"Served\.\n\n\[Background commands this subagent started were stopped when it finished: "
             r"\S+ \(.*time\.sleep\(60\).*\)\]",
             result,
         ), result
@@ -1576,7 +1576,7 @@ async def test_an_interrupted_sub_agents_background_commands_have_ended_when_the
         await ctx.bus.publish(ApprovalResponse(request_id=request.request_id, approved=True))
         await wait_for(
             lambda: any(isinstance(e, InvocationToolCallStart) and e.tool_name == "sleep" for e in ctx.events),
-            description="the sub-agent sleeps beside its background command",
+            description="the subagent sleeps beside its background command",
         )
         tasks = ctx.engine.session.background_tasks
         assert tasks is not None
@@ -1611,11 +1611,11 @@ async def test_an_interrupt_while_a_finished_sub_agents_commands_stop_keeps_it_c
         await ctx.bus.publish(ApprovalResponse(request_id=request.request_id, approved=True))
         tasks = ctx.engine.session.background_tasks
         assert tasks is not None
-        # The command ignores SIGTERM, so it holds the finished sub-agent's call for the kill grace.
+        # The command ignores SIGTERM, so it holds the finished subagent's call for the kill grace.
         await wait_for(
             lambda: any(task.stopped_by == "agent_finished" for task in tasks.running),
             timeout=ENGINE_TURN_TIMEOUT,
-            description="the finished sub-agent waits for its command to stop",
+            description="the finished subagent waits for its command to stop",
         )
 
         await ctx.bus.publish(UserInterrupt())

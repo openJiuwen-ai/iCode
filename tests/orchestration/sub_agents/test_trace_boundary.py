@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""What the parent records at the boundary of a sub-agent invocation.
+"""What the parent records at the boundary of a subagent invocation.
 
 The boundary is opened before the child starts and closed by the ``finally``
 that releases the invocation's resources, so both the concurrency slots and

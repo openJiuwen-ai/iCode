@@ -988,7 +988,7 @@ class AgentLoader:
                 if isinstance(last_usage, dict):
                     preserved_meta = SessionRuntimeMetadata.from_state_dict(preserved_state)
                     self._session.runtime_meta.last_usage_details = preserved_meta.last_usage_details
-                    # Route through the ordered chain so a sub-agent UsageUpdate
+                    # Route through the ordered chain so a subagent UsageUpdate
                     # still queued from the prior build can't overtake this
                     # post-restart snapshot.
                     self._usage_publisher.enqueue_usage_event(self._usage_publisher.make_usage_event())

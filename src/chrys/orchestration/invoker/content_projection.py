@@ -26,7 +26,7 @@ A retry gives up the response being streamed (:meth:`on_retry_boundary`): one
 as failed, and none of its text is kept.
 
 A caller whose views show each answer segment whole once it completes
-(``shows_whole_segments``: chat sub-agents) counts streamed answer text as
+(``shows_whole_segments``: chat subagents) counts streamed answer text as
 shown only then (:attr:`response_exposed` for the wire call being streamed):
 a failure before that may retry it unseen, and a failed pass keeps only the
 segments that completed.

@@ -388,7 +388,9 @@ class _CalibrationTitleUpdater(SessionTitleUpdater):
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def _refresh_generated_title(self, _engine: object, _session_id: str) -> None:
+    async def _refresh_generated_title(
+        self, engine: object, session_id: str, session_generation: int | None = None
+    ) -> None:
         self.started.set()
         await self.release.wait()
 

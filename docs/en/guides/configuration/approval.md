@@ -66,7 +66,7 @@ For Shell commands and file edits, you can remember an approved request so ident
 2. Choose a scope: **This session** (persists when restored) or **This working directory** (**This workspace** inside workspace sessions, shared across sessions using the same directory or workspace).
 3. Click **Approve**.
 
-The following are never remembered: judge-approved calls in automatic mode (flagged calls you approve manually can still be remembered), requests edited in the dialog, commands specifying a custom run folder, writes outside the working directories, calls touching sensitive files, and sub-agent, workflow, or MCP tool calls.
+The following are never remembered: judge-approved calls in automatic mode (flagged calls you approve manually can still be remembered), requests edited in the dialog, commands specifying a custom run folder, writes outside the working directories, calls touching sensitive files, and subagent, workflow, or MCP tool calls.
 
 For simple commands, **Advanced options** offers **Allow arguments added to the end of this command**. Enabling it allows extra trailing arguments without prompting (for example, remembering `git push origin main` also allows `git push origin main --force`), so leave it unchecked unless you trust every possible argument.
 

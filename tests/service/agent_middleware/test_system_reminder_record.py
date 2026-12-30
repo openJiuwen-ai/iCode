@@ -699,10 +699,10 @@ async def test_sub_agent_tip_goes_once_and_is_withdrawn_when_none_are_left(monke
     first = await _next_turn(middleware, history, "first")
     assert first[:2] == ["first", _wrap("turn one")]
     assert len(first) == 3
-    assert "Sub-agents are available (`Explore`)" in first[2]
+    assert "Subagents are available (`Explore`)" in first[2]
     assert await _next_turn(middleware, history, "second") == ["second", _wrap("turn two")]
 
-    # A profile without sub-agents rebuilds the middleware.
+    # A profile without subagents rebuilds the middleware.
     rebuilt = _middleware(monkeypatch, hints=("turn after switch",))
     withdrawn = SubAgentsSource.withdrawn
     assert await _next_turn(rebuilt, history, "third") == ["third", _wrap("turn after switch"), _wrap(withdrawn)]

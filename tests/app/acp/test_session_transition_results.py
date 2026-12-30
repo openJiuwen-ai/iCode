@@ -1052,7 +1052,8 @@ async def test_confirmed_rollback_is_single_use_and_pinned_to_the_preview(worksp
             assert result["saveSucceeded"] is False
             assert result["errorCode"] == "rollback_failed"
         else:
-            assert result["saveSucceeded"] is (True if case in ("all", "none") else None)
+            # Chat-only rollback also persists a reminder for the retained document.
+            assert result["saveSucceeded"] is (True if expected else None)
         assert engine.current_turn_number == (1 if expected else 3 if case == "history" else 2)
         if not expected:
             assert result["errorCode"] == "rollback_preview_changed"

@@ -928,7 +928,7 @@ class AttemptRunner:
                 # When a ``function_call`` chunk is observed, the tool loop
                 # synchronously invokes the tool inside the NEXT ``__anext__()``
                 # call — so that await blocks for the entire tool duration.
-                # Tools (especially sub-agents) can legitimately run for
+                # Tools (especially subagents) can legitimately run for
                 # minutes, which would trip a short stream-idle timeout.  To
                 # avoid a false "Stream stalled" during tool execution we
                 # suspend the watchdog until the post-tool chunk arrives.
@@ -1016,7 +1016,7 @@ class AttemptRunner:
         # Wrap the iteration in a child task so ``interrupt()`` can cancel
         # it.  Without this, the streaming path has no task handle to
         # cancel and user-initiated interrupts cannot stop an in-flight
-        # stream/tool — including long-running sub-agents.  (The blocking
+        # stream/tool — including long-running subagents.  (The blocking
         # path already does this in :meth:`_run_agent`.)
         async with self.trace.run(run_kwargs, stream=True):
             self._raise_if_interrupted()

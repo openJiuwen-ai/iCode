@@ -448,7 +448,11 @@ class SettingsHandle:
     def check_prepared(self, prepared: PreparedSettings) -> None:
         """Raise now what :meth:`install_prepared` would raise, so a commit made after this cannot be stranded."""
         base = prepared.base
-        if base.session_scoped_model or base.manual_model_revision is None:
+        if base.session_scoped_model and base.source_for(MODEL_POINTER_KEY).layer is Source.SESSION:
+            return
+        if base.manual_model_revision is None:
+            if base.session_scoped_model:
+                raise ValueError("A session model reload requires its selection revision.")
             return
         if base.model_edit is None:
             check_model_selection_revision(base.manual_model_revision)
@@ -468,20 +472,20 @@ class SettingsHandle:
         """
         if prepared.base.session_scoped_model:
             base = prepared.base
+            self.check_prepared(prepared)
             origin = base.source_for(MODEL_POINTER_KEY)
-            # A caller's pin decided this load instead, and says nothing about the default.
-            settled = (
-                base.session_default_model
-                if origin.layer is Source.SESSION
-                else SessionDefaultModel(
+            # A caller's pin says nothing about the default. Only a decision
+            # about that default consumes the revision checked above.
+            settled = base.session_default_model
+            if origin.layer is not Source.SESSION and base.manual_model_revision is not None:
+                settled = SessionDefaultModel(
                     base.settings.model_profile,
                     origin,
-                    model_selection_revision(),
+                    base.manual_model_revision,
                     selector=base.model_edit.value
                     if base.model_edit and base.model_edit.value != base.settings.model_profile
                     else "",
                 )
-            )
             prepared = replace(
                 prepared,
                 base=replace(
@@ -733,7 +737,7 @@ def load_settings(
     # layers off along with the real environment — a test passing ``env={}``
     # must not read the developer's own ``~/.chrys`` *or* the working directory files:
     # hermetic means hermetic, whatever root was passed alongside.
-    revision = model_selection_revision() if manual_reload else None
+    revision = model_selection_revision() if manual_reload or session_scoped_model else None
     # Project settings and discovery notices belong to the actual directory after restoration.
     if user_settings_preview is not None:
         workdir = None
@@ -905,7 +909,7 @@ def load_settings(
                 verdict = _user_doc_verdict(entry, file_layers.user_yaml[entry.key])
                 if verdict.usable:
                     file_values[name] = verdict.value
-    if revision is not None and not session_scoped_model:
+    if revision is not None and not (session_scoped_model and "model_profile" in pins):
         check_model_selection_revision(revision)
     settings = Settings(**values)
     return LoadedSettings(
@@ -1633,6 +1637,14 @@ def _confirmed_cleanup_policy(target: IdleCleanupPolicy, confirmed: ConfirmedIdl
     )
 
 
+class ModelDefaultChanged(ValueError):
+    """The editor no longer owns the durable model selection."""
+
+    def __init__(self, current: str) -> None:
+        super().__init__("The default model changed while editing.")
+        self.current = current
+
+
 def persist(
     updates: Mapping[str, Any],
     *,
@@ -1640,6 +1652,7 @@ def persist(
     lock_timeout: float = LOCK_TIMEOUT_SECONDS,
     confirmed_idle_cleanup: ConfirmedIdleCleanup | None = None,
     review_unavailable_cleanup: bool = False,
+    expected_models: frozenset[str] | None = None,
 ) -> PersistResult:
     """Write dotted-key values into the user settings document, all or nothing.
 
@@ -1703,6 +1716,11 @@ def persist(
         def _apply_guarded(doc: dict[str, Any]) -> dict[str, Any] | None:
             import copy
 
+            if expected_models is not None:
+                flat, _ = flatten_user_doc(doc, frozenset({MODEL_POINTER_KEY}))
+                current = str(flat.get(MODEL_POINTER_KEY) or "").strip()
+                if current not in expected_models:
+                    raise ModelDefaultChanged(current)
             patched = apply_settings_patch(copy.deepcopy(doc), written, removals)
             before = policies(doc)
             normalized = project_yaml_write(patched)

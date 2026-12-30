@@ -6,7 +6,7 @@ Extracts the infrastructure-wiring logic from ``AgentEngine._build_agent``
 into a reusable function.  The engine provides callbacks (for intermediate
 text, usage, injection) that close over engine state; this module handles
 everything else: compaction strategy, context management, tool loading,
-sub-agent registration, skills, middleware chain, and Agent/TurnBindings creation.
+subagent registration, skills, middleware chain, and Agent/TurnBindings creation.
 """
 
 from __future__ import annotations
@@ -101,7 +101,7 @@ from chrys.service.profiles.models.options import (
     protected_chat_option_keys_warning_structured,
     uses_responses_compact_continuation,
 )
-from chrys.service.profiles.models.resolver import resolve_selection_for_agent
+from chrys.service.profiles.models.resolver import ModelSelection, resolve_selection_for_agent
 from chrys.service.profiles.models.schema import API_STYLE_CHAT_COMPLETIONS, API_STYLE_RESPONSES
 from chrys.service.session.persistence import agent_profile_context_fingerprint, model_profile_context_fingerprint
 from chrys.service.state.serializers import serialized_message_payload
@@ -271,6 +271,7 @@ async def build_agent(
     missing_working_dirs: tuple[str, ...] = (),
     workspace_folders: tuple[str, ...] = (),
     model_registry: ModelProfileRegistry | None = None,
+    pinned_model: ModelProfile | None = None,
     on_sub_agent_usage: Callable[..., None] | None = None,
     on_side_call_usage: Callable[[Mapping[str, Any]], None] | None = None,
     drain_parent_usage_publishes: Callable[[], Awaitable[None]] | None = None,
@@ -314,8 +315,10 @@ async def build_agent(
         id via ``settings.model_profile``.
     model_registry:
         Registry used to resolve the main agent's ``profile_id``
-        override and per-sub-agent overrides.  ``None`` → everything
+        override and per-subagent overrides.  ``None`` → everything
         falls back to the hardcoded default profile.
+    pinned_model:
+        The explicit session override already selected for this build's approval judge.
     workspace:
         Current workspace (used for ``SessionEnvironment``).
     session_id:
@@ -323,7 +326,7 @@ async def build_agent(
     bus:
         Event bus (passed to ``TurnBindings``).
     agent_registry:
-        Profile registry (used for sub-agent resolution).
+        Profile registry (used for subagent resolution).
     injection:
         Pre-configured ``InjectionMiddleware`` (engine owns the callbacks).
     batch_counter:
@@ -334,12 +337,12 @@ async def build_agent(
         Callback for context usage updates.
     on_side_call_usage:
         Callback receiving raw provider ``usage_details`` from Phase-4
-        LAST_WORDS side calls (main agent and sub-agents) so their spend
+        LAST_WORDS side calls (main agent and subagents) so their spend
         joins the session totals.
     on_compaction:
         Callback for intra-turn tool compaction events.
     pause_failed_sub_agents:
-        Whether a failed sub-agent waits for the user's Retry or Abort; only
+        Whether a failed subagent waits for the user's Retry or Abort; only
         where the user can be asked. Otherwise it ends with its error at once.
 
     Returns
@@ -383,7 +386,7 @@ async def build_agent(
                 )
 
         if profile.acp is not None:
-            raise ValueError(f"ACP profile {profile.name!r} is sub-agent-only and cannot be launched as the main agent")
+            raise ValueError(f"ACP profile {profile.name!r} is subagent-only and cannot be launched as the main agent")
 
         transient_retries = settings.effective_max_transient_retries()
 
@@ -394,9 +397,14 @@ async def build_agent(
 
         await _progress(AGENT_LOAD_PHASE_MODEL, "Resolving model profile", status=AGENT_LOAD_STATUS_RUNNING)
 
-        # Resolve the main agent's ModelProfile: profile override → active.
-        # Missing ids fall back silently to active (no throw).
-        model_selection = resolve_selection_for_agent(model_registry, settings, profile)
+        # Publishing progress can let a peer reload the shared registry. A
+        # removed ID must never resolve again as another profile's display name.
+        if pinned_model is not None:
+            if model_registry is None or model_registry.get(pinned_model.id) != pinned_model:
+                raise ValueError(f"Model profile is unavailable: {pinned_model.id}")
+            model_selection = ModelSelection(pinned_model, "override")
+        else:
+            model_selection = resolve_selection_for_agent(model_registry, settings, profile)
         active_profile = model_selection.profile
 
         # Capture the session environment for this agent build.
@@ -455,7 +463,7 @@ async def build_agent(
         approval_log_dir = effective_session_dir / "approvals" if effective_session_dir else None
         last_words_log_dir = effective_session_dir / "compactions" / "debug" if effective_session_dir else None
 
-        # Parse chat options early — needed by context history mode, executor, and sub-agents.
+        # Parse chat options early — needed by context history mode, executor, and subagents.
         chat_options = effective_chat_options(active_profile)
         if protected_options_warning := protected_chat_option_keys_warning_structured(active_profile):
             await bus.publish(
@@ -582,12 +590,12 @@ async def build_agent(
         )
 
         # Collect workspace roots for file-write auto-approval (needed by both
-        # the main agent's ApprovalMiddleware and each sub-agent's fresh one).
+        # the main agent's ApprovalMiddleware and each subagent's fresh one).
         workspace_roots: list[str] = []
         if workspace is not None:
             workspace_roots = [runtime.cwd, *(wd.path for wd in runtime.working_dirs)]
 
-        # Build sub-agent tools at the composition root. The displaced owner
+        # Build subagent tools at the composition root. The displaced owner
         # stays live until construction atomically installs this result.
         sub_agent_tools: SubAgentTools | None = None
         sub_agent_tool_names: list[str] = []
@@ -598,7 +606,7 @@ async def build_agent(
             sub_agent_total = len(profile.sub_agents.agents)
             await _progress(
                 AGENT_LOAD_PHASE_SUB_AGENTS,
-                "Loading sub-agent tools",
+                "Loading subagent tools",
                 current=0,
                 total=sub_agent_total,
                 status=AGENT_LOAD_STATUS_RUNNING,
@@ -647,7 +655,7 @@ async def build_agent(
             async def _sub_progress(ref: SubAgentRef, stage: str, subject: str, status: str) -> None:
                 await _progress(
                     AGENT_LOAD_PHASE_SUB_AGENTS,
-                    f"Loading sub-agent {ref.profile}",
+                    f"Loading subagent {ref.profile}",
                     server_name=ref.profile,
                     current=resolved_count,
                     total=sub_agent_total,
@@ -661,7 +669,7 @@ async def build_agent(
             for index, ref in enumerate(profile.sub_agents.agents, start=1):
                 await _progress(
                     AGENT_LOAD_PHASE_SUB_AGENTS,
-                    f"Loading sub-agent {ref.profile}",
+                    f"Loading subagent {ref.profile}",
                     server_name=ref.profile,
                     current=resolved_count,
                     total=sub_agent_total,
@@ -670,11 +678,11 @@ async def build_agent(
                 )
                 sub_profile = agent_registry.get(ref.profile)
                 if sub_profile is None:
-                    logger.warning("Sub-agent profile not found: %s", ref.profile)
+                    logger.warning("Subagent profile not found: %s", ref.profile)
                     resolved_count += 1
                     await _progress(
                         AGENT_LOAD_PHASE_SUB_AGENTS,
-                        f"Skipped sub-agent {ref.profile}",
+                        f"Skipped subagent {ref.profile}",
                         server_name=ref.profile,
                         current=resolved_count,
                         total=sub_agent_total,
@@ -685,11 +693,11 @@ async def build_agent(
                 registration_state = effective_sub_agents[index - 1]["state"]
                 if registration_state in {"empty_command", "depth_limit"}:
                     reason = sub_agent_skip_reason(registration_state, acp_depth=acp_depth)
-                    logger.warning("Skipping sub-agent profile %s: %s", ref.profile, reason)
+                    logger.warning("Skipping subagent profile %s: %s", ref.profile, reason)
                     resolved_count += 1
                     await _progress(
                         AGENT_LOAD_PHASE_SUB_AGENTS,
-                        f"Skipped sub-agent {ref.profile}: {reason}",
+                        f"Skipped subagent {ref.profile}: {reason}",
                         server_name=ref.profile,
                         current=resolved_count,
                         total=sub_agent_total,
@@ -708,7 +716,7 @@ async def build_agent(
                 resolved_count += 1
                 await _progress(
                     AGENT_LOAD_PHASE_SUB_AGENTS,
-                    f"Loaded sub-agent {ref.profile}",
+                    f"Loaded subagent {ref.profile}",
                     server_name=ref.profile,
                     current=resolved_count,
                     total=sub_agent_total,
@@ -716,7 +724,7 @@ async def build_agent(
                     subject=ref.profile,
                 )
 
-            # Every sub-agent's outside waits — MCP connections above all — run together;
+            # Every subagent's outside waits — MCP connections above all — run together;
             # the registry still takes them in the declared order.
             await sub_agent_tools.register_many(
                 sub_agent_entries,
@@ -953,7 +961,7 @@ async def build_agent(
             if not auto_memory.read_only:
                 reminder_inputs["auto_memory_writable"] = True
 
-        # Wire up Phase 4 LAST_WORDS generator for the main agent.  Sub-agents
+        # Wire up Phase 4 LAST_WORDS generator for the main agent.  Subagents
         # do the same wiring in ``SubAgentTools.register`` using their own
         # profile.compaction and their own SystemReminderMiddleware.  The
         # log dir is derived from ``session_dir`` (computed above), so tests

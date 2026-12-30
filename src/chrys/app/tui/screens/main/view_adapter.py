@@ -1163,7 +1163,7 @@ class MainScreenViewAdapter:
         self._screen.query_one(ChatPanel).show_compaction_retry(message, attempt, max_attempts, delay_seconds)
 
     # -------------------------------------------------------------- #
-    # Sub-agent transcript rendering
+    # Subagent transcript rendering
     # -------------------------------------------------------------- #
 
     def link_sub_agent_invocation(

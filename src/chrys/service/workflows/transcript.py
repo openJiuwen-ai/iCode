@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Per-attempt agent archives, using the same state and replay contract as sub-agents."""
+"""Per-attempt agent archives, using the same state and replay contract as subagents."""
 
 from __future__ import annotations
 

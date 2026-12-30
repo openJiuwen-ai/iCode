@@ -451,3 +451,86 @@ async def test_pre_execution_shell_exits_close_the_window_without_truncation(
     assert calls == []
     coordinator.close_window.assert_called_once_with("window")
     assert tracker.get_turn_mutations(1).detection_truncated is False
+
+
+@pytest.mark.parametrize("child", [False, True], ids=["main", "child"])
+@pytest.mark.parametrize("scenario", ["cancel-create", "cancel-edit", "edit", "cancel-conflict"])
+async def test_builtin_files_only_own_their_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, child: bool, scenario: str
+) -> None:
+    from chrys.foundation.models.session_env import SessionEnvironment
+    from chrys.foundation.platform import get_platform
+    from chrys.kernel.middleware import FunctionInvocationContext
+    from chrys.service.tools.builtins import filesystem
+
+    target = tmp_path / "report.txt"
+    files = filesystem.FilesystemTools(SessionEnvironment(cwd=str(tmp_path), platform=get_platform(), session_id="s"))
+    if scenario == "cancel-create":
+        tool = files.write_file
+        args = {"path": str(target), "content": "ours"}
+    else:
+        await asyncio.to_thread(target.write_bytes, b"original")
+        tool = files.edit_file
+        args = {"path": str(target), "old_string": "original", "new_string": "ours"}
+
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    middleware = _file_middleware(EventBus(), tracker, child=child)
+    context = FunctionInvocationContext(function=tool, arguments=args)
+    loop = asyncio.get_running_loop()
+    waiting, release = asyncio.Event(), threading.Event()
+    queued = []
+    original_executor = loop.run_in_executor
+    pending = loop.create_future()
+    publish = filesystem.replace_with_retry
+
+    def block_publication(*args, **kwargs):
+        loop.call_soon_threadsafe(waiting.set)
+        if not release.wait(ENGINE_TURN_TIMEOUT):
+            raise TimeoutError("publication not released")
+        publish(*args, **kwargs)
+
+    def enqueue(executor, function, *args):
+        queued.append((function, args))
+        waiting.set()
+        return pending
+
+    async def invoke() -> None:
+        if scenario == "cancel-conflict":
+            monkeypatch.setattr(filesystem, "replace_with_retry", block_publication)
+        else:
+            monkeypatch.setattr(loop, "run_in_executor", enqueue)
+        context.result = await tool.invoke(arguments=args, context=context)
+
+    task = asyncio.create_task(middleware.process(context, lambda: HookCommitMiddleware().process(context, invoke)))
+    try:
+        await wait_for(lambda: waiting.is_set() or task.done(), description="file publication pending")
+        assert waiting.is_set()
+        if queued:
+            monkeypatch.setattr(loop, "run_in_executor", original_executor)
+        await asyncio.to_thread(target.write_bytes, b"original + peer")
+        if scenario.startswith("cancel"):
+            task.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        if queued:
+            ((func, params),) = queued
+            pending.set_result(await asyncio.to_thread(func, *params))
+        if scenario == "edit":
+            await task
+            assert await asyncio.to_thread(target.read_bytes) == b"ours + peer"
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    preview = await asyncio.to_thread(tracker.preview_rollback, tracker.get_rollback_plan_for_turns({1}))
+    assert preview.paths == ({str(target)} if scenario == "edit" else set())
+    (row,) = tracker.get_turn_mutations(1).mutations
+    assert row.proves_no_change is (scenario != "edit")
+    assert row.t_end is not None
+    assert set(tracker.get_session_file_summary()) == preview.paths
+    await asyncio.to_thread(tracker.rollback_turns, {1})
+    assert await asyncio.to_thread(target.read_bytes) == b"original + peer"

@@ -69,6 +69,7 @@ from chrys.service.mutations.pipeline import (
     prepare_mutation_tracking,
     settle_cancelled_tool,
 )
+from chrys.service.tools.builtins.filesystem import uses_file_publication
 from chrys.service.tools.builtins.web.progress import web_progress_callback
 from chrys.service.tools.result_metadata import process_effects_completed, tool_result_metadata
 from chrys.service.tools.spill import close_deferred_spills, open_deferred_spills
@@ -281,7 +282,7 @@ class ToolEventMiddleware(FunctionMiddleware):
                 )
             )
         # Stash the Chrys call_id in metadata so downstream middleware
-        # (approval, sub-agent correlation) references the same id as the
+        # (approval, subagent correlation) references the same id as the
         # published InvocationToolCallStart/InvocationToolCallResult events.
         set_call_id(context, call_id)
 
@@ -371,6 +372,7 @@ class ToolEventMiddleware(FunctionMiddleware):
                 tool_operation_id=tool_operation_id(_meta),
                 defer_shell_scan=True,
                 tool_kind=tool_kind,
+                capture_at_publication=uses_file_publication(context.function),
             )
             if mut_ctx.shell_capture is not None:
                 _meta[_SHELL_CAPTURE_KEY] = mut_ctx.shell_capture
@@ -410,9 +412,9 @@ class ToolEventMiddleware(FunctionMiddleware):
                 )
             raise
 
-        # Propagate parent call_id into the sub-agent's ``_invoke`` via
+        # Propagate parent call_id into the subagent's ``_invoke`` via
         # ContextVar so it can bind invocation_id ↔ parent call_id for the
-        # TUI.  Reset on the way out — parallel sub-agent siblings each get
+        # TUI.  Reset on the way out — parallel subagent siblings each get
         # their own asyncio-task context, so the token would be auto-released
         # anyway, but explicit reset keeps non-task call sites clean.
         sub_agent_token = None

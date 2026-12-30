@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Renderer for sub-agent tool calls with a reusable nested transcript."""
+"""Renderer for subagent tool calls with a reusable nested transcript."""
 
 from __future__ import annotations
 
@@ -93,12 +93,12 @@ _SUB_AGENT_REASON_COMPACTION_FAILED = msg(
     "tui.tool_card.sub_agent.reason.compaction_failed",
     fallback="Compaction failed",
 )
-_SUB_AGENT_REASON_FAILED = msg("tui.tool_card.sub_agent.reason.failed", fallback="Sub-agent failed")
+_SUB_AGENT_REASON_FAILED = msg("tui.tool_card.sub_agent.reason.failed", fallback="Subagent failed")
 _SUB_AGENT_REASON_ACP_INTERRUPTED = msg(
     "tui.tool_card.sub_agent.reason.acp_interrupted",
     fallback="External ACP transport interrupted",
 )
-_SUB_AGENT_REASON_PAUSED = msg("tui.tool_card.sub_agent.reason.paused", fallback="Sub-agent paused")
+_SUB_AGENT_REASON_PAUSED = msg("tui.tool_card.sub_agent.reason.paused", fallback="Subagent paused")
 _SUB_AGENT_AFTER_RETRIES = msg(
     "tui.tool_card.sub_agent.after_retries",
     fallback="(after {count} auto-retry attempt)",
@@ -116,7 +116,7 @@ _SUB_AGENT_ABORT = msg("tui.tool_card.sub_agent.button.abort", fallback="Abort")
 _SUB_AGENT_VIEW_DETAILS = msg("tui.tool_card.sub_agent.button.view_details", fallback="View details")
 _SUB_AGENT_SKIP_SLEEP_TOOLTIP = msg(
     "tui.tool_card.sub_agent.button.skip_sleep_tooltip",
-    fallback="Skip the active sleep in this sub-agent",
+    fallback="Skip the active sleep in this subagent",
 )
 
 _SUB_AGENT_REASON_MESSAGES: dict[str, MessageDef] = {
@@ -129,10 +129,10 @@ _SUB_AGENT_REASON_MESSAGES: dict[str, MessageDef] = {
 _COMPACTION_ENTRY_KIND = "compaction"
 """Synthetic ``tool_kind`` for the Phase-4 compaction progress line."""
 
-# The failure results the sub-agent policies write name the card's own agent
-# ("sub-agent 'X' failed — <cause>"); the card line keeps only what the card
+# The failure results the subagent policies write name the card's own agent
+# ("subagent 'X' failed — <cause>"); the card line keeps only what the card
 # does not already say.
-_OWN_AGENT_PREFIX = re.compile(r"sub-agent '[^']*' (?:failed —\s*)?")
+_OWN_AGENT_PREFIX = re.compile(r"^sub-?agent '[^']*' (?:failed —\s*)?")
 # Far wider than any card: the activity line ellipsizes to its own width.
 _ERROR_REASON_MAX_CHARS = 400
 # The start of an answer the activity line shows; text past it never reaches the line.
@@ -144,9 +144,9 @@ def sub_agent_pause_reason(reason: str) -> MessageRef:
 
 
 def _error_reason(result: str) -> str:
-    """One display line naming why the sub-agent call failed, or ``""``."""
+    """One display line naming why the subagent call failed, or ``""``."""
     text = result.strip().removeprefix("Error:").lstrip()
-    text = _OWN_AGENT_PREFIX.sub("", text, count=1) if text.startswith("sub-agent '") else text
+    text = _OWN_AGENT_PREFIX.sub("", text, count=1)
     reason = sanitize_legacy_scalar(surrogate_safe_text(" ".join(text.split())))
     if len(reason) > _ERROR_REASON_MAX_CHARS:
         reason = reason[: _ERROR_REASON_MAX_CHARS - 1] + "…"
@@ -212,7 +212,7 @@ class SubAgentAbortClicked(Message):
 
 
 class SubAgentToolCall(BaseToolCard):
-    """Renderer for sub-agent tool invocations.
+    """Renderer for subagent tool invocations.
 
     Implements the ToolCall protocol so it can be used in ToolGroup.
     A dedicated :class:`VirtualizedMarkdown` renders the original prompt in a
@@ -562,7 +562,7 @@ class SubAgentToolCall(BaseToolCard):
         return task_panel
 
     def update_args(self, args: dict[str, Any]) -> None:
-        """Refresh the task prompt after approval edits the sub-agent handoff."""
+        """Refresh the task prompt after approval edits the subagent handoff."""
         self.args = args
         self.args_summary = json.dumps(args, ensure_ascii=False) if args else ""
         self._task_prompt = self._extract_prompt(self.args_summary, self.args)
@@ -668,11 +668,11 @@ class SubAgentToolCall(BaseToolCard):
         return
 
     def _tool_copy_input(self) -> tuple[str, str]:
-        """Copy the sub-agent prompt without duplicating the full args dict."""
+        """Copy the subagent prompt without duplicating the full args dict."""
         return "markdown", self._task_prompt or self._render_message(TOOL_VIEW_EMPTY.bind())
 
     def _tool_view_input_widgets(self) -> list[Widget]:
-        """Render the sub-agent prompt as markdown in the detail modal."""
+        """Render the subagent prompt as markdown in the detail modal."""
         dark = self._view_dark()
         label = Static(
             Text(render_str(widget_localizer(self), _SUB_AGENT_TASK_PROMPT.bind()), style="bold"),
@@ -696,7 +696,7 @@ class SubAgentToolCall(BaseToolCard):
         return widgets
 
     def _tool_copy_sections(self) -> list[tuple[str, str, str]]:
-        """Preserve the sub-agent's markdown final answer in the copy payload."""
+        """Preserve the subagent's markdown final answer in the copy payload."""
         return [
             (
                 self._render_message(TOOL_VIEW_OUTPUT.bind()),
@@ -706,7 +706,7 @@ class SubAgentToolCall(BaseToolCard):
         ]
 
     def _tool_view_copy_enabled(self) -> bool:
-        """Disable stale whole-output copying while the sub-agent is live."""
+        """Disable stale whole-output copying while the subagent is live."""
         return self.status not in {"running", "paused"}
 
     def _tool_view_output_widgets(self) -> list[Widget]:
@@ -859,7 +859,7 @@ class SubAgentToolCall(BaseToolCard):
         changed = entry is None or (entry.tool_name, entry.tool_kind, entry.args) != (tool_name, tool_kind, args)
         if changed:
             self._remember_activity(tool_activity_reference(tool_name, tool_kind, args))
-        # A new inner tool call means the sub-agent is making forward
+        # A new inner tool call means the subagent is making forward
         # progress — if a retry banner is still visible from a prior
         # transient failure, the retry has clearly succeeded. Drop it
         # now instead of letting it linger until the parent tool call
@@ -998,7 +998,7 @@ class SubAgentToolCall(BaseToolCard):
             # A successful finish proves the LAST_WORDS retry loop
             # recovered — drop a lingering "Retrying in …" banner, same
             # forward-progress rule as add_inner_tool_start. (Terminal
-            # failure pauses the sub-agent, whose flow clears it instead.)
+            # failure pauses the subagent, whose flow clears it instead.)
             if self.has_class("-retrying"):
                 self.remove_class("-retrying")
                 with suppress(Exception):
@@ -1174,7 +1174,7 @@ class SubAgentToolCall(BaseToolCard):
         """Drop stale retry/pause CSS classes + banner text before a terminal transition.
 
         Both ``-retrying`` and ``-paused`` belong to *in-flight* states.
-        When the sub-agent finally completes or errors out, the banners
+        When the subagent finally completes or errors out, the banners
         those classes reveal should not remain visible — otherwise the
         card shows a "Retrying in 7s…" line *after* a successful
         "Recovered" result, or a "Stream stalled" pause-info line *after*
@@ -1188,9 +1188,9 @@ class SubAgentToolCall(BaseToolCard):
             update_static_in_place(self.query_one("#sa-pause-info", Static), "")
 
     def set_complete(self, result: str, duration_ms: int = 0, **kwargs: Any) -> None:
-        """Mark this sub-agent call as complete (parent tool call finished).
+        """Mark this subagent call as complete (parent tool call finished).
 
-        If structured metadata or legacy result text indicates a sub-agent
+        If structured metadata or legacy result text indicates a subagent
         error, redirect to ``set_error()`` so the widget renders with the
         error style.
         Rejected tools (approval declined) get a separate warning style.
@@ -1293,7 +1293,7 @@ class SubAgentToolCall(BaseToolCard):
         self._compaction_count = self._compaction_count or totals.compactions
 
     def set_error(self, error: str) -> None:
-        """Mark this sub-agent call as failed."""
+        """Mark this subagent call as failed."""
         self._set_error(error, int((time.monotonic() - self._start_time) * 1000))
 
     def _set_error(self, error: str, duration_ms: int) -> None:
@@ -1436,9 +1436,9 @@ class SubAgentToolCall(BaseToolCard):
         self.remove_class("-paused")
         self.remove_class("-retrying")
         error_text = (
-            f"Error: sub-agent aborted by user after failure — {last_error}"
+            f"Error: subagent aborted by user after failure — {last_error}"
             if last_error
-            else "Error: sub-agent aborted by user"
+            else "Error: subagent aborted by user"
         )
         self.set_error(error_text)
 

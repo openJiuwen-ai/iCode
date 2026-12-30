@@ -33,7 +33,7 @@ The terminal tab displays your latest message or the session title, prefixed wit
 | --- | --- |
 | Spinning dots (e.g. `⠋`) | Agent is working |
 | `?` | Waiting for tool approval or an answer |
-| `!` | A sub-agent failed and is waiting for Retry or Abort |
+| `!` | A subagent failed and is waiting for Retry or Abort |
 | `✓` | Task completed |
 | `✗` | Task failed |
 
@@ -42,6 +42,10 @@ Manually stopped tasks show no mark, and starting a new task clears any previous
 When a task is stopped or fails, any partial reply stays visible. Click **Continue** or **Retry** on the status card to pick up after the last completed tool call. To add a note, type it in the input field and click **Continue**/**Retry** there (or press **Enter** for a plain-text note).
 
 When you revert several turns, iCode groups different spellings of the same file when it can verify they refer to one directory entry. The preview shows the last edit and reverting restores the version from before the first selected turn.
+
+If you discard only the conversation and then revert files from an earlier turn, iCode reminds the agent which changes remain on disk at the next request. The reminder survives a session restart. If you revert several turns including the one that received the reminder, iCode reminds the agent again about files that still differ.
+
+If you approve an edit and reject the next edit to the same file, you can discard the rejected turn and still undo the approved edit. iCode protects changes you made to the file in the meantime.
 
 A Shell command or skill script that is cancelled or denied before it runs cannot change which file version a later edit restores when the turn is reverted, even if you edit the file outside iCode during approval.
 
@@ -57,7 +61,11 @@ While the agent is running, type a message and press **Enter** (or click **Send*
 
 The input clears once the message reaches the model, after which it cannot be retracted.
 
+If you retry while a stopped turn is finishing, the retry waits for cleanup. Stop again to withdraw the queued retry. A file operation already writing to disk can finish before cancellation is confirmed. If an edit reports that the file changed, read the latest version before retrying.
+
 ## Ask a side question
+
+When switching sessions, iCode keeps completed side answers with their original session. A switch can wait while a save is queued for the session lock. If a save fails after you switch, reopen the original session if available and copy the answer before quitting. If a session contains only side questions, it resumes with the agent, model and working directory used for the most recently saved answer.
 
 Run `/btw <question>` to ask about the current conversation while the main task keeps running. Side questions use the current model along with existing conversation text and tool results; they cannot read new files, run commands, or call tools. Prompt-submission hooks still apply.
 
@@ -144,7 +152,7 @@ Run `/usage` to view totals across all sessions (switch tabs by clicking or pres
   - **New**: Uncached input tokens plus output (including thinking)—the main usage figure; cached input is shown separately.
   - **Hit**: Share of input served from provider cache.
   - **Trend**: New tokens over time (hourly, daily, or weekly; press **t** to toggle).
-  - **Group**: Totals by model, source (main agent, sub-agents, workflow nodes, background tasks), working directory, or model profile (press **g** to cycle). A model used across multiple profiles is split per profile so you can compare them.
+  - **Group**: Totals by model, source (main agent, subagents, workflow nodes, background tasks), working directory, or model profile (press **g** to cycle). A model used across multiple profiles is split per profile so you can compare them.
   - **TPS**: Average streaming output speed in tokens per second (depends on provider and network).
 - **Calendar**: Monthly heatmap of new tokens (**[** / **]** to switch months); select a day to view its totals and top models.
 

@@ -329,7 +329,7 @@ class MainNavigationController:
             # Nothing in the transcript and nothing on disk: a "cannot be
             # recovered" prompt would be noise (mirrors /fork).  The disk check
             # matters after a rollback-to-welcome, which empties the chat but
-            # may keep committed sub-agent artifacts that /clear should remove.
+            # may keep committed subagent artifacts that /clear should remove.
             self._view.notify(
                 _CLEAR_EMPTY_SESSION.bind(),
                 title=CLEAR_SESSION_TITLE.bind(),

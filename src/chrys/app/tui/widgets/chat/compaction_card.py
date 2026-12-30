@@ -119,7 +119,7 @@ class CompactionCard(Vertical):
     ``CompactionFinished`` the header flips to "Conversation summarized"
     (or a failed/interrupted variant) and, when the LAST_WORDS note text is
     available, a bordered unlimited-height markdown panel with the note is
-    attached below (collapsed by default) — mirroring the sub-agent result
+    attached below (collapsed by default) — mirroring the subagent result
     rendering.  Like a ``ToolGroup``, the header acts as the expand/collapse
     toggle, and a trailing ``copy`` affordance copies the raw note markdown.
     """

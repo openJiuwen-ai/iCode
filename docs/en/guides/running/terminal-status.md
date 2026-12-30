@@ -10,7 +10,7 @@ Reporting is automatic and requires no configuration.
 | --- | --- |
 | Startup, interrupted turn, or cancelled workflow run | `idle` (waiting for your next message) |
 | Reply or workflow run in progress | `working` |
-| Waiting on you: tool approval, a question (including workflow node questions), or a retry/abort decision for a failed sub-agent or workflow node | `blocked` (message: tool name, question text, or failed task name) |
+| Waiting on you: tool approval, a question (including workflow node questions), or a retry/abort decision for a failed subagent or workflow node | `blocked` (message: tool name, question text, or failed task name) |
 | Turn or workflow run completed | `done` (message: first line of the reply, if any) |
 | Turn or workflow run failed | `error` (message: first line of the error) |
 

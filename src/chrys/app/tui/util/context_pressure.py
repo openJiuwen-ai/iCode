@@ -12,7 +12,7 @@ _CONTEXT_PRESSURE_CONVERSATION = msg(
 )
 _CONTEXT_PRESSURE_SUB_AGENT = msg(
     "tui.context_pressure.sub_agent.generic",
-    fallback="Sub-agent context compaction stopped because {reason}. The active task may exceed its model window.",
+    fallback="Subagent context compaction stopped because {reason}. The active task may exceed its model window.",
 )
 _CONTEXT_PRESSURE_CONVERSATION_INTERNAL_LIMIT = msg(
     "tui.context_pressure.conversation.internal_limit",
@@ -24,7 +24,7 @@ _CONTEXT_PRESSURE_CONVERSATION_INTERNAL_LIMIT = msg(
 _CONTEXT_PRESSURE_SUB_AGENT_INTERNAL_LIMIT = msg(
     "tui.context_pressure.sub_agent.internal_limit",
     fallback=(
-        "Sub-agent context compaction stopped because an internal safety limit was reached. "
+        "Subagent context compaction stopped because an internal safety limit was reached. "
         "The active task may exceed its model window."
     ),
 )
@@ -38,7 +38,7 @@ _CONTEXT_PRESSURE_CONVERSATION_DISABLED = msg(
 _CONTEXT_PRESSURE_SUB_AGENT_DISABLED = msg(
     "tui.context_pressure.sub_agent.disabled",
     fallback=(
-        "Sub-agent context compaction stopped because the compaction breaker was already disabled. "
+        "Subagent context compaction stopped because the compaction breaker was already disabled. "
         "The active task may exceed its model window."
     ),
 )
@@ -52,7 +52,7 @@ _CONTEXT_PRESSURE_CONVERSATION_GENERATION_FAILURE = msg(
 _CONTEXT_PRESSURE_SUB_AGENT_GENERATION_FAILURE = msg(
     "tui.context_pressure.sub_agent.generation_failure",
     fallback=(
-        "Sub-agent context compaction stopped because progress-note generation failed repeatedly. "
+        "Subagent context compaction stopped because progress-note generation failed repeatedly. "
         "The active task may exceed its model window."
     ),
 )
@@ -66,7 +66,7 @@ _CONTEXT_PRESSURE_CONVERSATION_NO_PROGRESS = msg(
 _CONTEXT_PRESSURE_SUB_AGENT_NO_PROGRESS = msg(
     "tui.context_pressure.sub_agent.no_progress",
     fallback=(
-        "Sub-agent context compaction stopped because repeated compaction attempts made insufficient progress. "
+        "Subagent context compaction stopped because repeated compaction attempts made insufficient progress. "
         "The active task may exceed its model window."
     ),
 )
@@ -80,7 +80,7 @@ _CONTEXT_PRESSURE_CONVERSATION_ROUND_LIMIT = msg(
 _CONTEXT_PRESSURE_SUB_AGENT_ROUND_LIMIT = msg(
     "tui.context_pressure.sub_agent.round_limit",
     fallback=(
-        "Sub-agent context compaction stopped because the compaction attempt limit was reached. "
+        "Subagent context compaction stopped because the compaction attempt limit was reached. "
         "The active task may exceed its model window."
     ),
 )
@@ -94,7 +94,7 @@ _CONTEXT_PRESSURE_CONVERSATION_SIDE_CALL_BUDGET = msg(
 _CONTEXT_PRESSURE_SUB_AGENT_SIDE_CALL_BUDGET = msg(
     "tui.context_pressure.sub_agent.side_call_budget",
     fallback=(
-        "Sub-agent context compaction stopped because the progress-note token budget was exhausted. "
+        "Subagent context compaction stopped because the progress-note token budget was exhausted. "
         "The active task may exceed its model window."
     ),
 )
@@ -108,7 +108,7 @@ _CONTEXT_PRESSURE_CONVERSATION_SPILL_ABORT = msg(
 _CONTEXT_PRESSURE_SUB_AGENT_SPILL_ABORT = msg(
     "tui.context_pressure.sub_agent.spill_abort",
     fallback=(
-        "Sub-agent context compaction stopped because dropped-call storage could not be durably checkpointed. "
+        "Subagent context compaction stopped because dropped-call storage could not be durably checkpointed. "
         "The active task may exceed its model window."
     ),
 )

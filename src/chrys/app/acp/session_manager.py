@@ -37,7 +37,7 @@ from chrys.app.workspace_commands import (
     WORKSPACE_UPDATE_FAILED,
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
-from chrys.foundation.config.errors import ConfigValueError
+from chrys.foundation.config.errors import ConfigError, ConfigValueError
 from chrys.foundation.config.runtime_pointer import MODEL_POINTER_KEY
 from chrys.foundation.config.settings_store import LoadedSettings
 from chrys.foundation.config.warnings import settings_warning_events
@@ -605,8 +605,10 @@ class AcpSessionManager:
         self._state_store = state_store or JsonFileStateStore()
         self._agent_registry = agent_registry or AgentProfileRegistry()
         self._model_registry = model_registry or ModelProfileRegistry()
+        # Editor snapshots outlive the registry shared by all sessions.
+        self._model_edit_baselines: dict[str, ModelProfile] = {}
         self._on_successful_turn = on_successful_turn
-        # Whether the client answers a failed sub-agent's Retry/Abort, as its
+        # Whether the client answers a failed subagent's Retry/Abort, as its
         # handshake declares; sessions created afterwards follow it.
         self.pause_failed_sub_agents = False
         self._sessions: dict[str, ManagedSession] = {}
@@ -638,6 +640,9 @@ class AcpSessionManager:
         # another directory would lose every file it had.
         if not self._agent_registry.list_names():
             self._agent_registry.load_all(self._agent_registry.user_directory)
+        self._load_model_registry()
+
+    def _load_model_registry(self) -> None:
         if not self._model_registry.list_ids():
             self._model_registry.load_all(self._model_registry.user_directory)
 
@@ -742,18 +747,20 @@ class AcpSessionManager:
     def list_model_profiles(self, *, selectable_only: bool = False) -> list[dict[str, object]]:
         """Return available model profile summaries."""
         self.load_registries()
-        return [
-            model_profile_summary(profile)
-            for profile in self._model_registry.list_profiles()
-            if not selectable_only or is_model_profile_selectable(profile)
-        ]
+        profiles = self._model_registry.list_profiles()
+        if selectable_only:
+            return [model_profile_summary(p) for p in profiles if is_model_profile_selectable(p)]
+
+        # A rename can start directly from the editor list. Only an explicit
+        # read or write can replace the basis of an already open edit.
+        for profile in profiles:
+            if profile.id not in self._model_edit_baselines:
+                self._model_edit_baselines[profile.id] = replace(profile)
+        return [model_profile_summary(p) for p in profiles]
 
     def get_model_profile(self, profile_id: str) -> ModelProfile:
         """Look up the saved profile used by ACP reads and credential restoration."""
-        if not self._model_registry.list_ids():
-            # Same reason as ``load_registries``: keep the directory this registry
-            # owns instead of silently adopting the host default.
-            self._model_registry.load_all(self._model_registry.user_directory)
+        self._load_model_registry()
         profile = self._model_registry.get(profile_id)
         if profile is None:
             raise _model_profile_not_found(profile_id, self._model_registry)
@@ -761,7 +768,15 @@ class AcpSessionManager:
 
     def read_model_profile(self, profile_id: str) -> dict[str, object]:
         """Return the legacy local editor payload with its API key masked."""
-        data = jsonable_dataclass(self.get_model_profile(profile_id))
+        self._load_model_registry()
+        try:
+            profile = ModelProfileEdits(self._model_registry).read_for_edit(profile_id)
+        except OSError as exc:
+            raise AcpSessionError(str(exc)) from exc
+        if profile is None:
+            raise _model_profile_not_found(profile_id, self._model_registry)
+        self._model_edit_baselines[profile_id] = replace(profile)
+        data = jsonable_dataclass(profile)
         data["api_key"] = "***" if data.get("api_key") else ""
         # NOTE: only api_key is masked. ``http_headers`` and ``chat_options`` are
         # JSON strings that can also carry auth (e.g. an Authorization header or a
@@ -783,34 +798,15 @@ class AcpSessionManager:
             profile_id = _safe_profile_file_stem(raw_id, field_name="model profile id")
             profile_data["id"] = profile_id
         else:
-            profile_id = ""
-        existing = self._model_registry.get(profile_id) if profile_id else None
-        if existing is not None:
-            merged = jsonable_dataclass(existing)
-            # Skip only absent (None) fields; an explicit "" clears the field (e.g.
-            # base_url, http_headers, chat_options) so stale endpoints/auth don't linger.
-            # api_key is the sole exception: ""/"***"/None all preserve the stored secret.
-            merged.update({key: value for key, value in profile_data.items() if value is not None})
-            if profile_data.get("api_key") in {None, "", "***"}:
-                merged["api_key"] = existing.api_key
-            profile_data = merged
-        else:
-            # No profile to restore the secret from (e.g. read-copy-write with a new
-            # id), so a still-masked api_key would persist literally. Reject it, like
-            # the MCP secret handling in _reject_unresolved_masked_mcp_secrets.
-            if profile_data.get("api_key") == _MASK:
-                msg = (
-                    "Model profile api_key is still masked; re-enter the secret after renaming or copying the profile."
-                )
-                raise AcpSessionError(msg)
-            profile_data.setdefault("id", uuid.uuid4().hex[:12])
-        profile_id = _safe_profile_file_stem(profile_data["id"], field_name="model profile id")
-        profile_data["id"] = profile_id
+            profile_id = uuid.uuid4().hex[:12]
         try:
-            path = ModelProfileEdits(self._model_registry).save(profile_data)
-        except (ModelProfileLoadError, ValueError) as exc:
+            path = ModelProfileEdits(self._model_registry).save_patch(
+                profile_id, profile_data, baseline=self._model_edit_baselines.get(profile_id)
+            )
+        except (ModelProfileLoadError, OSError, ValueError) as exc:
             raise AcpSessionError(str(exc)) from exc
         profile = self.get_model_profile(profile_id)
+        self._model_edit_baselines[profile_id] = replace(profile)
         return {"profile": model_profile_summary(profile), "path": str(path)}
 
     def delete_model_profile(self, profile_id: str) -> dict[str, object]:
@@ -818,9 +814,12 @@ class AcpSessionManager:
         self.load_registries()
         profile_id = _safe_profile_file_stem(profile_id, field_name="model profile id")
         try:
-            result = ModelProfileEdits(self._model_registry).delete(profile_id)
-        except (ModelProfileLoadError, ValueError) as exc:
+            result = ModelProfileEdits(self._model_registry).delete(
+                profile_id, baseline=self._model_edit_baselines.get(profile_id)
+            )
+        except (ModelProfileLoadError, OSError, ValueError) as exc:
             raise AcpSessionError(str(exc)) from exc
+        self._model_edit_baselines.pop(profile_id, None)
         return {"id": profile_id, "deleted": result.deleted}
 
     def set_config_option(self, key: str, value: object) -> dict[str, object]:
@@ -1461,7 +1460,7 @@ class AcpSessionManager:
                     session.release_turn()
 
     async def retry_sub_agent(self, session_id: str, invocation_id: str, pause_event_id: str = "") -> None:
-        """Request retry for a paused sub-agent invocation."""
+        """Request retry for a paused subagent invocation."""
         session = self.get(session_id)
         await session.events.respond(
             InvocationRetryRequested(
@@ -1470,7 +1469,7 @@ class AcpSessionManager:
         )
 
     async def abort_sub_agent(self, session_id: str, invocation_id: str, pause_event_id: str = "") -> None:
-        """Request abort for a paused sub-agent invocation."""
+        """Request abort for a paused subagent invocation."""
         session = self.get(session_id)
         await session.events.respond(
             InvocationAbortRequested(
@@ -1720,6 +1719,11 @@ class AcpSessionManager:
         session = self.get(session_id)
         async with self._mutating_session(session):
             save = self._prepare_config_option(key, value)
+            # A deleted pin would make the ordinary reload fail after we committed a global change.
+            try:
+                await session.host.engine.controls.check_reload_model_pin(before_save=True)
+            except ConfigError as exc:
+                raise AcpSessionError(str(exc), display_message=exc.display) from exc
             # Let the settings write finish even if the caller cancels while it takes the file lock.
             result = await finish_close(asyncio.create_task(asyncio.to_thread(save)))
             await self._reload_settings_locked(

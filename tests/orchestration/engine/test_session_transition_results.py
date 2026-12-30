@@ -15,8 +15,13 @@ from chrys.foundation.config.errors import INVALID_SETTING, ConfigError
 from chrys.foundation.events.types import (
     Error,
     SessionClear,
+    SessionDelete,
+    SessionDeleted,
     SessionNew,
     SessionRestore,
+    SettingsReload,
+    UserMessage,
+    UserRetry,
     UserRollback,
     Warning,
     WorkspaceChange,
@@ -779,3 +784,155 @@ async def test_rollback_empty_selected_paths_reverts_no_files(workspace_case, tm
     assert command.result.rollback.untouched_paths == [str(edited)]
     assert edited.read_text(encoding="utf-8") == "after"
     assert engine.current_turn_number == 1
+
+
+async def test_clear_cancelled_after_disk_deletion_commits_and_reopens(workspace_case, tmp_path, monkeypatch):
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "first")
+    sid = engine.session_id
+    original = workspace_case.store.delete_session
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args, **kwargs):
+        await original(*args, **kwargs)
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(workspace_case.store, "delete_session", create_autospec(original, side_effect=delayed))
+    command = SessionClear(session_id=sid)
+    task = asyncio.create_task(engine.event_bus.publish(command))
+    try:
+        await wait_for(lambda: entered.is_set() or task.done(), description="session removed")
+        assert entered.is_set()
+        task.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert command.result is not None and command.result.committed and command.result.error is None
+    assert engine.session_id and engine.session_id != sid
+    assert await workspace_case.store.load_session(sid) is None
+    await ask(engine, "second")
+
+
+async def test_restore_during_live_delete_is_refused_before_rebinding(workspace_case, tmp_path, monkeypatch):
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "archived")
+    archived = engine.session_id
+    await engine.event_bus.publish(SessionNew())
+    await ask(engine, "current")
+    current = engine.session_id
+    assert current and archived and current != archived
+    hook = engine.lifecycle.fire_session_end_hooks
+    attempted = SessionRestore(session_id=archived)
+
+    async def reentrant():
+        await engine.event_bus.publish(attempted)
+        await hook()
+
+    monkeypatch.setattr(engine.lifecycle, "fire_session_end_hooks", create_autospec(hook, side_effect=reentrant))
+    await engine.event_bus.publish(SessionDelete(session_id=current))
+    assert attempted.result is not None and not attempted.result.committed
+    assert attempted.result.error is not None and attempted.result.error.code == "session_busy"
+    assert await workspace_case.store.load_session(current) is None
+    detached_prompt = UserMessage(text="must not run without an archive")
+    detached_retry = UserRetry(text="also refused")
+    await engine.event_bus.publish(detached_prompt)
+    await engine.event_bus.publish(detached_retry)
+    assert not detached_prompt.started_turn and detached_retry.accepted is False
+    monkeypatch.setattr(engine.lifecycle, "fire_session_end_hooks", hook)
+    restore = SessionRestore(session_id=archived)
+    await engine.event_bus.publish(restore)
+    assert restore.result is not None and restore.result.error is None and engine.session_id == archived
+    await ask(engine, "saved again")
+    assert await workspace_case.store.load_session(archived) is not None
+
+
+@pytest.mark.parametrize("operation", [SessionClear, SessionDelete])
+async def test_deletion_rejects_reentrant_requests_before_they_wait_on_their_own_gate(
+    workspace_case, tmp_path, operation
+):
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "old")
+    sid = engine.session_id
+    bus = engine.event_bus
+    nested = SessionNew()
+    prompt, retry = UserMessage(text="from listener"), UserRetry(text="from listener")
+
+    async def on_deleted(event):
+        # A host submits input on a child task while it drains its response stream.
+        await asyncio.create_task(bus.publish(prompt))
+        await asyncio.create_task(bus.publish(retry))
+        await bus.publish(nested)
+        await bus.publish(SettingsReload(manual=True))
+
+    await bus.subscribe(SessionDeleted, on_deleted)
+    try:
+        async with capture_event_sequence(bus, Error) as errors:
+            await bus.publish(operation(session_id=sid), raise_handler_errors=True)
+    finally:
+        await bus.unsubscribe(SessionDeleted, on_deleted)
+    assert not prompt.started_turn and retry.accepted is False
+    assert [(error.code, error.refused_input) for error in errors] == [
+        ("not_ready", "prompt"),
+        ("not_ready", "retry_note"),
+        ("manual_settings_reload_denied", None),
+    ]
+    assert nested.result is not None and not nested.result.committed
+    assert nested.result.error is not None and nested.result.error.code == "session_busy"
+    assert await workspace_case.store.load_session(sid) is None
+    assert not engine.turns.turn_state.lease.prompt_admission_closed
+
+
+@pytest.mark.parametrize("operation", [SessionClear, SessionDelete])
+async def test_cancelled_listener_cannot_strand_a_deleted_runtime(workspace_case, tmp_path, operation):
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "old")
+    sid = engine.session_id
+    bus = engine.event_bus
+    cancelled = asyncio.get_running_loop().create_future()
+    cancelled.cancel()
+
+    async def on_deleted(event):
+        await cancelled
+
+    await bus.subscribe(SessionDeleted, on_deleted)
+    command = operation(session_id=sid)
+    await bus.publish(command, raise_handler_errors=True)
+    assert await workspace_case.store.load_session(sid) is None
+    if isinstance(command, SessionClear):
+        assert command.result is not None and command.result.committed and command.result.error is None
+        assert engine.session_id and engine.session_id != sid
+    else:
+        prompt = UserMessage(text="detached")
+        await bus.publish(prompt)
+        assert not prompt.started_turn
+        assert engine.session_id is None and not engine.can_retry
+        await bus.publish(SessionNew())
+    await ask(engine, "new")
+    assert [message.text for message in engine.history_messages if message.role == "user"] == ["new"]
+
+
+@pytest.mark.parametrize("operation", [SessionClear, SessionDelete])
+async def test_delete_during_prompt_admission_leaves_the_original_archive(workspace_case, tmp_path, operation):
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "preserve")
+    sid = engine.session_id
+    lease = engine.turns.turn_state.lease
+    admission = lease.reserve_prompt_admission(
+        kind="fresh", session_generation=engine.session_generation, build_generation=engine.build_generation
+    )
+    assert admission is not None
+    try:
+        command = operation(session_id=sid)
+        async with capture_event_sequence(engine.event_bus, Error) as errors:
+            await engine.event_bus.publish(command, raise_handler_errors=True)
+        if isinstance(command, SessionClear):
+            assert command.result is not None and not command.result.committed and command.result.error is not None
+        else:
+            assert [e.code for e in errors] == ["session_busy"]
+    finally:
+        lease.release_prompt_admission(admission)
+    assert engine.session_id == sid and await workspace_case.store.load_session(sid) is not None
+    await ask(engine, "still usable")

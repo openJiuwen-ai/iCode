@@ -1009,7 +1009,7 @@ async def test_bound_profile_cannot_invalidate_shared_plugin(tmp_path: Path, cha
             if change == "rename":
                 screen.query_one("#bc-name", Input).value = "Beta"
             else:
-                screen.query_one("#bc-sub-agent-only", Checkbox).value = True
+                screen.query_one("#bc-subagent-only", Checkbox).value = True
             await pilot.pause()
             screen.query_one("#ac-save", Button).press()
         await pilot.pause()
@@ -1218,7 +1218,7 @@ async def test_removing_bound_sub_agent_is_blocked_before_save(tmp_path: Path) -
     )
     apply_plan(config, plan, confirm_digest=plan.plan_digest)
     async with open_agent_config(
-        registry, current_profile="Alpha", initial_tab="sub-agents", workspace_cwd=str(tmp_path)
+        registry, current_profile="Alpha", initial_tab="subagents", workspace_cwd=str(tmp_path)
     ) as (screen, pilot):
         await _wait_for_selectors(screen, pilot, "#sa-delete-btn-0")
         screen.query_one("#sa-delete-btn-0", Button).press()
@@ -1515,7 +1515,7 @@ async def test_web_tool_is_reserved_only_when_available(tmp_path: Path) -> None:
     assert "web_fetch" in data["tool_conflicts"][0]
 
 
-@pytest.mark.parametrize(("tab", "tool"), [("tools", "web_fetch"), ("sub-agents", "ask_qa2")])
+@pytest.mark.parametrize(("tab", "tool"), [("tools", "web_fetch"), ("subagents", "ask_qa2")])
 async def test_saving_agent_rechecks_plugin_attached_after_draft_edit(tmp_path: Path, tab: str, tool: str) -> None:
     registry = _registry()
     agent = AgentProfile(name="Alpha", id="aabbcc009911", display_name="Alpha", description="Test", instructions="Test")
@@ -1753,7 +1753,7 @@ async def test_profile_lock_wait_rechecks_new_extension_grants(tmp_path: Path, m
 
     monkeypatch.setattr(serializer, "async_profile_directory_lock", attach_before_lock)
     async with open_agent_config(
-        registry, current_profile="Alpha", initial_tab="sub-agents", workspace_cwd=str(tmp_path)
+        registry, current_profile="Alpha", initial_tab="subagents", workspace_cwd=str(tmp_path)
     ) as (screen, pilot):
         await _wait_for_selectors(screen, pilot, "#sa-tool-name-0")
         screen.query_one("#sa-tool-name-0", Input).value = "ask_qa2"
@@ -1780,7 +1780,7 @@ async def test_saved_alias_must_not_break_another_directory(tmp_path: Path) -> N
     preview, _ = preview_extension_mount(config, other, listing, listing.rows[0])
     await preview.confirm(config)
     async with open_agent_config(
-        registry, current_profile="Alpha", initial_tab="sub-agents", workspace_cwd=str(tmp_path)
+        registry, current_profile="Alpha", initial_tab="subagents", workspace_cwd=str(tmp_path)
     ) as (screen, pilot):
         await _wait_for_selectors(screen, pilot, "#sa-tool-name-0")
         screen.query_one("#sa-tool-name-0", Input).value = "ask_qa2"

@@ -29,6 +29,7 @@ from tests.app.tui.screens._model_config_support import (
     open_model_config,
     single_profile_registry,
 )
+from tests.support.waiting import wait_for
 
 pytestmark = pytest.mark.usefixtures("isolated_model_config_dir", "clear_model_profile_env")
 
@@ -345,9 +346,12 @@ async def test_model_config_save_warns_only_for_responses_store_true(store: bool
     async with open_model_config(registry, global_default_profile_id="model-a") as (screen, pilot):
         captured = _capture_notifications(screen)
         screen.query_one("#mc-save", Button).press()
-        await pilot.pause()
+        await wait_for(
+            lambda: ("information", "Model profile saved") in captured,
+            pilot=pilot,
+            description="Responses profile saved",
+        )
 
-    assert ("information", "Model profile saved") in captured
     assert (tmp_path / "models" / "model-a.yaml").is_file()
     warnings = [message for severity, message in captured if severity == "warning"]
     if store:
@@ -402,8 +406,13 @@ async def test_model_config_validate_accepts_a_non_ascii_model_id(tmp_path: Path
         screen.query_one("#mc-model", Input).value = "opus55-中文-012"
         errors = screen._validate()
 
+        captured = _capture_notifications(screen)
         screen.query_one("#mc-save", Button).press()
-        await pilot.pause()
+        await wait_for(
+            lambda: ("information", "Model profile saved") in captured,
+            pilot=pilot,
+            description="non-ASCII model ID saved",
+        )
 
     assert not any("Model ID" in error for error in errors)
     saved = tmp_path / "models" / "model-a.yaml"

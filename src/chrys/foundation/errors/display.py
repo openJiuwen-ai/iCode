@@ -250,7 +250,7 @@ def describe_error(
     *route_probe* runs only for a direct request to a public host that
     failed to resolve or connect; it adds a hint and never changes the
     message.  A *retry_notice* also names a stalled stream; a paused
-    sub-agent's card already labels a stall by its pause reason.  A retry
+    subagent's card already labels a stall by its pause reason.  A retry
     notice for a context overflow is the one resend after compacting, and
     one for a response that showed nothing the one resend of its request.
     *max_context_tokens*, the failed request's configured window, lets an

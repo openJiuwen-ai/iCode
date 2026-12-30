@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 _UNVERIFIED_CHILD = msg(
     "profiles.reload_unverified_child",
-    fallback="Cannot verify the sub-agents of {parent}. Check {path} and retry the reload.",
+    fallback="Cannot verify the subagents of {parent}. Check {path} and retry the reload.",
 )
 
 # Stable hardcoded ids for built-in profiles.  Mirrors what is stamped into
@@ -51,7 +51,7 @@ _BUILTIN_IDS: dict[str, str] = {
 }
 BUILTIN_PROFILE_NAMES: Final = frozenset(_BUILTIN_IDS)
 
-# The removed builtin ``Plan`` sub-agent, whose references user profiles may still carry.
+# The removed builtin ``Plan`` subagent, whose references user profiles may still carry.
 _RETIRED_PLAN_PROFILE = "Plan"
 
 
@@ -914,9 +914,9 @@ class AgentProfileRegistry:
     # =========================================================================
 
     # =========================================================================
-    # BEGIN retired Plan sub-agent migration
+    # BEGIN retired Plan subagent migration
     # ---------------------------------------------------------------------
-    # The builtin ``Plan`` sub-agent was removed.  User profiles saved while it
+    # The builtin ``Plan`` subagent was removed.  User profiles saved while it
     # shipped — every ``Code.yaml`` customized from the agent configuration
     # screen among them — still list it under ``sub_agents``, where every
     # build would now skip it as unknown.  Those references are dropped and
@@ -929,7 +929,7 @@ class AgentProfileRegistry:
     def _drop_retired_plan_refs(
         self, profiles: Iterable[AgentProfile], scan: ProfileDirScan[AgentProfile], user_dir: Path
     ) -> None:
-        """Remove user profiles' sub-agent references to the retired builtin ``Plan`` and rewrite their YAML.
+        """Remove user profiles' subagent references to the retired builtin ``Plan`` and rewrite their YAML.
 
         A ``Plan`` profile of the user's own keeps every reference valid, so
         nothing is touched while one exists: registered, or parsed but kept
@@ -951,7 +951,7 @@ class AgentProfileRegistry:
             return
         if scan.invalid:
             logger.warning(
-                "Keeping references to the removed Plan sub-agent in %s for now: %s could not be loaded and "
+                "Keeping references to the removed Plan subagent in %s for now: %s could not be loaded and "
                 "may define a Plan profile of your own. Fix or remove it to finish the migration.",
                 ", ".join(repr(profile.name) for profile in referencing),
                 ", ".join(path.name for path in scan.invalid),
@@ -966,7 +966,7 @@ class AgentProfileRegistry:
                 scan.fingerprints[path] = profile_fingerprint(path)
             except (OSError, ValueError) as exc:
                 logger.warning(
-                    "Dropped agent profile %r's references to the removed Plan sub-agent for this run but could "
+                    "Dropped agent profile %r's references to the removed Plan subagent for this run but could "
                     "not rewrite its file in %s: %s",
                     profile.name,
                     user_dir,
@@ -974,13 +974,13 @@ class AgentProfileRegistry:
                 )
                 continue
             logger.info(
-                "Dropped agent profile %r's references to the removed Plan sub-agent and rewrote %s.",
+                "Dropped agent profile %r's references to the removed Plan subagent and rewrote %s.",
                 profile.name,
                 path,
             )
 
     # =========================================================================
-    # END retired Plan sub-agent migration
+    # END retired Plan subagent migration
     # =========================================================================
 
     def remove(self, name: str, *, cascade: bool = True) -> bool:
@@ -988,7 +988,7 @@ class AgentProfileRegistry:
 
         Args:
             name: Registry name to remove.
-            cascade: When True, remove sub-agent references to ``name`` from
+            cascade: When True, remove subagent references to ``name`` from
                 other profiles. Transactional rename paths pass False after
                 retargeting references themselves.
         """
@@ -1119,7 +1119,7 @@ def resolve_launch_profile(registry: AgentProfileRegistry, preferred_name: str) 
     one it named no longer resolves.
     """
     requested = preferred_name.strip() or DEFAULT_AGENT_PROFILE
-    # Match the TUI picker: hidden and sub-agent-only profiles are not valid main launch profiles.
+    # Match the TUI picker: hidden and subagent-only profiles are not valid main launch profiles.
     profiles = registry.list_profiles()
     by_name = {profile.name: profile for profile in profiles}
 

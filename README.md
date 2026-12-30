@@ -42,7 +42,7 @@ Watch a workflow run node by node, with each agent node's model, tool calls and 
 
 ### Agents
 
-An agent is configuration, not code: instructions, tools, sub-agents, skills, MCP servers and
+An agent is configuration, not code: instructions, tools, subagents, skills, MCP servers and
 memory, all edited in one place (**F2**).
 
 ![The Agent Configuration screen editing the built-in Code Agent](screenshots/agents.png)

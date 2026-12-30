@@ -1190,7 +1190,7 @@ async def test_hidden_sequential_calls_build_no_cards_until_shown(monkeypatch: p
         assert factory.call_count == count + 1
 
 
-@pytest.mark.parametrize("kind", [KIND_ASK_USER, KIND_SUB_AGENT], ids=["question", "sub-agent"])
+@pytest.mark.parametrize("kind", [KIND_ASK_USER, KIND_SUB_AGENT], ids=["question", "subagent"])
 async def test_a_waiting_call_keeps_its_card_when_revealing_pruned_siblings(kind: str) -> None:
     async with ChatPanelApp().run_test(size=(100, 40)) as pilot:
         panel = pilot.app.query_one(ChatPanel)

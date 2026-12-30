@@ -1145,6 +1145,9 @@ class FileMutation:
     # File tools publish regular files, even when replacing a symlink
     # whose target text has exactly the same digest as the new file.
     before_symlink: bool = False
+    # A failed atomic publication may release only the rollback baseline
+    # this attempt introduced. This ownership ends before serialization.
+    provisional_snapshot: FileSnapshot | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.provenance is None:

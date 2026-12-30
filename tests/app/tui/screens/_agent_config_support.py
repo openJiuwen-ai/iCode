@@ -91,7 +91,7 @@ async def _wait_for_hydrated(screen: AgentsConfigScreen, pilot, timeout: float =
     ``_finish_hydrating`` clears ``screen._hydrating`` after its retry
     budget is exhausted even when the mounted panels never matched the
     draft (only a warning is logged). On slower Windows CI under xdist
-    load that give-up path can fire for profiles with several sub-agent
+    load that give-up path can fire for profiles with several subagent
     rows, so checking the flag alone is a false-positive. Also require
     a fresh panel rebuild to equal the draft before returning.
     """

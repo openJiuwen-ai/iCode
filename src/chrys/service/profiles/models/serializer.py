@@ -9,6 +9,7 @@ from dataclasses import MISSING, fields
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.platform.files import atomic_write_text
 from chrys.foundation.text.yaml_io import dump_yaml
 from chrys.service.profiles.file_scan import is_filename_safe_profile_name
 
@@ -73,7 +74,7 @@ def save_profile(profile: ModelProfile) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     data = profile_to_dict(profile)
     text = dump_yaml(data)
-    path.write_text(text, encoding="utf-8")
+    atomic_write_text(path, text)
     logger.debug("Saved model profile to %s", path)
     return path
 

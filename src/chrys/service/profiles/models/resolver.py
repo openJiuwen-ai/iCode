@@ -3,7 +3,7 @@
 """Model profile resolution — pick the active profile for a given role.
 
 Resolution lives here (rather than in ``ModelProfileRegistry``) so the
-registry stays a pure data store.  Callers (``AgentEngine``, sub-agent
+registry stays a pure data store.  Callers (``AgentEngine``, subagent
 construction, the approval judge, the buddy's replies) ask the resolver
 for the right ``ModelProfile`` to use; resolution policy can grow new
 roles or override layers without touching the registry.
@@ -115,6 +115,12 @@ def canonical_model_id(registry: ModelProfileRegistry | None, selector: str) -> 
     """Keep the identity of an edited profile, including an unfinished draft."""
     profile = resolve_profile_selector(registry, selector) if selector else None
     return profile.id if profile is not None else selector
+
+
+def selectable_profile_by_id(registry: ModelProfileRegistry | None, profile_id: str) -> ModelProfile | None:
+    """Look up a previously selected identity without falling through to a matching display name."""
+    profile = registry.get(profile_id) if registry is not None else None
+    return profile if profile is not None and is_model_profile_selectable(profile) else None
 
 
 def resolve_selectable_profile(registry: ModelProfileRegistry | None, selector: str) -> ModelProfile | None:
@@ -303,7 +309,7 @@ def resolve_selection_for_agent(
     2. ``agent_profile.model.profile_id`` if non-empty **and** the id is
        registered.  A set-but-missing id (e.g. the referenced profile was
        deleted) logs a warning and falls through — never raises.
-    3. ``fallback`` if provided (sub-agents pass the parent's resolved
+    3. ``fallback`` if provided (subagents pass the parent's resolved
        profile here so they transparently inherit).
     4. :func:`resolve_active_profile` — the session-active profile from
        ``settings.model_profile``.

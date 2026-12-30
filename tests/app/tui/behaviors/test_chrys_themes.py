@@ -635,7 +635,7 @@ async def test_chrys_ansi_config_inner_borders_are_lighter(
             unselected_agent_tab = next(tab for tab in agents_screen.query(Tab) if not tab.has_class("-active"))
             assert unselected_agent_tab.rich_style.dim is not True
             agent_unchecked_checkbox_style = agents_screen.query_one(
-                "#bc-sub-agent-only", Checkbox
+                "#bc-subagent-only", Checkbox
             ).get_component_rich_style("toggle--button")
             agent_checked_checkbox_style = agents_screen.query_one(
                 "#bc-model-use-active", Checkbox

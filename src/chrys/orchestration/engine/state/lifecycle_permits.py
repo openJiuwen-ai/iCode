@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.foundation.i18n import MessageRef, msg
@@ -58,6 +60,9 @@ class RebuildPermitDenied:
     display_message: MessageRef | None = None
 
 
+_ACTIVE_DELETE: ContextVar[object | None] = ContextVar("active_session_delete", default=None)
+
+
 class LifecyclePermits:
     """Issue and validate permits for rebuilds, session transitions, and loads."""
 
@@ -75,6 +80,8 @@ class LifecyclePermits:
         self._agent_load_idle = asyncio.Event()
         self._agent_load_idle.set()
         self._session_generation: int = 0
+        self._deleted_session_generation: int | None = None
+        self._delete_context: object | None = None
         self._build_generation: int = 0
         self._load_generation: int = 0
         self._rebuild_gate_lock = asyncio.Lock()
@@ -93,6 +100,26 @@ class LifecyclePermits:
     @property
     def session_generation(self) -> int:
         return self._session_generation
+
+    @property
+    def active_session_deleted(self) -> bool:
+        """A live delete ended this generation without installing a successor."""
+        return self._session_generation == self._deleted_session_generation
+
+    @contextmanager
+    def deleting_session(self) -> Generator[None]:
+        # Inline listeners may call the SDK through child tasks. Only those
+        # requests would wait on their own deletion. Other callers can queue.
+        self._delete_context = object()
+        try:
+            with _ACTIVE_DELETE.set(self._delete_context):
+                yield
+        finally:
+            self._delete_context = None
+
+    @property
+    def in_active_delete_callback(self) -> bool:
+        return self._delete_context is not None and _ACTIVE_DELETE.get() is self._delete_context
 
     @property
     def build_generation(self) -> int:
@@ -209,7 +236,7 @@ class LifecyclePermits:
             raise
         return owner
 
-    def commit_session_transition(self, owner: str) -> None:
+    def commit_session_transition(self, owner: str, *, deleted: bool = False) -> None:
         """Invalidate the old session generation after a prepared transition is accepted."""
         if (
             self._active_session_transition_permit_owner != owner
@@ -221,6 +248,8 @@ class LifecyclePermits:
         self._active_session_transition_committed = True
         old_generation = self._session_generation
         self.advance_session_generation()
+        if deleted:
+            self._deleted_session_generation = self._session_generation
         self._turn_state.lease.invalidate_for_session_transition_pre_shutdown(
             old_session_generation=old_generation,
             prompt_admission_owner=owner,
@@ -230,6 +259,12 @@ class LifecyclePermits:
         """Let a committed transition finish its owned step before propagating cancellation."""
         if not self.current_task_owns_session_transition_permit() or not self._active_session_transition_committed:
             raise RuntimeError("A committed session transition is required.")
+        await self.finish_owned_session_step(operation)
+
+    async def finish_owned_session_step(self, operation: Callable[[], Awaitable[None]]) -> None:
+        """Drain a step that may itself cross the irreversible commit point."""
+        if not self.current_task_owns_session_transition_permit():
+            raise RuntimeError("A session transition permit is required.")
         owner_task = self._active_session_transition_permit_task
 
         async def complete() -> None:
@@ -282,6 +317,8 @@ class LifecyclePermits:
         reject_running: bool = False,
     ) -> RebuildPermit | RebuildPermitDenied:
         """Close turn admission and acquire the serialized rebuild boundary."""
+        if self.in_active_delete_callback:
+            return self._rebuild_denied("busy", "runtime_mutation_busy", "Active session deletion is in progress.")
         await self._rebuild_gate_lock.acquire()
         permit_id = self._next_rebuild_permit_id
         self._next_rebuild_permit_id += 1

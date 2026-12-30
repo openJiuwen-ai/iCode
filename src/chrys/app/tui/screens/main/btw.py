@@ -41,11 +41,20 @@ BTW_BUSY = msg(
 class BtwController:
     """The card has one identity; closing it invalidates answers before cancellation is sent."""
 
-    def __init__(self, *, bus: EventBus, panel: BtwPanel, focus_input: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        *,
+        bus: EventBus,
+        panel: BtwPanel,
+        focus_input: Callable[[], None],
+        current_session_id: Callable[[], str],
+    ) -> None:
         self._bus = bus
+        self._current_session_id = current_session_id
         self.panel = panel
         self._focus_input = focus_input
         self._session_id = ""
+        self._warned_previous_save = False
         self._text = ""
         self._entries: tuple[SideQuestionEntry, ...] = ()
         self._threads: list[list[SideQuestionEntry]] = []
@@ -453,8 +462,13 @@ class BtwController:
 
     async def on_failed(self, event: InvocationSideQuestionFailed) -> None:
         if event.kind == "save":
-            if event.origin.kind == "side_question" and event.origin.session_id == self._session_id:
+            if event.origin.kind != "side_question":
+                return
+            if event.origin.session_id == self._current_session_id():
                 self.panel.warn_unsaved()
+            elif not self._warned_previous_save:
+                self._warned_previous_save = True
+                self.panel.warn_unsaved(previous=True)
         elif self._matches(event) or (
             self._matches_pending(event) and self._promote_pending(event.origin.invocation_id)
         ):
@@ -463,6 +477,7 @@ class BtwController:
             )
 
     async def on_reset(self, event: SideQuestionsReset) -> None:
+        self._warned_previous_save = False
         if event.session_id == self._session_id:
             self._take_pending()
             self._unadmitted_thread_id = ""

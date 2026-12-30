@@ -42,6 +42,8 @@ if TYPE_CHECKING:
     from chrys.app.tui.screens.main.screen import MainScreen
     from tests.support.engines import AgentEngineFactory
 
+pytestmark = pytest.mark.usefixtures("immediate_shortcut_read")
+
 Entry = Literal["typed", "candidate"]
 PlaceDrift = Literal["session", "folder"]
 

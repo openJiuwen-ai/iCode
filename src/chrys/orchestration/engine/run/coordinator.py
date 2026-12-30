@@ -55,6 +55,7 @@ from chrys.orchestration.engine.execution import (
     PreAdmissionPreparationTracker,
     PromptAdmissionScope,
     RetryInput,
+    RunSubmission,
 )
 from chrys.orchestration.engine.loader import AgentLoader
 from chrys.orchestration.engine.run import sub_agent_coordination
@@ -316,9 +317,9 @@ class TurnCoordinator:
         """Clear the visible run task after shutdown has drained or cancelled it."""
         self._turn_state.lease.release_run_task()
 
-    async def wait_for_run_task(self) -> None:
-        """Wait for the active run-task chain, preserving task failure semantics."""
-        await self._turn_state.lease.observe_run_task_chain(propagate_inner_cancel=True)
+    async def wait_for_run_task(self, submission: RunSubmission | None = None) -> None:
+        """Wait for the active or submitted run-task chain, preserving task failure semantics."""
+        await self._turn_state.lease.observe_run_task_chain(propagate_inner_cancel=True, submission=submission)
         await self._turn_state.lease.settle_notifications()
 
     @property
@@ -465,7 +466,9 @@ class TurnCoordinator:
         while True:
             await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)
             preparation = preparation_tracker.preparation
-            if self._current.loaded is None:
+            if self._current.loaded is None or (
+                self._session.session_id is None and self._permits.active_session_deleted
+            ):
                 if self._turn_state.lease.prompt_admission_closed:
                     await self._wait_for_pre_admission_gate(
                         self._turn_state.lease.wait_for_prompt_admission_open,
@@ -478,6 +481,7 @@ class TurnCoordinator:
                         message="Engine not started",
                         display_message=_COORDINATOR_ENGINE_NOT_STARTED.bind(),
                         session_id=self._session.session_id,
+                        refused_input="prompt",
                     )
                 )
                 if preparation is not None:
@@ -485,7 +489,7 @@ class TurnCoordinator:
                 return False
 
             # A run is in-flight — FSM covers RUNNING, PENDING_RETRY, and
-            # AWAITING_SUB_AGENTS (parent task pinned on a sub-agent's
+            # AWAITING_SUB_AGENTS (parent task pinned on a subagent's
             # ``pending_decision`` future). Gate on the FSM so the intent
             # travels with the state contract, not with the executor's
             # ``_running`` implementation detail — a new state that should
@@ -695,6 +699,7 @@ class TurnCoordinator:
                 # Retry must find it even before preparation has populated history.
                 self._turn_state.set_current_input(send_text, contents, event.timestamp)
                 self._queue_prompt_hook_reminders(decision, injected=False)
+                self._turn_state.lease.record_admitted_task(event)
                 event.started_turn = True
                 return True
 
@@ -732,6 +737,7 @@ class TurnCoordinator:
             self._turn_state.set_current_input(send_text, contents, event.timestamp)
             self._fsm.try_transition(Trigger.USER_MESSAGE)
             self._queue_prompt_hook_reminders(decision, injected=False)
+            self._turn_state.lease.record_admitted_task(event)
             event.started_turn = True
             return True
         finally:
@@ -783,8 +789,8 @@ class TurnCoordinator:
     async def on_user_interrupt(self, event: UserInterrupt) -> None:
         """Handle user interrupt.
 
-        Cascades to every live sub-agent controller first so paused
-        sub-agents resolve via the cascade-abort branch (otherwise their
+        Cascades to every live subagent controller first so paused
+        subagents resolve via the cascade-abort branch (otherwise their
         ``pending_decision`` future would keep their ``_invoke``
         coroutine pinned forever and the subsequent task cancel below
         would leak). The interrupt is bound to the exact run task before that
@@ -810,12 +816,17 @@ class TurnCoordinator:
         executor = self._current.loaded.bindings if self._current.loaded is not None else None
         interrupt_task = self._turn_state.lease.run_task
         event.accepted = True
+        lease = self._turn_state.lease
+        withdrawn_note = None
+        if lease.pending_retry.owner_admission_id is not None:
+            withdrawn_note = lease.clear_pending_retry(outcome=PreparationOutcome.DROPPED).retry.note_message_id
+            self._fsm.try_transition(Trigger.RETRY_WITHDRAWN)
         self._trajectory_recorder.interrupt_requested_soon()
         if executor is not None:
             # Latched for the run task before any wait: a pass not yet running never starts, and
             # one a steer gives up meanwhile (its cause stays STEER) ends the turn instead of going on.
             self._turn_state.lease.request_pre_executor_interrupt(interrupt_task)
-            # Invalidate the active parent pass synchronously BEFORE awaiting sub-agent cascade,
+            # Invalidate the active parent pass synchronously BEFORE awaiting subagent cascade,
             # preserving any already-latched STEER cause while blocking all descendant commits.
             executor.backend.invalidate_active(AbortCause.USER_CANCEL.value)
         if self._current.loaded is not None and self._current.loaded.sub_agent_tools is not None:
@@ -828,6 +839,15 @@ class TurnCoordinator:
             and (handle := executor.backend.active_handle) is not None
         ):
             await executor.backend.abort(handle, AbortCause.USER_CANCEL)
+        if withdrawn_note is not None:
+            await self._bus.publish(
+                Error(
+                    code="retry_withdrawn",
+                    message="Queued retry cancelled.",
+                    session_id=self._session.session_id,
+                    note_message_id=withdrawn_note,
+                )
+            )
         self.schedule_user_interrupt_hook()
 
     async def on_user_retry(self, event: UserRetry) -> None:
@@ -1337,7 +1357,7 @@ class TurnCoordinator:
         await sub_agent_coordination.on_sub_agent_abort(self._current, event)
 
     async def on_sub_agent_paused(self, event: InvocationPaused) -> None:
-        """Track a newly paused sub-agent and drive FSM / marker.
+        """Track a newly paused subagent and drive FSM / marker.
 
         Idempotent on the paused set — if the same id arrives twice
         (controller re-publishes after retry exhaustion, for example)
@@ -1348,7 +1368,7 @@ class TurnCoordinator:
         before the parent's task was cancelled and ``_post_run`` ran),
         drop the event silently rather than re-inserting a marker on top
         of an already-terminal ``interrupted``/``error`` marker.  The
-        parent invariant ("parent run ends only after all sub-agents
+        parent invariant ("parent run ends only after all subagents
         resolve") should make this unreachable, but defense in depth
         keeps history well-formed if that invariant ever breaks.
         """
@@ -1362,7 +1382,7 @@ class TurnCoordinator:
     ) -> None:
         """Common handler — retry/abort/cascade all remove the invocation from the paused set.
 
-        FSM transitions only on the N→0 edge (last paused sub-agent
+        FSM transitions only on the N→0 edge (last paused subagent
         resolved).  Marker is updated or stripped accordingly.
         """
         await sub_agent_coordination.on_sub_agent_unpaused(

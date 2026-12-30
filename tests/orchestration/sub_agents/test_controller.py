@@ -2,7 +2,7 @@
 
 """Unit tests for :class:`KernelSubAgentPolicy`.
 
-The controller is the heart of per-sub-agent pause/retry semantics, so
+The controller is the heart of per-subagent pause/retry semantics, so
 we exercise it against a stub ``Agent`` that lets each test drive the
 exact failure sequence it needs (stall exhaustion, framework exception,
 user retry, user abort, global cascade abort, concurrency).
@@ -134,11 +134,11 @@ async def test_happy_path_runs_once_and_returns_text():
     [
         (
             Content.from_uri("data:image/png;base64,QUJD", media_type="image/png"),
-            "Sub-agent returned image output.",
+            "Subagent returned image output.",
         ),
         (
             Content.from_hosted_file("file-1", media_type="text/csv", name="report.csv"),
-            "Sub-agent returned artifact output.",
+            "Subagent returned artifact output.",
         ),
     ],
 )
@@ -183,7 +183,7 @@ async def test_failed_hosted_structured_output_is_not_promoted_to_success() -> N
 
     assert output.startswith("Error: ")
     assert "returned no output" in output
-    assert output != "Sub-agent returned image output."
+    assert output != "Subagent returned image output."
 
 
 @pytest.mark.asyncio
@@ -201,7 +201,7 @@ async def test_terminal_hosted_image_output_overrides_stale_status(provider_stat
 
     output = await controller.run()
 
-    assert output == "Sub-agent returned image output."
+    assert output == "Subagent returned image output."
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -432,7 +432,7 @@ async def test_a_failure_ends_the_child_where_no_card_could_pause_it(tmp_path: P
 
     result = await ctrl.run()
 
-    assert result.startswith("Error: sub-agent 'Explore' failed — ")
+    assert result.startswith("Error: subagent 'Explore' failed — ")
     assert "401 auth failed" in result
     assert ctrl.status == SubAgentStatus.ABORTED
     assert ctrl.policy.failure_reason == SubAgentFailureReason.FRAMEWORK_EXC
@@ -466,7 +466,7 @@ async def test_framework_exception_pauses_immediately():
     # Abort it so the task can exit.
     assert ctrl.request_abort() is True
     result = await run_task
-    assert result.startswith("Error: sub-agent 'Explore' aborted by user")
+    assert result.startswith("Error: subagent 'Explore' aborted by user")
     assert ctrl.status == SubAgentStatus.ABORTED
 
 
@@ -539,7 +539,7 @@ async def test_stream_stall_pause_message_uses_readable_cause():
 
     assert ctrl.request_abort() is True
     result = await run_task
-    assert result.startswith("Error: sub-agent 'Explore' aborted by user")
+    assert result.startswith("Error: subagent 'Explore' aborted by user")
     assert ctrl.status == SubAgentStatus.ABORTED
 
 
@@ -716,7 +716,7 @@ async def test_retry_from_pause_continues_after_completed_tool_work():
 
 @pytest.mark.asyncio
 async def test_retry_from_pause_replays_prompt_when_no_work_completed():
-    """If a sub-agent fails before completed work, Retry removes the orphan prompt and replays it."""
+    """If a subagent fails before completed work, Retry removes the orphan prompt and replays it."""
     bus = EventBus()
     session = AgentSession()
 
@@ -752,7 +752,7 @@ async def test_retry_from_pause_replays_prompt_when_no_work_completed():
 
 @pytest.mark.asyncio
 async def test_seed_prompt_carries_a_stable_analytics_item_id():
-    """The sub-agent's first user message is a persisted context item with analytics identity."""
+    """The subagent's first user message is a persisted context item with analytics identity."""
     bus = EventBus()
     session = AgentSession()
     agent = _ScriptedAgent(outcomes=["done"])
@@ -771,7 +771,7 @@ async def test_seed_prompt_carries_a_stable_analytics_item_id():
 
 
 def test_snapshot_restore_rolls_back_sub_agent_history_and_compressions():
-    """Sub-agent transient retry rollback mirrors the main executor's history rollback."""
+    """Subagent transient retry rollback mirrors the main executor's history rollback."""
     bus = EventBus()
     session = AgentSession()
     ctrl = _make_controller(_ScriptedAgent(outcomes=[]), bus, session=session)
@@ -802,7 +802,7 @@ def test_snapshot_restore_rolls_back_sub_agent_history_and_compressions():
 
 
 def test_snapshot_restore_rolls_back_compaction_anchor_state():
-    """Exclusion anchors ride the sub-agent retry snapshot with history.
+    """Exclusion anchors ride the subagent retry snapshot with history.
 
     A Phase-4 commit inside the rolled-back attempt records anchors for
     messages the rollback then removes; without restoring the anchor list
@@ -1000,7 +1000,7 @@ async def test_abort_from_pause_returns_error_string_to_parent():
     ctrl.request_abort()
 
     result = await run_task
-    assert result.startswith("Error: sub-agent 'Explore' aborted by user")
+    assert result.startswith("Error: subagent 'Explore' aborted by user")
     assert "nope" in result
     assert ctrl.status == SubAgentStatus.ABORTED
 
@@ -1064,7 +1064,7 @@ async def test_local_wire_stall_raises_directly_into_pause_flow():
 
     assert ctrl.request_abort() is True
     result = await run_task
-    assert result.startswith("Error: sub-agent 'Explore' aborted by user")
+    assert result.startswith("Error: subagent 'Explore' aborted by user")
 
 
 @pytest.mark.asyncio
@@ -1244,7 +1244,7 @@ async def test_cascade_abort_mid_run_cancels_live_task_and_publishes_event():
     """User-initiated cascade_abort() on a running controller should:
 
     1. Cancel the live ``agent.run()`` task directly (so long-running
-       sub-agents stop immediately without waiting for parent task
+       subagents stop immediately without waiting for parent task
        cancellation to propagate — the parent has no enclosing task in
        the streaming executor path).
     2. Publish :class:`InvocationCascadeAborted` (because the cancel WAS
@@ -1605,7 +1605,7 @@ async def test_concurrent_controllers_pause_independently():
     assert result_a == "A succeeds"
     assert ctrl_a.status == SubAgentStatus.COMPLETED
 
-    assert result_b.startswith("Error: sub-agent 'Plan' aborted by user")
+    assert result_b.startswith("Error: subagent 'Plan' aborted by user")
     assert "B fails" in result_b
     assert ctrl_b.status == SubAgentStatus.ABORTED
 
@@ -1754,7 +1754,7 @@ async def test_empty_text_response_returns_error_string():
     agent = _ScriptedAgent(outcomes=[""])
     ctrl = _make_controller(agent, bus)
     result = await ctrl.run()
-    assert result.startswith("Error: sub-agent '")
+    assert result.startswith("Error: subagent '")
     assert "returned no output" in result
     assert ctrl.status == SubAgentStatus.COMPLETED
 

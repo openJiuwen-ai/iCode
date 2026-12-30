@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Tests for sub-agent LLM client construction."""
+"""Tests for subagent LLM client construction."""
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ async def test_register_propagates_cancel_received_during_rollback() -> None:
 
 
 async def test_sub_agent_register_passes_child_and_parent_session_ids_to_client() -> None:
-    """Sub-agent LLM requests should use a child session and expose the parent."""
+    """Subagent LLM requests should use a child session and expose the parent."""
     profile = AgentProfile(
         name="Explore",
         instructions="Investigate.",
@@ -107,7 +107,7 @@ async def test_sub_agent_register_passes_child_and_parent_session_ids_to_client(
         assert generator._session_id == expected_last_words_session_id
         assert generator._session_id != child_session_id
         assert generator._parent_session_id == "sess-123"
-        # Sub-agent Phase-4 side calls report spend through the same sink.
+        # Subagent Phase-4 side calls report spend through the same sink.
         assert generator._report_usage is side_usage_sink
     finally:
         await tools.cleanup()
@@ -124,7 +124,7 @@ async def test_sub_agent_run_options_come_from_sub_agent_model_profile(
     sub_provider: str,
     sub_chat_options: str,
 ) -> None:
-    """Sub-agent options must not inherit parent continuation/storage settings."""
+    """Subagent options must not inherit parent continuation/storage settings."""
     import chrys.orchestration.sub_agents.tools as sub_agent_module
 
     profile = AgentProfile(
@@ -222,7 +222,7 @@ async def test_sub_agent_run_options_come_from_sub_agent_model_profile(
 
 
 async def test_concurrent_sub_agent_invocations_get_distinct_route_sessions() -> None:
-    """Same-tool concurrent sub-agent calls should not share one route session."""
+    """Same-tool concurrent subagent calls should not share one route session."""
     import chrys.orchestration.sub_agents.tools as sub_agent_module
 
     profile = AgentProfile(
@@ -306,12 +306,12 @@ async def test_concurrent_sub_agent_invocations_get_distinct_route_sessions() ->
         ("claude-opus-5-5", "claude-opus-4-7", "", False),
         ("claude-opus-5-5", "claude-opus-5-5", '{"thinking": {"type": "disabled"}}', False),
     ],
-    ids=["sub-agent-model-binds", "parent-model-binds", "sub-agent-thinking-disabled"],
+    ids=["subagent-model-binds", "parent-model-binds", "subagent-thinking-disabled"],
 )
 async def test_sub_agent_warns_once_when_its_on_demand_mcp_tools_can_unbind_its_thinking(
     caplog: pytest.LogCaptureFixture, parent_model_id: str, sub_model_id: str, sub_chat_options: str, warned: bool
 ) -> None:
-    """The sub-agent's own model, chat options and connected servers decide the warning."""
+    """The subagent's own model, chat options and connected servers decide the warning."""
     servers = [
         MCPServerConfig(name=name, transport="stdio", command="unused", use_progressive_disclosure=True)
         for name in ("alpha", "down", "beta")
@@ -368,7 +368,7 @@ async def test_sub_agent_warns_once_when_its_on_demand_mcp_tools_can_unbind_its_
 
 
 async def test_sub_agent_hands_its_servers_cwd_and_the_session_folder_to_the_mcp_adapter() -> None:
-    """The sub-agent shell passes the session folder; ``cwd`` is resolved against it in the connection cache."""
+    """The subagent shell passes the session folder; ``cwd`` is resolved against it in the connection cache."""
     profile = AgentProfile(
         name="Explore",
         instructions="Investigate.",

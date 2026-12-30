@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.io.result_content import extract_result_images
 from chrys.foundation.tool_execution_stamp import write_execution_stamp
+from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE
 from chrys.foundation.tool_result_metadata import (
     SHELL_BACKGROUND_TASK_METADATA_KEY,
     TOOL_ERROR_KIND_METADATA_KEY,
@@ -182,6 +183,13 @@ async def review_tool_result(
         write_execution_stamp(context.metadata, context.arguments, outcome="ok", error_kind=None)
         return ReviewedToolResult(call.result_text, call.result_text, [], metadata)
     structured_failed = tool_result_metadata_failure_state(metadata) is True
+    # The requested path may have been redirected by a hook or approval.
+    # Preserve the effective path independently of the capped execution stamp.
+    # A withheld result drops it along with other output metadata.
+    if call.kind == KIND_FILESYSTEM_WRITE and metadata.get("file_bytes_changed") is True and not structured_failed:
+        path = call.args.get("path")
+        if isinstance(path, str) and path:
+            metadata["file_changed_path"] = path
     card_text, model_text, _ = await fire_after_tool_hooks(
         call=call,
         context=context,

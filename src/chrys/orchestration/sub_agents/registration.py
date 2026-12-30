@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Which of a profile's sub-agent references become tools, shared by the chat and workflow builders."""
+"""Which of a profile's subagent references become tools, shared by the chat and workflow builders."""
 
 from __future__ import annotations
 

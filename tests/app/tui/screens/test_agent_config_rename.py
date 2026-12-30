@@ -196,7 +196,7 @@ async def test_agent_config_staged_rename_keeps_original_subagent_ref_selectable
         await pilot.pause()
         await _wait_for_hydrated(screen, pilot)
 
-        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await _activate_agent_config_tab(screen, pilot, "subagents")
         await _wait_for_selectors(screen, pilot, "#sa-profile-0")
         select = screen.query_one("#sa-profile-0", Select)
         # SubAgentCard.get_config() falls back to its seed profile name when
@@ -207,7 +207,7 @@ async def test_agent_config_staged_rename_keeps_original_subagent_ref_selectable
             lambda: select.value == "Child",
             pilot=pilot,
             timeout=_DEFAULT_WAIT_TIMEOUT,
-            description="sub-agent select reflects staged-rename original name",
+            description="subagent select reflects staged-rename original name",
         )
         assert select.value == "Child"
 
@@ -370,7 +370,7 @@ async def test_agent_config_save_persists_retargeted_subagent_refs_after_rename(
             ),
             pilot=pilot,
             timeout=_DEFAULT_WAIT_TIMEOUT,
-            description="renamed sub-agent refs persisted",
+            description="renamed subagent refs persisted",
         )
 
     parent = registry.get("parent")

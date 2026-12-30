@@ -128,7 +128,7 @@ def test_completion_labels_localize_without_changing_values() -> None:
         "instructions",
         "tools",
         "plugins",
-        "sub-agents",
+        "subagents",
         "skills",
         "mcp",
         "memory",

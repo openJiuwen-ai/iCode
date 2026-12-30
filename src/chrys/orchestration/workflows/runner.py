@@ -278,6 +278,7 @@ class WorkflowRunner:
         self._deadline_task: asyncio.Task[None] | None = None
         self._worker_watch: asyncio.Task[None] | None = None
         self._run_validity_latch = ExecutionValidityLatch(resources.parent_validity)
+        self._worker.run_validity = self._run_validity_latch.validity
 
     @property
     def run_id(self) -> str:
@@ -403,7 +404,7 @@ class WorkflowRunner:
             self._reason = reason
             self._cause = _CANCEL_CAUSES.get(reason, AbortCause.USER_CANCEL)
             # Invalidate the run latch synchronously before queueing the scheduler
-            # input so live nodes and their sub-agents cannot commit while waiting
+            # input so live nodes and their subagents cannot commit while waiting
             # for the scheduler lock.
             self._run_validity_latch.invalidate(self._cause.value)
             self._cancel_task = self._spawn(self._feed(self._scheduler.cancel))
@@ -538,7 +539,8 @@ class WorkflowRunner:
                 case NodeStateChanged():
                     await self._on_state(decision)
                 case Activate():
-                    self._spawn(self._activate(decision))
+                    if self.accepts_input:
+                        self._spawn(self._activate(decision))
                 case EvaluateOutgoing():
                     self._spawn(self._evaluate_outgoing(decision))
                 case EvaluateLoopUntil():
@@ -697,6 +699,8 @@ class WorkflowRunner:
             parent_loop = self._graph.nodes[ref.node_id].parent_loop
             if parent_loop is not None and not await self._await_loop_rollback(make_activation_id(parent_loop, 1)):
                 return
+            if not self.accepts_input:
+                return
             if decision.kind == KIND_PYTHON:
                 if decision.value is None:
                     raise RuntimeError("Activating a Python or agent node requires an input value.")
@@ -721,6 +725,8 @@ class WorkflowRunner:
 
     async def _run_python(self, ref: AttemptRef, value: WorkflowValue) -> None:
         if not await self._write_input(ref, {"value": value_to_wire(value)}):
+            return
+        if not self.accepts_input:
             return
         node = self._graph.nodes[ref.node_id]
         try:
@@ -1252,7 +1258,9 @@ class WorkflowRunner:
     def _forget(self, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)
         if task.cancelled():
-            if self._terminal is None:
+            # A worker dispatch can observe invalidation before the scheduler
+            # publishes cancellation. The cancellation publisher itself must finish.
+            if self._terminal is None and (self._cause is None or task is self._cancel_task):
                 self._unexpected_failure("run task was unexpectedly cancelled")
             return
         exc = task.exception()

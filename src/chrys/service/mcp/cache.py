@@ -6,9 +6,9 @@ The cache stores successful, connected Chrys MCPTool instances and hands each
 consumer fresh ``FunctionTool`` wrappers.  Sharing the live
 transport avoids repeated MCP connect/list latency across agent rebuilds while
 keeping wrapper-level mutable state, such as approval mode counters, isolated
-per parent or sub-agent consumer.
+per parent or subagent consumer.
 
-Native parent/sub-agent MCP configs can share one session. Bound servers are private to each build and consumer.
+Native parent/subagent MCP configs can share one session. Bound servers are private to each build and consumer.
 Stateful servers may therefore observe interleaved requests from multiple
 agents; add a per-server opt-out only if a real server needs isolation.
 The likely shape of that opt-out is a profile flag such as
@@ -19,7 +19,7 @@ server-side client session across independent agents.
 
 A manual reload opens one refresh round (:meth:`MCPConnectionCache.begin_refresh`).
 Every key the rebuild asks for that already has a connection gets one fresh
-attempt, shared by the main agent and its sub-agents. Old leases keep working
+attempt, shared by the main agent and its subagents. Old leases keep working
 meanwhile: the candidate stays beside the entry it would replace until the
 rebuild commits, and an aborted round closes it and leaves the entry in place.
 Ordinary rebuilds open no round and reuse live connections as before.

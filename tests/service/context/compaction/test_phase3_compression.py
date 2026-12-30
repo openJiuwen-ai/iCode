@@ -480,7 +480,7 @@ async def test_p3_clamp_skips_interior_marker_protects_current_work(status_kind:
     """§4.1 P3 clamp: a crash-leftover interior marker inside the current real
     turn is never folded — current-task work survives while the real previous
     turn still folds.  Health is STATUS_MARKERS-driven, so the paused
-    awaiting-sub-agents cluster behaves identically."""
+    awaiting-subagents cluster behaves identically."""
     state: dict = {"messages": [], "compressed_msgs": [], "turn_counter": 0}
     state["messages"].append(_user("Turn 1 request " + "x " * 1500))
     state["messages"].append(_assistant_text("Turn 1 answer " + "y " * 1500))

@@ -972,11 +972,11 @@ def _continuation_poll_nodes(nodes: list[_ResolvedNode]) -> list[_ResolvedNode]:
 
 @dataclass(frozen=True, slots=True)
 class _Suspensions:
-    """A turn's paired suspensions and the time each deducts from the sub-agent call it paused."""
+    """A turn's paired suspensions and the time each deducts from the subagent call it paused."""
 
     nodes: list[_ResolvedNode]
     deductions: dict[str, list[Interval]]
-    """Suspended intervals by the node id of the sub-agent call they fall in."""
+    """Suspended intervals by the node id of the subagent call they fall in."""
     exact: bool
 
 
@@ -1058,7 +1058,7 @@ def _suspension_nodes(
         if len(candidates) == 1:
             deductions[candidates[0].node_id].append((start.monotonic_ns, terminal.monotonic_ns))
         elif len(candidates) > 1:
-            diagnostics.append("turn suspension overlaps multiple open sub-agent boundaries")
+            diagnostics.append("turn suspension overlaps multiple open subagent boundaries")
             exact = False
     if resume_index < len(resumed):
         diagnostics.append("turn.resumed has no preceding suspension")

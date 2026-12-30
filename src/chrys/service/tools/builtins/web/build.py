@@ -2,7 +2,7 @@
 
 """Assemble one agent build's web tools, before exposing any of them.
 
-Every build path (the main agent, sub-agents and workflow nodes) calls
+Every build path (the main agent, subagents and workflow nodes) calls
 ``assemble_web_tools`` once and hands the result to the tool registry, its
 pass-start hooks, the MCP name reservation and the final name check.
 """

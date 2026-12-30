@@ -53,7 +53,7 @@ _ICONS = {
 class SubAgentList(ScrollView, can_focus=False):
     """Paint just the viewport, ticking only its active prefix while the page is visible."""
 
-    COMPONENT_CLASSES: ClassVar[set[str]] = {"sub-agents--active", "sub-agents--hover", "sub-agents--muted"}
+    COMPONENT_CLASSES: ClassVar[set[str]] = {"subagents--active", "subagents--hover", "subagents--muted"}
 
     DEFAULT_CSS = """
     SubAgentList {
@@ -68,9 +68,9 @@ class SubAgentList(ScrollView, can_focus=False):
         overflow-x: hidden;
         background: transparent;
     }
-    SubAgentList > .sub-agents--active { color: $warning; }
-    SubAgentList > .sub-agents--hover { background: $primary 30%; }
-    SubAgentList > .sub-agents--muted { color: $text-muted; }
+    SubAgentList > .subagents--active { color: $warning; }
+    SubAgentList > .subagents--hover { background: $primary 30%; }
+    SubAgentList > .subagents--muted { color: $text-muted; }
     """
 
     def __init__(self, *, locale_controller: LocaleController | None = None) -> None:
@@ -150,16 +150,16 @@ class SubAgentList(ScrollView, can_focus=False):
         if not self.virtual_size.height and y == height // 2:
             text = elide_end(self._text((_IDLE if self._rows else _EMPTY).bind()), width)
             label = " " * max(0, (width - cell_len(text)) // 2) + text
-            return Strip([Segment(label, self.get_component_rich_style("sub-agents--muted"))]).adjust_cell_length(
+            return Strip([Segment(label, self.get_component_rich_style("subagents--muted"))]).adjust_cell_length(
                 width, base
             )
         if not 0 <= index < self.virtual_size.height:
             return Strip.blank(width, base)
         run = self._rows[index]
         if run.run_id == self._hovered:
-            base += self.get_component_rich_style("sub-agents--hover").background_style
+            base += self.get_component_rich_style("subagents--hover").background_style
         base += Style.from_meta({"sub_agent": run.run_id})
-        active = Style(color=self.get_component_rich_style("sub-agents--active").color)
+        active = Style(color=self.get_component_rich_style("subagents--active").color)
         muted = Style(dim=True)
         icon = "○" if run.cancel_source == "parent" else _ICONS[run.status]
         tint = (
