@@ -1,0 +1,47 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        openssh-server \
+        git \
+        ca-certificates \
+        tar \
+        gzip \
+        curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /bin/bash --uid 1000 dev \
+    && usermod -p '*' dev \
+    && install -d -o root -g root -m 0755 /run/sshd \
+    && install -d -o dev -g dev -m 0700 /home/dev/.ssh \
+    && ssh-keygen -A
+
+RUN printf '%s\n' \
+    'Port 22' \
+    'AddressFamily inet' \
+    'ListenAddress 0.0.0.0' \
+    'HostKey /etc/ssh/ssh_host_rsa_key' \
+    'HostKey /etc/ssh/ssh_host_ecdsa_key' \
+    'HostKey /etc/ssh/ssh_host_ed25519_key' \
+    'PermitRootLogin no' \
+    'PasswordAuthentication no' \
+    'KbdInteractiveAuthentication no' \
+    'PubkeyAuthentication yes' \
+    'AuthorizedKeysFile .ssh/authorized_keys' \
+    'UsePAM no' \
+    'AllowTcpForwarding no' \
+    'AllowStreamLocalForwarding no' \
+    'AllowAgentForwarding no' \
+    'X11Forwarding no' \
+    'GatewayPorts no' \
+    'PermitTunnel no' \
+    'PrintMotd no' \
+    'Subsystem sftp internal-sftp' \
+    > /etc/ssh/sshd_config
+
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod 0755 /usr/local/bin/entrypoint.sh
+
+EXPOSE 22
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

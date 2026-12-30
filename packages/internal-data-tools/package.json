@@ -1,0 +1,46 @@
+{
+  "name": "@icode-teams/internal-data-tools",
+  "license": "Apache-2.0",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./git": {
+      "types": "./src/git.ts",
+      "default": "./src/git.ts"
+    },
+    "./sql": {
+      "types": "./src/sql.ts",
+      "default": "./src/sql.ts"
+    },
+    "./icode-session": {
+      "types": "./src/icode-session.ts",
+      "default": "./src/icode-session.ts"
+    },
+    "./hook-registration": {
+      "types": "./src/hook-registration.ts",
+      "default": "./src/hook-registration.ts"
+    },
+    "./journal": {
+      "types": "./src/journal.ts",
+      "default": "./src/journal.ts"
+    },
+    "./repository-discovery": {
+      "types": "./src/repository-discovery.ts",
+      "default": "./src/repository-discovery.ts"
+    },
+    "./call-channel": {
+      "types": "./src/call-channel.ts",
+      "default": "./src/call-channel.ts"
+    },
+    "./cli": {
+      "types": "./src/cli.ts",
+      "default": "./src/cli.ts"
+    },
+    "./status-page": {
+      "types": "./src/status-page.ts",
+      "default": "./src/status-page.ts"
+    }
+  }
+}

@@ -1,0 +1,713 @@
+[
+  {
+    "implementation": "business/domain/agent-adapter-icode/src/client/work-launch.ts",
+    "consumers": [
+      "business/domain/agent-adapter-icode/src/client/index.ts",
+      "business/domain/agent-adapter-icode/src/client/work-preview.ts"
+    ]
+  },
+  {
+    "implementation": "business/foundation/agent-execution/src/client/reported-sessions.ts",
+    "consumers": [
+      "business/foundation/agent-execution/src/client/work-launch.ts"
+    ]
+  },
+  {
+    "implementation": "business/foundation/agent-execution/src/client/work-launch.ts",
+    "consumers": [
+      "business/foundation/agent-execution/src/client/index.ts"
+    ]
+  },
+  {
+    "implementation": "business/foundation/agent-execution/src/client/work-validation.ts",
+    "consumers": [
+      "business/foundation/agent-execution/src/client/work-launch.ts"
+    ]
+  },
+  {
+    "implementation": "business/domain/team-collaboration/src/client/project-work-cli.ts",
+    "consumers": [
+      "business/domain/team-collaboration/src/client/assistant-scope.ts",
+      "business/domain/team-collaboration/src/client/index.ts",
+      "business/domain/team-collaboration/src/client/pack.ts"
+    ]
+  },
+  {
+    "implementation": "business/domain/team-collaboration/src/client/project-work.ts",
+    "consumers": [
+      "business/domain/team-collaboration/src/client/icode-entry.ts",
+      "business/domain/team-collaboration/src/client/index.ts"
+    ]
+  },
+  {
+    "implementation": "business/domain/team-collaboration/src/service/delivery/service.ts",
+    "consumers": [
+      "business/domain/team-collaboration/src/service/delivery/module.ts"
+    ]
+  },
+  {
+    "implementation": "business/domain/team-collaboration/src/service/mission.ts",
+    "consumers": [
+      "business/domain/team-collaboration/src/service/delivery/service.ts"
+    ]
+  },
+  {
+    "implementation": "business/domain/team-collaboration/src/service/project-work.ts",
+    "consumers": [
+      "business/domain/team-collaboration/src/service/index.ts"
+    ]
+  },
+  {
+    "implementation": "business/foundation/account-access/src/management/device-claim-access.ts",
+    "implements": [
+      "business/foundation/account-access/src/contract.ts"
+    ],
+    "consumers": [
+      "console/src/assembly/access.ts"
+    ]
+  },
+  {
+    "implementation": "business/foundation/account-access/src/management/management-identity-client.ts",
+    "consumers": [
+      "console/src/assembly/management.ts"
+    ]
+  },
+  {
+    "implementation": "business/foundation/account-access/src/management/management-projection.ts",
+    "implements": [
+      "business/foundation/account-access/src/contract.ts"
+    ],
+    "consumers": [
+      "console/src/assembly/context.ts"
+    ]
+  },
+  {
+    "implementation": "business/foundation/team-groups/src/management/management-projection.ts",
+    "implements": [
+      "business/foundation/team-groups/src/contract.ts"
+    ],
+    "consumers": [
+      "console/src/assembly/context.ts"
+    ]
+  },
+  {
+    "implementation": "engineering/release/src/actions-evidence.ts",
+    "consumers": [
+      "engineering/release/main-candidate.ts",
+      "engineering/release/main-latest.ts",
+      "engineering/release/publish-main-versions.ts",
+      "engineering/release/restore-publication-plan.ts",
+      "operations/applications/deployment/promote-release.ts",
+      "operations/applications/deployment/src/main-recovery-evidence.ts",
+      "operations/applications/deployment/src/main-run-evidence.ts"
+    ]
+  },
+  {
+    "implementation": "engineering/release/src/artifact-delivery.ts",
+    "implements": [
+      "engineering/release/contracts/artifact-delivery.ts"
+    ],
+    "consumers": [
+      "console/src/assembly/context.ts"
+    ]
+  },
+  {
+    "implementation": "engineering/release/src/deployment-migration.ts",
+    "implements": [
+      "engineering/release/contracts/deployment-migration.ts"
+    ],
+    "consumers": [
+      "operations/applications/deployment/install/business/deploy.ts"
+    ]
+  },
+  {
+    "implementation": "engineering/release/src/environment-release-store.ts",
+    "consumers": [
+      "engineering/release/main-candidate.ts",
+      "operations/applications/deployment/promote-release.ts"
+    ]
+  },
+  {
+    "implementation": "engineering/release/src/environment-releases.ts",
+    "consumers": [
+      "console/src/assembly/deployment.ts",
+      "engineering/release/environment-release.ts",
+      "engineering/release/src/environment-release-store.ts",
+      "engineering/release/src/main-release-selection.ts",
+      "engineering/release/src/npm-release-catalog.ts",
+      "operations/applications/deployment/acceptance/promotion.ts",
+      "operations/applications/deployment/install/server/production-admission.ts",
+      "operations/applications/deployment/promote-release.ts",
+      "operations/applications/deployment/src/candidate-admission.ts",
+      "operations/applications/deployment/src/deployment-catalog.ts",
+      "operations/applications/deployment/src/runtime/bootstrap-install-plan.ts"
+    ]
+  },
+  {
+    "implementation": "engineering/release/src/main-candidate.ts",
+    "implements": [
+      "engineering/release/contracts/main-candidate.ts"
+    ],
+    "consumers": [
+      "engineering/release/environment-release.ts",
+      "engineering/release/main-candidate.ts",
+      "engineering/release/main-latest.ts",
+      "engineering/release/src/environment-release-store.ts",
+      "engineering/release/src/environment-releases.ts",
+      "engineering/release/src/main-release-selection.ts",
+      "operations/applications/deployment/install/business/deploy-business.ts",
+      "operations/applications/deployment/install/business/remote.ts",
+      "operations/applications/deployment/install/server/production-admission.ts",
+      "operations/applications/deployment/main-environment.ts",
+      "operations/applications/deployment/promote-release.ts",
+      "operations/applications/deployment/src/candidate-admission.ts",
+      "operations/applications/deployment/src/deployment-catalog.ts",
+      "operations/applications/deployment/src/main-acceptance.ts",
+      "operations/applications/deployment/src/main-client-upgrade.ts"
+    ]
+  },
+  {
+    "implementation": "engineering/release/src/main-confirmation.ts",
+    "consumers": [
+      "engineering/release/confirm-main.ts",
+      "operations/applications/deployment/delivery.ts"
+    ]
+  },
+  {
+    "implementation": "engineering/release/src/plugin-retirement.ts",
+    "implements": [
+      "engineering/release/contracts/plugin-retirement.ts"
+    ],
+    "consumers": [
+      "console/src/assembly/overview.ts",
+      "engineering/release/main-candidate.ts",
+      "engineering/release/plugin-catalog.ts",
+      "engineering/release/src/main-candidate.ts",
+      "framework/client/installation/src/client-install.ts",
+      "framework/client/installation/src/install-plan-plugins.ts",
+      "framework/client/integrations/control/src/plugin-retirement.ts",
+      "operations/applications/deployment/environment-validation.ts",
+      "operations/applications/deployment/install/business/spec.ts",
+      "operations/applications/deployment/production-clients.ts",
+      "operations/applications/deployment/src/delivery/client-update-delivery.ts",
+      "operations/applications/deployment/src/delivery/deployment-controller.ts",
+      "operations/applications/deployment/src/delivery/deployment-retirement.ts",
+      "operations/applications/deployment/src/environment-plugins.ts",
+      "operations/applications/deployment/src/runtime/bootstrap-install-plan.ts",
+      "operations/applications/deployment/src/runtime/client-installation-selection.ts",
+      "operations/applications/deployment/test-delivery.ts"
+    ]
+  },
+  {
+    "implementation": "engineering/release/src/product-release.ts",
+    "consumers": [
+      "console/src/assembly/deployment.ts",
+      "engineering/release/main-latest.ts",
+      "engineering/release/publish-products.ts",
+      "engineering/release/src/routes/publication.ts",
+      "operations/applications/deployment/src/candidate-admission.ts",
+      "operations/applications/deployment/src/runtime/bootstrap-install-plan.ts",
+      "operations/applications/deployment/src/verified-delivery.ts"
+    ]
+  },
+  {
+    "implementation": "engineering/release/src/production-archive.ts",
+    "consumers": [
+      "engineering/release/confirm-main.ts",
+      "engineering/release/src/main-confirmation.ts",
+      "engineering/release/src/npm-artifacts.ts",
+      "engineering/release/src/npm-release-catalog.ts",
+      "operations/applications/deployment/install/business/production.ts",
+      "operations/applications/deployment/production-clients.ts",
+      "operations/applications/deployment/sync-production.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/application/src/bound-installation.ts",
+    "consumers": [
+      "engineering/development/project-ui-client.ts",
+      "framework/client/application/src/environment-settings.ts",
+      "framework/client/application/src/prepare-startup.ts",
+      "framework/client/application/src/reinstall-state.ts",
+      "framework/client/cli/src/hooks-deliver.ts",
+      "framework/client/core/src/runtime.ts",
+      "framework/client/gateway/src/server.ts",
+      "framework/client/installation/src/component-runner.ts",
+      "framework/client/installation/src/management/installation.ts",
+      "framework/client/updates/src/installation-state.ts",
+      "framework/client/updates/src/installation.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/application/src/environment-history.ts",
+    "consumers": [
+      "framework/client/application/src/environment-settings.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/application/src/environment-settings.ts",
+    "consumers": [
+      "framework/client/application/src/prepare-startup.ts",
+      "framework/client/installation/src/management/execute.ts",
+      "framework/client/installation/src/startup.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/application/src/environment-state.ts",
+    "consumers": [
+      "framework/client/application/src/environment-history.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/application/src/prepare-startup.ts",
+    "consumers": [
+      "framework/client/installation/src/component-runner.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/application/src/reinstall-state.ts",
+    "consumers": [
+      "framework/client/installation/src/client-install-cli.ts",
+      "framework/client/updates/src/installation.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/application/src/source-cli-launcher.ts",
+    "consumers": [
+      "engineering/development/local-credential.ts",
+      "framework/client/core/src/runtime.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/application/src/startup-configuration.ts",
+    "consumers": [
+      "framework/client/application/src/environment-settings.ts",
+      "framework/client/application/src/prepare-startup.ts",
+      "framework/client/installation/src/management/execute.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/cli/src/installed-management.ts",
+    "consumers": [
+      "framework/client/installation/src/desktop.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/installation/src/builtin-skill-store.ts",
+    "consumers": [
+      "engineering/development/source-plugins.ts",
+      "framework/client/core/src/runtime.ts",
+      "framework/client/installation/src/client-install.ts",
+      "framework/client/installation/src/install-plan-plugins.ts",
+      "framework/client/installation/src/install-rollback.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/installation/src/install-plan.ts",
+    "consumers": [
+      "framework/client/installation/src/client-install.ts",
+      "framework/client/installation/src/install-plan-plugins.ts",
+      "framework/client/updates/src/installation.ts",
+      "operations/applications/deployment/src/delivery/deployment-client-admission.ts",
+      "operations/applications/deployment/src/routes/catalog.ts",
+      "operations/applications/deployment/src/runtime/client-installation-selection.ts",
+      "operations/applications/deployment/src/runtime/deployment-plan.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/installation/src/installer-executor.ts",
+    "consumers": [
+      "framework/client/installation/src/client-update-cli.ts",
+      "framework/client/installation/src/component-runner.ts",
+      "framework/client/installation/src/management/execute.ts",
+      "framework/client/installation/src/startup-update.ts",
+      "framework/client/installation/src/startup.ts",
+      "framework/client/updates/src/client-update-intent.ts",
+      "framework/client/updates/src/installation.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/installation/src/management/execute.ts",
+    "consumers": [
+      "framework/client/application/src/prepare-startup.ts",
+      "framework/client/cli/src/management/commands.ts",
+      "framework/client/installation/src/desktop.ts",
+      "framework/client/installation/src/full-installation-assets.ts",
+      "framework/client/installation/src/management-install.ts",
+      "framework/client/installation/src/startup.ts",
+      "framework/client/updates/src/installation.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/installation/src/product-installation.ts",
+    "consumers": [
+      "framework/client/integrations/control/src/environment-state.ts",
+      "framework/client/integrations/control/src/management.ts",
+      "framework/client/updates/src/client-update-intent.ts",
+      "framework/client/updates/src/installation-state.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/integrations/control/src/environment-state.ts",
+    "consumers": [
+      "framework/client/application/src/environment-state.ts",
+      "framework/client/application/src/reinstall-state.ts",
+      "framework/client/core/src/runtime.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/integrations/control/src/plugin-retirement.ts",
+    "implements": [
+      "operations/applications/deployment/contracts/plugin-retirement.ts"
+    ],
+    "consumers": [
+      "framework/client/core/src/runtime.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/plugins/src/custom-extension-management.ts",
+    "implements": [
+      "framework/client/plugins/contracts/custom-extension.ts"
+    ],
+    "consumers": [
+      "framework/client/core/src/runtime.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/plugins/src/installation-services.ts",
+    "consumers": [
+      "framework/client/application/src/startup-configuration.ts",
+      "framework/client/core/src/runtime.ts",
+      "framework/client/installation/src/install-plan-plugins.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/plugins/src/validation-host.ts",
+    "consumers": [
+      "framework/client/application/src/startup-configuration.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/ui/src/browser-observation.tsx",
+    "consumers": [
+      "framework/client/ui/src/app.tsx",
+      "framework/client/ui/src/client-management/views/plugin-market.tsx",
+      "framework/client/ui/src/client-management/views/settings.tsx",
+      "framework/client/ui/src/components/extension-contribution.tsx",
+      "framework/client/ui/src/extensions/manager.tsx",
+      "framework/client/ui/src/use-client-framework.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/ui/src/notifications.ts",
+    "implements": [
+      "framework/client/ui/src/contracts/notifications.ts"
+    ],
+    "consumers": [
+      "framework/client/ui/src/client-management/components/update-notifications.tsx",
+      "framework/client/ui/src/components/notification-surface.tsx",
+      "framework/client/ui/src/extension-runtime.tsx"
+    ]
+  },
+  {
+    "implementation": "framework/client/ui/src/ui-navigation.ts",
+    "implements": [
+      "framework/client/ui/src/contracts/ui-state.ts"
+    ],
+    "consumers": [
+      "framework/client/ui/src/development-ui.ts",
+      "framework/client/ui/src/extension-runtime.tsx",
+      "framework/client/ui/src/page-registry.ts",
+      "framework/client/ui/src/use-client-framework.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/ui/src/ui-state-runtime.ts",
+    "implements": [
+      "framework/client/ui/src/contracts/ui-state.ts"
+    ],
+    "consumers": [
+      "framework/client/ui/src/extension-runtime.tsx",
+      "framework/client/ui/src/ui-navigation.ts",
+      "framework/client/ui/src/use-client-framework.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/updates/src/daemon-management.ts",
+    "consumers": [
+      "framework/client/daemon/src/runtime.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/updates/src/environment-state.ts",
+    "consumers": [
+      "framework/client/application/src/environment-state.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/updates/src/installation-state.ts",
+    "implements": [
+      "framework/client/updates/contracts/installation.ts"
+    ],
+    "consumers": [
+      "framework/client/application/src/reinstall-state.ts",
+      "framework/client/core/src/runtime.ts",
+      "framework/client/daemon/src/runtime.ts",
+      "framework/client/installation/src/client-install.ts",
+      "framework/client/installation/src/client-update-cli.ts",
+      "framework/client/installation/src/component-runner.ts",
+      "framework/client/installation/src/install-transaction.ts",
+      "framework/client/installation/src/installation-retention.ts",
+      "framework/client/installation/src/installer-executor.ts",
+      "framework/client/installation/src/startup-update.ts",
+      "framework/client/integrations/control/src/environment-state.ts",
+      "framework/client/updates/src/client-update-intent.ts",
+      "framework/client/updates/src/installation.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/updates/src/installation.ts",
+    "implements": [
+      "framework/client/updates/contracts/installation.ts"
+    ],
+    "consumers": [
+      "framework/client/installation/src/client-install-cli.ts",
+      "framework/client/installation/src/client-update-cli.ts"
+    ]
+  },
+  {
+    "implementation": "framework/client/updates/src/switch-core-platform.ts",
+    "consumers": [
+      "framework/client/daemon/src/runtime.ts",
+      "framework/client/updates/src/daemon-management.ts"
+    ]
+  },
+  {
+    "implementation": "framework/service/business-host/src/object-storage/gateway.ts",
+    "implements": [
+      "framework/shared/plugin-contracts/object-storage.ts"
+    ],
+    "consumers": [
+      "framework/service/business-host/src/host/host.ts",
+      "framework/service/business-host/src/runtime/server.ts"
+    ]
+  },
+  {
+    "implementation": "framework/shared/agent-runtime-utils/skill-file-snapshot.ts",
+    "consumers": [
+      "framework/shared/agent-runtime-utils/builtin-skill-install.ts",
+      "framework/shared/agent-runtime-utils/managed-skill-install.ts",
+      "framework/shared/agent-runtime-utils/mcp-content.ts",
+      "framework/shared/agent-runtime-utils/mcp-manifest.ts",
+      "framework/shared/agent-runtime-utils/skill-location.ts",
+      "framework/shared/agent-runtime-utils/skill-source.ts"
+    ]
+  },
+  {
+    "implementation": "framework/shared/atomic-file/atomic-file.ts",
+    "consumers": [
+      "engineering/release/confirm-main.ts",
+      "engineering/release/main-latest.ts",
+      "engineering/release/publish-main-versions.ts",
+      "engineering/release/release-result.ts",
+      "engineering/release/src/offline-release-bundle.ts",
+      "engineering/release/src/registry-mirror-sync.ts",
+      "engineering/testing/project-testing/io.ts",
+      "framework/client/application/src/environment-history.ts",
+      "framework/client/application/src/environment-settings.ts",
+      "framework/client/installation/src/builtin-skill-store.ts",
+      "framework/client/installation/src/client-install.ts",
+      "framework/client/installation/src/full-installation-assets.ts",
+      "framework/client/installation/src/install-plan-plugins.ts",
+      "framework/client/installation/src/installation-assets.ts",
+      "framework/client/installation/src/installation-retention.ts",
+      "framework/client/installation/src/installer-executor.ts",
+      "framework/client/installation/src/installer-material.ts",
+      "framework/client/installation/src/management/assets.ts",
+      "framework/client/installation/src/management/node-supervisor.ts",
+      "framework/client/installation/src/management/observer.ts",
+      "framework/client/installation/src/platform-component-store.ts",
+      "framework/client/installation/src/user-supervisor.ts",
+      "framework/client/plugins/src/bundle-archive.ts",
+      "framework/client/plugins/src/bundle-inventory.ts",
+      "framework/client/plugins/src/npm-plugin-package.ts",
+      "framework/client/updates/src/installation-state.ts",
+      "framework/client/updates/src/installation.ts",
+      "framework/client/updates/src/resumable-download.ts",
+      "framework/client/updates/src/update-downloads.ts",
+      "observability/diagnostics/src/alert-delivery.ts",
+      "observability/diagnostics/src/alert-engine.ts",
+      "observability/diagnostics/src/entry-ledger.ts",
+      "observability/diagnostics/src/problem-triage-store.ts",
+      "observability/telemetry/src/observation-files.ts",
+      "operations/applications/deployment/delivery.ts",
+      "operations/applications/deployment/environment-validation.ts",
+      "operations/applications/deployment/install/business/deploy-business.ts",
+      "operations/applications/deployment/production-clients.ts",
+      "operations/applications/deployment/src/delivery-config.ts"
+    ]
+  },
+  {
+    "implementation": "framework/shared/http/content-stream.ts",
+    "implements": [
+      "framework/shared/plugin-contracts/content-stream.ts"
+    ],
+    "consumers": [
+      "framework/client/core/src/runtime.ts",
+      "framework/client/gateway/src/server.ts",
+      "framework/service/business-host/src/host/host.ts",
+      "framework/service/business-host/src/runtime/server.ts",
+      "framework/shared/http/content-file.ts"
+    ]
+  },
+  {
+    "implementation": "framework/shared/plugin-isolation/execution.ts",
+    "implements": [
+      "framework/shared/plugin-contracts/host-execution.ts"
+    ],
+    "consumers": [
+      "framework/service/business-host/src/database/background-jobs.ts",
+      "framework/service/business-host/src/host/host.ts",
+      "framework/shared/plugin-isolation/isolated-plugin.ts"
+    ]
+  },
+  {
+    "implementation": "framework/shared/plugin-validation/cli-contribution.ts",
+    "implements": [
+      "framework/shared/plugin-contracts/cli-contribution.ts"
+    ],
+    "consumers": [
+      "engineering/testing/plugin-cli-harness.ts",
+      "framework/client/cli/src/plugin-commands.ts",
+      "framework/client/core/src/runtime.ts",
+      "framework/client/plugins/src/bundle-host.ts",
+      "framework/client/plugins/src/cli-commands.ts"
+    ]
+  },
+  {
+    "implementation": "framework/shared/plugin-validation/cli-scope.ts",
+    "consumers": [
+      "framework/client/cli/src/plugin-market.ts",
+      "framework/client/core/src/runtime.ts",
+      "framework/client/plugins/src/bundle-host.ts",
+      "framework/client/plugins/src/cli-commands.ts"
+    ]
+  },
+  {
+    "implementation": "framework/shared/security/secret-scanner.ts",
+    "consumers": [
+      "framework/shared/agent-runtime-utils/skill-document.ts"
+    ]
+  },
+  {
+    "implementation": "observability/telemetry/src/adapters/browser/telemetry.ts",
+    "implements": [
+      "framework/client/ui/src/contracts/browser-observation.ts"
+    ],
+    "consumers": [
+      "console/src/ui/app.tsx",
+      "framework/client/ui/src/app.tsx",
+      "framework/client/ui/src/startup-app.tsx",
+      "observability/diagnostics/ui/client/views/diagnostics.tsx"
+    ]
+  },
+  {
+    "implementation": "observability/telemetry/src/adapters/daemon/recovery-journal.ts",
+    "consumers": [
+      "framework/client/daemon/src/runtime.ts"
+    ]
+  },
+  {
+    "implementation": "observability/telemetry/src/adapters/plugin-isolation.ts",
+    "implements": [
+      "framework/shared/plugin-contracts/isolation-observation.ts"
+    ],
+    "consumers": [
+      "framework/client/core/src/runtime.ts",
+      "framework/client/plugins/src/validation-host.ts",
+      "framework/service/business-host/src/runtime/server.ts"
+    ]
+  },
+  {
+    "implementation": "observability/telemetry/src/observation-files.ts",
+    "consumers": [
+      "observability/telemetry/src/observation-store.ts"
+    ]
+  },
+  {
+    "implementation": "observability/telemetry/src/observation-store.ts",
+    "implements": [
+      "observability/telemetry/contracts/evidence.ts"
+    ],
+    "consumers": [
+      "console/src/assembly/context.ts",
+      "observability/telemetry/src/routes/telemetry.ts"
+    ]
+  },
+  {
+    "implementation": "operations/applications/deployment/acceptance/promotion.ts",
+    "consumers": [
+      "operations/applications/deployment/promote-release.ts"
+    ]
+  },
+  {
+    "implementation": "operations/applications/deployment/src/admin/deployments.ts",
+    "implements": [
+      "operations/applications/deployment/contracts/admin-deployment.ts"
+    ],
+    "consumers": [
+      "console/src/assembly/deployment.ts"
+    ]
+  },
+  {
+    "implementation": "operations/applications/deployment/src/candidate-admission.ts",
+    "consumers": [
+      "console/src/assembly/context.ts",
+      "console/src/assembly/deployment.ts",
+      "console/src/assembly/overview.ts",
+      "operations/applications/deployment/install/business/deploy-business.ts",
+      "operations/applications/deployment/install/business/deploy.ts",
+      "operations/applications/deployment/src/delivery/client-update-delivery.ts",
+      "operations/applications/deployment/src/delivery/deployment-controller.ts",
+      "operations/applications/deployment/src/deployment-catalog.ts",
+      "operations/applications/deployment/src/main-acceptance.ts",
+      "operations/applications/deployment/src/main-client-upgrade.ts",
+      "operations/applications/deployment/src/main-rollout-batch.ts",
+      "operations/applications/deployment/src/runtime/deployment-plan.ts"
+    ]
+  },
+  {
+    "implementation": "operations/applications/deployment/src/control-reader.ts",
+    "consumers": [
+      "operations/applications/deployment/environment-validation.ts",
+      "operations/applications/deployment/main-clients.ts",
+      "operations/applications/deployment/main-environment.ts",
+      "operations/applications/deployment/production-clients.ts"
+    ]
+  },
+  {
+    "implementation": "operations/applications/deployment/src/main-acceptance.ts",
+    "consumers": [
+      "console/src/types.ts",
+      "operations/applications/deployment/main-environment.ts",
+      "operations/applications/deployment/src/main-admission.ts",
+      "operations/applications/deployment/src/main-client-rollout.ts",
+      "operations/applications/deployment/src/routes/deployments.ts"
+    ]
+  },
+  {
+    "implementation": "operations/applications/deployment/src/main-admission.ts",
+    "consumers": [
+      "console/src/assembly/deployment.ts",
+      "console/src/types.ts",
+      "operations/applications/deployment/src/delivery/deployment-controller.ts",
+      "operations/applications/deployment/src/routes/deployments.ts"
+    ]
+  },
+  {
+    "implementation": "operations/applications/deployment/src/runtime/client-installation-selection.ts",
+    "consumers": [
+      "operations/applications/deployment/src/runtime/bootstrap-install-plan.ts"
+    ]
+  }
+]

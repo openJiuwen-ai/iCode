@@ -1,0 +1,13 @@
+{
+  "componentId": "sample-tool-management-server",
+  "featureId": "sample-tool-management",
+  "version": "0.0.0-dev",
+  "hostApi": "server-v2",
+  "entry": "server.js",
+  "contract": "contract.js",
+  "pluginScope": {
+    "layer": "business",
+    "id": "agent-tool-management"
+  },
+  "dependencies": []
+}

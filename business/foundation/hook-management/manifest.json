@@ -1,0 +1,73 @@
+{
+  "id": "hook-management",
+  "client": {
+    "startup": "optional",
+    "id": "hook-management",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "uiApi": "6",
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "hostDispatch": true,
+    "contributions": [
+      {
+        "id": "hook-management-settings",
+        "slot": "settings",
+        "title": "Hook 诊断"
+      }
+    ],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "chrys"
+      ]
+    },
+    "pluginScope": {
+      "layer": "platform",
+      "id": "agent-management"
+    },
+    "extensions": {
+      "defines": [
+        {
+          "point": "agent.hook-writer",
+          "version": 1
+        }
+      ],
+      "consumes": [
+        {
+          "point": "agent.adapter",
+          "version": 1
+        }
+      ]
+    },
+    "dependencies": [
+      {
+        "componentId": "client-cli",
+        "range": ">=1.0.52-0 <2.0.0-0",
+        "host": "core"
+      }
+    ],
+    "peerActions": [
+      "hooks.capabilities",
+      "hooks.list",
+      "hooks.plan-deliveries",
+      "hooks.commit-deliveries",
+      "hooks.register",
+      "hooks.update",
+      "hooks.set-enabled",
+      "hooks.remove",
+      "hooks.repair",
+      "hooks.query",
+      "hooks.check",
+      "hooks.restore",
+      "hooks.bindings",
+      "hooks.discard",
+      "hooks.executions",
+      "hooks.cancel",
+      "hook.targets.list",
+      "hook.targets.declare",
+      "hook.targets.probe"
+    ]
+  }
+}

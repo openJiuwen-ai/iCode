@@ -1,0 +1,708 @@
+{
+  "schemaVersion": 1,
+  "components": {
+    "client-daemon": {
+      "buildInputs": [
+        "engineering/release/build/targets/client-daemon.ts",
+        "framework/client/daemon/src/entry/client-daemon.ts"
+      ],
+      "sourceRoots": [
+        "framework/client/daemon/src/"
+      ]
+    },
+    "client-core": {
+      "buildInputs": [
+        "engineering/release/build/targets/client-core.ts",
+        "framework/client/core/src/entry/client-core.ts",
+        "framework/shared/plugin-isolation/plugin-worker.ts"
+      ],
+      "sourceRoots": [
+        "framework/client/core/src/"
+      ]
+    },
+    "client-web-gateway": {
+      "buildInputs": [
+        "engineering/release/build/targets/client-web-gateway.ts",
+        "framework/client/ui/src/contracts/ui.ts",
+        "framework/client/gateway/src/server.ts"
+      ],
+      "sourceRoots": [
+        "framework/client/gateway/src/"
+      ]
+    },
+    "client-ui": {
+      "buildInputs": [
+        "engineering/release/build/targets/client-ui.ts",
+        "framework/client/ui/src/app.tsx"
+      ],
+      "sourceRoots": [
+        "framework/client/ui/src/"
+      ]
+    },
+    "client-cli": {
+      "buildInputs": [
+        "engineering/release/build/targets/client-cli.ts",
+        "framework/client/cli/src/index.ts",
+        "framework/shared/plugin-isolation/plugin-worker.ts"
+      ],
+      "sourceRoots": [
+        "framework/client/cli/src/"
+      ]
+    },
+    "control-cli": {
+      "buildInputs": [
+        "engineering/release/build/targets/control-cli.ts",
+        "console/src/cli/index.ts"
+      ],
+      "sourceRoots": [
+        "console/src/cli/"
+      ]
+    },
+    "client-installer": {
+      "buildInputs": [
+        "engineering/release/build/targets/client-installer.ts",
+        "engineering/release/build/client-process-runners.ts",
+        "framework/client/installation/src/platform-command.ts",
+        "framework/client/installation/src/component-runner.ts",
+        "framework/client/installation/src/user-supervisor.ts",
+        "framework/client/installation/src/native/darwin-process-runner.go",
+        "framework/client/installation/src/native/linux-process-runner.go",
+        "framework/client/installation/src/native/windows-control-pipe.go",
+        "framework/client/installation/src/client-install-cli.ts",
+        "framework/client/installation/src/client-update-cli.ts",
+        "framework/client/installation/src/bootstrap-client.ts",
+        "framework/client/installation/src/management-install.ts",
+        "framework/client/installation/src/desktop.ts",
+        "framework/client/ui/src/startup-app.tsx",
+        "framework/shared/plugin-isolation/plugin-worker.ts",
+        "framework/client/installation/src/windows-job.ps1",
+        "framework/client/installation/src/windows-managed-service.ps1",
+        "framework/client/installation/src/windows-service.ps1",
+        "framework/client/installation/src/windows-desktop.ps1",
+        "framework/client/installation/src/install.sh",
+        "framework/client/installation/src/install.ps1",
+        "framework/client/installation/src/uninstall.sh",
+        "framework/client/installation/src/uninstall.ps1",
+        "framework/client/installation/src/posix-start.sh",
+        "framework/client/installation/src/posix-desktop.sh",
+        "framework/client/installation/src/windows-start.ps1"
+      ],
+      "sourceRoots": [
+        "framework/client/installation/src/"
+      ]
+    },
+    "control-host": {
+      "buildInputs": [
+        "engineering/release/build/targets/control-host.ts",
+        "console/src/index.ts",
+        "console/src/ui/app.tsx",
+        "console/src/ui/production-clients-page.tsx",
+        "console/src/ui/production-server-page.tsx",
+        "console/src/ui/app.css",
+        "console/src/ui/styles.ts",
+        "console/src/ui/shell-script.js",
+        "console/src/ui/theme-bootstrap.js",
+        "console/src/ui/shell/app.tsx",
+        "console/src/ui/shell/browser.ts",
+        "console/src/ui/shell/navigation.ts",
+        "console/src/ui/shell/page-lifecycle.ts",
+        "console/src/ui/shell/pages.ts",
+        "console/src/ui/shell/session.ts",
+        "console/src/ui/shell/theme.ts",
+        "console/src/ui/data/instance.ts",
+        "console/src/ui/data/clients.ts",
+        "console/src/ui/data/client-updates.ts",
+        "console/src/ui/data/evidence.ts",
+        "console/src/ui/data/operations.ts",
+        "console/src/ui/data/server.ts",
+        "console/src/ui/pages/clients/evidence-model.ts",
+        "console/src/ui/pages/clients/evidence.tsx",
+        "console/src/ui/pages/clients/model.ts",
+        "console/src/ui/pages/clients/operations-model.ts",
+        "console/src/ui/pages/clients/operations.tsx",
+        "console/src/ui/pages/clients/page.tsx",
+        "console/src/ui/pages/clients/push.tsx",
+        "console/src/ui/pages/server/model.ts",
+        "console/src/ui/pages/server/page.tsx",
+        "console/src/ui-assets.ts",
+        "console/src/ui-dev-assets.ts",
+        "observability/telemetry/src/adapters/browser/telemetry.ts",
+        "observability/telemetry/src/telemetry-record.ts",
+        "observability/telemetry/contracts/evidence.ts",
+        "framework/client/ui/src/contracts/browser-observation.ts",
+        "engineering/release/build/browser.ts",
+        "engineering/release/contracts/ui-assets.ts",
+        "engineering/release/src/ui-assets.ts",
+        "framework/client/installation/src/install.sh",
+        "framework/client/installation/src/install.ps1",
+        "framework/client/installation/src/uninstall.sh",
+        "framework/client/installation/src/uninstall.ps1",
+        "engineering/release/plugin-catalog.ts",
+        "engineering/release/source-declarations.ts",
+        "business/domain/agent-adapter-agy/manifest.json",
+        "business/domain/agent-adapter-claude-code/manifest.json",
+        "business/domain/agent-adapter-codex/manifest.json",
+        "business/domain/agent-adapter-dsh/manifest.json",
+        "business/domain/agent-adapter-icode/manifest.json",
+        "business/domain/agent-adapter-opencode/manifest.json",
+        "business/domain/agent-adapter-pi/manifest.json",
+        "business/domain/agent-resources/manifest.json",
+        "business/domain/code-attribution/manifest.json",
+        "business/domain/collaboration-workflow/manifest.json",
+        "business/domain/data-access/manifest.json",
+        "business/domain/data-platform/manifest.json",
+        "business/domain/enterprise-connections/manifest.json",
+        "business/domain/hook-writer-git/manifest.json",
+        "business/domain/mcp-market/manifest.json",
+        "business/domain/session-management/manifest.json",
+        "business/domain/skill-market/manifest.json",
+        "business/domain/team-collaboration/manifest.json",
+        "business/domain/teams-assistant/manifest.json",
+        "business/domain/workflow-designer/manifest.json",
+        "business/foundation/account-access/manifest.json",
+        "business/foundation/agent-execution/manifest.json",
+        "business/foundation/agent-management/manifest.json",
+        "business/foundation/auth-management/manifest.json",
+        "business/foundation/client-configuration/manifest.json",
+        "business/foundation/hook-management/manifest.json",
+        "business/foundation/project-management/manifest.json",
+        "business/foundation/scm-platform/manifest.json",
+        "business/foundation/team-groups/manifest.json"
+      ],
+      "sourceRoots": [
+        "console/src/",
+        "observability/telemetry/src/adapters/browser/",
+        "observability/telemetry/src/telemetry-record.ts",
+        "observability/telemetry/contracts/evidence.ts",
+        "framework/client/ui/src/contracts/browser-observation.ts"
+      ]
+    },
+    "business-host": {
+      "buildInputs": [
+        "engineering/release/build/targets/business-host.ts",
+        "framework/service/business-host/src/runtime/index.ts",
+        "framework/shared/plugin-isolation/plugin-worker.ts"
+      ],
+      "sourceRoots": [
+        "framework/service/business-host/src/"
+      ]
+    },
+    "account-access": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/account-access/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/foundation/account-access/src/client/"
+      ]
+    },
+    "account-access-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/account-access/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/foundation/account-access/src/service/"
+      ]
+    },
+    "team-groups": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/team-groups/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/foundation/team-groups/src/client/"
+      ]
+    },
+    "team-groups-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/team-groups/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/foundation/team-groups/src/service/"
+      ]
+    },
+    "scm-platform": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/scm-platform/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/foundation/scm-platform/src/client/"
+      ]
+    },
+    "scm-platform-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/scm-platform/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/foundation/scm-platform/src/service/"
+      ]
+    },
+    "auth-management": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/auth-management/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/foundation/auth-management/src/client/"
+      ]
+    },
+    "auth-management-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/auth-management/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/foundation/auth-management/src/service/"
+      ]
+    },
+    "agent-management": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/agent-management/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/foundation/agent-management/src/client/"
+      ]
+    },
+    "hook-management": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/hook-management/pack.ts",
+        "business/foundation/hook-management/manifest.json"
+      ],
+      "sourceRoots": [
+        "business/foundation/hook-management/"
+      ]
+    },
+    "hook-writer-git": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/hook-writer-git/pack.ts",
+        "business/domain/hook-writer-git/manifest.json"
+      ],
+      "sourceRoots": [
+        "business/domain/hook-writer-git/"
+      ]
+    },
+    "agent-resources": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/agent-resources/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/agent-resources/src/client/"
+      ]
+    },
+    "agent-resources-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/agent-resources/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/agent-resources/src/service/"
+      ]
+    },
+    "mcp-market": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/mcp-market/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/mcp-market/"
+      ]
+    },
+    "skill-market": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/skill-market/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/skill-market/"
+      ]
+    },
+    "chrys-release-catalog-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/agent-adapter-icode/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/agent-adapter-icode/src/service/"
+      ]
+    },
+    "code-attribution": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/code-attribution/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/code-attribution/src/client/"
+      ]
+    },
+    "code-attribution-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/code-attribution/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/code-attribution/src/service/"
+      ]
+    },
+    "data-access": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/data-access/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/data-access/src/client/"
+      ]
+    },
+    "data-access-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/data-access/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/data-access/src/service/"
+      ]
+    },
+    "data-platform": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/data-platform/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/data-platform/src/client/"
+      ]
+    },
+    "data-platform-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/data-platform/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/data-platform/src/service/"
+      ]
+    },
+    "session-management": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/session-management/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/session-management/src/client/"
+      ]
+    },
+    "session-management-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/session-management/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/session-management/src/service/"
+      ]
+    },
+    "workflow-designer": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/workflow-designer/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/workflow-designer/"
+      ]
+    },
+    "team-collaboration": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/team-collaboration/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/team-collaboration/src/client/"
+      ]
+    },
+    "team-collaboration-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/team-collaboration/src/service/pack.ts",
+        "business/domain/team-collaboration/src/client/releases/control-tool-entry.ts",
+        "engineering/release/install-control-cli.mjs"
+      ],
+      "sourceRoots": [
+        "business/domain/team-collaboration/src/service/"
+      ]
+    },
+    "server-install": {
+      "buildInputs": [
+        "engineering/release/build/targets/archive-worker.ts",
+        "engineering/release/build/targets/server-install.ts",
+        "operations/applications/deployment/install/server/server-updater.ts",
+        "operations/applications/deployment/install/server/install-server.ts",
+        "operations/applications/deployment/install/server/install-updater.ts",
+        "operations/applications/deployment/install/server/bootstrap-business-plugins.ts",
+        "operations/applications/deployment/install/server/compose.yaml",
+        "engineering/release/assemble-release.ts",
+        "engineering/release/src/docker-image-archive.ts",
+        "operations/applications/deployment/install/server/icode-teams-updater@.service"
+      ],
+      "sourceRoots": []
+    },
+    "agent-adapter-icode": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/agent-adapter-icode/src/client/pack.ts",
+        "business/domain/agent-adapter-icode/manifest.json"
+      ],
+      "sourceRoots": [
+        "business/domain/agent-adapter-icode/"
+      ]
+    },
+    "agent-adapter-codex": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/agent-adapter-codex/pack.ts",
+        "business/domain/agent-adapter-codex/manifest.json"
+      ],
+      "sourceRoots": [
+        "business/domain/agent-adapter-codex/"
+      ]
+    },
+    "agent-adapter-opencode": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/agent-adapter-opencode/pack.ts",
+        "business/domain/agent-adapter-opencode/manifest.json"
+      ],
+      "sourceRoots": [
+        "business/domain/agent-adapter-opencode/"
+      ]
+    },
+    "agent-adapter-pi": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/agent-adapter-pi/pack.ts",
+        "business/domain/agent-adapter-pi/manifest.json"
+      ],
+      "sourceRoots": [
+        "business/domain/agent-adapter-pi/"
+      ]
+    },
+    "agent-adapter-dsh": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/agent-adapter-dsh/pack.ts",
+        "business/domain/agent-adapter-dsh/manifest.json"
+      ],
+      "sourceRoots": [
+        "business/domain/agent-adapter-dsh/"
+      ]
+    },
+    "agent-adapter-claude-code": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/agent-adapter-claude-code/pack.ts",
+        "business/domain/agent-adapter-claude-code/manifest.json"
+      ],
+      "sourceRoots": [
+        "business/domain/agent-adapter-claude-code/"
+      ]
+    },
+    "agent-adapter-agy": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/agent-adapter-agy/pack.ts",
+        "business/domain/agent-adapter-agy/manifest.json"
+      ],
+      "sourceRoots": [
+        "business/domain/agent-adapter-agy/"
+      ]
+    },
+    "agent-execution": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/agent-execution/pack.ts",
+        "business/foundation/agent-execution/manifest.json"
+      ],
+      "sourceRoots": [
+        "business/foundation/agent-execution/"
+      ]
+    },
+    "client-configuration": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/client-configuration/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/foundation/client-configuration/"
+      ]
+    },
+    "collaboration-workflow": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/collaboration-workflow/src/client/pack.ts",
+        "business/domain/collaboration-workflow/examples/feature.collaboration.txt",
+        "business/domain/collaboration-workflow/examples/research.collaboration.txt",
+        "business/domain/collaboration-workflow/src/shared/sdk.d.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/collaboration-workflow/src/client/"
+      ]
+    },
+    "collaboration-workflow-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/collaboration-workflow/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/collaboration-workflow/src/service/"
+      ]
+    },
+    "project-management": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/project-management/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/foundation/project-management/src/client/",
+        "framework/shared/git-environment/"
+      ]
+    },
+    "project-management-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/foundation/project-management/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/foundation/project-management/src/service/"
+      ]
+    },
+    "server-runtime": {
+      "buildInputs": [
+        "operations/applications/deployment/install/server/Dockerfile.prebuilt",
+        "engineering/release/build/server-runtime-image.sh",
+        "engineering/release/src/server-runtime-archive.ts"
+      ],
+      "sourceRoots": [
+        "engineering/release/build/server-runtime-image.sh",
+        "engineering/release/src/server-runtime-archive.ts"
+      ]
+    },
+    "server-deployment": {
+      "buildInputs": [
+        "engineering/release/build/targets/server-deployment.ts",
+        "operations/applications/deployment/install/server/server-updater.ts",
+        "operations/applications/deployment/install/server/install-server.ts",
+        "operations/applications/deployment/install/server/install-updater.ts",
+        "operations/applications/deployment/install/server/compose.yaml",
+        "operations/applications/deployment/install/server/icode-teams-updater@.service",
+        "engineering/release/src/server-deployment-archive.ts"
+      ],
+      "sourceRoots": [
+        "operations/applications/deployment/install/server/"
+      ]
+    },
+    "enterprise-connections": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/enterprise-connections/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/enterprise-connections/src/client/"
+      ]
+    },
+    "enterprise-connections-server": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/enterprise-connections/src/service/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/enterprise-connections/src/service/"
+      ]
+    },
+    "skill-teams-collaboration": {
+      "buildInputs": [
+        "engineering/release/build/builtin-skills.ts",
+        "engineering/release/build/targets/builtin-skills.ts",
+        "engineering/release/skills/teams-collaboration.json",
+        ".agents/skills/teams-collaboration/SKILL.md",
+        ".agents/skills/teams-collaboration/references/environments.md",
+        ".agents/skills/teams-collaboration/references/node-work.md",
+        ".agents/skills/teams-collaboration/references/project-work.md",
+        ".agents/skills/teams-collaboration/references/query-discovery.md",
+        ".agents/skills/teams-collaboration/references/release-tracking.md",
+        ".agents/skills/teams-collaboration/references/requirement-discussion.md",
+        ".agents/skills/teams-collaboration/references/session-handoff.md",
+        ".agents/skills/teams-collaboration/references/task-collaboration.md",
+        ".agents/skills/teams-collaboration/references/task-management.md",
+        ".agents/skills/teams-collaboration/references/template-trial.md"
+      ],
+      "sourceRoots": [
+        ".agents/skills/teams-collaboration/"
+      ]
+    },
+    "skill-teams-configuration": {
+      "buildInputs": [
+        "engineering/release/build/builtin-skills.ts",
+        "engineering/release/build/targets/builtin-skills.ts",
+        "business/domain/collaboration-workflow/examples/feature.collaboration.txt",
+        "business/domain/collaboration-workflow/examples/research.collaboration.txt",
+        "business/domain/collaboration-workflow/contracts/contract.ts",
+        "business/domain/collaboration-workflow/src/shared/sdk.d.ts",
+        "engineering/release/skills/teams-configuration.json",
+        ".agents/skills/teams-configuration/SKILL.md",
+        ".agents/skills/teams-configuration/references/enterprise-connections.md",
+        ".agents/skills/teams-configuration/references/object-lookup.md",
+        ".agents/skills/teams-configuration/references/task-configuration.md",
+        ".agents/skills/teams-configuration/references/workflow-authoring.md",
+        ".agents/skills/teams-configuration/references/workflow-browsing.md",
+        ".agents/skills/teams-configuration/references/workflow-publication.md"
+      ],
+      "sourceRoots": [
+        ".agents/skills/teams-configuration/"
+      ]
+    },
+    "teams-assistant": {
+      "buildInputs": [
+        "engineering/release/build/targets/plugins.ts",
+        "business/domain/teams-assistant/src/client/pack.ts"
+      ],
+      "sourceRoots": [
+        "business/domain/teams-assistant/"
+      ]
+    },
+    "skill-teams-domain-sharing": {
+      "buildInputs": [
+        "engineering/release/build/builtin-skills.ts",
+        "engineering/release/build/targets/builtin-skills.ts",
+        "engineering/release/skills/teams-domain-sharing.json",
+        ".agents/skills/teams-domain-sharing/SKILL.md"
+      ],
+      "sourceRoots": [
+        ".agents/skills/teams-domain-sharing/"
+      ]
+    }
+  },
+  "derived": [
+    "platform",
+    "bootstrap"
+  ],
+  "excluded": [
+    "sample-tool-management",
+    "sample-tool-management-server",
+    "network-admission",
+    "network-admission-server",
+    "pi-tool",
+    "pi-tool-server",
+    "skill-team-collaboration-release-tracking",
+    "skill-requirement-discussion",
+    "skill-collaboration-workflow-orchestrate"
+  ],
+  "derivedBuildInputs": {
+    "bootstrap": [
+      "engineering/release/build/targets/client-platform-bom.ts",
+      "engineering/release/build/targets/archive-worker.ts"
+    ]
+  }
+}

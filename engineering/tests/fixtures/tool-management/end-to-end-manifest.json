@@ -1,0 +1,38 @@
+{
+  "id": "sample-tool-management",
+  "version": "0.0.0-dev",
+  "hostApi": "4",
+  "uiApi": "2",
+  "business": "business.js",
+  "ui": "ui.js",
+  "contract": "contract.js",
+  "contributions": [
+    {
+      "id": "sample-tools-page",
+      "slot": "page",
+      "title": "工具管理",
+      "hostPage": "agent",
+      "region": "additional"
+    },
+    {
+      "id": "sample-tools-settings",
+      "slot": "settings",
+      "title": "工具管理设置"
+    }
+  ],
+  "pluginScope": {
+    "layer": "business",
+    "id": "agent-tool-management"
+  },
+  "dependencies": [
+    {
+      "componentId": "account-access",
+      "range": ">=1.0.0-0 <2.0.0-0"
+    },
+    {
+      "componentId": "sample-tool-management-server",
+      "range": ">=1.0.0-0 <2.0.0-0",
+      "host": "service"
+    }
+  ]
+}

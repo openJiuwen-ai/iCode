@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "composition": "console/src/server.ts",
+  "modules": {
+    "operations/applications/deployment/src/delivery/deployment-controller.ts": "coordinated-deployment",
+    "operations/applications/deployment/src/delivery/deployment-execution.ts": "coordinated-deployment"
+  },
+  "tests": {}
+}

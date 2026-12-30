@@ -1,0 +1,18 @@
+const configuration = { independentReview: true };
+const investigation = { id: 'investigation', nodeType: 'task-analysis', version: '1.0.0', purpose: '验证假设并形成决策依据',
+    roles: { responsible: ['researcher'], participants: [], confirmers: ['owner'] },
+    inputs: { question: { type: 'string', required: true, description: '任务要回答的问题' } },
+    outputs: { conclusion: { type: 'string', required: true, description: '可追溯结论' } },
+    configuration: { depth: { type: 'string', required: true, description: '调研范围' } },
+    guidance: ['记录来源及不确定性'], completion: ['给出证据及建议'], confirmation: ['Owner 确认决策依据充分'], display: { icon: 'research', fields: ['conclusion'] } };
+const review = { id: 'evidence-review', version: investigation.version, roles: investigation.roles, outputs: investigation.outputs, guidance: investigation.guidance, completion: investigation.completion, confirmation: investigation.confirmation, display: investigation.display, purpose: '独立核对证据与结论', configuration: {}, inputs: { evidence: { type: 'string', required: true, description: '上游调研成果' } } };
+const work = { id: 'investigate', title: '任务分析', standard: { id: investigation.id, version: investigation.version }, configuration: { depth: 'focused' }, join: 'all', inputs: { question: { kind: 'task', field: 'goal' } } };
+export default defineWorkflow({
+  schemaVersion: 1, id: 'research', title: '调研', taskTypes: ['research'],
+  standards: [investigation, review],
+  nodes: [work, ...configuration.independentReview ? [{ ...work, id: 'review', title: '独立复核', standard: { id: review.id, version: review.version }, configuration: {}, inputs: { evidence: { kind: 'node', nodeId: work.id, output: 'conclusion' } } }] : []],
+  edges: configuration.independentReview ? [
+    { id: 'evidence-review', from: work.id, to: 'review', kind: 'conditional', label: '有结论后复核', condition: { nodeId: work.id, output: 'conclusion', equals: 'ready' } },
+    { id: 'more-research', from: 'review', to: work.id, kind: 'rework', label: '补充调研', condition: { nodeId: 'review', output: 'conclusion', equals: 'insufficient-evidence' } }
+  ] : []
+});

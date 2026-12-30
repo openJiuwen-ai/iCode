@@ -1,0 +1,14 @@
+[Unit]
+Description=iCode Teams Demo V2 Client Daemon
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/icode-teams-demo-v2
+EnvironmentFile=/opt/icode-teams-demo-v2/state/client.env
+ExecStart=/usr/bin/node dist/deploy/component-runner.js client-daemon dist/daemon/index.js
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

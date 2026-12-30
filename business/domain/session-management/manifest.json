@@ -1,0 +1,237 @@
+{
+  "id": "session-management",
+  "client": {
+    "startup": "optional",
+    "id": "session-management",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "uiApi": "13",
+    "uiExtensions": {
+      "provides": [],
+      "consumes": []
+    },
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "session-management"
+      ]
+    },
+    "pluginScope": {
+      "layer": "business",
+      "id": "session-management"
+    },
+    "dependencies": [
+      {
+        "componentId": "session-management-server",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "host": "service"
+      },
+      {
+        "componentId": "data-platform-server",
+        "range": ">=1.1.28-0 <2.0.0-0",
+        "host": "service",
+        "optional": true
+      },
+      {
+        "componentId": "data-access-server",
+        "range": ">=0.3.0-0 <1.0.0-0",
+        "host": "service",
+        "optional": true
+      },
+      {
+        "componentId": "account-access",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "host": "core"
+      },
+      {
+        "componentId": "data-platform",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "optional": true,
+        "activation": "on-demand",
+        "actions": [
+          "shared-session.capture",
+          "shared-session.drain",
+          "shared-session.queue.status",
+          "collection.context.get"
+        ]
+      },
+      {
+        "componentId": "agent-management",
+        "range": ">=2.0.24-0 <3.0.0-0",
+        "activation": "on-demand",
+        "actions": [
+          "work.instances",
+          "work.defaults",
+          "work.native.list",
+          "work.native.return",
+          "context.prepare",
+          "context.load",
+          "context.get",
+          "session.import.baseline.open",
+          "session.import.baseline.read",
+          "session.import.baseline.close",
+          "session.import.capabilities",
+          "session.import.prepare",
+          "session.import.get",
+          "session.import.load",
+          "session.import.open",
+          "session.snapshot.inspect",
+          "session.snapshot.verify",
+          "session.snapshot.read-messages",
+          "session.export.capabilities"
+        ]
+      },
+      {
+        "componentId": "project-management",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "activation": "on-demand",
+        "actions": [
+          "binding.list",
+          "binding.resolve",
+          "domain.resolve-attribution"
+        ]
+      },
+      {
+        "componentId": "project-blueprint",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "optional": true,
+        "activation": "on-demand",
+        "actions": [
+          "domain.resolve-attribution",
+          "project.blueprint.get"
+        ]
+      }
+    ],
+    "peerActions": [
+      "project-session.assign",
+      "project-session.assignment.get",
+      "project-session.list",
+      "project-session.query",
+      "project-session.get",
+      "project-session.text.read",
+      "project-session.domain.set",
+      "project-session.domain.stats",
+      "project-session.versions.list",
+      "project-session.children.get",
+      "project-session.claim",
+      "project-session.revoke",
+      "project-session.references.get",
+      "project-session.read",
+      "project-session.options",
+      "project-session.fork.prepare",
+      "project-session.fork.get",
+      "project-session.fork.load",
+      "project-session.fork.open",
+      "personal-session.get",
+      "personal-session.text.read",
+      "personal-session.inspect",
+      "personal-session.presence",
+      "personal-session.resume",
+      "personal-session.fork.prepare",
+      "personal-session.fork.get",
+      "personal-session.fork.load",
+      "personal-session.fork.open",
+      "shared-session.index.upsert",
+      "shared-session.lineage.origin.get",
+      "shared-session.materialize"
+    ],
+    "dispatchActions": [
+      "context.authorize",
+      "context.directory.resolve"
+    ],
+    "contributions": [
+      {
+        "id": "project-sessions",
+        "slot": "region",
+        "title": "项目会话",
+        "target": "project.sessions"
+      },
+      {
+        "id": "session-records",
+        "slot": "page",
+        "title": "会话记录",
+        "hostPage": "agent-sessions",
+        "hostTab": "records",
+        "routeLifecycle": "retained"
+      }
+    ]
+  },
+  "service": {
+    "componentId": "session-management-server",
+    "featureId": "session-management",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v4",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "business",
+      "id": "session-management"
+    },
+    "dependencies": [
+      {
+        "componentId": "data-platform-server",
+        "range": ">=1.1.28-0 <2.0.0-0",
+        "optional": true,
+        "actions": [
+          "archive.source.get",
+          "archive.snapshot.get",
+          "archive.text.publish",
+          "archive.text.read",
+          "archive.text-version.resolve",
+          "archive.transfer.grant"
+        ]
+      },
+      {
+        "componentId": "project-management-server",
+        "range": ">=1.0.7-0 <2.0.0-0",
+        "initializationActions": [],
+        "actions": [
+          "project.access.resolve"
+        ]
+      },
+      {
+        "componentId": "project-blueprint-server",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "optional": true,
+        "actions": [
+          "project.blueprint.get"
+        ]
+      }
+    ],
+    "peerActions": [
+      "shared-session.index.upsert",
+      "shared-session.derivation.record",
+      "shared-session.lineage.children.get",
+      "shared-session.lineage.origin.get",
+      "shared-session.snapshot.get",
+      "shared-session.transfer.authorize",
+      "project-session.list",
+      "project-session.query",
+      "project-session.get",
+      "project-session.text.read",
+      "project-session.domain.set",
+      "project-session.domain.stats",
+      "project-session.versions.list",
+      "project-session.children.get",
+      "project-session.claim",
+      "project-session.revoke",
+      "project-session.snapshot.grant",
+      "project-session.references.get",
+      "project-session.references.for-task",
+      "project-session.reference.add",
+      "project-session.reference.remove",
+      "project-session.reference.update-task-meta",
+      "project-session.pending-task-link.register",
+      "project-session.task-links.batch",
+      "personal-session.derivations",
+      "personal-session.get",
+      "personal-session.text.read"
+    ],
+    "database": {
+      "schema": "session_management"
+    }
+  }
+}

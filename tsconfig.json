@@ -1,0 +1,40 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "jsx": "react-jsx",
+    "types": ["node"],
+    "paths": {
+      "@icode-teams/plugin-sdk/host": ["./packages/plugin-sdk/src/host/index.ts"],
+      "@icode-teams/plugin-sdk/host/*": ["./packages/plugin-sdk/src/host/*.ts"],
+      "@icode-teams/plugin-sdk/ui": ["./packages/plugin-sdk/src/ui/index.ts"],
+      "@icode-teams/plugin-sdk/ui/observation": ["./packages/plugin-sdk/src/ui/observation.ts"],
+      "@icode-teams/plugin-sdk/ui/state": ["./packages/plugin-sdk/src/ui/state.ts"],
+      "@icode-teams/plugin-sdk/ui/telemetry": ["./packages/plugin-sdk/src/ui/telemetry.ts"],
+      "@icode-teams/plugin-sdk/ui/assistant": ["./packages/plugin-sdk/src/ui/assistant/index.ts"],
+      "@icode-teams/plugin-sdk/ui/agent": ["./packages/plugin-sdk/src/ui/agent/index.ts"],
+      "@icode-teams/plugin-sdk/ui/workspace": ["./packages/plugin-sdk/src/ui/workspace/index.ts"],
+      "@icode-teams/plugin-sdk/ui/path-input": ["./packages/plugin-sdk/src/ui/path-input.tsx"],
+      "@icode-teams/plugin-sdk/foundation": ["./packages/plugin-sdk/src/foundation/index.ts"],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/*": ["./packages/plugin-sdk/src/foundation/agent-runtime/*.ts"],
+      "@icode-teams/plugin-sdk/foundation/*": ["./packages/plugin-sdk/src/foundation/*.ts"],
+      "@icode-teams/plugin-sdk/node": ["./packages/plugin-sdk/src/node/index.ts"],
+      "@icode-teams/plugin-sdk/node/*": ["./packages/plugin-sdk/src/node/*.ts"],
+      "@icode-teams/internal-data-tools/*": ["./packages/internal-data-tools/src/*.ts"],
+      "@icode-teams/internal-session-ui/session-records": ["./packages/internal-session-ui/src/session-records/index.ts"],
+      "@icode-teams/internal-session-ui/*": ["./packages/internal-session-ui/src/*.ts"],
+      "@icode-teams/internal-collab-ui/workflow": ["./packages/internal-collab-ui/src/workflow/index.ts"],
+      "@icode-teams/internal-collab-ui/assistant": ["./packages/internal-collab-ui/src/assistant/index.ts"],
+      "@icode-teams/internal-collab-ui/*": ["./packages/internal-collab-ui/src/*.ts"],
+      "@icode-teams/internal-agent-domain/*": ["./packages/internal-agent-domain/src/*.ts"]
+    }
+  },
+  "include": ["packages/plugin-sdk/src/**/*.ts", "packages/plugin-sdk/src/**/*.tsx", "packages/internal-*/src/**/*.ts", "packages/internal-*/src/**/*.tsx", "business/**/*.ts", "business/**/*.tsx", "framework/**/*.ts", "framework/**/*.tsx", "operations/**/*.ts", "operations/**/*.tsx", "observability/**/*.ts", "observability/**/*.tsx", "engineering/**/*.ts", "engineering/**/*.tsx", "console/**/*.ts", "console/**/*.tsx"],
+  "exclude": ["business/third-party", "**/node_modules/**", "**/coverage/**", "**/dist/**"]
+}

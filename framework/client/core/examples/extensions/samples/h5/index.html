@@ -1,0 +1,17 @@
+<!doctype html>
+<!-- Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved. -->
+
+<meta charset="utf-8">
+<title>iCode Teams H5 Extension</title>
+<style>body{font:16px system-ui;margin:2rem;color:#18211c}button{padding:.6rem 1rem}pre{background:#eef5f0;padding:1rem}</style>
+<h1>H5 自定义看板</h1>
+<button id="state">读取脱敏客户端状态</button>
+<pre id="output">等待调用</pre>
+<script>
+  const output = document.querySelector('#output')
+  window.addEventListener('message', event => {
+    if (event.source !== parent || event.data?.protocol !== 'icode-teams') return
+    output.textContent = JSON.stringify(event.data, null, 2)
+  })
+  document.querySelector('#state').onclick = () => parent.postMessage({ protocol: 'icode-teams', version: 1, id: crypto.randomUUID(), method: 'client.state.read', params: {} }, '*')
+</script>

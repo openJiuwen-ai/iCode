@@ -1,0 +1,82 @@
+{
+  "name": "@icode-teams/plugin-sdk",
+  "license": "Apache-2.0",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "scripts": {
+    "pack:sdk": "tsx scripts/pack-sdk.ts"
+  },
+  "exports": {
+    "./host": {
+      "types": "./src/host/index.ts",
+      "default": "./src/host/index.ts"
+    },
+    "./host/*": {
+      "types": "./src/host/*.ts",
+      "default": "./src/host/*.ts"
+    },
+    "./ui": {
+      "types": "./src/ui/index.ts",
+      "default": "./src/ui/index.ts"
+    },
+    "./ui/observation": {
+      "types": "./src/ui/observation.ts",
+      "default": "./src/ui/observation.ts"
+    },
+    "./ui/path-input": {
+      "types": "./src/ui/path-input.tsx",
+      "default": "./src/ui/path-input.tsx"
+    },
+    "./ui/state": {
+      "types": "./src/ui/state.ts",
+      "default": "./src/ui/state.ts"
+    },
+    "./ui/telemetry": {
+      "types": "./src/ui/telemetry.ts",
+      "default": "./src/ui/telemetry.ts"
+    },
+    "./ui/assistant": {
+      "types": "./src/ui/assistant/index.ts",
+      "default": "./src/ui/assistant/index.ts"
+    },
+    "./ui/agent": {
+      "types": "./src/ui/agent/index.ts",
+      "default": "./src/ui/agent/index.ts"
+    },
+    "./ui/workspace": {
+      "types": "./src/ui/workspace/index.ts",
+      "default": "./src/ui/workspace/index.ts"
+    },
+    "./foundation": {
+      "types": "./src/foundation/index.ts",
+      "default": "./src/foundation/index.ts"
+    },
+    "./foundation/agent-runtime/*": {
+      "types": "./src/foundation/agent-runtime/*.ts",
+      "default": "./src/foundation/agent-runtime/*.ts"
+    },
+    "./foundation/*": {
+      "types": "./src/foundation/*.ts",
+      "default": "./src/foundation/*.ts"
+    },
+    "./node": {
+      "types": "./src/node/index.ts",
+      "default": "./src/node/index.ts"
+    },
+    "./node/*": {
+      "types": "./src/node/*.ts",
+      "default": "./src/node/*.ts"
+    }
+  },
+  "dependencies": {
+    "yaml": "2.9.1"
+  },
+  "peerDependencies": {
+    "@ant-design/icons": "^6.0.0",
+    "antd": "^6.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

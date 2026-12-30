@@ -1,0 +1,15 @@
+[Unit]
+Description=iCode Teams Demo Extension Sample Source
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/icode-teams-demo-v2
+ExecStart=/usr/bin/node dist/extensions/sample-source.js
+Environment=ICODE_EXTENSION_SOURCE_DATA=/opt/icode-teams-demo-v2/state/extension-source
+Environment=ICODE_EXTENSION_SOURCE_PORT=45835
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

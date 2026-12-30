@@ -1,0 +1,15 @@
+{
+  "aggregateImports": ["@icode-teams/plugin-sdk/node", "@icode-teams/plugin-sdk/node/index"],
+  "aggregateFile": "packages/plugin-sdk/src/node/index.ts",
+  "aggregateMessage": "请从 SDK 的具体模块导入，例如从 @icode-teams/plugin-sdk/node/file-lock 导入 acquireFileLock。",
+  "scannerImport": "@icode-teams/plugin-sdk/node/secret-scanner",
+  "scannerFile": "packages/plugin-sdk/src/node/secret-scanner.ts",
+  "scannerImplementation": "framework/shared/security/secret-scanner.ts",
+  "scannerValues": ["scanTextForSecrets", "createStreamingSecretScanner"],
+  "scannerTypes": ["SecretFinding", "StreamingSecretScanner"],
+  "scannerServices": [
+    "business/domain/agent-resources/src/service/index.ts",
+    "business/domain/agent-resources/src/service/store.ts"
+  ],
+  "scannerMessage": "凭据扫描器仅供资源发布服务直接使用。校验 Skill 请使用 @icode-teams/plugin-sdk/node/skill-source。"
+}

@@ -1,0 +1,28 @@
+{
+  "id": "skill-market",
+  "client": {
+    "startup": "optional",
+    "id": "skill-market",
+    "version": "0.0.0-dev",
+    "hostApi": "4",
+    "business": "business.js",
+    "contract": "contract.js",
+    "contributions": [],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "agents"
+      ]
+    },
+    "pluginScope": {
+      "layer": "business",
+      "id": "agent-resources"
+    },
+    "dependencies": [
+      {
+        "componentId": "auth-management",
+        "range": ">=1.0.0-0 <2.0.0-0"
+      }
+    ]
+  }
+}

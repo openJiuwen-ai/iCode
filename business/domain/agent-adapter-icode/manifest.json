@@ -1,0 +1,107 @@
+{
+  "id": "agent-adapter-icode",
+  "deployment": "optional",
+  "client": {
+    "startup": "optional",
+    "id": "agent-adapter-icode",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "uiApi": "3",
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "contributions": [],
+    "schedules": [
+      {
+        "id": "chrys-maintenance",
+        "intervalMs": 1800000,
+        "action": "chrys.maintenance"
+      }
+    ],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "chrys"
+      ]
+    },
+    "pluginScope": {
+      "layer": "business",
+      "id": "agent-management"
+    },
+    "extensions": {
+      "implements": [
+        {
+          "point": "agent.adapter",
+          "version": 1,
+          "id": "chrys",
+          "metadata": {
+            "order": 10
+          }
+        },
+        {
+          "point": "agent.hook-writer",
+          "version": 1,
+          "id": "chrys"
+        }
+      ]
+    },
+    "dependencies": [
+      {
+        "componentId": "account-access",
+        "range": ">=1.0.0-0 <2.0.0-0"
+      },
+      {
+        "componentId": "auth-management",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "optional": true,
+        "activation": "on-demand"
+      },
+      {
+        "componentId": "chrys-release-catalog-server",
+        "range": ">=3.0.0-0 <4.0.0-0",
+        "host": "service"
+      }
+    ],
+    "peerActions": [
+      "adapter.describe",
+      "adapter.probe",
+      "adapter.skill-discovery",
+      "hook-writer.describe",
+      "hook-writer.targets",
+      "hook-writer.read",
+      "hook-writer.patch",
+      "hook-writer.enabled",
+      "hook-writer.entries",
+      "chrys.engine.locate",
+      "session.export.capabilities",
+      "session.export.open",
+      "session.export.read",
+      "session.export.close",
+      "work.invocation.adopt",
+      "session.import.capabilities",
+      "session.import.prepare",
+      "session.import.load",
+      "session.import.get",
+      "session.import.open",
+      "session.import.baseline.open",
+      "session.import.baseline.read",
+      "session.import.baseline.close",
+      "session.snapshot.inspect",
+      "session.snapshot.verify",
+      "session.snapshot.read-messages"
+    ]
+  },
+  "service": {
+    "componentId": "chrys-release-catalog-server",
+    "featureId": "chrys-release-catalog",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v2",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "business",
+      "id": "agent-management"
+    },
+    "dependencies": []
+  }
+}

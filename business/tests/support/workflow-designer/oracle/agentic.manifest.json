@@ -1,0 +1,81 @@
+{
+  "description": "An agent writes a draft; a Python node tidies it",
+  "edges": [
+    {
+      "conditional": false,
+      "dst": "writer",
+      "id": "seed->writer",
+      "predicate": null,
+      "src": "seed",
+      "switch": null
+    },
+    {
+      "conditional": false,
+      "dst": "tidy",
+      "id": "writer->tidy",
+      "predicate": null,
+      "src": "writer",
+      "switch": null
+    }
+  ],
+  "nodes": [
+    {
+      "agent": null,
+      "callable": {
+        "arity": 1,
+        "async": false,
+        "name": "seed"
+      },
+      "id": "seed",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": {
+        "instructions_suffix": "Keep the draft under 200 words and end it with a one-line summary.",
+        "model": "Corpus Mock",
+        "profile": "Code"
+      },
+      "callable": null,
+      "id": "writer",
+      "kind": "agent",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 5.0,
+        "max_attempts": 3
+      },
+      "timeout": 90.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 2,
+        "async": false,
+        "name": "tidy"
+      },
+      "id": "tidy",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    }
+  ],
+  "outputs": [
+    "tidy"
+  ],
+  "schema_version": 1,
+  "start": "seed",
+  "title": "Draft Writer",
+  "warnings": []
+}

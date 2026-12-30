@@ -1,0 +1,15 @@
+[Unit]
+Description=iCode Teams Demo V2 Web UI
+After=icode-teams-client.service
+Requires=icode-teams-client.service
+
+[Service]
+WorkingDirectory=/opt/icode-teams-demo-v2
+EnvironmentFile=/opt/icode-teams-demo-v2/state/client.env
+ExecStart=/usr/bin/node dist/deploy/component-runner.js client-web-gateway dist/ui/server.js
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

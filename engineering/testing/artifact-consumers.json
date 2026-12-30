@@ -1,0 +1,14 @@
+{
+  "framework/tests/support/client/platform-artifacts.ts": {
+    "platforms": [
+      "linux",
+      "windows",
+      "macos"
+    ],
+    "reason": "The shared installed-client fixture reads all component artifacts from the client platform BOM.",
+    "componentMap": {
+      "file": "engineering/release/contracts/client-platform.ts",
+      "export": "clientPlatformFiles"
+    }
+  }
+}

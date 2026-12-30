@@ -1,0 +1,311 @@
+{
+  "id": "project-management",
+  "client": {
+    "startup": "optional",
+    "id": "project-management",
+    "version": "0.0.0-dev",
+    "hostApi": "4",
+    "business": "business.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "platform",
+      "id": "project-management"
+    },
+    "contributions": [
+      {
+        "id": "assistant-project-directory",
+        "slot": "region",
+        "title": "本机项目目录",
+        "target": "assistant.project-directory"
+      },
+      {
+        "id": "project-header",
+        "slot": "region",
+        "title": "项目上下文导航",
+        "target": "header.projects"
+      },
+      {
+        "id": "project-header-actions",
+        "slot": "region",
+        "title": "项目操作",
+        "target": "header-actions.projects"
+      },
+      {
+        "id": "project-demo",
+        "slot": "page",
+        "title": "项目",
+        "icon": "projects",
+        "hostPage": "projects",
+        "region": "main",
+        "workspace": "full",
+        "routeLifecycle": "retained"
+      },
+      {
+        "id": "project-navigation",
+        "slot": "region",
+        "title": "项目导航",
+        "target": "navigation.projects"
+      },
+      {
+        "id": "project-ai-guide",
+        "slot": "region",
+        "title": "AI 指南",
+        "target": "project.ai-guide"
+      },
+      {
+        "id": "project-overview-ai-guide",
+        "slot": "region",
+        "title": "AI 指南",
+        "target": "project.overview.ai-guide"
+      },
+      {
+        "id": "project-preview-tools",
+        "slot": "region",
+        "title": "项目预览工具",
+        "target": "header-tools.projects",
+        "when": {
+          "previewOnly": true
+        }
+      }
+    ],
+    "peerActions": [
+      "project.membership",
+      "project.access.resolve",
+      "project.members.check",
+      "project.creation-check",
+      "project.members.search",
+      "project.authority",
+      "project.list",
+      "project.search",
+      "project.get",
+      "project.resources",
+      "project.create",
+      "project.update",
+      "project.roles.get",
+      "project.roles.create",
+      "project.roles.update",
+      "project.roles.delete",
+      "project.roles.assign",
+      "project.roles.import",
+      "project.grants.list",
+      "project.grants.upsert",
+      "project.grants.revoke",
+      "project.api-token.scopes",
+      "domain.resolve-attribution",
+      "workspace.inspect",
+      "workspace.create",
+      "workspace.reconcile",
+      "binding.list",
+      "binding.member-list",
+      "binding.match",
+      "binding.set",
+      "binding.select",
+      "binding.resolve",
+      "binding.verify-snapshot",
+      "binding.repository-resolve",
+      "binding.selected",
+      "project.launch-view"
+    ],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "project-management"
+      ]
+    },
+    "dependencies": [
+      {
+        "componentId": "account-access",
+        "range": ">=1.3.5-0 <2.0.0-0"
+      },
+      {
+        "componentId": "project-management-server",
+        "range": ">=1.0.7-0 <2.0.0-0",
+        "host": "service"
+      },
+      {
+        "componentId": "client-core",
+        "range": ">=1.0.25-0 <2.0.0-0",
+        "host": "core"
+      }
+    ],
+    "uiApi": "13",
+    "ui": "ui.js",
+    "dispatchActions": [
+      "launch.authority",
+      "launch.project",
+      "launch.directory-resolve",
+      "launch.directory-verify",
+      "launch.repository-resolve"
+    ],
+    "uiExtensions": {
+      "provides": [
+        {
+          "id": "project-management.selection",
+          "version": 1
+        },
+        {
+          "id": "project-management.assistant-page",
+          "version": 1
+        },
+        {
+          "id": "project-management.command-search",
+          "version": 1
+        }
+      ],
+      "consumes": [
+        {
+          "id": "account-access.identity",
+          "version": 1
+        },
+        {
+          "id": "team-groups.selection",
+          "version": 1
+        }
+      ],
+      "navigation": {
+        "state": "project-management.selection",
+        "contextKeys": [
+          "projectId"
+        ]
+      },
+      "contributes": [
+        {
+          "id": "project-management.project-reading",
+          "point": {
+            "id": "teams-assistant.capabilities",
+            "version": 1
+          },
+          "state": {
+            "id": "project-management.assistant-page",
+            "version": 1
+          },
+          "data": {
+            "contractVersion": 1,
+            "kinds": [
+              "configuration"
+            ],
+            "region": "assistant.project",
+            "support": {
+              "view": true,
+              "modify": false,
+              "sessions": true,
+              "records": true,
+              "launch": false
+            },
+            "commands": [],
+            "guidance": {
+              "skill": "teams-collaboration",
+              "topics": [
+                "project-work"
+              ]
+            }
+          }
+        },
+        {
+          "id": "project-management.command-search-projects",
+          "point": {
+            "id": "shell.command-search",
+            "version": 1
+          },
+          "state": {
+            "id": "project-management.command-search",
+            "version": 1
+          },
+          "data": {
+            "group": "projects",
+            "label": "项目"
+          }
+        }
+      ]
+    }
+  },
+  "service": {
+    "componentId": "project-management-server",
+    "featureId": "project-management",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v2",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "platform",
+      "id": "project-management"
+    },
+    "database": {
+      "schema": "project_management"
+    },
+    "apiTokenDelegations": [
+      {
+        "targetComponentId": "team-groups-server",
+        "actions": [
+          "membership.resolve"
+        ],
+        "requireProjectIdMatch": false
+      }
+    ],
+    "peerActions": [
+      "project.membership",
+      "project.access.resolve",
+      "project.members.check",
+      "project.creation-check",
+      "project.members.search",
+      "project.authority",
+      "project.list",
+      "project.search",
+      "project.get",
+      "project.resources",
+      "project.create",
+      "project.update",
+      "project.roles.get",
+      "project.roles.create",
+      "project.roles.update",
+      "project.roles.delete",
+      "project.roles.assign",
+      "project.roles.import",
+      "project.grants.list",
+      "project.grants.upsert",
+      "project.grants.revoke",
+      "project.api-token.scopes"
+    ],
+    "extensions": {
+      "defines": [
+        {
+          "point": "workspace.role-capabilities",
+          "version": 1
+        }
+      ]
+    },
+    "dependencies": [
+      {
+        "componentId": "team-groups-server",
+        "range": ">=1.3.1-0 <3.0.0-0",
+        "actions": [
+          "membership.resolve",
+          "visible-groups",
+          "can-write",
+          "members.directory",
+          "resource.protect",
+          "resource.confirm",
+          "resources.begin",
+          "resources.page",
+          "resources.complete"
+        ],
+        "initializationActions": [
+          "resources.begin",
+          "resources.page",
+          "resources.complete"
+        ]
+      },
+      {
+        "componentId": "account-access-server",
+        "range": ">=3.1.0-0 <5.0.0-0",
+        "actions": [
+          "lookup-employees",
+          "api-token.scopes",
+          "api-token.project-list",
+          "api-token.create",
+          "api-token.project-revoke"
+        ]
+      }
+    ]
+  }
+}

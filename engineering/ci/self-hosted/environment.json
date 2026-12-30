@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "environmentVersion": "icode-self-hosted-2026.09.17.2",
+  "architecture": "x64",
+  "resources": {
+    "minimumCpuCount": 8,
+    "minimumMemoryMiB": 12000,
+    "minimumFreeDiskMiB": 40000
+  },
+  "node": {
+    "version": "24.14.1",
+    "linuxX64Sha256": "84d38715d449447117d05c3e71acd78daa49d5b1bfa8aacf610303920c3322be",
+    "windowsX64Sha256": "6e50ce5498c0cebc20fd39ab3ff5df836ed2f8a31aa093cecad8497cff126d70"
+  },
+  "python": {
+    "version": "3.14.7",
+    "build": "20260901",
+    "linuxX64Sha256": "0ab3305457051cd3e7c031857e005f1bda17c218a1990567dacaaac6dd1d14f0",
+    "windowsX64Sha256": "5d9242012dded591d723a3a572dda265173ad58d8a3e6fdbc6dac8f94f36c80a"
+  },
+  "playwright": {
+    "version": "1.63.0",
+    "chromiumRevision": "1243"
+  },
+  "linux": {
+    "distribution": "debian",
+    "version": "12",
+    "dockerVersion": "20.10.24",
+    "buildxVersion": "0.37.1",
+    "buildxLinuxX64Sha256": "9447199cdb435f25880548343c128a4b6650e8891ee598905d8d29d39a8e359b",
+    "composeVersion": "2.40.3",
+    "composeLinuxX64Sha256": "dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372"
+  },
+  "windows": {
+    "minimumBuild": 20348
+  },
+  "runner": {
+    "version": "2.337.0",
+    "linuxX64Sha256": "70920811a4f8ad4328818682bca5c6469c1c942fab52448868071d0063816613",
+    "windowsX64Sha256": "1150692afa94e71f872017e254ea55b6eece1eece3fe7e3a6d4c93d0a1b85cfc"
+  }
+}

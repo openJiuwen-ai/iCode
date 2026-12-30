@@ -1,0 +1,76 @@
+name: Standalone verification
+run-name: Standalone verification ${{ github.ref_name }}
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: standalone-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v6
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: http.version
+          GIT_CONFIG_VALUE_0: HTTP/1.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24.14.1
+          cache: npm
+      - uses: ./.github/actions/install-deps
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Typecheck and UI lint
+        run: |
+          npm run typecheck
+          npm run lint:ui
+      - name: Start dedicated PostgreSQL
+        run: |
+          set -euo pipefail
+          POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          export POSTGRES_PASSWORD
+          pg="$(docker run -d --rm -p 127.0.0.1::5432 -e POSTGRES_USER=icode_test -e POSTGRES_PASSWORD -e POSTGRES_DB=postgres postgres:17.12-alpine)"
+          echo "ICODE_TEST_PG_CONTAINER=$pg" >> "$GITHUB_ENV"
+          port="$(docker port "$pg" 5432/tcp)"
+          [[ "$port" =~ ^127\.0\.0\.1:[0-9]+$ ]]
+          for attempt in {1..30}; do
+            if docker exec "$pg" pg_isready -h 127.0.0.1 -U icode_test -d postgres; then
+              echo "ICODE_TEST_PG_URL=postgresql://icode_test:${POSTGRES_PASSWORD}@$port/postgres" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+      - name: Verify pure-main standalone closures and optional plugin decoupling
+        run: |
+          set -euo pipefail
+          node engineering/testing/check-test-postgres.mjs
+          for target in \
+            framework/tests/system/client/skeleton.test.ts \
+            framework/tests/system/client/local-plugin-closure.test.ts \
+            framework/tests/system/client/plugin-market-closure.test.ts \
+            framework/tests/integration/business-host/server-bootstrap.test.ts \
+            business/tests/integration/team-collaboration/requirement-intake-optional-decoupling.test.ts \
+            business/tests/integration/team-collaboration/data-platform-optional-decoupling.test.ts \
+            business/tests/integration/agent-resources/market-optional-decoupling.test.ts; do
+            npm run test:focus -- "$target"
+          done
+      - name: Stop dedicated PostgreSQL
+        if: always() && env.ICODE_TEST_PG_CONTAINER != ''
+        run: docker rm -f -v "$ICODE_TEST_PG_CONTAINER"

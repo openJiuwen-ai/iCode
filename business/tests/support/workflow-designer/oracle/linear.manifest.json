@@ -1,0 +1,56 @@
+{
+  "description": "Collect a brief and summarise it in one pass",
+  "edges": [
+    {
+      "conditional": false,
+      "dst": "summarise",
+      "id": "collect->summarise",
+      "predicate": null,
+      "src": "collect",
+      "switch": null
+    }
+  ],
+  "nodes": [
+    {
+      "agent": null,
+      "callable": {
+        "arity": 1,
+        "async": false,
+        "name": "collect"
+      },
+      "id": "collect",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 2,
+        "async": false,
+        "name": "summarise"
+      },
+      "id": "summarise",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 2.5,
+        "max_attempts": 2
+      },
+      "timeout": 45.0
+    }
+  ],
+  "outputs": [
+    "summarise"
+  ],
+  "schema_version": 1,
+  "start": "collect",
+  "title": "Brief Summary",
+  "warnings": []
+}

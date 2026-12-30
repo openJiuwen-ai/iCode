@@ -1,0 +1,47 @@
+{
+  "name": "@icode-teams/plugin-sdk",
+  "license": "Apache-2.0",
+  "version": "0.1.0",
+  "description": "Unified thin SDK, contracts, UI design tokens and local conformance test kit for third-party iCode Teams plugins.",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/framework/sdk/src/index.d.ts",
+      "import": "./dist/framework/sdk/src/index.js"
+    },
+    "./ui": {
+      "types": "./dist/framework/sdk/src/ui.d.ts",
+      "import": "./dist/framework/sdk/src/ui.js"
+    },
+    "./external-records": {
+      "types": "./dist/framework/sdk/src/external-records.d.ts",
+      "import": "./dist/framework/sdk/src/external-records.js"
+    },
+    "./im-channel": {
+      "types": "./dist/framework/sdk/src/im-channel.d.ts",
+      "import": "./dist/framework/sdk/src/im-channel.js"
+    },
+    "./terminal": {
+      "types": "./dist/framework/sdk/src/terminal.d.ts",
+      "import": "./dist/framework/sdk/src/terminal.js"
+    },
+    "./testing": {
+      "types": "./dist/framework/sdk/src/testing.d.ts",
+      "import": "./dist/framework/sdk/src/testing.js"
+    }
+  },
+  "scripts": {
+    "build": "node ./scripts/build.mjs"
+  }
+}

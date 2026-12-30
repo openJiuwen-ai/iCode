@@ -1,0 +1,65 @@
+{
+  "id": "auth-management",
+  "client": {
+    "startup": "optional",
+    "id": "auth-management",
+    "version": "0.0.0-dev",
+    "hostApi": "4",
+    "uiApi": "2",
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "contributions": [
+      {
+        "id": "auth-management-settings",
+        "slot": "settings",
+        "title": "外部系统鉴权设置"
+      }
+    ],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "auth"
+      ]
+    },
+    "pluginScope": {
+      "layer": "platform",
+      "id": "auth-management"
+    },
+    "remoteDelegatedActions": [
+      "resolve-env"
+    ],
+    "remoteDelegation": {
+      "contractVersion": 1,
+      "channel": "auth",
+      "actionAliases": {
+        "status": "list"
+      },
+      "excludeFromStandaloneMigration": true
+    },
+    "dependencies": [
+      {
+        "componentId": "account-access",
+        "range": ">=1.0.0-0 <2.0.0-0"
+      },
+      {
+        "componentId": "auth-management-server",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "host": "service"
+      }
+    ]
+  },
+  "service": {
+    "componentId": "auth-management-server",
+    "featureId": "auth-management",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v2",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "platform",
+      "id": "auth-management"
+    },
+    "dependencies": []
+  }
+}

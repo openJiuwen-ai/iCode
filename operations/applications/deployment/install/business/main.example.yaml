@@ -1,0 +1,41 @@
+instance: main
+purpose: main
+environment: test
+mainValidationNodeIds:
+  - dedicated-main-client-id
+server:
+  ssh: teams-main.example.com
+deployment:
+  strategy: latest
+  scope: server
+database:
+  connection: ${MAIN_PG_CONNECTION}
+  name: icode_teams_main
+access:
+  url: ${MAIN_ORIGIN}
+  certificate: ${MAIN_TLS_CERTIFICATE}
+  privateKey: ${MAIN_TLS_PRIVATE_KEY}
+account:
+  admin:
+    username: ${MAIN_ADMIN_USERNAME}
+    password: ${MAIN_ADMIN_PASSWORD}
+artifacts:
+  registry: https://registry.teams.example.com/npm-v2/
+  token: ${REGISTRY_TOKEN}
+  # feeds:
+  #   - id: acme
+  #     repository: acme-org/icode-plugins
+  #     scope: teams-private-acme
+  #     sourceKind: teams
+  #     registry: https://registry.teams.example.com/npm-v2/
+  #     publicKeyFile: /opt/icode-teams/main-secrets/acme-pub.pem
+  #     promotionPublicKeyFile: /opt/icode-teams/main-secrets/acme-promo-pub.pem
+  #     tokenFile: /opt/icode-teams/main-secrets/acme-npm-token
+plugins:
+  defaults: []
+  disabled: []
+  config: {}
+  # secrets:
+  #   agent-adapter-icode:
+  #     chrysArchiveSigningKey: ${CHRYS_ARCHIVE_SIGNING_KEY}
+  #     chrysArchiveToken: ${CHRYS_ARCHIVE_SERVICE_TOKEN}

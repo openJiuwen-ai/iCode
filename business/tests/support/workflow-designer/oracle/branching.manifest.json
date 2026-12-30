@@ -1,0 +1,267 @@
+{
+  "description": "Route a request by condition and merge the branch outputs",
+  "edges": [
+    {
+      "conditional": false,
+      "dst": "pick",
+      "id": "ingest->pick",
+      "predicate": null,
+      "src": "ingest",
+      "switch": null
+    },
+    {
+      "conditional": true,
+      "dst": "quick",
+      "id": "ingest->quick",
+      "predicate": "is_trivial",
+      "src": "ingest",
+      "switch": null
+    },
+    {
+      "conditional": true,
+      "dst": "fast_path",
+      "id": "pick->fast_path",
+      "predicate": "is_hot",
+      "src": "pick",
+      "switch": {
+        "default": false,
+        "group": "pick",
+        "position": 0
+      }
+    },
+    {
+      "conditional": true,
+      "dst": "slow_path",
+      "id": "pick->slow_path",
+      "predicate": "is_cold",
+      "src": "pick",
+      "switch": {
+        "default": false,
+        "group": "pick",
+        "position": 1
+      }
+    },
+    {
+      "conditional": true,
+      "dst": "fallback",
+      "id": "pick->fallback",
+      "predicate": null,
+      "src": "pick",
+      "switch": {
+        "default": true,
+        "group": "pick",
+        "position": null
+      }
+    },
+    {
+      "conditional": false,
+      "dst": "join:merge",
+      "id": "fast_path->join:merge",
+      "predicate": null,
+      "src": "fast_path",
+      "switch": null
+    },
+    {
+      "conditional": false,
+      "dst": "join:merge",
+      "id": "slow_path->join:merge",
+      "predicate": null,
+      "src": "slow_path",
+      "switch": null
+    },
+    {
+      "conditional": false,
+      "dst": "join:merge",
+      "id": "quick->join:merge",
+      "predicate": null,
+      "src": "quick",
+      "switch": null
+    },
+    {
+      "conditional": false,
+      "dst": "join:merge",
+      "id": "fallback->join:merge",
+      "predicate": null,
+      "src": "fallback",
+      "switch": null
+    },
+    {
+      "conditional": false,
+      "dst": "merge",
+      "id": "join:merge->merge",
+      "predicate": null,
+      "src": "join:merge",
+      "switch": null
+    },
+    {
+      "conditional": false,
+      "dst": "render",
+      "id": "merge->render",
+      "predicate": null,
+      "src": "merge",
+      "switch": null
+    }
+  ],
+  "nodes": [
+    {
+      "agent": null,
+      "callable": {
+        "arity": 1,
+        "async": false,
+        "name": "ingest"
+      },
+      "id": "ingest",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 2,
+        "async": false,
+        "name": "pick"
+      },
+      "id": "pick",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 1,
+        "async": false,
+        "name": "quick"
+      },
+      "id": "quick",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 2,
+        "async": false,
+        "name": "fast_path"
+      },
+      "id": "fast_path",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 2,
+        "async": false,
+        "name": "slow_path"
+      },
+      "id": "slow_path",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 1,
+        "async": false,
+        "name": "fallback"
+      },
+      "id": "fallback",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 1,
+        "async": false,
+        "name": "merge"
+      },
+      "id": "merge",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 1,
+        "async": false,
+        "name": "render"
+      },
+      "id": "render",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 1,
+        "async": false,
+        "name": "merge_results"
+      },
+      "id": "join:merge",
+      "kind": "join",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": null
+    }
+  ],
+  "outputs": [
+    "render"
+  ],
+  "schema_version": 1,
+  "start": "ingest",
+  "title": "Request Router",
+  "warnings": []
+}

@@ -1,0 +1,8 @@
+{
+  "componentId": "test-platform-service",
+  "featureId": "test-platform-service",
+  "version": "0.0.0-test",
+  "hostApi": "server-v2",
+  "entry": "server.js",
+  "contract": "contract.js"
+}

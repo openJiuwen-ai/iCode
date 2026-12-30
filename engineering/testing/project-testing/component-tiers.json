@@ -1,0 +1,309 @@
+{
+  "schemaVersion": 1,
+  "components": {
+    "client-daemon": {
+      "tier": "platform"
+    },
+    "client-core": {
+      "tier": "platform"
+    },
+    "client-web-gateway": {
+      "tier": "platform"
+    },
+    "client-ui": {
+      "tier": "platform"
+    },
+    "client-cli": {
+      "tier": "platform"
+    },
+    "control-cli": {
+      "tier": "platform"
+    },
+    "client-installer": {
+      "tier": "platform"
+    },
+    "control-host": {
+      "tier": "platform"
+    },
+    "business-host": {
+      "tier": "platform"
+    },
+    "server-install": {
+      "tier": "platform"
+    },
+    "server-runtime": {
+      "tier": "platform"
+    },
+    "server-deployment": {
+      "tier": "platform"
+    },
+    "account-access": {
+      "tier": "foundation"
+    },
+    "account-access-server": {
+      "tier": "foundation"
+    },
+    "team-groups": {
+      "tier": "foundation"
+    },
+    "team-groups-server": {
+      "tier": "foundation"
+    },
+    "scm-platform": {
+      "tier": "foundation"
+    },
+    "scm-platform-server": {
+      "tier": "foundation"
+    },
+    "auth-management": {
+      "tier": "foundation"
+    },
+    "auth-management-server": {
+      "tier": "foundation"
+    },
+    "client-configuration": {
+      "tier": "foundation"
+    },
+    "agent-management": {
+      "tier": "domain"
+    },
+    "hook-management": {
+      "tier": "domain"
+    },
+    "hook-writer-git": {
+      "tier": "domain"
+    },
+    "agent-resources": {
+      "tier": "domain"
+    },
+    "agent-resources-server": {
+      "tier": "domain"
+    },
+    "mcp-market": {
+      "tier": "domain"
+    },
+    "skill-market": {
+      "tier": "domain"
+    },
+    "chrys-release-catalog-server": {
+      "tier": "domain"
+    },
+    "code-attribution": {
+      "tier": "domain",
+      "coverage": "integration-only",
+      "area": "area-data-platform"
+    },
+    "code-attribution-server": {
+      "tier": "domain",
+      "coverage": "integration-only",
+      "area": "area-data-platform"
+    },
+    "data-access": {
+      "tier": "domain"
+    },
+    "data-access-server": {
+      "tier": "domain"
+    },
+    "data-platform": {
+      "tier": "domain"
+    },
+    "data-platform-server": {
+      "tier": "domain"
+    },
+    "session-management": {
+      "tier": "domain"
+    },
+    "session-management-server": {
+      "tier": "domain"
+    },
+    "workflow-designer": {
+      "tier": "domain"
+    },
+    "team-collaboration": {
+      "tier": "domain"
+    },
+    "team-collaboration-server": {
+      "tier": "domain"
+    },
+    "agent-adapter-icode": {
+      "tier": "domain"
+    },
+    "agent-adapter-codex": {
+      "tier": "domain"
+    },
+    "agent-adapter-opencode": {
+      "tier": "domain"
+    },
+    "agent-adapter-pi": {
+      "tier": "domain"
+    },
+    "agent-adapter-dsh": {
+      "tier": "domain"
+    },
+    "agent-adapter-claude-code": {
+      "tier": "domain"
+    },
+    "agent-adapter-agy": {
+      "tier": "domain"
+    },
+    "agent-execution": {
+      "tier": "domain"
+    },
+    "collaboration-workflow": {
+      "tier": "domain"
+    },
+    "collaboration-workflow-server": {
+      "tier": "domain"
+    },
+    "project-management": {
+      "tier": "domain"
+    },
+    "project-management-server": {
+      "tier": "domain"
+    },
+    "enterprise-connections": {
+      "tier": "domain"
+    },
+    "enterprise-connections-server": {
+      "tier": "domain"
+    },
+    "skill-teams-collaboration": {
+      "tier": "domain"
+    },
+    "skill-teams-configuration": {
+      "tier": "domain"
+    },
+    "skill-teams-domain-sharing": {
+      "tier": "domain"
+    },
+    "teams-assistant": {
+      "tier": "domain"
+    }
+  },
+  "standaloneE2e": [
+    {
+      "id": "standalone-account-rotation-recovery",
+      "title": "账号令牌轮换与断连恢复",
+      "area": "fnd-identity",
+      "path": "business/tests/integration/account-access/rotation-recovery.test.ts",
+      "components": [
+        "account-access",
+        "account-access-server"
+      ],
+      "command": "npm run test:focus -- business/tests/integration/account-access/rotation-recovery.test.ts"
+    },
+    {
+      "id": "standalone-env-lease-relay",
+      "title": "环境管理临时中继租约与 SSH 配置",
+      "area": "area-collaboration",
+      "path": "business/tests/e2e/runner/infra/lease-relay.py",
+      "components": [
+        "environment-management",
+        "environment-management-server"
+      ],
+      "command": "python3 business/tests/e2e/runner/infra/lease-relay.py"
+    },
+    {
+      "id": "platform-upgrade-lab",
+      "title": "平台升级实验台（Docker 升级矩阵 U01–U12）",
+      "area": "部署与设备运维",
+      "path": "operations/tests/system/applications/deployment/client-upgrade.test.ts",
+      "components": [
+        "client-installer",
+        "client-daemon",
+        "client-core",
+        "client-web-gateway",
+        "client-ui",
+        "client-cli",
+        "control-cli",
+        "control-host",
+        "business-host",
+        "server-install",
+        "server-runtime",
+        "server-deployment"
+      ],
+      "command": "gh workflow run main-upgrade-lab.yml -f cases=all"
+    },
+    {
+      "id": "platform-windows-native-install",
+      "title": "Windows 原生安装：首次安装与就绪验收",
+      "area": "客户端底座",
+      "path": "framework/tests/system/client/windows-client-install.test.ts",
+      "components": [
+        "client-installer",
+        "client-daemon",
+        "client-core",
+        "client-web-gateway",
+        "client-ui",
+        "client-cli"
+      ],
+      "command": "gh workflow run targeted-test.yml -f test_file=framework/tests/system/client/windows-client-install.test.ts -f runner=icode-windows"
+    },
+    {
+      "id": "platform-windows-native-multi-instance",
+      "title": "Windows 原生安装：多实例隔离验收",
+      "area": "客户端底座",
+      "path": "framework/tests/system/client/windows-client-multi-instance.test.ts",
+      "components": [
+        "client-installer",
+        "client-daemon",
+        "client-core",
+        "client-web-gateway",
+        "client-ui",
+        "client-cli"
+      ],
+      "command": "gh workflow run targeted-test.yml -f test_file=framework/tests/system/client/windows-client-multi-instance.test.ts -f runner=icode-windows"
+    },
+    {
+      "id": "platform-windows-native-node-install",
+      "title": "Windows 原生安装：Node 运行时与 CLI 安装验收",
+      "area": "客户端底座",
+      "path": "framework/tests/system/client/windows-client-node-install.test.ts",
+      "components": [
+        "client-installer",
+        "client-daemon",
+        "client-core",
+        "client-web-gateway",
+        "client-ui",
+        "client-cli"
+      ],
+      "command": "gh workflow run targeted-test.yml -f test_file=framework/tests/system/client/windows-client-node-install.test.ts -f runner=icode-windows"
+    },
+    {
+      "id": "platform-windows-native-replacement",
+      "title": "Windows 原生安装：覆盖替换与升级验收",
+      "area": "客户端底座",
+      "path": "framework/tests/system/client/windows-client-replacement.test.ts",
+      "components": [
+        "client-installer",
+        "client-daemon",
+        "client-core",
+        "client-web-gateway",
+        "client-ui",
+        "client-cli"
+      ],
+      "command": "gh workflow run targeted-test.yml -f test_file=framework/tests/system/client/windows-client-replacement.test.ts -f runner=icode-windows"
+    },
+    {
+      "id": "platform-release-acceptance",
+      "title": "跨版本发版验收（release-acceptance / test:deployment）",
+      "area": "部署与设备运维",
+      "path": "operations/tests/system/applications/deployment/single-host-server-components-e2e.test.ts",
+      "components": [
+        "client-installer",
+        "client-daemon",
+        "client-core",
+        "client-web-gateway",
+        "client-ui",
+        "client-cli",
+        "control-cli",
+        "control-host",
+        "business-host",
+        "server-install",
+        "server-runtime",
+        "server-deployment"
+      ],
+      "command": "gh workflow run release-acceptance.yml -f platforms=linux-and-windows -f server_mode=full -f baseline_commit=<PROD_COMMIT> -f target_commit=<MAIN_COMMIT>"
+    }
+  ]
+}

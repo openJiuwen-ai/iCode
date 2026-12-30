@@ -1,0 +1,19 @@
+[Unit]
+Description=iCode Archive storage retention and capacity report
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Enable --apply only after every publisher uses .publish.lock and backup is verified.
+ExecStart=/usr/bin/python3 /usr/local/libexec/icode-archive-storage.py maintain --config /etc/icode-archive-storage.json
+TimeoutStartSec=1h
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/icode-artifacts /var/lib/icode-chrys /tmp
+StandardOutput=journal
+StandardError=journal

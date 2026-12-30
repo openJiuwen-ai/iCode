@@ -1,0 +1,23 @@
+const configuration = { parallelTesting: true, requireAcceptance: true };
+const work = {
+    id: 'work', version: '1.0.0', purpose: '推进工作并提交可确认的成果',
+    roles: { responsible: ['delivery-owner'], participants: ['reviewer'], confirmers: ['feature-owner'] },
+    inputs: {}, outputs: { conclusion: { type: 'string', required: true, description: '成果结论与证据引用' } },
+    configuration: {}, guidance: ['核对任务约定，保留实际采用依据'],
+    completion: ['提交成果及验证依据'], confirmation: ['由确认角色核对交付标准'], display: { icon: 'work', fields: ['conclusion'] }
+  };
+const analysis = { ...work, id: 'task-analysis', nodeType: 'task-analysis', purpose: '任务分析', inputs: {}, outputs: {}, display: {icon: 'work', fields: []} };
+const node = (id, title) => ({ id, title: id === 'clarify' ? '任务分析' : title, standard: { id: id === 'clarify' ? analysis.id : work.id, version: work.version }, configuration: {}, join: 'all', inputs: {} });
+const edge = (from, to) => ({ id: `${from}-${to}`, from, to, kind: 'dependency', label: '成果交接' });
+const testing = configuration.parallelTesting ? [node('test-plan', '测试准备')] : [];
+export default defineWorkflow({
+  schemaVersion: 1, id: 'feature-delivery', title: '特性交付', taskTypes: ['feature', 'improvement'],
+  standards: [work, analysis],
+  nodes: [node('clarify', '澄清'), node('develop', '开发'), ...testing, node('accept', '验收')],
+  edges: [
+    edge('clarify', 'develop'),
+    ...configuration.parallelTesting ? [edge('clarify', 'test-plan'), edge('test-plan', 'accept')] : [],
+    edge('develop', 'accept'),
+    { id: 'accept-rework', from: 'accept', to: 'develop', kind: 'rework', label: '验收返工', condition: { nodeId: 'accept', output: 'conclusion', equals: 'changes-requested' } }
+  ]
+});

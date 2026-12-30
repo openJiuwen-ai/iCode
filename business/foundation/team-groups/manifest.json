@@ -1,0 +1,106 @@
+{
+  "id": "team-groups",
+  "client": {
+    "startup": "optional",
+    "id": "team-groups",
+    "version": "0.0.0-dev",
+    "hostApi": "4",
+    "uiApi": "8",
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "contributions": [
+      {
+        "id": "team-groups-page",
+        "slot": "page",
+        "title": "\u7528\u6237\u7fa4\u7ec4",
+        "navigation": "hidden"
+      },
+      {
+        "id": "team-settings",
+        "slot": "page",
+        "title": "\u56e2\u961f\u8bbe\u7f6e",
+        "hostPage": "team-settings",
+        "routeLifecycle": "retained"
+      },
+      {
+        "id": "team-selector",
+        "slot": "region",
+        "title": "\u56e2\u961f\u9009\u62e9",
+        "target": "shell.team-selector"
+      }
+    ],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "groups"
+      ]
+    },
+    "pluginScope": {
+      "layer": "platform",
+      "id": "team-groups"
+    },
+    "dependencies": [
+      {
+        "componentId": "account-access",
+        "range": ">=1.3.5-0 <2.0.0-0"
+      },
+      {
+        "componentId": "team-groups-server",
+        "range": ">=2.0.21-0 <3.0.0-0",
+        "host": "service"
+      },
+      {
+        "componentId": "client-core",
+        "range": ">=1.0.25-0 <2.0.0-0",
+        "host": "core"
+      }
+    ],
+    "uiExtensions": {
+      "provides": [
+        {
+          "id": "team-groups.selection",
+          "version": 1
+        }
+      ],
+      "consumes": [
+        {
+          "id": "account-access.identity",
+          "version": 1
+        }
+      ],
+      "navigation": {
+        "state": "team-groups.selection",
+        "contextKeys": [
+          "teamId"
+        ]
+      }
+    }
+  },
+  "service": {
+    "componentId": "team-groups-server",
+    "initializationActions": [
+      "resources.begin",
+      "resources.page",
+      "resources.complete"
+    ],
+    "featureId": "team-groups",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v2",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "platform",
+      "id": "team-groups"
+    },
+    "dependencies": [
+      {
+        "componentId": "account-access-server",
+        "range": ">=3.1.4-0 <5.0.0-0"
+      }
+    ],
+    "database": {
+      "schema": "team_groups"
+    }
+  }
+}

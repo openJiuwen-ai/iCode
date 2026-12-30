@@ -1,0 +1,11 @@
+node_modules
+.git
+dist
+.demo-data
+.icode-teams
+coverage
+*.log
+.env
+.env.*
+tests
+docs

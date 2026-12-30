@@ -1,0 +1,8 @@
+{
+  "oauth": { "clientId": "mock-teams-client", "clientSecret": "mock-oauth-secret" },
+  "person": { "appId": "mock-his-app", "tenantId": "mock-enterprise", "secret": "mock-person-secret" },
+  "users": [
+    { "uid": "x30010001", "employee_number": "30010001", "cn_name": "张三", "person_mail": "zhangsan@example.test", "depart1_name": "平台研发部" },
+    { "uid": "x30010002", "employee_number": "30010002", "cn_name": "李四", "person_mail": "lisi@example.test", "depart1_name": "产品部" }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "framework/shared/plugin-isolation/process-resources.ts": {
+    "'./windows-usage.exe'": {
+      "inputs": [
+        "framework/shared/plugin-isolation/windows-usage.go",
+        "engineering/release/build/client-process-runners.ts"
+      ],
+      "reason": "Core ships the native Windows batch reader compiled from this source with the pinned toolchain."
+    }
+  },
+  "framework/client/daemon/src/runtime.ts": {
+    "import.meta.url.endsWith('.ts') ? '../../core/src/entry/client-core.ts' : '../core/index.js'": {
+      "inputs": [
+        "framework/client/core/src/entry/client-core.ts"
+      ],
+      "reason": "Source and bundled Core entry are the same build input."
+    }
+  },
+  "framework/client/gateway/src/server.ts": {
+    "'./app.js'": {
+      "inputs": [
+        "framework/client/ui/src/app.tsx"
+      ],
+      "reason": "The emitted browser bundle is built from the UI entry."
+    }
+  },
+  "engineering/release/build/package.ts": {
+    "'../../../dist/'": {
+      "inputs": [],
+      "reason": "Build destination, not a source input."
+    }
+  }
+}

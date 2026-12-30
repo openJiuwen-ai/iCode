@@ -1,0 +1,200 @@
+{
+  "id": "data-platform",
+  "client": {
+    "startup": "optional",
+    "id": "data-platform",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "uiApi": "13",
+    "uiExtensions": {
+      "provides": [],
+      "consumes": []
+    },
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "data"
+      ]
+    },
+    "pluginScope": {
+      "layer": "business",
+      "id": "data-platform"
+    },
+    "dependencies": [
+      {
+        "componentId": "data-platform-server",
+        "range": ">=1.1.28-0 <2.0.0-0",
+        "host": "service"
+      },
+      {
+        "componentId": "account-access",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "host": "core"
+      },
+      {
+        "componentId": "hook-management",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "activation": "on-demand",
+        "actions": [
+          "hooks.list",
+          "hooks.plan-deliveries",
+          "hooks.commit-deliveries",
+          "hooks.remove",
+          "hooks.check",
+          "hooks.repair",
+          "hooks.bindings",
+          "hooks.discard",
+          "hooks.executions",
+          "hook.targets.list",
+          "hook.targets.declare",
+          "hook.targets.probe"
+        ]
+      },
+      {
+        "componentId": "agent-management",
+        "range": ">=2.0.24-0 <3.0.0-0",
+        "activation": "on-demand",
+        "actions": [
+          "session.snapshot.inspect",
+          "session.snapshot.verify",
+          "session.snapshot.read-messages",
+          "session.snapshot.extract",
+          "session.capture.sources",
+          "session.capture.list",
+          "session.capture.text",
+          "session.export.capabilities",
+          "session.export.open",
+          "session.export.read",
+          "session.export.close"
+        ]
+      },
+      {
+        "componentId": "project-management",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "optional": true,
+        "activation": "on-demand",
+        "actions": [
+          "domain.resolve-attribution"
+        ]
+      },
+      {
+        "componentId": "project-blueprint",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "optional": true,
+        "activation": "on-demand",
+        "actions": [
+          "domain.resolve-attribution",
+          "project.blueprint.get"
+        ]
+      },
+      {
+        "componentId": "session-management-server",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "host": "service",
+        "optional": true
+      }
+    ],
+    "peerActions": [
+      "shared-session.capture",
+      "shared-session.capture.operation",
+      "shared-session.capture.abandon",
+      "shared-session.capture.abort",
+      "shared-session.drain",
+      "shared-session.queue.status",
+      "collection.context.get"
+    ],
+    "dispatchActions": [
+      "data-platform.hook-event"
+    ],
+    "contributions": [
+      {
+        "id": "data-platform-page",
+        "slot": "page",
+        "title": "会话上报",
+        "groupId": "personal",
+        "navigation": "hidden"
+      },
+      {
+        "id": "data-platform-settings",
+        "slot": "settings",
+        "title": "采集设置"
+      },
+      {
+        "id": "session-sync",
+        "slot": "page",
+        "title": "同步管理",
+        "hostPage": "agent-sessions",
+        "hostTab": "sync"
+      },
+      {
+        "id": "session-actions",
+        "slot": "region",
+        "title": "采集设置",
+        "target": "page.agent-sessions.actions"
+      },
+      {
+        "id": "consent-notice",
+        "slot": "region",
+        "title": "数据采集提示",
+        "target": "shell.overlays"
+      }
+    ]
+  },
+  "service": {
+    "componentId": "data-platform-server",
+    "featureId": "data-platform",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v4",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "business",
+      "id": "data-platform"
+    },
+    "dependencies": [],
+    "peerActions": [
+      "shared-session.source.register",
+      "shared-session.bind",
+      "shared-session.snapshot.prepare",
+      "shared-session.snapshot.finalize",
+      "shared-session.object.prepare",
+      "shared-session.object.verify",
+      "shared-session.binding.get",
+      "shared-session.snapshot.status",
+      "shared-session.manifest.page.get",
+      "shared-session.operation.get",
+      "shared-session.content.resolve",
+      "shared-session.content.upload.resolve",
+      "archive.source.get",
+      "archive.snapshot.get",
+      "archive.text.publish",
+      "archive.text.read",
+      "archive.text-version.resolve",
+      "archive.transfer.grant",
+      "sessions.metadata.lookup"
+    ],
+    "objectStorage": {
+      "permissions": [
+        "upload",
+        "download",
+        "stat"
+      ],
+      "maxUploadBytes": 268435456,
+      "maxAccessTtlSeconds": 300,
+      "requiredCapabilities": [
+        "matchChangeTagDownload"
+      ]
+    },
+    "database": {
+      "schema": "data_platform_shared"
+    },
+    "contentStream": {
+      "resolveAction": "shared-session.content.resolve",
+      "uploadAction": "shared-session.content.upload.resolve",
+      "integrity": "manifest-only"
+    }
+  }
+}

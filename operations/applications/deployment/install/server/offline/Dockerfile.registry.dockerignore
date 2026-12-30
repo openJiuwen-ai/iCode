@@ -1,0 +1,13 @@
+*
+!LICENSE
+!engineering/release/build/licenses/CC-BY-3.0.txt
+!engineering/release/build/licenses/CC0-1.0.txt
+!engineering/release/build/licenses/ISC.txt
+!engineering/release/registry/licenses
+!engineering/release/registry/licenses/**
+!engineering/release/registry/write-notices.mjs
+!engineering/release/registry/package.json
+!engineering/release/registry/package-lock.json
+!engineering/release/registry/plugins
+!engineering/release/registry/plugins/**
+!operations/applications/deployment/install/server/offline/registry-entrypoint.mjs

@@ -1,0 +1,461 @@
+rule_files:
+  - rules/icode-teams.rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'up{job="icode-control"}'
+        values: '1x19'
+      - series: 'icode_node_metrics_age_seconds{component="teams-business-host",node="server"}'
+        values: '0+30x9 stale _ _ _ _ _ 0+30x3'
+      - series: 'icode_node_up{component="teams-business-host",node="server"}'
+        values: '1x9 stale _ _ _ _ _ 1x3'
+      - series: 'icode_node_up{component="teams-business-host",node="other"}'
+        values: '1x19'
+      - series: 'icode_node_metrics_age_seconds{component="teams-business-host",node="other"}'
+        values: '0x19'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: IcodeServerNodeMetricsStale
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: IcodeServerNodeMetricsStale
+        exp_alerts:
+          - exp_labels:
+              component: teams-business-host
+              severity: warning
+            exp_annotations:
+              summary: Business Host metrics are stale or absent.
+      - eval_time: 8m
+        alertname: IcodeServerNodeMetricsStale
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="icode-control"}'
+        values: '1x10'
+      - series: 'icode_node_metrics_age_seconds{component="teams-business-host",node="server"}'
+        values: '0 60 120 180 240 stale 0 0 0 0 0'
+      - series: 'icode_node_up{component="teams-business-host",node="server"}'
+        values: '1x4 stale 1x4'
+      - series: 'icode_node_metrics_age_seconds{component="teams-business-host",node="other"}'
+        values: '240x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: IcodeServerNodeMetricsStale
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: IcodeServerNodeMetricsStale
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="icode-control"}'
+        values: '0x5 1x5'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: IcodeServerNodeMetricsStale
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: IcodeServerNodeMetricsStale
+        exp_alerts:
+          - exp_labels:
+              component: teams-business-host
+              severity: warning
+            exp_annotations:
+              summary: Business Host metrics are stale or absent.
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="icode-control"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: IcodeControlTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: icode-control
+            exp_annotations:
+              summary: Control metrics target is unavailable.
+
+  - interval: 1m
+    input_series:
+      - series: 'up{job="icode-control"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: IcodeControlTargetDown
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_observation_evidence_gap'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: IcodeObservationEvidenceGap
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Observation storage reports an evidence gap.
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_observation_evidence_gap'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: IcodeObservationEvidenceGap
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_telemetry_dropped_records_total{component="teams-server"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: IcodeTelemetryDropped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: teams-server
+            exp_annotations:
+              summary: Telemetry records are dropped before delivery.
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_telemetry_dropped_records_total{component="teams-server"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: IcodeTelemetryDropped
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_process_resident_memory_bytes'
+        values: '100000000000x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: IcodeControlMemoryHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Control resident memory approaches its container limit.
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_process_resident_memory_bytes'
+        values: '1024x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: IcodeControlMemoryHigh
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_http_requests_total{component="teams-server",method="GET",route="/api/projects",outcome="2xx"}'
+        values: '0+36x20'
+      - series: 'icode_http_requests_total{component="teams-server",method="GET",route="/api/projects",outcome="5xx"}'
+        values: '0+4x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: IcodeControlHttp5xxRateHigh
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: IcodeControlHttp5xxRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: Control HTTP 5xx error rate exceeds 5% over 5m.
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_http_requests_total{component="teams-server",method="GET",route="/api/projects",outcome="2xx"}'
+        values: '0+1x20'
+      - series: 'icode_http_requests_total{component="teams-server",method="GET",route="/api/projects",outcome="5xx"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: IcodeControlHttp5xxRateHigh
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_http_requests_total{component="teams-server",method="GET",route="/api/projects",outcome="2xx"}'
+        values: '0+24x20'
+      - series: 'icode_http_requests_total{component="teams-server",method="GET",route="/api/projects",outcome="5xx"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: IcodeControlHttp5xxRateHigh
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_http_requests_total{component="teams-server",method="GET",route="/api/projects",outcome="2xx"}'
+        values: '0x20'
+      - series: 'icode_http_requests_total{component="teams-server",method="GET",route="/api/projects",outcome="5xx"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: IcodeControlHttp5xxRateHigh
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_http_request_duration_seconds_bucket{component="teams-server",method="GET",route="/api/projects",le="0.5"}'
+        values: '0+32x20'
+      - series: 'icode_http_request_duration_seconds_bucket{component="teams-server",method="GET",route="/api/projects",le="1"}'
+        values: '0+32x20'
+      - series: 'icode_http_request_duration_seconds_bucket{component="teams-server",method="GET",route="/api/projects",le="2.5"}'
+        values: '0+40x20'
+      - series: 'icode_http_request_duration_seconds_bucket{component="teams-server",method="GET",route="/api/projects",le="+Inf"}'
+        values: '0+40x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: IcodeControlHttpLatencyHigh
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: IcodeControlHttpLatencyHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Control HTTP request P95 latency exceeds 1s.
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_http_request_duration_seconds_bucket{component="teams-server",method="GET",route="/api/projects",le="0.5"}'
+        values: '0+10x20'
+      - series: 'icode_http_request_duration_seconds_bucket{component="teams-server",method="GET",route="/api/projects",le="1"}'
+        values: '0+10x20'
+      - series: 'icode_http_request_duration_seconds_bucket{component="teams-server",method="GET",route="/api/projects",le="2.5"}'
+        values: '0+10x20'
+      - series: 'icode_http_request_duration_seconds_bucket{component="teams-server",method="GET",route="/api/projects",le="+Inf"}'
+        values: '0+10x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: IcodeControlHttpLatencyHigh
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_http_request_duration_seconds_bucket{component="teams-server",method="GET",route="/api/projects",le="0.5"}'
+        values: '0x20'
+      - series: 'icode_http_request_duration_seconds_bucket{component="teams-server",method="GET",route="/api/projects",le="1"}'
+        values: '0x20'
+      - series: 'icode_http_request_duration_seconds_bucket{component="teams-server",method="GET",route="/api/projects",le="2.5"}'
+        values: '0+2x20'
+      - series: 'icode_http_request_duration_seconds_bucket{component="teams-server",method="GET",route="/api/projects",le="+Inf"}'
+        values: '0+2x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: IcodeControlHttpLatencyHigh
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_process_event_loop_delay_p99_seconds'
+        values: '0.15x15'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: IcodeControlEventLoopDelayHigh
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: IcodeControlEventLoopDelayHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Control event loop delay p99 exceeds 100ms.
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_process_event_loop_delay_p99_seconds'
+        values: '0.02 0.02 0.25 0.25 0.25 0.02x10'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: IcodeControlEventLoopDelayHigh
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_history_projection_available'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: IcodeHistoryProjectionUnavailable
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: IcodeHistoryProjectionUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Control feature history projection is unavailable.
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_history_projection_available'
+        values: '1x15'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: IcodeHistoryProjectionUnavailable
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_history_projection_gaps'
+        values: '2x25'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: IcodeHistoryProjectionGaps
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: IcodeHistoryProjectionGaps
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Control feature history projection reports persistent gaps.
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_history_projection_gaps'
+        values: '0 0 1x10 0x10'
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: IcodeHistoryProjectionGaps
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_node_plugin_database_connections{component="teams-business-host",node="server",state="waiting"}'
+        values: '3x15'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: IcodePluginDatabaseConnectionsWaiting
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: IcodePluginDatabaseConnectionsWaiting
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: teams-business-host
+              node: server
+              state: waiting
+            exp_annotations:
+              summary: Business Host plugin database connections are waiting for pool capacity.
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_node_plugin_database_connections{component="teams-business-host",node="server",state="total"}'
+        values: '8x15'
+      - series: 'icode_node_plugin_database_connections{component="teams-business-host",node="server",state="idle"}'
+        values: '4x15'
+      - series: 'icode_node_plugin_database_connections{component="teams-business-host",node="server",state="waiting"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: IcodePluginDatabaseConnectionsWaiting
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_node_plugin_database_slot_rejections_total{component="teams-business-host",node="server"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: IcodePluginDatabaseSlotRejections
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: IcodePluginDatabaseSlotRejections
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              component: teams-business-host
+              node: server
+            exp_annotations:
+              summary: Business Host plugin database rejects queries due to concurrency slot exhaustion.
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_node_plugin_database_slot_rejections_total{component="teams-business-host",node="server"}'
+        values: '5x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: IcodePluginDatabaseSlotRejections
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_node_plugin_database_query_errors_total{component="teams-business-host",node="server"}'
+        values: '0+6x20'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: IcodePluginDatabaseQueryErrors
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: IcodePluginDatabaseQueryErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: teams-business-host
+              node: server
+            exp_annotations:
+              summary: Business Host plugin database reports elevated query errors.
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_node_plugin_database_query_errors_total{component="teams-business-host",node="server"}'
+        values: '0x10 1 1 2 2 2 2 2 2 2 2'
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: IcodePluginDatabaseQueryErrors
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_node_plugin_database_slow_queries_total{component="teams-business-host",node="server"}'
+        values: '0+6x25'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: IcodePluginDatabaseSlowQueries
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: IcodePluginDatabaseSlowQueries
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              component: teams-business-host
+              node: server
+            exp_annotations:
+              summary: Business Host plugin database reports sustained slow queries.
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_node_plugin_database_slow_queries_total{component="teams-business-host",node="server"}'
+        values: '0x10 6x15'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: IcodePluginDatabaseSlowQueries
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: IcodePluginDatabaseSlowQueries
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'icode_node_plugin_database_slow_queries_total{component="teams-business-host",node="server"}'
+        values: '0x10 1 1 2 2 2 2 2 2 2 2 2 2 2 2 2'
+    alert_rule_test:
+      - eval_time: 22m
+        alertname: IcodePluginDatabaseSlowQueries
+        exp_alerts: []

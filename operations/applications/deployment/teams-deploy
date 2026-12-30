@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+set -euo pipefail
+umask 077
+root=$(cd -- "$(dirname -- "$0")" && pwd -P)
+tools="$root/tools"
+cd "$tools/compact"
+export GIT_TERMINAL_PROMPT=0
+if [[ -f "$tools/ca.pem" ]]; then export NODE_EXTRA_CA_CERTS="$tools/ca.pem"; fi
+entry=operations/applications/deployment/delivery.ts
+if [[ ${1:-} == status ]]; then
+  exec node --use-openssl-ca --import tsx "$entry" "$@" --root "$root"
+fi
+case ${1:-} in test|prod|push) ;; *) echo 'Expected test, prod, push or status' >&2; exit 2;; esac
+
+exec 9>"$tools/.refresh.lock"
+flock -n 9 || { echo 'Another deployment owns the checkout' >&2; exit 1; }
+node -e 'if (+process.versions.node.split(".")[0] < 24) throw Error("Node 24 or newer required")'
+dirty=$(git status --porcelain)
+[[ -z "$dirty" ]] || { echo 'Dirty deployment checkout' >&2; exit 1; }
+git fetch --quiet --no-tags origin refs/heads/main:refs/remotes/origin/main
+git merge-base --is-ancestor HEAD origin/main || { echo 'Deployment checkout diverged from main' >&2; exit 1; }
+git switch --quiet --detach origin/main
+
+key=$(git rev-parse HEAD:package-lock.json HEAD:package.json && node -p '[process.platform,process.arch,process.version].join("-")')
+stamp=node_modules/.delivery-dependencies
+if [[ ! -f "$stamp" || "$(cat "$stamp")" != "$key" ]]; then
+  npm ci --strict-ssl --ignore-scripts --include=dev --no-audit --no-fund --prefer-offline
+  node -e 'require("node:fs").writeFileSync(process.argv[1], process.argv[2] + "\n", { flush: true })' "$stamp.tmp" "$key"
+  mv -T "$stamp.tmp" "$stamp"
+fi
+if ! npm ls --depth=0 --silent >/dev/null; then
+  rm -f "$stamp"
+  echo 'Invalid deployment dependencies, rerun to reinstall' >&2
+  exit 1
+fi
+
+node --use-openssl-ca --import tsx --input-type=module - "$root" "$@" <<'JS'
+import { rename, symlink } from 'node:fs/promises'
+import { join } from 'node:path'
+import { inventory, options } from './operations/applications/deployment/src/delivery-config.ts'
+import { install, parseArgs } from './engineering/release/install-control-cli.mjs'
+const [root, ...args] = process.argv.slice(2)
+options([...args, '--root', root])
+const { registry, controlCli } = await inventory(root)
+if (controlCli !== join(root, 'tools/control-cli')) throw Error('Expected the managed Control CLI path')
+const cli = await install(parseArgs(['--registry', registry]))
+const pending = controlCli + '.' + process.pid
+await symlink(cli.executable, pending)
+await rename(pending, controlCli)
+console.log('Control CLI', cli.version)
+JS
+exec node --use-openssl-ca --import tsx "$entry" "$@" --root "$root"

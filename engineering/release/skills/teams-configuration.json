@@ -1,0 +1,33 @@
+{
+  "componentId": "skill-teams-configuration",
+  "hostApi": "skill-v1",
+  "name": "teams-configuration",
+  "dependencies": [
+    {
+      "componentId": "client-cli",
+      "range": ">=1.0.17-0 <2.0.0-0",
+      "host": "core"
+    },
+    {
+      "componentId": "client-core",
+      "range": ">=1.0.25-0 <2.0.0-0",
+      "host": "core"
+    }
+  ],
+  "buildInputs": [
+    "engineering/release/build/builtin-skills.ts",
+    "engineering/release/build/targets/builtin-skills.ts",
+    "business/domain/collaboration-workflow/examples/feature.collaboration.txt",
+    "business/domain/collaboration-workflow/examples/research.collaboration.txt",
+    "business/domain/collaboration-workflow/contracts/contract.ts",
+    "business/domain/collaboration-workflow/src/shared/sdk.d.ts",
+    "engineering/release/skills/teams-configuration.json"
+  ],
+  "sourceRoots": [
+    ".agents/skills/teams-configuration/"
+  ],
+  "guidanceConsumers": [],
+  "supersedes": [
+    "skill-collaboration-workflow-orchestrate"
+  ]
+}

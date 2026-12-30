@@ -1,0 +1,73 @@
+{
+  "id": "agent-adapter-codex",
+  "deployment": "optional",
+  "client": {
+    "startup": "optional",
+    "id": "agent-adapter-codex",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "business": "business.js",
+    "contract": "contract.js",
+    "ui": "ui.js",
+    "uiApi": "2",
+    "contributions": [],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "agents"
+      ]
+    },
+    "pluginScope": {
+      "layer": "business",
+      "id": "agent-management"
+    },
+    "extensions": {
+      "implements": [
+        {
+          "point": "agent.adapter",
+          "version": 1,
+          "id": "codex",
+          "metadata": {
+            "order": 20
+          }
+        }
+      ]
+    },
+    "dependencies": [
+      {
+        "componentId": "account-access",
+        "range": ">=1.0.0-0 <2.0.0-0"
+      },
+      {
+        "componentId": "auth-management",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "optional": true,
+        "activation": "on-demand"
+      }
+    ],
+    "peerActions": [
+      "adapter.describe",
+      "adapter.probe",
+      "adapter.skill-discovery",
+      "session.export.capabilities",
+      "session.export.open",
+      "session.export.read",
+      "session.export.close",
+      "work.invocation.adopt",
+      "session.import.capabilities",
+      "session.import.prepare",
+      "session.import.load",
+      "session.import.get",
+      "session.import.open",
+      "session.import.baseline.open",
+      "session.import.baseline.read",
+      "session.import.baseline.close",
+      "session.capture.list",
+      "session.capture.text",
+      "session.snapshot.inspect",
+      "session.snapshot.verify",
+      "session.snapshot.read-messages",
+      "session.snapshot.extract"
+    ]
+  }
+}

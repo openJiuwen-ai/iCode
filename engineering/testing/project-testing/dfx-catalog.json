@@ -1,0 +1,447 @@
+{
+  "schemaVersion": 1,
+  "dimensions": [
+    {
+      "key": "perf",
+      "title": "性能",
+      "concernKey": "mod-framework-client",
+      "method": "performance",
+      "stages": ["reliability-perf"],
+      "scope": "客户端稳态空载开销、Core/Gateway/Worker 转发与内存斜率基线、Daemon/Service/Control 性能基准与 iCode 启动开销。",
+      "conditions": ["独占性能/本地浏览器运行时环境，避免与高负载构建并发争抢资源"],
+      "limits": ["仅声明预算红线与回归入口，真实数值以实测运行上报为准。"]
+    },
+    {
+      "key": "rel",
+      "title": "可靠性",
+      "concernKey": "mod-ops-deployment",
+      "method": "system",
+      "stages": ["real-env-acceptance"],
+      "scope": "Docker 容器升级矩阵 U01–U18、异常恢复、断连重连与账号令牌轮换可靠性验收。",
+      "conditions": ["Docker 升级实验台或独立集成测试环境"],
+      "limits": ["跨版本容器升级矩阵须在受控实验台执行，不以单测推导全矩阵通过。"]
+    },
+    {
+      "key": "sec",
+      "title": "安全",
+      "concernKey": "mod-account-access",
+      "method": "integration",
+      "stages": ["dev-gate"],
+      "scope": "服务端身份鉴权、项目/团队成员隔离、API Token 最小权限 Fail-Closed 白名单与凭据脱敏看护。",
+      "conditions": ["独立 PostgreSQL（ICODE_TEST_PG_URL）与无外部凭据的隔离测试环境"],
+      "limits": ["覆盖当前已编码的安全契约与权限隔离规则，不能替代外部渗透测试。"]
+    }
+  ],
+  "cases": [
+    {
+      "id": "dfx-perf-01-client-idle-budget",
+      "dimension": "perf",
+      "group": "轻量化",
+      "tags": ["客户端", "通用"],
+      "title": "客户端登录态 60s 稳态空载预算",
+      "summary": "验证真实登录态客户端页面在 60 秒空载窗口内的 daemon-state 请求数、业务轮询次数、空载 React 提交、稳态探针 Trace 与 OTLP 合并批控均满足严格红线。",
+      "actors": ["system"],
+      "sourcePath": "framework/tests/system/client/client-idle-budget.test.ts",
+      "assets": ["framework/tests/system/client/client-idle-budget.test.ts"],
+      "rerunCommand": "npm run test:focus -- framework/tests/system/client/client-idle-budget.test.ts",
+      "measurement": [
+        { "label": "稳态观测窗口", "value": "60s 空载" },
+        { "label": "运行载体", "value": "真实登录态浏览器页面 + Core/Gateway" },
+        { "label": "观测采集", "value": "网络请求、React Profiler、OTLP 上报拦截" }
+      ],
+      "budgets": [
+        { "key": "daemonStateRequestsMax", "label": "daemon-state 请求数", "description": "登录后静置 60 秒，统计页面向后台查询守护进程状态的次数。频繁查询会增加空闲开销。", "budget": { "operator": "≤", "value": 3 }, "unit": "次" },
+        { "key": "businessPollingRequestsMax", "label": "账号/团队/项目业务轮询", "description": "用户没有操作时，页面主动重复查询账号、团队或项目信息的次数。三类请求都应为零。", "budget": { "operator": "=", "value": 0 }, "unit": "次" },
+        { "key": "idleReactCommitsMax", "label": "空载 React 提交次数", "description": "页面稳定后，React 在 60 秒内提交界面更新的次数。用于发现没有用户操作时的重复渲染。", "budget": { "operator": "=", "value": 0 }, "unit": "次" },
+        { "key": "steadyStateProbeTracesMax", "label": "稳态探针 Trace 数量", "description": "空闲期间，健康检查、身份查询等后台探测产生的链路追踪记录数。用于发现不必要的探测。", "budget": { "operator": "=", "value": 0 }, "unit": "条" },
+        { "key": "otlpSignalPostsMax", "label": "OTLP 合并上报次数", "description": "60 秒内通过 OTLP 发送的追踪和日志请求数。两类请求分别计数，各自都要满足上限。", "budget": { "operator": "≤", "value": 6 }, "unit": "次" },
+        { "key": "otlpMergeWindowMinIntervalMs", "label": "OTLP 最小合并间隔", "description": "追踪和日志分别计算相邻两次上报的时间间隔，取中位数与下限比较。间隔过短说明上报过于频繁。", "budget": { "operator": "≥", "value": 5000 }, "unit": "ms" }
+      ],
+      "stages": [
+        {
+          "id": "steady-idle-window",
+          "title": "进入登录态并静置 60s 采样",
+          "goal": "确认页面稳定后无静默轮询风暴与无效 React 渲染。",
+          "mode": "automated",
+          "cli": ["npm run test:focus -- framework/tests/system/client/client-idle-budget.test.ts"],
+          "steps": [
+            { "id": "boot-and-settle", "action": "启动登录态客户端页面并等待首屏稳定", "expect": "页面就绪并挂载 React Profiler 与网络观测钩子" },
+            { "id": "observe-60s", "action": "连续观测 60 秒空载窗口内的网络请求、渲染与 OTLP 批次", "expect": "全部 6 项空载红线零违例，无异常轮询路由" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dfx-perf-02-client-forwarding-lifecycle",
+      "dimension": "perf",
+      "group": "稳定性",
+      "tags": ["客户端"],
+      "title": "客户端转发分位数与生命周期基线（P11–P13）",
+      "summary": "测量 Gateway→Core→Worker 8 并发转发分位数延迟、下载干扰隔离及重复插件启停后的内存斜率与句柄收敛。",
+      "actors": ["system"],
+      "sourcePath": "engineering/tests/integration/performance/client.test.ts",
+      "assets": ["engineering/tests/integration/performance/client.test.ts"],
+      "rerunCommand": "npm run test:focus -- engineering/tests/integration/performance/client.test.ts",
+      "measurement": [
+        { "label": "并发度", "value": "8 并发 × 20 轮" },
+        { "label": "链路", "value": "Gateway → Core → Worker" },
+        { "label": "长稳模式", "value": "支持 ICODE_PERFORMANCE_SOAK_MS 扩展" }
+      ],
+      "budgets": [
+        { "key": "p11ForwardingP95Ms", "label": "P11 转发 P95 延迟", "description": "请求经 Gateway、Core 转发至 Worker 并返回的耗时。95% 的请求在这个时间内完成。", "budget": "相对基线无退化", "unit": "ms" },
+        { "key": "p12DownloadInterference", "label": "P12 下载干扰延迟漂移", "description": "后台下载更新包时，前台点击响应时间相对基线的变化。增加越多，下载对操作流畅度的影响越大。", "budget": "受控阈值内", "unit": "ms" },
+        { "key": "p13RssSlopeKbPerCycle", "label": "P13 重复启停 RSS 斜率", "description": "反复启停插件时，进程常驻物理内存（RSS）每轮的变化趋势。持续增长可能意味着资源没有释放。", "budget": "待定基线", "unit": "KiB/轮" }
+      ],
+      "stages": [
+        {
+          "id": "p11-p13-measure",
+          "title": "执行 P11–P13 转发与生命周期压测",
+          "goal": "采集转发延迟分布、下载干扰及重复生命周期资源斜率。",
+          "mode": "automated",
+          "cli": ["npm run test:focus -- engineering/tests/integration/performance/client.test.ts"],
+          "steps": [
+            { "id": "p11-forwarding", "action": "执行 20 轮 8 并发 Gateway→Core→Worker 转发采样", "expect": "输出 P50/P95/P99 分位数与错误率 0%" },
+            { "id": "p12-p13-lifecycle", "action": "执行下载并发干扰与重复插件启停循环", "expect": "RSS 斜率与文件句柄数量收敛无泄漏" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dfx-perf-03-platform-perf-baselines",
+      "dimension": "perf",
+      "group": "性能",
+      "title": "Daemon / CLI / Service / Control 性能基线",
+      "summary": "覆盖守护进程、CLI 冷启、业务宿主并发处理与 Control 混合读写及 IO 容量基线，监测延迟分位数与资源占用退化。",
+      "actors": ["system"],
+      "sourcePath": "engineering/tests/integration/performance/daemon.test.ts",
+      "assets": [
+        "engineering/tests/integration/performance/daemon.test.ts",
+        "engineering/tests/integration/performance/cli.test.ts",
+        "engineering/tests/integration/performance/service.test.ts",
+        "engineering/tests/integration/performance/control.test.ts",
+        "engineering/tests/integration/performance/control-io.test.ts",
+        "engineering/tests/integration/performance/control-mixed.test.ts"
+      ],
+      "rerunCommand": "npm run test:focus -- engineering/tests/integration/performance/daemon.test.ts",
+      "measurement": [
+        { "label": "Control 混合负载", "value": "单实例，1000 台设备、10 路并发发布、10 万条历史记录" },
+        { "label": "覆盖组件", "value": "Daemon / CLI / BusinessHost / Control" },
+        { "label": "输出产物", "value": "结构化分位数 JSON + 采样明细" }
+      ],
+      "budgets": [
+        { "key": "daemonRssMb", "label": "Daemon 稳态 RSS", "tags": ["客户端"], "description": "守护进程运行稳定后占用的物理内存，不包含它启动的 Core 等子进程。", "budget": "基线红线内", "unit": "MiB" },
+        { "key": "cliColdStartMs", "label": "CLI 单次调用耗时", "tags": ["客户端"], "description": "每次启动一个新的命令行进程，统计从启动到命令执行完成的耗时，包括程序加载时间。", "budget": "基线红线内", "unit": "ms" },
+        { "key": "serviceCallP95Ms", "label": "BusinessHost 业务调用 P95", "tags": ["服务端"], "description": "业务宿主处理插件调用的耗时。95% 的调用在这个时间内完成，用于观察并发时的慢请求。", "budget": "基线红线内", "unit": "ms" },
+        { "key": "controlMixedP95Ms", "label": "Control 混合负载 P95", "tags": ["管理面"], "description": "设备心跳、并发发布和历史数据查询同时进行时，95% 的 Control 请求在这个时间内完成。", "budget": { "operator": "≤", "value": 500 }, "unit": "ms" }
+      ],
+      "stages": [
+        {
+          "id": "platform-perf-suite",
+          "title": "分组件执行性能与容量基准",
+          "goal": "核验核心底座组件在并发负载下的吞吐、分位数与内存斜率。",
+          "mode": "automated",
+          "cli": [
+            "npm run test:focus -- engineering/tests/integration/performance/daemon.test.ts",
+            "npm run test:focus -- engineering/tests/integration/performance/service.test.ts",
+            "npm run test:focus -- engineering/tests/integration/performance/control-mixed.test.ts"
+          ],
+          "steps": [
+            { "id": "daemon-cli", "action": "运行 Daemon 与 CLI 性能基线测试", "expect": "启动耗时与常驻内存符合红线" },
+            { "id": "service-control", "action": "运行 Service 与 Control IO/混合负载基准", "expect": "分位数延迟稳定且无资源泄漏" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dfx-perf-06-business-pg-query-baseline",
+      "dimension": "perf",
+      "group": "性能",
+      "tags": ["服务端"],
+      "title": "真实业务层大数据量 PostgreSQL 查询性能基线",
+      "summary": "基于真实 BusinessHost、隔离 PostgreSQL 与全套协作/项目管理业务插件，在多项目 + 1000+ 任务及关联进展/结果/材料/讨论数据规模下，持续测量任务列表分页筛选、项目看板汇总、任务详情上下文读取 P95 及 8 并发读取期间的慢 SQL 与错误压力。",
+      "actors": ["system"],
+      "sourcePath": "business/tests/integration/performance/business-pg-baseline.test.ts",
+      "assets": ["business/tests/integration/performance/business-pg-baseline.test.ts"],
+      "rerunCommand": "npm run test:focus -- business/tests/integration/performance/business-pg-baseline.test.ts",
+      "measurement": [
+        { "label": "数据规模", "value": "3 项目 + 1100 任务（主项目 1000 任务）+ 60 深度协作任务（进展/结果/材料）+ 20 需求讨论" },
+        { "label": "运行载体", "value": "真实 BusinessHost + 隔离 PostgreSQL（严格经宿主业务调用入口与 PluginDatabaseGateway）" },
+        { "label": "并发压力", "value": "8 并发 × 10 轮混合读 + 慢查询（≥500ms）与数据库错误监控" }
+      ],
+      "budgets": [
+        { "key": "taskListPaginatedP95Ms", "label": "项目任务列表分页与筛选 P95", "relatedUseCases": ["uc-pm-01-core-project", "uc-tc-15-task-management-agent"], "description": "在主项目 1000+ 任务规模下执行多页游标翻页与多条件筛选查询的 P95 耗时，用于发现分页或筛选 SQL 退化。", "budget": "待定基线", "unit": "ms" },
+        { "key": "projectOverviewP95Ms", "label": "项目看板与概览汇总 P95", "relatedUseCases": ["uc-pm-06-project-overview-cockpit"], "description": "统计主项目全量任务状态分布、风险计数、标签分面与可见项目列表的 P95 耗时。", "budget": "待定基线", "unit": "ms" },
+        { "key": "taskDetailContextP95Ms", "label": "协作任务详情与上下文读取 P95", "relatedUseCases": ["uc-tc-01-icode-delivery", "uc-tc-04-materials-multisession"], "description": "并发读取单个协作任务视图、完整上下文、进展列表与决策历史组合请求的 P95 耗时。", "budget": "待定基线", "unit": "ms" },
+        { "key": "concurrentReadP95Ms", "label": "8 并发混合读取 P95", "description": "8 路并发同时发起列表、概览、详情与项目读取时的单请求 P95 耗时。", "budget": "待定基线", "unit": "ms" },
+        { "key": "concurrentReadErrorCount", "label": "并发读取与数据库错误数", "description": "8 并发混合读压测期间 HTTP 非 200、数据不完整以及 PluginDatabaseGateway 记录的数据库错误总数，必须为零。", "budget": { "operator": "=", "value": 0 }, "unit": "次" },
+        { "key": "readPhaseSlowQueryCount", "label": "读压测阶段慢查询计数", "description": "核心读压测阶段触发 PluginDatabaseGateway 慢查询阈值（500ms）的 SQL 次数，用于防雪崩看护。", "budget": { "operator": "≤", "value": 5 }, "unit": "次" }
+      ],
+      "stages": [
+        {
+          "id": "business-pg-large-dataset-baseline",
+          "title": "灌入规模化真实业务数据并测量核心读链路分位数",
+          "goal": "核验真实业务插件在 1000+ 任务与 8 并发读取下的查询延迟、完整性与慢 SQL 压力。",
+          "mode": "automated",
+          "cli": ["npm run test:focus -- business/tests/integration/performance/business-pg-baseline.test.ts"],
+          "steps": [
+            { "id": "seed-business-dataset", "action": "通过 BusinessHost 公开业务调用灌入多项目、1100 任务与关联进展/结果/材料/讨论", "expect": "所有业务数据通过真实插件落库成功，不直连插件表" },
+            { "id": "measure-core-reads-and-concurrency", "action": "依次测量任务列表分页筛选、项目概览汇总、任务详情上下文及 8 并发混合读，并核查 PluginDatabaseGateway 压力指标", "expect": "零错误、数据完整、慢查询受控并原子输出结构化报告与 DFX 摘要" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dfx-perf-08-control-prod-rollout-guard",
+      "dimension": "perf",
+      "group": "性能",
+      "tags": ["管理面"],
+      "title": "PROD 批量客户端推送准入、目录投影与心跳背压基线",
+      "summary": "基于真实 Verdaccio batches-v1 目录、PROD confirmation.json 与 34 台多版本碎片化客户端车队，看护批量推送预览/启动的目录引用规模、冷热归档拉取次数、确认单复用、心跳与授权延迟及 OTLP 背压红线。",
+      "actors": ["system"],
+      "sourcePath": "console/tests/system/capacity/prod-reliability-perf-guard.test.ts",
+      "assets": [
+        "console/tests/system/capacity/prod-reliability-perf-guard.test.ts",
+        "console/tests/integration/capacity/prod-profile.ts",
+        "console/tests/support/capacity/prod-profile-temp-env.ts"
+      ],
+      "rerunCommand": "npm run test:focus -- console/tests/system/capacity/prod-reliability-perf-guard.test.ts",
+      "measurement": [
+        { "label": "车队规模", "value": "34 台碎片化多版本设备 × 39 客户端组件（~585 历史版本组合）+ 40 组件 PROD 确认单" },
+        { "label": "运行载体", "value": "真实 Verdaccio batches-v1 + Control + BusinessHost + 隔离 PostgreSQL" },
+        { "label": "执行入口", "value": "本地直跑或 --env-profile/--ssh-config 同步至 Teams 临时环境运行" }
+      ],
+      "budgets": [
+        { "key": "fleetRolloutDistinctBaselineRefsMax", "label": "34 台全量推送目录引用数", "description": "34 台分散在 15 个历史版本的客户端执行全量产品推送时，准入阶段向目录查询的去重组件引用数上限。被覆盖的老版本不应触发历史目录查询。", "budget": { "operator": "≤", "value": 60 }, "unit": "条" },
+        { "key": "fleetRolloutStartArchiveFetchesMax", "label": "预览后启动归档回源次数", "description": "完成预览后紧接着执行批量启动时，向 Verdaccio 拉取目录归档的次数。应直接复用已确认目录投影为零回源。", "budget": { "operator": "=", "value": 0 }, "unit": "次" },
+        { "key": "fleetRolloutPreviewMsMax", "label": "34 台全量推送预览耗时", "description": "34 台多版本碎片化客户端执行冷启动 client-update-preview 的端到端耗时上限。", "budget": { "operator": "≤", "value": 5000 }, "unit": "ms" },
+        { "key": "fleetRolloutStartMsMax", "label": "34 台全量推送启动耗时", "description": "预览完成后执行批量启动冻结目标的耗时上限。", "budget": { "operator": "≤", "value": 2000 }, "unit": "ms" },
+        { "key": "confirmationFetchMax", "label": "确认单拉取次数", "description": "整个压测窗口内拉取不可变 confirmation.json 的总次数上限。", "budget": { "operator": "≤", "value": 1 }, "unit": "次" },
+        { "key": "heartbeatP99MsMax", "label": "Control 心跳 P99 延迟", "description": "PROD 画像下设备心跳响应的 P99 延迟上限。", "budget": { "operator": "≤", "value": 500 }, "unit": "ms" },
+        { "key": "fleetProgressServerJsonWritesMax", "label": "升级进度回报期间主状态文件重写次数", "description": "34 台设备高频并发上报 preparing/prepared 进度期间，server.json 被整文件重写的次数，必须为零（应走 .client-updates.json 聚合落盘）。", "budget": { "operator": "=", "value": 0 }, "unit": "次" },
+        { "key": "fleetProgressHeartbeatP99MsMax", "label": "34 台并发进度回报心跳 P99 延迟", "description": "批量推送进入准备阶段、34 台设备并发上报 preparing/prepared 心跳的 P99 延迟上限。", "budget": { "operator": "≤", "value": 500 }, "unit": "ms" }
+      ],
+      "stages": [
+        {
+          "id": "prod-rollout-and-capacity-guard",
+          "title": "执行 PROD 批量推送准入与管理面容量红线校验",
+          "goal": "验证多版本碎片化车队全量推送不触发历史目录爆炸，同时守住确认单、撤回即时 409、心跳与 OTLP 背压红线。",
+          "mode": "automated",
+          "cli": [
+            "npm run test:focus -- console/tests/system/capacity/prod-reliability-perf-guard.test.ts"
+          ],
+          "steps": [
+            { "id": "fleet-rollout-guard", "action": "注册 34 台分散在 15 个历史版本的客户端并执行全量产品 preview 与 start", "expect": "0 台拒绝，目录引用数 ≤ 60，start 零归档回源，预览与启动均在红线内" },
+            { "id": "capacity-and-withdraw-guard", "action": "校验确认单单次拉取、心跳流量与零无效落盘、OTLP 503 背压及撤回即时 409", "expect": "全部红线零违例并输出结构化报告 JSON" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dfx-rel-01-container-upgrade-matrix",
+      "dimension": "rel",
+      "group": "安装升级",
+      "tags": ["平台"],
+      "title": "Docker 容器升级矩阵（U01–U18）",
+      "summary": "在隔离容器实验台验证客户端/服务端全量升级、部分组件升级、失败回滚、断网恢复、数据目录无损迁移与版本收敛。",
+      "actors": ["system"],
+      "sourcePath": "operations/tests/system/applications/deployment/client-upgrade.test.ts",
+      "assets": ["operations/tests/system/applications/deployment/client-upgrade.test.ts"],
+      "rerunCommand": "gh workflow run main-upgrade-lab.yml -f cases=all",
+      "measurement": [
+        { "label": "实验矩阵", "value": "U01–U18（18 项升级与故障恢复用例）" },
+        { "label": "运行环境", "value": "Docker 容器升级实验台" }
+      ],
+      "budgets": [
+        { "key": "matrixPassRate", "label": "U01–U18 通过率", "description": "通过的容器升级场景数占全部 18 个场景的比例。全部执行且通过才达标，漏跑或跳过不算通过。", "budget": "100%（18/18）", "unit": "%" },
+        { "key": "rollbackDataLoss", "label": "回滚/升级数据丢失数", "description": "升级或回滚后，与操作前相比丢失的业务数据项数。即使版本切换成功，数据丢失也算失败。", "budget": { "operator": "=", "value": 0 }, "unit": "项" },
+        { "key": "convergenceFailedNodes", "label": "升级后未收敛节点数", "description": "升级流程结束时，仍未达到预期版本或运行状态的节点数。", "budget": { "operator": "=", "value": 0 }, "unit": "台" }
+      ],
+      "stages": [
+        {
+          "id": "upgrade-matrix-exec",
+          "title": "执行 U01–U18 容器升级与异常恢复矩阵",
+          "goal": "确保发布候选在全量、灰度、断连与回滚场景下可稳定收敛。",
+          "mode": "automated",
+          "cli": ["gh workflow run main-upgrade-lab.yml -f cases=all"],
+          "steps": [
+            { "id": "run-u01-u06", "action": "执行常规全量/增量与插件组合升级用例", "expect": "版本原子切换且业务接口持续可用" },
+            { "id": "run-u07-u12", "action": "执行异常中断、校验失败回滚与二次续跑恢复用例", "expect": "失败安全回滚，恢复后状态完整一致" },
+            { "id": "run-u13-u15", "action": "验证本地插件保留、终态重试与默认插件补装", "expect": "拒绝不兼容升级，允许自助重试，保留显式停用状态" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dfx-rel-02-account-rotation-recovery",
+      "dimension": "rel",
+      "group": "业务连续性",
+      "tags": ["服务端"],
+      "title": "账号令牌轮换与断连自动恢复",
+      "summary": "验证访问令牌轮换、并发刷新与临时断连场景下客户端与服务端凭据状态收敛一致，不产生死锁、越权或静默丢身份。",
+      "actors": ["system"],
+      "sourcePath": "business/tests/integration/account-access/rotation-recovery.test.ts",
+      "assets": ["business/tests/integration/account-access/rotation-recovery.test.ts"],
+      "rerunCommand": "npm run test:focus -- business/tests/integration/account-access/rotation-recovery.test.ts",
+      "measurement": [
+        { "label": "故障注入", "value": "令牌轮换并发竞争 + 瞬时断连" },
+        { "label": "依赖环境", "value": "PostgreSQL（ICODE_TEST_PG_URL）" }
+      ],
+      "budgets": [
+        { "key": "recoverySuccessRate", "label": "轮换恢复成功率", "description": "在令牌轮换和短暂断连测试中，无需手动重新登录就能恢复会话的场景占比。", "budget": "100%", "unit": "%" },
+        { "key": "staleTokenAccepted", "label": "旧令牌放行次数", "description": "令牌轮换后，使用已失效旧令牌发送的请求仍被服务端接受的次数。", "budget": { "operator": "=", "value": 0 }, "unit": "次" }
+      ],
+      "stages": [
+        {
+          "id": "rotation-recovery",
+          "title": "触发令牌轮换并校验断连恢复",
+          "goal": "确保轮换期间旧令牌即时失效且客户端自动恢复可用会话。",
+          "mode": "automated",
+          "cli": ["npm run test:focus -- business/tests/integration/account-access/rotation-recovery.test.ts"],
+          "steps": [
+            { "id": "rotate-and-replay", "action": "触发令牌轮换并尝试重放旧令牌", "expect": "旧令牌被服务端显式拒绝（401）" },
+            { "id": "reconnect-verify", "action": "恢复网络后使用新令牌继续业务调用", "expect": "业务请求恢复成功且身份一致" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dfx-sec-01-auth-permission-isolation",
+      "dimension": "sec",
+      "group": "安全",
+      "tags": ["服务端"],
+      "relatedUseCases": [
+        "uc-pm-04-domain-sharing-access-and-boundary",
+        "uc-tm-02-member-revocation",
+        "uc-pt-01-quality-matrix-and-release-delivery"
+      ],
+      "title": "服务端鉴权、成员隔离与 API Token Fail-Closed 看护",
+      "summary": "验证跨项目/非成员 403 拦截、Scoped API Token 白名单与作用域边界、撤权后幂等回放拒绝及宿主内容流鉴权。",
+      "actors": ["system"],
+      "sourcePath": "business/tests/integration/account-access/service-identity.test.ts",
+      "assets": [
+        "business/tests/integration/account-access/service-identity.test.ts",
+        "business/tests/integration/project-management/project-roles.test.ts"
+      ],
+      "rerunCommand": "npm run test:focus -- business/tests/integration/account-access/service-identity.test.ts",
+      "measurement": [
+        { "label": "校验维度", "value": "成员隔离 / Token 白名单 / 撤权即时生效" },
+        { "label": "鉴权策略", "value": "Fail-Closed（越界一律 401/403）" }
+      ],
+      "budgets": [
+        { "key": "unauthorizedBypassCount", "label": "越权放行次数", "description": "用户或 API 令牌缺少目标团队、项目或操作权限，服务端仍允许访问的次数。", "budget": { "operator": "=", "value": 0 }, "unit": "次" },
+        { "key": "revokedReplayAccepted", "label": "撤权后重放放行次数", "description": "权限撤销后，重复发送原先有权执行的请求，服务端仍然放行的次数。", "budget": { "operator": "=", "value": 0 }, "unit": "次" }
+      ],
+      "stages": [
+        {
+          "id": "authz-isolation-checks",
+          "title": "验证跨项目、非成员与越界 Token 拒绝",
+          "goal": "确保全部业务动作与受托管内容流通道严格执行 fail-closed 鉴权。",
+          "mode": "automated",
+          "cli": [
+            "npm run test:focus -- business/tests/integration/account-access/service-identity.test.ts",
+            "npm run test:focus -- business/tests/integration/project-management/project-roles.test.ts"
+          ],
+          "steps": [
+            { "id": "non-member-403", "action": "以非成员或跨项目 Token 调用读写与内容通道接口", "expect": "全部返回 403 拒绝且不泄露对象凭据" },
+            { "id": "revoked-token-401", "action": "吊销 Token 或移除成员后重放原操作 ID", "expect": "服务端即时拒绝（401/403），幂等收据不绕过鉴权" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dfx-sec-02-credential-sanitization",
+      "dimension": "sec",
+      "group": "安全",
+      "tags": ["服务端"],
+      "relatedUseCases": [
+        "uc-res-04-mcp-roundtrip",
+        "uc-cfg-01-template-draft-trial"
+      ],
+      "title": "凭据脱敏与共享模板发布安全校验",
+      "summary": "验证 MCP 与共享能力采集/发布流程自动剥离明文密钥与私有凭据，阻断含敏感字段的未脱敏配置上架。",
+      "actors": ["system"],
+      "sourcePath": "business/tests/integration/agent-resources/mcp-market.test.ts",
+      "assets": ["business/tests/integration/agent-resources/mcp-market.test.ts"],
+      "rerunCommand": "npm run test:focus -- business/tests/integration/agent-resources/mcp-market.test.ts",
+      "measurement": [
+        { "label": "检查范围", "value": "MCP 采集脱敏 / 模板上架校验 / URL 凭据拦截" },
+        { "label": "失败策略", "value": "发现未脱敏明文凭据立即拒绝" }
+      ],
+      "budgets": [
+        { "key": "leakedSecretCount", "label": "明文凭据泄露条数", "description": "检查共享模板等输出中是否残留可直接读取的密码、令牌或密钥，按泄露条数统计。", "budget": { "operator": "=", "value": 0 }, "unit": "条" },
+        { "key": "unsafeUrlAccepted", "label": "含 userinfo/query URL 放行数", "description": "共享模板中，包含用户信息或查询参数的链接被允许发布的数量。这些位置可能携带凭据。", "budget": { "operator": "=", "value": 0 }, "unit": "条" }
+      ],
+      "stages": [
+        {
+          "id": "credential-sanitization-checks",
+          "title": "校验采集脱敏与上架安全门禁",
+          "goal": "保证共享资源与质量链接中不包含任何明文密钥或凭据参数。",
+          "mode": "automated",
+          "cli": ["npm run test:focus -- business/tests/integration/agent-resources/mcp-market.test.ts"],
+          "steps": [
+            { "id": "mcp-redact", "action": "采集含环境变量密钥的本地 MCP 配置并准备发布", "expect": "敏感字段转为占位符，明文密钥不进入共享包" },
+            { "id": "reject-raw-secret", "action": "尝试发布含裸密钥的模板定义", "expect": "校验显式拒绝，不静默放行" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dfx-sec-03-supply-chain-and-code-security",
+      "dimension": "sec",
+      "group": "安全",
+      "tags": ["平台"],
+      "title": "供应链依赖安全、敏感凭据防泄漏、SAST 与 SBOM 看护",
+      "summary": "对仓库源码与依赖执行轻量确定性安全看护，覆盖硬编码私钥与令牌扫描、TypeScript/Node 高危反模式 AST 静态分析、依赖 CVE 审计与离线 CycloneDX 1.5 SBOM 生成。",
+      "actors": ["system"],
+      "sourcePath": "engineering/security/dependency-audit.ts",
+      "assets": [
+        "engineering/security/secret-scan.ts",
+        "engineering/security/sast-scan.ts",
+        "engineering/security/sbom.ts",
+        "engineering/security/dependency-audit.ts",
+        "engineering/tests/unit/security/security-dfx.test.ts"
+      ],
+      "rerunCommand": "npm run test:focus -- engineering/tests/unit/security/security-dfx.test.ts",
+      "measurement": [
+        { "label": "检查维度", "value": "Secret Scanning / AST SAST / 依赖 CVE（SCA）/ CycloneDX 1.5 SBOM" },
+        { "label": "失败策略", "value": "未豁免高危命中阻断（FAIL），依赖审计网络异常显式标为 INFRA" }
+      ],
+      "budgets": [
+        { "key": "criticalHighVulnCount", "label": "Critical/High 依赖漏洞数", "description": "统计依赖 CVE 审计（npm audit / OSV）中 critical 与 high 级别漏洞总数，须严格为零；网络或仓库异常按 INFRA 失败处理。", "budget": { "operator": "=", "value": 0 }, "unit": "个" },
+        { "key": "leakedSecretHits", "label": "未豁免敏感凭据命中数", "description": "扫描源码与配置文件中硬编码私钥、高置信度云/GitHub/飞书/Teams 令牌及带明文凭据连接串的未豁免命中数量。", "budget": { "operator": "=", "value": 0 }, "unit": "处" },
+        { "key": "sastHighFindings", "label": "SAST 高危反模式违规数", "description": "基于 TypeScript AST 扫描非测试源码中 eval、new Function、child_process.exec 拼接、dangerouslySetInnerHTML 与关闭 TLS 校验等高危反模式。", "budget": { "operator": "=", "value": 0 }, "unit": "处" },
+        { "key": "sbomComponentCount", "label": "CycloneDX SBOM 组件数", "description": "从 package-lock.json 离线确定性生成 CycloneDX 1.5 JSON SBOM 产出的依赖组件总数，确保供应链清单完整可追溯。", "budget": { "operator": "≥", "value": 1 }, "unit": "个" }
+      ],
+      "stages": [
+        {
+          "id": "code-security-scan",
+          "title": "执行代码敏感凭据与 SAST 静态安全扫描",
+          "goal": "确认仓库无未豁免硬编码凭据与高危代码执行/注入/TLS 反模式。",
+          "mode": "automated",
+          "cli": [
+            "node --import tsx engineering/security/secret-scan.ts",
+            "node --import tsx engineering/security/sast-scan.ts"
+          ],
+          "steps": [
+            { "id": "secret-scanning", "action": "全量扫描工作区或提交范围中的私钥、云/API 令牌与明文连接串", "expect": "未豁免敏感凭据命中数为 0" },
+            { "id": "sast-static-analysis", "action": "基于 TypeScript AST 扫描生产源码中的高危反模式", "expect": "未登记基线的高危 SAST 违规数为 0" }
+          ]
+        },
+        {
+          "id": "supply-chain-audit",
+          "title": "执行依赖 CVE 审计并生成 CycloneDX SBOM",
+          "goal": "核验生产依赖无高危已知漏洞并产出可追溯的 CycloneDX 1.5 SBOM 清单。",
+          "mode": "automated",
+          "cli": [
+            "node --import tsx engineering/security/sbom.ts --output /tmp/icode-sbom.cdx.json",
+            "node --import tsx engineering/security/dependency-audit.ts --run-npm-audit --omit-dev"
+          ],
+          "steps": [
+            { "id": "dependency-cve-audit", "action": "运行生产依赖 CVE 审计并按严重级别统计漏洞数", "expect": "critical 与 high 漏洞总数均为 0，网络异常显式标记 INFRA" },
+            { "id": "cyclonedx-sbom", "action": "基于 package-lock.json 离线生成 CycloneDX 1.5 JSON SBOM 与 SHA-256 摘要", "expect": "成功产出包含 ≥ 1 个组件的标准 CycloneDX 1.5 JSON 清单" }
+          ]
+        }
+      ]
+    }
+  ]
+}

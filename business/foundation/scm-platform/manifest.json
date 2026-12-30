@@ -1,0 +1,84 @@
+{
+  "id": "scm-platform",
+  "client": {
+    "startup": "optional",
+    "id": "scm-platform",
+    "version": "0.0.0-dev",
+    "hostApi": "4",
+    "uiApi": "3",
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "contributions": [],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "scm"
+      ]
+    },
+    "pluginScope": {
+      "layer": "platform",
+      "id": "scm-platform"
+    },
+    "dependencies": []
+  },
+  "service": {
+    "componentId": "scm-platform-server",
+    "featureId": "scm-platform",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v5",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "platform",
+      "id": "scm-platform"
+    },
+    "extensions": {
+      "defines": [
+        {
+          "point": "connection.connector",
+          "version": 1
+        }
+      ]
+    },
+    "scm": {
+      "providers": {
+        "github": {
+          "webhook": false,
+          "patEncryption": true,
+          "optional": true
+        },
+        "codehub": {
+          "webhook": false,
+          "patEncryption": true,
+          "optional": true
+        },
+        "gitcode": {
+          "webhook": false,
+          "patEncryption": true,
+          "optional": true
+        }
+      }
+    },
+    "peerActions": [
+      "scm.providers",
+      "scm.status",
+      "scm.systems",
+      "scm.operation-digest",
+      "scm.credential.verify",
+      "scm.credential.store",
+      "scm.credential.adopt",
+      "scm.credential.delete",
+      "scm.credential.check",
+      "scm.repositories.list",
+      "scm.repository.resolve",
+      "scm.repository.assert",
+      "scm.sources.list",
+      "scm.sources.sync-list",
+      "scm.source.get"
+    ],
+    "database": {
+      "schema": "scm_platform"
+    }
+  }
+}

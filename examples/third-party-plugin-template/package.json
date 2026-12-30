@@ -1,0 +1,27 @@
+{
+  "name": "@acme/icode-teams-connector",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "icodeTeams": {
+    "manifest": "manifest.json"
+  },
+  "scripts": {
+    "check": "teams-plugin check . --source-kind third-party --prefix acme-",
+    "build": "teams-plugin build . --manifest manifest.json --out dist --source-kind third-party",
+    "pack": "teams-plugin pack . --manifest manifest.json --out dist/package --source-kind third-party --prefix acme-"
+  },
+  "dependencies": {
+    "@icode-teams/plugin-sdk": "^1.1.0"
+  },
+  "devDependencies": {
+    "@icode-teams/plugin-cli": "^1.0.0",
+    "typescript": "^5.9.0"
+  },
+  "peerDependencies": {
+    "antd": "^6.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

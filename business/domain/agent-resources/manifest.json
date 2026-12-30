@@ -1,0 +1,157 @@
+{
+  "id": "agent-resources",
+  "client": {
+    "startup": "optional",
+    "id": "agent-resources",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "uiApi": "10",
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "contributions": [
+      {
+        "id": "agent-resource-market",
+        "slot": "page",
+        "hostPage": "resources",
+        "title": "资源广场",
+        "icon": "appstore",
+        "layout": "catalog"
+      },
+      {
+        "id": "agent-resource-published",
+        "slot": "page",
+        "hostPage": "publications",
+        "title": "我的发布",
+        "icon": "publications"
+      },
+      {
+        "id": "agent-resource-local",
+        "slot": "page",
+        "hostPage": "subscriptions",
+        "title": "我的资源",
+        "icon": "subscriptions"
+      }
+    ],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "agents"
+      ]
+    },
+    "pluginScope": {
+      "layer": "business",
+      "id": "agent-resources"
+    },
+    "dependencies": [
+      {
+        "componentId": "agent-management",
+        "range": ">=2.0.41-0 <3.0.0-0",
+        "actions": [
+          "resource.list",
+          "resource.mcp.capability",
+          "resource.mcp.reconcile",
+          "resource.mcp.abandon",
+          "skill.discovery",
+          "skill.discovery.locations",
+          "resource.skill.capability",
+          "apply.targets",
+          "resource.preview",
+          "resource.apply",
+          "resource.unbind",
+          "resource.unapply",
+          "resource.unapply.plan"
+        ],
+        "activation": "on-demand"
+      },
+      {
+        "componentId": "project-management",
+        "range": ">=1.0.63-0 <2.0.0-0",
+        "activation": "on-demand",
+        "actions": [
+          "binding.member-list"
+        ]
+      },
+      {
+        "componentId": "account-access",
+        "range": ">=1.4.8-0 <2.0.0-0"
+      },
+      {
+        "componentId": "mcp-market",
+        "range": ">=0.1.26-0 <1.0.0-0",
+        "activation": "on-demand",
+        "optional": true
+      },
+      {
+        "componentId": "skill-market",
+        "range": ">=0.1.26-0 <1.0.0-0",
+        "activation": "on-demand",
+        "optional": true
+      },
+      {
+        "componentId": "agent-resources-server",
+        "range": ">=1.0.57-0 <2.0.0-0",
+        "host": "service"
+      },
+      {
+        "componentId": "client-core",
+        "range": ">=1.0.79-0 <2.0.0-0",
+        "host": "core"
+      }
+    ],
+    "dispatchActions": [
+      "skill.prepare",
+      "builtin.obtain",
+      "local.writer-capability",
+      "local.skill-writer-capability",
+      "local.skill-confirmation-scope"
+    ],
+    "uiExtensions": {
+      "provides": [],
+      "consumes": [
+        {
+          "id": "account-access.identity",
+          "version": 1
+        }
+      ]
+    },
+    "capabilities": [
+      "resource-library-v3",
+      "resource-library-v4",
+      "skill-source-v2",
+      "mcp-unapply-v2"
+    ]
+  },
+  "service": {
+    "componentId": "agent-resources-server",
+    "featureId": "agent-resources",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v4",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "business",
+      "id": "agent-resources"
+    },
+    "contentStream": {
+      "resolveAction": "resource.content.resolve",
+      "integrity": "deep-verify"
+    },
+    "dependencies": [
+      {
+        "componentId": "team-groups-server",
+        "range": ">=1.0.0-0 <3.0.0-0",
+        "initializationActions": []
+      }
+    ],
+    "objectStorage": {
+      "permissions": [
+        "upload",
+        "download",
+        "stat"
+      ],
+      "maxUploadBytes": 268435456,
+      "maxAccessTtlSeconds": 300
+    }
+  }
+}

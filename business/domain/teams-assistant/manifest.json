@@ -1,0 +1,53 @@
+{
+  "id": "teams-assistant",
+  "client": {
+    "startup": "optional",
+    "id": "teams-assistant",
+    "version": "0.0.0-dev",
+    "hostApi": "4",
+    "business": "business.js",
+    "contract": "contract.js",
+    "ui": "ui.js",
+    "uiApi": "9",
+    "pluginScope": {
+      "layer": "business",
+      "id": "teams-assistant"
+    },
+    "contributions": [
+      {
+        "id": "teams-assistant",
+        "slot": "global-tool",
+        "title": "Teams 助手"
+      }
+    ],
+    "uiExtensions": {
+      "provides": [],
+      "consumes": [
+        {
+          "id": "account-access.identity",
+          "version": 1,
+          "optional": true
+        }
+      ],
+      "discovers": [
+        {
+          "id": "teams-assistant.capabilities",
+          "version": 1
+        }
+      ]
+    },
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "teams-assistant"
+      ]
+    },
+    "dependencies": [
+      {
+        "componentId": "client-core",
+        "range": ">=1.0.25-0 <2.0.0-0",
+        "host": "core"
+      }
+    ]
+  }
+}

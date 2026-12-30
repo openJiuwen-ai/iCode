@@ -1,0 +1,810 @@
+{
+  "business/tests/integration/agent-management/icode-process-consent-windows.test.ts": {
+    "platforms": [
+      "win32"
+    ],
+    "runner": "icode-windows"
+  },
+  "business/tests/integration/agent-management/codex-work-and-transfer.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/data-platform/data-platform-codex.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/data-platform/multi-agent-capture-spine.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "operations/tests/integration/applications/deployment/data-access-upgrade.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "framework/tests/unit/client/installation/client-installer.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/account-access/enterprise-identity.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/agent-resources/object-storage-publish.test.ts": {
+    "platforms": [
+      "linux",
+      "win32",
+      "darwin"
+    ]
+  },
+  "business/tests/unit/agent-resources/server-boundary.test.ts": {
+    "platforms": [
+      "linux",
+      "win32",
+      "darwin"
+    ]
+  },
+  "business/tests/integration/agent-resources/resource-real-flow.test.ts": {
+    "platforms": [
+      "linux"
+    ]
+  },
+  "business/tests/integration/agent-resources/resource-service-host.test.ts": {
+    "platforms": [
+      "linux"
+    ]
+  },
+  "business/tests/integration/project-management/project-auto-testing-pilot.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/project-management/project-lifecycle.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/project-management/project-roles.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/project-management/workspace-cross-team-grants.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "framework/tests/integration/business-host/optional-dependencies-and-api-tokens.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "operations/tests/unit/applications/deployment/offline-infra-bundle.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "framework/tests/integration/business-host/dependency-initialization.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/session-management/data-platform-personal-ui.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-materials-flow.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-kernel-applicability.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/collaboration-workflow/authoring.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/enterprise-connections/enterprise-connections.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/enterprise-connections/enterprise-ui.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/enterprise-connections/external-records.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/enterprise-connections/enterprise-cli.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/enterprise-connections/enterprise-scm-host.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-sources.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-sources-host.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-session-client.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/collaboration-workflow/project-templates.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/project-management/project-live.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-kernel-contracts.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-kernel-ordering.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-kernel-rich-service.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-type-change.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-kernel-template-contract.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/performance/business-pg-baseline.test.ts": {
+    "platforms": [
+      "linux"
+    ],
+    "fileTimeoutMs": 300000
+  },
+  "business/tests/integration/team-collaboration/team-collaboration-task-kernel-host.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-materials.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-relations.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-session-host.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/data-platform/data-platform-shared-session.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/data-platform/unified-session-storage.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/data-platform/data-platform-shared-queue.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/team-collaboration/task-experience-live.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "framework/tests/integration/business-host/content-stream.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "operations/tests/integration/applications/deployment/server-install-recovery.test.ts": {
+    "platform": "linux",
+    "runner": "icode-linux"
+  },
+  "operations/tests/integration/applications/deployment/server-ssh-arguments.test.ts": {
+    "platform": "linux",
+    "runner": "icode-linux"
+  },
+  "operations/tests/integration/applications/deployment/monitoring-assets.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "framework/tests/integration/client/update-downloads.test.ts": {
+    "platform": "linux",
+    "runner": "icode-linux"
+  },
+  "framework/tests/integration/client/bundle-upload.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "framework/tests/integration/client/bundle-upload-gateway.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "framework/tests/integration/client/bundle-upload-chunk.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "framework/tests/integration/client/bundle-upload-chunk-gateway.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "engineering/tests/integration/release/product-publication-members.test.ts": {
+    "platform": "linux",
+    "runner": "icode-linux"
+  },
+  "framework/tests/system/client/linux-client-install.test.ts": {
+    "platform": "linux",
+    "runner": "icode-linux",
+    "fileTimeoutMs": 960000,
+    "package": true
+  },
+  "framework/tests/system/client/linux-node-supervisor.test.ts": {
+    "platform": "linux",
+    "runner": "icode-linux",
+    "fileTimeoutMs": 420000,
+    "package": true
+  },
+  "framework/tests/system/client/windows-client-install.test.ts": {
+    "platform": "win32",
+    "runner": "icode-windows",
+    "fileTimeoutMs": 960000,
+    "remote": true,
+    "package": true
+  },
+  "framework/tests/system/client/windows-client-multi-instance.test.ts": {
+    "platform": "win32",
+    "runner": "icode-windows",
+    "fileTimeoutMs": 660000,
+    "remote": true,
+    "package": true
+  },
+  "framework/tests/system/client/windows-client-node-install.test.ts": {
+    "platform": "win32",
+    "runner": "icode-windows",
+    "fileTimeoutMs": 660000,
+    "remote": true,
+    "package": true
+  },
+  "framework/tests/system/client/macos-client-install.test.ts": {
+    "platform": "darwin",
+    "runner": "macos-15",
+    "remote": true,
+    "package": true
+  },
+  "framework/tests/system/client/windows-client-replacement.test.ts": {
+    "platform": "win32",
+    "runner": "icode-windows",
+    "fileTimeoutMs": 660000,
+    "remote": true,
+    "package": true
+  },
+  "business/tests/integration/agent-management/macos-terminal-launch.test.ts": {
+    "platform": "darwin",
+    "runner": "macos-15"
+  },
+  "business/tests/integration/agent-management/icode-command-environment-windows.test.ts": {
+    "platform": "win32",
+    "runner": "icode-windows"
+  },
+  "business/tests/integration/agent-management/windows-agent-environment.test.ts": {
+    "platform": "win32",
+    "runner": "icode-windows"
+  },
+  "business/tests/integration/agent-management/opencode-windows-launch.test.ts": {
+    "platform": "win32",
+    "runner": "icode-windows"
+  },
+  "business/tests/integration/agent-management/dsh-windows-launch.test.ts": {
+    "platform": "win32",
+    "runner": "icode-windows"
+  },
+  "business/tests/integration/agent-management/dsh-adapter.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/agent-management/claude-code-adapter.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/agent-management/gemini-adapter.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/agent-management/agy-adapter.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/agent-management/multi-agent-foundation.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/agent-management/synthetic-adapter-capability.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/agent-management/adapter-spi-discovery.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/agent-management/dsh-configuration.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/agent-management/dsh-configuration-ui.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/agent-execution/dsh-native-sessions.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "engineering/tests/unit/release/catalog-tree.test.ts": {
+    "platform": "linux",
+    "runner": "icode-linux"
+  },
+  "engineering/tests/unit/release/catalog-reader.test.ts": {
+    "platform": "linux",
+    "runner": "icode-linux"
+  },
+  "engineering/tests/integration/release/server-deployment.test.ts": {
+    "platform": "linux",
+    "runner": "icode-linux"
+  },
+  "engineering/tests/unit/release/publication-archive-evidence.test.ts": {
+    "platform": "linux",
+    "runner": "icode-linux"
+  },
+  "business/tests/integration/collaboration-workflow/draft-trials.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/collaboration-workflow/draft-trial-ui.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/agent-resources/builtin-skill-sync.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/teams-assistant/assistant-ui.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/teams-assistant/assistant-plugin.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/project-management/project-members.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/collaboration-workflow/configuration-query.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "engineering/tests/unit/testing/agent-efficiency.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "framework/tests/integration/business-host/background-job-lifecycle.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "framework/tests/integration/client/component-notifications.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "operations/tests/system/applications/deployment/client-upgrade.test.ts": {
+    "platforms": [
+      "linux"
+    ],
+    "fileTimeoutMs": 1860000
+  },
+  "operations/tests/integration/applications/deployment/bootstrap-scripts.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "engineering/tests/integration/performance/control.test.ts": {
+    "platforms": [
+      "linux"
+    ],
+    "fileTimeoutMs": 600000
+  },
+  "engineering/tests/integration/performance/service.test.ts": {
+    "platforms": [
+      "linux"
+    ],
+    "fileTimeoutMs": 600000
+  },
+  "engineering/tests/integration/performance/client.test.ts": {
+    "platforms": [
+      "linux"
+    ],
+    "fileTimeoutMs": 93600000
+  },
+  "engineering/tests/integration/performance/cli.test.ts": {
+    "platforms": [
+      "linux"
+    ],
+    "fileTimeoutMs": 600000
+  },
+  "engineering/tests/unit/testing/plugin-cli-harness.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "engineering/tests/unit/testing/triage-evidence.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "engineering/tests/unit/testing/ui-visual-audit.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "engineering/tests/integration/performance/control-io.test.ts": {
+    "platforms": [
+      "linux"
+    ],
+    "fileTimeoutMs": 360000
+  },
+  "engineering/tests/integration/performance/control-mixed.test.ts": {
+    "platforms": [
+      "linux"
+    ],
+    "fileTimeoutMs": 600000
+  },
+  "engineering/tests/integration/performance/daemon.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin"
+    ],
+    "fileTimeoutMs": 5400000
+  },
+  "framework/tests/unit/sdk/plugin-sdk.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "business/tests/integration/account-access/rotation-recovery.test.ts": {
+    "platforms": [
+      "linux"
+    ]
+  },
+  "framework/tests/unit/client/remote/remote-tunnel.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "operations/tests/integration/devices/remote-headless-policy.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "framework/tests/integration/client/remote/headless-core-delegation.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin"
+    ]
+  },
+  "framework/tests/integration/client/remote/daemon-attached-endpoints.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "framework/tests/integration/client/remote/gateway-remote-routing.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin"
+    ]
+  },
+  "console/tests/system/capacity/prod-reliability-perf-guard.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin"
+    ],
+    "fileTimeoutMs": 360000
+  },
+  "framework/tests/system/client/client-idle-budget.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ],
+    "fileTimeoutMs": 240000
+  },
+  "framework/tests/system/client/windows-supervisor-receipt-recovery.test.ts": {
+    "platforms": [
+      "win32"
+    ],
+    "fileTimeoutMs": 360000
+  },
+  "engineering/tests/integration/release/incremental-installer-inputs.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin"
+    ],
+    "fileTimeoutMs": 600000
+  },
+  "engineering/tests/unit/security/security-dfx.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "observability/tests/integration/telemetry/metrics-export.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "engineering/tests/integration/release/stage2-multirepo-closed-loop.test.ts": {
+    "platforms": [
+      "linux"
+    ],
+    "fileTimeoutMs": 180000
+  },
+  "engineering/tests/unit/release/plugin-cli-stage2.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "engineering/tests/unit/release/offline-release-bundle.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "engineering/tests/unit/architecture/stage2-guards.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "observability/tests/unit/telemetry/metrics-registry.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "operations/tests/unit/applications/deployment/offline-private-plugin-coexistence.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  "engineering/tests/unit/development/extension-plugins.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  }
+}

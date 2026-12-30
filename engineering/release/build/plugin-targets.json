@@ -1,0 +1,344 @@
+{
+  "schemaVersion": 1,
+  "plugins": {
+    "agent-management": {
+      "source": "foundation/agent-management",
+      "directory": "dist/plugins/agent-management",
+      "output": "artifact.json",
+      "exportName": "packAgentManagement",
+      "defaultVersion": "1.1.0",
+      "envVersionKey": "ICODE_AGENT_MANAGEMENT_VERSION"
+    },
+    "hook-management": {
+      "source": "foundation/hook-management",
+      "directory": "dist/plugins/hook-management",
+      "output": "artifact.json",
+      "exportName": "packHookManagement",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_HOOK_MANAGEMENT_VERSION"
+    },
+    "hook-writer-git": {
+      "source": "domain/hook-writer-git",
+      "directory": "dist/plugins/hook-writer-git",
+      "output": "artifact.json",
+      "exportName": "packHookWriterGit",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_HOOK_WRITER_GIT_VERSION"
+    },
+    "agent-resources": {
+      "source": "domain/agent-resources",
+      "directory": "dist/plugins/agent-resources",
+      "output": "artifact.json",
+      "exportName": "packAgentResources",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_AGENT_RESOURCES_VERSION"
+    },
+    "agent-resources-server": {
+      "source": "domain/agent-resources",
+      "directory": "dist/server-plugins/agent-resources-server",
+      "output": "artifact.json",
+      "exportName": "packAgentResourcesService",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_AGENT_RESOURCES_VERSION"
+    },
+    "mcp-market": {
+      "source": "domain/mcp-market",
+      "directory": "dist/plugins/mcp-market",
+      "output": "artifact.json",
+      "exportName": "packMcpMarket",
+      "defaultVersion": "0.1.0",
+      "envVersionKey": "ICODE_MCP_MARKET_VERSION"
+    },
+    "skill-market": {
+      "source": "domain/skill-market",
+      "directory": "dist/plugins/skill-market",
+      "output": "artifact.json",
+      "exportName": "packSkillMarket",
+      "defaultVersion": "0.1.0",
+      "envVersionKey": "ICODE_SKILL_MARKET_VERSION"
+    },
+    "agent-adapter-icode": {
+      "source": "domain/agent-adapter-icode",
+      "directory": "dist/plugins/agent-adapter-icode",
+      "output": "artifact.json",
+      "exportName": "packAgentAdapterIcode",
+      "defaultVersion": "1.1.0",
+      "envVersionKey": "ICODE_AGENT_MANAGEMENT_VERSION"
+    },
+    "agent-adapter-codex": {
+      "source": "domain/agent-adapter-codex",
+      "directory": "dist/plugins/agent-adapter-codex",
+      "output": "artifact.json",
+      "exportName": "packAgentAdapterCodex",
+      "defaultVersion": "1.1.0",
+      "envVersionKey": "ICODE_AGENT_MANAGEMENT_VERSION"
+    },
+    "agent-adapter-opencode": {
+      "source": "domain/agent-adapter-opencode",
+      "directory": "dist/plugins/agent-adapter-opencode",
+      "output": "artifact.json",
+      "exportName": "packAgentAdapterOpenCode",
+      "defaultVersion": "1.1.0",
+      "envVersionKey": "ICODE_AGENT_MANAGEMENT_VERSION"
+    },
+    "agent-adapter-pi": {
+      "source": "domain/agent-adapter-pi",
+      "directory": "dist/plugins/agent-adapter-pi",
+      "output": "artifact.json",
+      "exportName": "packAgentAdapterPi",
+      "defaultVersion": "1.1.0",
+      "envVersionKey": "ICODE_AGENT_MANAGEMENT_VERSION"
+    },
+    "agent-adapter-dsh": {
+      "source": "domain/agent-adapter-dsh",
+      "directory": "dist/plugins/agent-adapter-dsh",
+      "output": "artifact.json",
+      "exportName": "packAgentAdapterDsh",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_AGENT_MANAGEMENT_VERSION"
+    },
+    "agent-adapter-claude-code": {
+      "source": "domain/agent-adapter-claude-code",
+      "directory": "dist/plugins/agent-adapter-claude-code",
+      "output": "artifact.json",
+      "exportName": "packAgentAdapterClaudeCode",
+      "defaultVersion": "2.0.0",
+      "envVersionKey": "ICODE_AGENT_MANAGEMENT_VERSION"
+    },
+    "agent-adapter-agy": {
+      "source": "domain/agent-adapter-agy",
+      "directory": "dist/plugins/agent-adapter-agy",
+      "output": "artifact.json",
+      "exportName": "packAgentAdapterAgy",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_AGENT_MANAGEMENT_VERSION"
+    },
+    "agent-execution": {
+      "source": "foundation/agent-execution",
+      "directory": "dist/plugins/agent-execution",
+      "output": "artifact.json",
+      "exportName": "packAgentExecution",
+      "defaultVersion": "1.1.0",
+      "envVersionKey": "ICODE_AGENT_MANAGEMENT_VERSION"
+    },
+    "chrys-release-catalog-server": {
+      "source": "domain/agent-adapter-icode",
+      "directory": "dist/plugins/agent-management",
+      "output": "server-artifact.json",
+      "exportName": "packChrysReleaseCatalog",
+      "defaultVersion": "1.1.0",
+      "envVersionKey": "ICODE_AGENT_MANAGEMENT_VERSION"
+    },
+    "account-access": {
+      "source": "foundation/account-access",
+      "directory": "dist/plugins/account-access",
+      "output": "artifact.json",
+      "exportName": "packAccountAccess",
+      "defaultVersion": "1.1.0",
+      "envVersionKey": "ICODE_ACCOUNT_VERSION"
+    },
+    "account-access-server": {
+      "source": "foundation/account-access",
+      "directory": "dist/plugins/account-access",
+      "output": "server-artifact.json",
+      "exportName": "packAccountService",
+      "defaultVersion": "1.1.0",
+      "envVersionKey": "ICODE_ACCOUNT_VERSION"
+    },
+    "team-groups": {
+      "source": "foundation/team-groups",
+      "directory": "dist/plugins/team-groups",
+      "output": "artifact.json",
+      "exportName": "packTeamGroups",
+      "defaultVersion": "1.1.0",
+      "envVersionKey": "ICODE_TEAM_GROUPS_VERSION"
+    },
+    "team-groups-server": {
+      "source": "foundation/team-groups",
+      "directory": "dist/plugins/team-groups",
+      "output": "server-artifact.json",
+      "exportName": "packTeamGroupsService",
+      "defaultVersion": "1.1.0",
+      "envVersionKey": "ICODE_TEAM_GROUPS_VERSION"
+    },
+    "scm-platform": {
+      "source": "foundation/scm-platform",
+      "directory": "dist/plugins/scm-platform",
+      "output": "artifact.json",
+      "exportName": "packScmPlatform",
+      "defaultVersion": "0.2.0",
+      "envVersionKey": "ICODE_SCM_PLATFORM_VERSION"
+    },
+    "scm-platform-server": {
+      "source": "foundation/scm-platform",
+      "directory": "dist/server-plugins/scm-platform-server",
+      "output": "artifact.json",
+      "exportName": "packScmPlatformService",
+      "defaultVersion": "0.2.0",
+      "envVersionKey": "ICODE_SCM_PLATFORM_VERSION"
+    },
+    "client-configuration": {
+      "source": "foundation/client-configuration",
+      "directory": "dist/plugins/client-configuration",
+      "output": "artifact.json",
+      "exportName": "packClientConfiguration",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_CLIENT_CONFIGURATION_VERSION"
+    },
+    "auth-management": {
+      "source": "foundation/auth-management",
+      "directory": "dist/plugins/auth-management",
+      "output": "artifact.json",
+      "exportName": "packAuthManagement",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_AUTH_VERSION"
+    },
+    "auth-management-server": {
+      "source": "foundation/auth-management",
+      "directory": "dist/plugins/auth-management",
+      "output": "server-artifact.json",
+      "exportName": "packAuthManagementService",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_AUTH_VERSION"
+    },
+    "code-attribution": {
+      "source": "domain/code-attribution",
+      "directory": "dist/plugins/code-attribution",
+      "output": "artifact.json",
+      "exportName": "packCodeAttribution",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_CODE_ATTRIBUTION_VERSION"
+    },
+    "code-attribution-server": {
+      "source": "domain/code-attribution",
+      "directory": "dist/server-plugins/code-attribution-server",
+      "output": "artifact.json",
+      "exportName": "packCodeAttributionServer",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_CODE_ATTRIBUTION_VERSION"
+    },
+    "data-access": {
+      "source": "domain/data-access",
+      "directory": "dist/plugins/data-access",
+      "output": "artifact.json",
+      "exportName": "packDataAccess",
+      "defaultVersion": "0.1.0",
+      "envVersionKey": "ICODE_DATA_ACCESS_VERSION"
+    },
+    "data-access-server": {
+      "source": "domain/data-access",
+      "directory": "dist/server-plugins/data-access-server",
+      "output": "artifact.json",
+      "exportName": "packDataAccessServer",
+      "defaultVersion": "0.1.0",
+      "envVersionKey": "ICODE_DATA_ACCESS_VERSION"
+    },
+    "data-platform": {
+      "source": "domain/data-platform",
+      "directory": "dist/plugins/data-platform",
+      "output": "artifact.json",
+      "exportName": "packDataPlatform",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_DATA_PLATFORM_VERSION"
+    },
+    "data-platform-server": {
+      "source": "domain/data-platform",
+      "directory": "dist/server-plugins/data-platform-server",
+      "output": "artifact.json",
+      "exportName": "packDataPlatformServer",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_DATA_PLATFORM_VERSION"
+    },
+    "session-management": {
+      "source": "domain/session-management",
+      "directory": "dist/plugins/session-management",
+      "output": "artifact.json",
+      "exportName": "packSessionManagement",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_SESSION_MANAGEMENT_VERSION"
+    },
+    "session-management-server": {
+      "source": "domain/session-management",
+      "directory": "dist/server-plugins/session-management-server",
+      "output": "artifact.json",
+      "exportName": "packSessionManagementServer",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_SESSION_MANAGEMENT_VERSION"
+    },
+    "project-management": {
+      "source": "foundation/project-management",
+      "directory": "dist/plugins/project-management",
+      "output": "artifact.json",
+      "exportName": "packProjectManagement",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_PROJECT_MANAGEMENT_VERSION"
+    },
+    "project-management-server": {
+      "source": "foundation/project-management",
+      "directory": "dist/server-plugins/project-management-server",
+      "output": "artifact.json",
+      "exportName": "packProjectManagementService",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_PROJECT_MANAGEMENT_VERSION"
+    },
+    "enterprise-connections": {
+      "source": "domain/enterprise-connections",
+      "directory": "dist/plugins/enterprise-connections",
+      "output": "artifact.json",
+      "exportName": "packEnterpriseConnections",
+      "defaultVersion": "1.0.0"
+    },
+    "enterprise-connections-server": {
+      "source": "domain/enterprise-connections",
+      "directory": "dist/server-plugins/enterprise-connections-server",
+      "output": "artifact.json",
+      "exportName": "packEnterpriseConnectionsService",
+      "defaultVersion": "1.0.0"
+    },
+    "workflow-designer": {
+      "source": "domain/workflow-designer",
+      "directory": "dist/plugins/workflow-designer",
+      "output": "artifact.json",
+      "exportName": "packWorkflowDesigner",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_WORKFLOW_DESIGNER_VERSION"
+    },
+    "teams-assistant": {
+      "source": "domain/teams-assistant",
+      "directory": "dist/plugins/teams-assistant",
+      "output": "artifact.json",
+      "exportName": "packTeamsAssistant",
+      "defaultVersion": "1.0.0"
+    },
+    "collaboration-workflow": {
+      "source": "domain/collaboration-workflow",
+      "directory": "dist/plugins/collaboration-workflow",
+      "output": "artifact.json",
+      "exportName": "packCollaborationWorkflow",
+      "defaultVersion": "1.0.0"
+    },
+    "collaboration-workflow-server": {
+      "source": "domain/collaboration-workflow",
+      "directory": "dist/plugins/collaboration-workflow",
+      "output": "server-artifact.json",
+      "exportName": "packCollaborationWorkflowService",
+      "defaultVersion": "1.0.0"
+    },
+    "team-collaboration": {
+      "source": "domain/team-collaboration",
+      "directory": "dist/plugins/team-collaboration",
+      "output": "artifact.json",
+      "exportName": "packTeamCollaboration",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_TEAM_COLLABORATION_VERSION"
+    },
+    "team-collaboration-server": {
+      "source": "domain/team-collaboration",
+      "directory": "dist/plugins/team-collaboration",
+      "output": "server-artifact.json",
+      "exportName": "packTeamCollaborationService",
+      "defaultVersion": "1.0.0",
+      "envVersionKey": "ICODE_TEAM_COLLABORATION_VERSION"
+    }
+  }
+}
