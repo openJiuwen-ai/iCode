@@ -154,7 +154,9 @@ def _prior_version(row: FileMutation | None, original: FileSnapshot | None) -> t
     return (original.content_hash, original.is_symlink) if original else (None, False)
 
 
-def _guarded_landings(log: MutationLog, aliases: dict[str, str], indices: set[int]) -> Iterable[tuple[int, str]]:
+def _guarded_landings(
+    log: MutationLog, aliases: dict[str, str], indices: set[int], store: SnapshotStore
+) -> Iterable[tuple[int, str]]:
     """Guard writes and intervening edits observed by a later no-op file tool."""
     previous: dict[str, ShellEndpoint] = {}
     for period in sorted(log.periods, key=lambda p: p.period_index):
@@ -180,14 +182,22 @@ def _guarded_landings(log: MutationLog, aliases: dict[str, str], indices: set[in
                 if not chat:
                     continue
                 if row.proves_no_change:
-                    # A cancelled edit has no post-write type observation.
-                    # Compare its captured input to the last actual write.
                     prior = previous.get(name)
+                    if prior is None:
+                        continue
                     snap = log.snapshots.get(MutationLog.snapshot_key(row.path, index))
-                    if prior is None or (
+                    if snap is None:
+                        # A rejected edit or a failed publication has no backup
+                        # of any intervening edits. Check the last real output.
+                        current = store.probe(row.path)
+                        if current.skip_reason is None and prior == ShellEndpoint(
+                            current.content_hash, current.is_symlink
+                        ):
+                            continue
+                    elif (
                         prior.digest == row.before_hash
                         and prior.is_symlink == row.before_symlink
-                        and (snap is None or prior.matches(snap))
+                        and prior.matches(snap)
                     ):
                         continue
             yield index, row.path
@@ -934,7 +944,9 @@ class MutationTracker:
                 and key == MutationLog.snapshot_key(s.path, s.period_index)
             }
             discarded = {turn.turn_id for turn in self._log.turns if turn.turn_id > target_turn}
-            landings = {aliases.get(path, path) for _, path in _guarded_landings(self._log, aliases, discarded)}
+            landings = {
+                aliases.get(path, path) for _, path in _guarded_landings(self._log, aliases, discarded, self._store)
+            }
             if permanent or landings:
                 for key, raw in snapshots.items():
                     snap = FileSnapshot.from_dict(raw)
@@ -1661,8 +1673,8 @@ class MutationTracker:
             periods = [period for period in self._log.periods if period.period_index == period_index]
             return self._summarize_periods(periods)
 
-    def get_session_file_summary(self) -> dict[str, FileHashDiff]:
-        """Return per-file ``{path: FileHashDiff}`` aggregated across all turns.
+    def get_session_file_summary(self, *, after_turn: int | None = None) -> dict[str, FileHashDiff]:
+        """Return net changes across the session, or just the chat turns after a checkpoint.
 
         - ``before``: file state at the start of the *first* turn that
           touched the file (i.e. its pre-session state).  ``None`` means
@@ -1692,11 +1704,12 @@ class MutationTracker:
         ``inferred`` badges are set on the surviving entries.
         """
         with self._state_lock:
-            return {
-                path: diff for path, diff in self._summarize_periods(self._log.periods).items() if not diff.is_net_zero
-            }
+            periods = self._log.periods
+            if after_turn is not None:
+                periods = [turn for turn in self._log.turns if turn.turn_id > after_turn]
+            return {path: diff for path, diff in self._summarize_periods(periods).items() if not diff.is_net_zero}
 
-    def _summarize_periods(self, periods: list[MutationPeriod]) -> dict[str, FileHashDiff]:
+    def _summarize_periods(self, periods: Iterable[MutationPeriod]) -> dict[str, FileHashDiff]:
         """One fold for both period and session summaries, including MOVE sources."""
         with self._state_lock:
             result: dict[str, FileHashDiff] = {}
@@ -1986,6 +1999,15 @@ class MutationTracker:
                         and not previous[path].matches(snap)
                     ):
                         preserve(snap)
+                    elif (
+                        m.source in (MutationSource.WRITE_FILE, MutationSource.EDIT_FILE)
+                        and m.proves_no_change
+                        and m.after_parent is None
+                        and m.restored_endpoint is None
+                    ):
+                        # An unpublished attempt is no proof that the previous
+                        # output is still on disk. Recheck it at restore time.
+                        endpoints.setdefault(path, previous[path])
                 # An unchanged first write can supply the earliest snapshot.
                 # Keep its baseline until a tool actually changes the path.
                 if path not in previous or not m.proves_no_change:
@@ -2194,7 +2216,7 @@ class MutationTracker:
             if omitted:
                 history = _rollback_aliases(self._log.periods)
                 selected = {history.get(path, path): path for path in earliest}
-                for index, raw in _guarded_landings(self._log, history, omitted):
+                for index, raw in _guarded_landings(self._log, history, omitted, self._store):
                     name = selected.get(history.get(raw, raw))
                     if name and earliest[name].period_index < index:
                         unverified.add(name)
@@ -2576,7 +2598,9 @@ class MutationTracker:
                 for key, value in _rollback_aliases(self._log.periods).items()
                 if not reserved(key) and not reserved(value)
             }
-            landings = {path for _, path in _guarded_landings(self._log, aliases, turn_ids) if not reserved(path)}
+            landings = {
+                path for _, path in _guarded_landings(self._log, aliases, turn_ids, self._store) if not reserved(path)
+            }
             results = self._restore_plan(
                 plan, only_paths, blob_contents=blob_contents, discard=True, recovery_paths=recovery_paths
             )

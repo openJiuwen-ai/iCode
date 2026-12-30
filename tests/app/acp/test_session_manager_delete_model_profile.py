@@ -239,3 +239,30 @@ def test_explicit_model_read_loads_an_empty_embedded_registry_from_its_own_direc
     (tmp_path / "custom.yaml").write_text("name: Local\nmodel_id: inside\n", encoding="utf-8")
     assert manager.read_model_profile("custom")["model_id"] == "inside"
     assert registry.user_directory == tmp_path
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+async def test_session_reload_does_not_refresh_an_open_model_form(deleted: bool) -> None:
+    from chrys.service.profiles.reload import ProfileReload
+
+    peer, _ = _manager_with_model()
+    path = Path(peer.write_model_profile({"id": "model", "name": "Original", "model_id": "one"})["path"])
+    manager, registry = _manager_with_model()
+    registry.load_all()
+    draft = manager.read_model_profile("model")
+    if deleted:
+        peer.delete_model_profile("model")
+        draft = {"id": "model"}
+    else:
+        peer.write_model_profile({"id": "model", "name": "Original", "model_id": "two"})
+
+    # Changing a setting in another session refreshes the shared registry.
+    await ProfileReload.refresh_bound(None, registry)
+    draft["name"] = "Renamed"
+    with pytest.raises(AcpSessionError, match="changed on disk"):
+        manager.write_model_profile(draft)
+    if deleted:
+        assert not path.exists()
+    else:
+        manager.write_model_profile({"id": "model", "name": "Renamed"})
+        assert manager.read_model_profile("model")["model_id"] == "two"

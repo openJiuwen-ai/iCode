@@ -402,7 +402,7 @@ All routed through `ext_method`.
 | `session/delete` | `sessionId`, `cwd?` | Delete a saved session scoped to cwd. |
 | `session/inject` | `sessionId`, `text` | Inject a prompt into the active turn. An empty response confirms handling only. It does not guarantee queuing or model consumption. Rejected when no turn is running (use `session/prompt` to start one). |
 | `session/preview_rollback` | `sessionId`, `targetTurn` | Returns a single-use `previewId`, candidate `paths`, `recoveryOnly`, `exclusions`, warning codes and `blockedByMissingBackup`. The preview omits files already restored and ordinary file edits that canceled each other out, unless another restore depends on them. A new preview supersedes this session's previous one. |
-| `session/commit_rollback` | `sessionId`, `previewId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Requires both preview and commit capabilities. For file restoration, omit the selection or use null to select the previewed set. An empty list selects no writes and can still export backups. Omit the selection for chat-only rollback. Read `committed`, `reachedTarget`, `runtimeSessionId`, `saveSucceeded` (null if no post-restore save was attempted), `synchronized`, `errorCode` and the file `result` independently. Files omitted from the preview as already restored stay out of `untouchedPaths` if they still match at commit. Check `untouchedPaths`, `recoveryPath` and `swapRecoveryPath` before removing any backups. A failed replay can follow a committed change. Require a new preview after a conflict. Never automatically repeat an uncertain commit or substitute the legacy call. |
+| `session/commit_rollback` | `sessionId`, `previewId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Requires both preview and commit capabilities. For file restoration, omit the selection or use null to select the previewed set. An empty list selects no writes and can still export backups. Omit the selection for chat-only rollback. Retaining file changes can trigger a post-restore save to preserve a reminder for the next model request. Read `committed`, `reachedTarget`, `runtimeSessionId`, `saveSucceeded` (null if no post-restore save was attempted), `synchronized`, `errorCode` and the file `result` independently. Files omitted from the preview as already restored stay out of `untouchedPaths` if they still match at commit. Check `untouchedPaths`, `recoveryPath` and `swapRecoveryPath` before removing any backups. A failed replay can follow a committed change. Require a new preview after a conflict. Never automatically repeat an uncertain commit or substitute the legacy call. |
 | `session/rollback` | `sessionId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Roll back; replays history + emits `chrys/rollback_result`. When `revertChanges` is `true`, omitting `selectedPaths` (or `null`) reverts all eligible files, `[]` reverts no files, and a non-empty list restricts reversion to those paths. Response/notification carry `rolledBackUserText` (first discarded user prompt, for restoring the composer), `exclusions` (`[{path, reason}]`, reason = `RollbackExclusionReason` value like `"unrestorable"` / `"move_poisoned"`) for files the plan dropped, and advisory `warnings` (strings). `unverified_content` leaves the current file untouched when rollback cannot confirm its content came from the recorded shell operation (or when an older session lacks proof), and exports any available prior version for recovery. If the rollback window encounters `backup_removed` and the request asks to revert files, the RPC rejects with an error before changing files or session state. |
 | `session/switch_agent` | `sessionId`, `agentProfile` | Switch active agent profile in-session. Unknown profile → immediate error; switching to the active profile is a no-op (no 60s wait) whose response still carries the live runtime (model/tools/skills), so it won't blank client state. |
 | `session/set_workspace` | `sessionId`, `primaryCwd` | Change primary workspace cwd. `primaryCwd` is validated strictly (must exist + be a directory, resolved absolutely) like `new`/`load`. Soft-restarts the agent and pushes `chrys/runtime_update` (skills/MCP/memory/context may change). A session in a workspace skips the restart when the directory is physically the same. |
@@ -536,7 +536,7 @@ until the invocation settles.
 | `profiles/agents/reset` | `name` | Reset a built-in profile while retaining Skills, MCP, Memory, and Extensions settings. System and compaction prompts remain package-owned and are excluded from reset comparisons. Returns `changed: false` when no shadow or resettable changes exist. |
 | `profiles/models/list` | — | Summaries of locally saved model profiles, with secrets omitted. Includes incomplete profiles for editing. Use `availableModels` for session selection. |
 | `profiles/models/read` | `id` | Full model profile. **`api_key` masked as `"***"`.** |
-| `profiles/models/write` | `profile` | A rename preserves changes to other fields on disk. If the profile was removed or another edit conflicts, read it again with `profiles/models/read` before retrying. Failed writes do not refresh the editing snapshot. `api_key` of `""`/`"***"` preserves the stored key. Omitting `stream` or sending `null` streams for a new profile and keeps the stored value on an update; `false` (or another false spelling such as `0` or `""`) turns streaming off. |
+| `profiles/models/write` | `profile` | A rename preserves changes to other fields on disk. If the profile was removed or another edit conflicts, read it again with `profiles/models/read` before retrying. Each connection tracks the last successful read or write per profile ID. Failed writes and settings reloads leave that editing snapshot unchanged. `api_key` of `""`/`"***"` preserves the stored key. Omitting `stream` or sending `null` streams for a new profile and keeps the stored value on an update; `false` (or another false spelling such as `0` or `""`) turns streaming off. |
 | `profiles/models/delete` | `id` | Delete a model profile. |
 | `providers/models/list` | `connection`, optional `profileId` | Fetch model IDs from an unsaved provider connection. See [Model discovery](#model-discovery). |
 | `settings/reload` | `sessionId`, optional `scope` | Reload registries + soft-restart. Awaits the rebuild: a failed reload returns an error, success pushes `chrys/runtime_update`. Without `scope` (also what `session/set_config_option` runs) it returns `{}`, and an MCP server whose configuration is unchanged keeps its connection. `scope: "full"` is described below; any other `scope` is an invalid-params error. |
@@ -616,8 +616,11 @@ small for the complete catalog.
 
 ### Full reload
 
-A regular reload fails if the session's pinned model ID has disappeared. A full
-reload can fall back to the default and reports `controls.reload_session_model_removed`.
+A regular reload fails if the session's pinned model ID has disappeared.
+If the bound profiles no longer include that pin, `session/set_config_option` rejects the
+change before writing global settings. Select another session model or run a
+full reload with a valid default before retrying. A full reload can fall back
+to the default and reports `controls.reload_session_model_removed`.
 If the process model selection changes during a full reload, retry the reload
 after the selection has settled.
 
@@ -678,7 +681,9 @@ A session already using a deleted profile keeps its running client. If only its 
 named the removed profile, a rebuild can use the session default. If the session
 pinned the removed ID, a regular reload rejects the change and keeps the current
 runtime. Select another model or use a full reload with a selectable default.
-A different profile with the same display name cannot replace a missing pin.
+If the default still names the missing ID and that ID matches another profile's
+display name, even a full reload fails and keeps the current runtime. Choose a
+new default or explicitly select the replacement by ID before retrying.
 Two sessions doing this at once can make one of them fail with a request to try again.
 New sessions start with the `--agent` and `--approval` the server was launched with,
 not `agent.default_profile` or `approval.default_mode`; the report says so when they

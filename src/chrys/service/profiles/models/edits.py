@@ -7,7 +7,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from chrys.foundation.config.errors import ConfigValueError
 from chrys.foundation.config.runtime_pointer import set_model_pointer
@@ -132,10 +132,12 @@ class ModelProfileEdits:
             )
         return current
 
-    def save_patch(self, profile_id: str, fields: Mapping[str, object]) -> Path:
+    def save_patch(
+        self, profile_id: str, fields: Mapping[str, object], *, baseline: ModelProfile | None = None
+    ) -> Path:
         """Merge an ACP partial edit against the last committed document."""
         with profile_directory_lock(serializer.user_profiles_dir()):
-            known = self._registry.get(profile_id)
+            known = baseline or self._registry.get(profile_id)
             sources = self._registry.source_paths(profile_id)
             self._editable_sources(profile_id, saving=True)
             disk = _read_user_models()
@@ -143,7 +145,7 @@ class ModelProfileEdits:
             if len(disk.source_paths(profile_id)) > 1 and serializer.profile_path(profile_id) not in disk.sources:
                 raise ValueError("Multiple files define this model profile. Resolve the conflict and retry.")
             if current is None and not sources:
-                current = known  # An injected profile can have no file yet.
+                current = self._registry.get(profile_id)  # An injected profile can have no file yet.
             if current != known and (
                 current is None
                 or known is None
@@ -277,18 +279,37 @@ class ModelProfileEdits:
 
     def delete_edit(self, profile_id: str, default_id: str, *, seed: ModelProfile | None = None) -> ModelEditResult:
         """Repair each pointer only if it referred to the deleted profile."""
-        selected = self._selected_default(default_id)
-        active = resolve_profile_selector(self._registry, env_bridge.get_active_profile_id())
-        removal = self.delete(profile_id)
-        profiles = self.editable_profiles()
-        if not profiles and seed is not None:
-            self.save(seed)
-            profiles = [seed]
-        first = next((p for p in profiles if is_model_profile_selectable(p)), None)
-        result = ModelEditResult(default_id)
-        if profile_id == selected:
-            fallback = first or (profiles[0] if profiles else None)
-            result = _write_default(default_id, fallback.id if fallback else "")
+        with profile_directory_lock(serializer.user_profiles_dir()):
+            # Check the original file owners before refreshing the list of
+            # candidates. A peer may have both changed and removed defaults.
+            self._editable_sources(profile_id)
+            active = resolve_profile_selector(self._registry, env_bridge.get_active_profile_id())
+            latest = ProfileReload(None, self._registry)
+            latest.scan(read_only=True, bound_only=True)
+            latest.check_versions()
+            models = cast("ModelProfileRegistry", latest.models)
+            edits = ModelProfileEdits(models)
+            current = env_bridge.get_global_default_profile_id()
+            selected = edits._selected_default(current)
+            # If the file itself is already gone, its old name can only be
+            # recovered from the open editor, and only if still unclaimed.
+            if (
+                current == default_id
+                and models.get(profile_id) is None
+                and resolve_profile_selector(models, current) is None
+            ):
+                selected = self._selected_default(default_id)
+            removal = edits._delete(profile_id)
+            profiles = edits.editable_profiles()
+            if not profiles and seed is not None:
+                edits._save(seed)
+                profiles = [seed]
+            latest.install()
+            first = next((p for p in profiles if is_model_profile_selectable(p)), None)
+            result = ModelEditResult(current)
+            if profile_id == selected:
+                fallback = first or (profiles[0] if profiles else None)
+                result = _write_default(current, fallback.id if fallback else "")
         if active is not None and active.id == profile_id:
             # A dangling or hollow file default cannot replace the runtime model.
             file_default = env_bridge.get_global_default_profile_id()

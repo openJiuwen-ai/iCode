@@ -1099,18 +1099,21 @@
       ],
       "RollbackController._execute_user_rollback_after_resource_preflight.finish_welcome_rollback": [
         ["awaitable", "await self._lifecycle.reset_session_to_welcome(sid, write_lock_held=welcome_lock_lease.held, restart_settings=restart_settings, after_delete=restore_working_files, before_restart=welcome_lock_lease.release, failure_hint=failure_hint)", "unresolved"],
-        ["awaitable", "await record_rollback(superseded_turns=rollback_turns, target_turns=[])", "unresolved"]
+        ["awaitable", "await record_rollback(superseded_turns=rollback_turns, target_turns=[])", "unresolved"],
+        ["wrapper", "await self._queue_partial_revert_notice(result, reminders, workspace_cwd, tracker)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._queue_partial_revert_notice"]
       ],
       "RollbackController._execute_user_rollback_after_resource_preflight.restore_committed_snapshot": [
         ["awaitable", "await restore_working_files()", "unresolved"],
         ["awaitable", "await record_rollback(superseded_turns=[record for record in live_turns if record.turn_id not in kept_turn_ids], target_turns=target_turns)", "unresolved"],
         ["awaitable", "await self._lifecycle.on_session_restore(SessionRestore(session_id=sid, ignore_recovery=True), for_rollback=True)", "unresolved"],
         ["awaitable", "await self._lifecycle._report_failed_session_restart(sid, failure, resume_at=resume_at, fallback_display=SESSION_RESTART_FAILED, failure_hint=failure_hint)", "unresolved"],
+        ["wrapper", "await self._queue_partial_revert_notice(result, reminders, workspace_cwd, tracker)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._queue_partial_revert_notice"],
         ["awaitable", "await self._writer.save_current_session()", "unresolved"]
       ],
       "RollbackController._execute_user_rollback_after_resource_preflight.restore_working_files": [
         ["awaitable", "await tasks.stop_turns_after(target_turn)", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(apply_file_rollback)", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(apply_file_rollback)", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(reminders.retain_conversation_changes, tracker, target_turn)", "unresolved"]
       ],
       "RollbackController._execute_user_rollback_with_permit": [
         ["awaitable", "await self._writer.flush()", "unresolved"],
@@ -1128,6 +1131,9 @@
       ],
       "RollbackController._publish_rollback_snapshot": [
         ["awaitable", "await self._lifecycle.check_rollback_bindings(agent, files=files)", "unresolved"]
+      ],
+      "RollbackController._queue_partial_revert_notice": [
+        ["thread_pool", "await asyncio.to_thread(checkpoint.check_prior, tracker, cwd)", "unresolved"]
       ],
       "RollbackController.begin_rollback_projection": [
         ["awaitable", "await self._permits.prepare_session_transition_if_current('rollback_projection', session_id=self._session.session_id, session_generation=session_generation)", "unresolved"]
@@ -2299,6 +2305,9 @@
         ["awaitable", "await rebuild(permit, profile, workspace_plan=workspace_plan, operation=operation, staged_loaded=staged_loaded, session=session, commit_workspace=commit_workspace)", "unresolved"],
         ["awaitable", "await self._bus.publish(dataclasses.replace(warning, session_id=self._session.session_id))", "unresolved"]
       ],
+      "RuntimeControls.check_reload_model_pin": [
+        ["thread_pool", "await asyncio.to_thread(profiles.scan, read_only=True, bound_only=True)", "unresolved"]
+      ],
       "RuntimeControls.on_profile_switch": [
         ["wrapper", "await self._reject_stale_settings(event)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._reject_stale_settings"],
         ["awaitable", "await self._bus.publish(Error(code='no_registry', message='No profile registry configured \u2014 cannot switch profiles', display_message=_CONTROLS_NO_REGISTRY.bind(), session_id=self._session.session_id))", "unresolved"],
@@ -2338,6 +2347,7 @@
         ["wrapper", "await self._reject_stale_settings(event)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._reject_stale_settings"],
         ["wrapper", "await self._acquire_rebuild_permit_or_publish_error(token, manual=event.manual)", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls._acquire_rebuild_permit_or_publish_error"],
         ["wrapper", "await ProfileReload.refresh_bound(self._agent_registry, self._model_registry)", "unresolved", "chrys.service.profiles.reload.ProfileReload.refresh_bound"],
+        ["wrapper", "await self.check_reload_model_pin()", "unresolved", "chrys.orchestration.engine.state.controls.RuntimeControls.check_reload_model_pin"],
         ["thread_pool", "await asyncio.to_thread(load_settings, workdir=self._session_workdir(), eval_context=self._reload_eval_context(), **pins)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(profiles.scan, bound_only=event.bound_profiles)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(load_settings, workdir=self._session_workdir(), eval_context=self._reload_eval_context(), **unpinned)", "unresolved"],

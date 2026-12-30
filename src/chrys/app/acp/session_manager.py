@@ -37,7 +37,7 @@ from chrys.app.workspace_commands import (
     WORKSPACE_UPDATE_FAILED,
 )
 from chrys.foundation.branding import APP_DISPLAY_NAME
-from chrys.foundation.config.errors import ConfigValueError
+from chrys.foundation.config.errors import ConfigError, ConfigValueError
 from chrys.foundation.config.runtime_pointer import MODEL_POINTER_KEY
 from chrys.foundation.config.settings_store import LoadedSettings
 from chrys.foundation.config.warnings import settings_warning_events
@@ -605,6 +605,9 @@ class AcpSessionManager:
         self._state_store = state_store or JsonFileStateStore()
         self._agent_registry = agent_registry or AgentProfileRegistry()
         self._model_registry = model_registry or ModelProfileRegistry()
+        # Reloading any session replaces the shared registry. Only a successful
+        # editor read or write gives the client a new basis for its draft.
+        self._model_edit_baselines: dict[str, ModelProfile] = {}
         self._on_successful_turn = on_successful_turn
         # Whether the client answers a failed sub-agent's Retry/Abort, as its
         # handshake declares; sessions created afterwards follow it.
@@ -768,6 +771,7 @@ class AcpSessionManager:
             raise AcpSessionError(str(exc)) from exc
         if profile is None:
             raise _model_profile_not_found(profile_id, self._model_registry)
+        self._model_edit_baselines[profile_id] = replace(profile)
         data = jsonable_dataclass(profile)
         data["api_key"] = "***" if data.get("api_key") else ""
         # NOTE: only api_key is masked. ``http_headers`` and ``chat_options`` are
@@ -792,10 +796,13 @@ class AcpSessionManager:
         else:
             profile_id = uuid.uuid4().hex[:12]
         try:
-            path = ModelProfileEdits(self._model_registry).save_patch(profile_id, profile_data)
+            path = ModelProfileEdits(self._model_registry).save_patch(
+                profile_id, profile_data, baseline=self._model_edit_baselines.get(profile_id)
+            )
         except (ModelProfileLoadError, OSError, ValueError) as exc:
             raise AcpSessionError(str(exc)) from exc
         profile = self.get_model_profile(profile_id)
+        self._model_edit_baselines[profile_id] = replace(profile)
         return {"profile": model_profile_summary(profile), "path": str(path)}
 
     def delete_model_profile(self, profile_id: str) -> dict[str, object]:
@@ -806,6 +813,7 @@ class AcpSessionManager:
             result = ModelProfileEdits(self._model_registry).delete(profile_id)
         except (ModelProfileLoadError, OSError, ValueError) as exc:
             raise AcpSessionError(str(exc)) from exc
+        self._model_edit_baselines.pop(profile_id, None)
         return {"id": profile_id, "deleted": result.deleted}
 
     def set_config_option(self, key: str, value: object) -> dict[str, object]:
@@ -1705,6 +1713,11 @@ class AcpSessionManager:
         session = self.get(session_id)
         async with self._mutating_session(session):
             save = self._prepare_config_option(key, value)
+            # A deleted pin would make the ordinary reload fail after we committed a global change.
+            try:
+                await session.host.engine.controls.check_reload_model_pin(before_save=True)
+            except ConfigError as exc:
+                raise AcpSessionError(str(exc), display_message=exc.display) from exc
             # Let the settings write finish even if the caller cancels while it takes the file lock.
             result = await finish_close(asyncio.create_task(asyncio.to_thread(save)))
             await self._reload_settings_locked(

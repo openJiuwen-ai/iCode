@@ -2067,7 +2067,8 @@ class ModelConfigScreen(BaseDialog[str]):
             return
         from chrys.service.profiles.models.schema import ModelProfile
 
-        seed = ModelProfile(id=self._next_profile_id(), name="Profile 1") if len(self._listed_profiles()) == 1 else None
+        # Another editor may have deleted the other profiles since F4 opened.
+        seed = ModelProfile(id=self._next_profile_id(), name="Profile 1")
         if self._editing:
             return
         with self._edit_in_progress():

@@ -662,6 +662,58 @@ async def test_a_model_the_user_chose_whose_file_is_gone_gives_way_on_a_full_rel
     assert model_in_use(session) == B
 
 
+@pytest.mark.parametrize("alias", [C, C.upper()])
+async def test_removed_pin_that_was_also_the_default_cannot_be_reinterpreted_as_a_name(acp: Acp, alias: str) -> None:
+    session = await acp.open("one")
+    await acp.server.ext_method("profiles/models/write", {"profile": {"id": C, "name": "Chosen"}})
+    await acp.server.ext_method("profiles/models/write", {"profile": {"id": B, "name": alias}})
+    await acp.set_option(session, "model_profile", C)
+    await acp.server.set_session_model(model_id=C, session_id=session.session_id)
+    await acp.server.ext_method("profiles/models/delete", {"id": C})
+
+    for _ in range(2):
+        with pytest.raises(RequestError):
+            await acp.full(session)
+        assert model_in_use(session) == C
+        assert session.host.engine.session.model_profile_pinned
+        assert B not in acp.builds.profiles
+
+    # An independently selected default can still be a display name.
+    edit_key(acp.settings, MODEL_POINTER_KEY, A.upper())
+    assert (await acp.full(session))["complete"]
+    assert model_in_use(session) == A
+    assert not session.host.engine.session.model_profile_pinned
+
+
+@pytest.mark.parametrize(("key", "value"), [("model_profile", B), ("theme", "dark")])
+@pytest.mark.parametrize("external", [False, True])
+async def test_removed_pin_rejects_config_changes_before_persisting_them(
+    acp: Acp, key: str, value: str, external: bool
+) -> None:
+    session = await acp.open("one")
+    await acp.server.set_session_model(model_id=C, session_id=session.session_id)
+    if external:
+        (acp.settings.parent / "models" / f"{C}.yaml").unlink()
+        save_model(mock_model(B, C.upper()))
+    else:
+        await acp.server.ext_method("profiles/models/delete", {"id": C})
+        await acp.server.ext_method("profiles/models/write", {"profile": {"id": B, "name": C.upper()}})
+    before = acp.settings.read_bytes()
+
+    with pytest.raises(RequestError):
+        await acp.set_option(session, key, value)
+
+    assert acp.settings.read_bytes() == before
+    assert get_model_pointer()[0] == A
+    assert model_in_use(await acp.open("other")) == A
+    assert model_in_use(session) == C
+    assert session.host.engine.session.model_profile_pinned
+    assert B not in acp.builds.profiles
+
+    assert (await acp.full(session))["complete"]
+    assert (await acp.set_option(session, key, value))["value"] == value
+
+
 @pytest.mark.parametrize("alias", [None, C.upper()])
 async def test_removed_pin_without_a_default_keeps_the_previous_runtime(acp: Acp, alias: str | None) -> None:
     session = await acp.open("one")

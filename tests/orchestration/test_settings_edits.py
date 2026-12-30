@@ -372,3 +372,19 @@ def test_failed_default_write_keeps_name_bound_to_original_profile_until_retry(m
     reopened = ModelProfileRegistry()
     reopened.load_all()
     assert reopened.get(result.default_id) == renamed
+
+
+@pytest.mark.parametrize("new_default", ["b", "bEtA"])
+def test_delete_repairs_a_default_selected_after_the_editor_opened(new_default: str) -> None:
+    edits = ModelProfileEdits(ModelProfileRegistry())
+    edits.save(ModelProfile(id="a", name="Alpha", model_id="one"))
+    edits.save(ModelProfile(id="b", name="Beta", model_id="two"))
+    edits.save(ModelProfile(id="c", name="Charlie", model_id="three"))
+    env_bridge.set_global_default_profile_id("a")
+    original = env_bridge.get_global_default_profile_id()
+
+    peer = ModelProfileEdits(ModelProfileRegistry())
+    env_bridge.set_global_default_profile_id(new_default)
+    peer.delete("a")
+    result = edits.delete_edit("b", original)
+    assert result.default_id == env_bridge.get_global_default_profile_id() == "c"

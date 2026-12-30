@@ -43,6 +43,10 @@ When a task is stopped or fails, any partial reply stays visible. Click **Contin
 
 When you revert several turns, iCode groups different spellings of the same file when it can verify they refer to one directory entry. The preview shows the last edit and reverting restores the version from before the first selected turn.
 
+If you discard only the conversation and then revert files from an earlier turn, iCode reminds the agent which changes remain on disk at the next request. The reminder survives a session restart.
+
+If you approve an edit and reject the next edit to the same file, you can discard the rejected turn and still undo the approved edit. iCode protects changes you made to the file in the meantime.
+
 A Shell command or skill script that is cancelled or denied before it runs cannot change which file version a later edit restores when the turn is reverted, even if you edit the file outside iCode during approval.
 
 If you press Stop after a shell command or skill script has already finished running, iCode still finishes recording the file changes it detected from that command before ending the turn, so you can still discard turns and restore files.

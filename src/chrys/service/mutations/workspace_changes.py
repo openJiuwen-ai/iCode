@@ -231,9 +231,20 @@ class RollbackReminders:
     matched: set[str] = field(default_factory=set)
     warnings: set[RollbackFileWarning] = field(default_factory=set)
 
-    def capture(self, tracker: MutationTracker, plan: RollbackPlan, turns: Sequence[TurnMutations]) -> None:
+    def retain_conversation_changes(self, tracker: MutationTracker, target: int) -> None:
+        """Keep net edits before the discarded turns disappear from the ledger."""
+        turns = [turn for turn in tracker.get_all_turns() if turn.turn_id > target]
+        if any(turn.detection_truncated for turn in turns):
+            self.warnings.add(RollbackFileWarning.DETECTION_INCOMPLETE)
+        changes = tracker.get_session_file_summary(after_turn=target)
+        self.paths = tuple(dict.fromkeys((*self.paths, *changes)))
+        self.capture(tracker, turns)
+
+    def capture(
+        self, tracker: MutationTracker, turns: Sequence[TurnMutations], plan: RollbackPlan | None = None
+    ) -> None:
         """The older rollback window supersedes any later pre-image at the same path."""
-        snapshots = dict(plan.entries)
+        snapshots = dict(plan.entries) if plan else {}
         if self.paths:
             # An earlier edit may be protected from writing after the first
             # rollback retained a later version. Its pre-image still tells

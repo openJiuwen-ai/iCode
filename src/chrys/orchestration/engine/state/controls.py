@@ -763,6 +763,22 @@ class RuntimeControls:
         """Snapshot the per-session pins every re-load must carry (:func:`session_pin_overrides`)."""
         return session_pin_overrides(self._session, self._settings_handle.base)
 
+    async def check_reload_model_pin(self, *, before_save: bool = False) -> None:
+        """An ordinary settings reload must be able to keep the caller's pinned model."""
+        pinned_id = self._session_pin_overrides().get("model_profile_override")
+        models = self._model_registry
+        if not pinned_id or models is None:
+            return
+        if before_save:
+            # A different process can delete the pin. Preview the same bound
+            # files the reload will use without installing any new definitions.
+            profiles = ProfileReload(None, models)
+            await asyncio.to_thread(profiles.scan, read_only=True, bound_only=True)
+            profiles.check_versions()
+            models = profiles.models
+        if selectable_profile_by_id(models, pinned_id) is None:
+            raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=pinned_id))
+
     def _reload_eval_context(self) -> EvalContext:
         """The launch mode's retry policy, passed *into* the load.
 
@@ -829,14 +845,8 @@ class RuntimeControls:
                 # The pins are snapshotted before the hand-off, so the load works
                 # from the state that asked for it.
                 pins = self._session_pin_overrides()
-                pinned_id = pins.get("model_profile_override") if self._session.model_profile_pinned else None
-                if (
-                    not event.manual
-                    and pinned_id
-                    and self._model_registry is not None
-                    and selectable_profile_by_id(self._model_registry, pinned_id) is None
-                ):
-                    raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=pinned_id))
+                if not event.manual:
+                    await self.check_reload_model_pin()
                 if event.follow_process_model:
                     pins.pop("session_default_model", None)
                 if event.manual:
@@ -862,6 +872,7 @@ class RuntimeControls:
                     await asyncio.to_thread(profiles.scan, bound_only=event.bound_profiles)
                     profiles.check_versions()
                     report.extend(profiles.report)
+                    pinned_id = pins.get("model_profile_override")
                     own_model = self._settings_handle.session_model
                     # A bound agent can temporarily mask a session's original plugin source.
                     if (
@@ -889,6 +900,13 @@ class RuntimeControls:
                             ),
                             confirmed_overrides=confirmed,
                         )
+                        # If the default names the same missing ID, a display-name match
+                        # would silently send the next turn to another profile.
+                        if (
+                            candidate.settings.model_profile == pinned_id
+                            and resolve_selectable_profile(profiles.models, pinned_id) is not None
+                        ):
+                            raise ConfigValueError(_RELOAD_UNAVAILABLE.bind(model=pinned_id))
                         report.append(_SESSION_MODEL_REMOVED.bind(model=pinned_id))
                     report.append(
                         (_RELOAD_DONE if self._session.agent_profile is not None else _RELOAD_SETTINGS_ONLY).bind()

@@ -80,6 +80,58 @@ async def test_rejected_missing_file_does_not_authorize_deleting_a_later_file(
     assert await asyncio.to_thread(target.read_bytes) == b"peer"
 
 
+@pytest.mark.parametrize("tool", ["edit_file", "write_file", "conflict"])
+@pytest.mark.parametrize("peer", [False, True])
+@pytest.mark.parametrize("rollback", ["together", "chat_first", "files_first"])
+async def test_rejected_file_tool_preserves_earlier_rollback_unless_peer_edited(
+    tmp_path: Path, tool: str, peer: bool, rollback: str
+) -> None:
+    target = tmp_path / "receipt.txt"
+    path = str(target)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    target.write_bytes(b"due")
+    first = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "first")
+    assert first is not None
+    target.write_bytes(b"paid")
+    tracker.record_after(first, settled=True)
+    checkpoint = tracker.serialize()
+
+    tracker.start_turn(2)
+    if tool == "conflict":
+        attempt = tracker.record(path, MutationOp.MODIFY, MutationSource.EDIT_FILE, "conflict")
+        if peer:
+            target.write_bytes(b"peer")
+        tracker.settle_failed_publication(attempt)
+    else:
+        ctx = await prepare_mutation_tracking(
+            tracker, tool, {"path": path}, "denied", is_shell=False, capture_at_publication=True
+        )
+        if peer:
+            target.write_bytes(b"peer")
+        abort_mutation_tracking(ctx, None, tracker=tracker, may_have_run=False)
+    tracker = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+    replay = ("paid", "paid") if tool == "conflict" else ("", "")
+    assert tracker.get_file_edit_snapshots() == [("due", "paid"), replay]
+    assert tracker.get_snapshot(path, 2) is None
+
+    if rollback == "together":
+        tracker.rollback_turns({1, 2})
+        assert target.read_bytes() == (b"peer" if peer else b"due")
+        return
+
+    # Discard just the rejected turn, either conversation-only or with file restore.
+    if rollback == "chat_first":
+        tracker.protect_checkpoint(1, checkpoint["snapshots"])
+    else:
+        assert not tracker.rollback_turns({2})
+        checkpoint = tracker.serialize()
+    earlier = MutationTracker.deserialize(checkpoint, tracker.store)
+    assert earlier.get_rollback_plan(1).paths == (set() if peer else {path})
+    earlier.rollback_turns({1})
+    assert target.read_bytes() == (b"peer" if peer else b"due")
+
+
 @pytest.mark.parametrize("before", [None, b"peer"])
 @pytest.mark.parametrize("cached", [False, True])
 def test_missing_file_replay_slot_does_not_claim_a_later_calibrated_snapshot(
