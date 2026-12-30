@@ -6,8 +6,8 @@ A pack is a record the catalog owns: an id (the value ``tools.builtins`` lists),
 the label and description the agent editor shows, and ``create``, which builds
 the pack's tools for one agent build from a :class:`ToolBuild`. iCode's own tool
 categories are the first-party packs below. Every agent build — the main
-agent, a sub-agent, a workflow node — assembles its local tools through
-:func:`assemble_tools`, then, after every other tool it has (its sub-agents' and
+agent, a subagent, a workflow node — assembles its local tools through
+:func:`assemble_tools`, then, after every other tool it has (its subagents' and
 MCP servers' included), the tools, contexts and tool hooks of the Python
 extensions its profile's ``extensions`` lists through :func:`assemble_extensions`
 (:mod:`chrys.service.extensions` finds, imports and binds them).
@@ -136,7 +136,7 @@ class ToolBuild:
     web: WebTools | None = None
     """Set by :func:`assemble_tools` before any pack is created; callers leave it None."""
     caller_name: str | None = None
-    """The sub-agent tool name or workflow node ID. The main agent uses its profile name."""
+    """The subagent tool name or workflow node ID. The main agent uses its profile name."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,7 +382,7 @@ async def assemble_extensions(
 
     Their tools come after every other tool.
 
-    *taken* is every name the agent's other tools take: its local, sub-agent and
+    *taken* is every name the agent's other tools take: its local, subagent and
     provider-hosted tools and all its MCP servers' (deferred ones included). The
     extensions come last so that they yield: one that cannot load, or one of
     whose tools repeats a name in *taken*, one of iCode's own tool names or an

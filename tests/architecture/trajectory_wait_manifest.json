@@ -705,10 +705,10 @@
         ["awaitable", "await tool_packs.assemble_tools(tool_build)", "unresolved"],
         ["awaitable", "await bus.publish(warning)", "unresolved"],
         ["awaitable", "await _progress(AGENT_LOAD_PHASE_TOOLS, 'Built-in tools loaded', current=builtin_tool_count, total=builtin_tool_count, status=AGENT_LOAD_STATUS_DONE)", "unresolved"],
-        ["awaitable", "await _progress(AGENT_LOAD_PHASE_SUB_AGENTS, 'Loading sub-agent tools', current=0, total=sub_agent_total, status=AGENT_LOAD_STATUS_RUNNING)", "unresolved"],
-        ["awaitable", "await _progress(AGENT_LOAD_PHASE_SUB_AGENTS, f'Loading sub-agent {ref.profile}', server_name=ref.profile, current=resolved_count, total=sub_agent_total, status=AGENT_LOAD_STATUS_RUNNING, subject=ref.profile)", "unresolved"],
-        ["awaitable", "await _progress(AGENT_LOAD_PHASE_SUB_AGENTS, f'Skipped sub-agent {ref.profile}', server_name=ref.profile, current=resolved_count, total=sub_agent_total, status=AGENT_LOAD_STATUS_SKIPPED, subject=ref.profile)", "unresolved"],
-        ["awaitable", "await _progress(AGENT_LOAD_PHASE_SUB_AGENTS, f'Skipped sub-agent {ref.profile}: {reason}', server_name=ref.profile, current=resolved_count, total=sub_agent_total, status=AGENT_LOAD_STATUS_SKIPPED, subject=ref.profile, detail=reason)", "unresolved"],
+        ["awaitable", "await _progress(AGENT_LOAD_PHASE_SUB_AGENTS, 'Loading subagent tools', current=0, total=sub_agent_total, status=AGENT_LOAD_STATUS_RUNNING)", "unresolved"],
+        ["awaitable", "await _progress(AGENT_LOAD_PHASE_SUB_AGENTS, f'Loading subagent {ref.profile}', server_name=ref.profile, current=resolved_count, total=sub_agent_total, status=AGENT_LOAD_STATUS_RUNNING, subject=ref.profile)", "unresolved"],
+        ["awaitable", "await _progress(AGENT_LOAD_PHASE_SUB_AGENTS, f'Skipped subagent {ref.profile}', server_name=ref.profile, current=resolved_count, total=sub_agent_total, status=AGENT_LOAD_STATUS_SKIPPED, subject=ref.profile)", "unresolved"],
+        ["awaitable", "await _progress(AGENT_LOAD_PHASE_SUB_AGENTS, f'Skipped subagent {ref.profile}: {reason}', server_name=ref.profile, current=resolved_count, total=sub_agent_total, status=AGENT_LOAD_STATUS_SKIPPED, subject=ref.profile, detail=reason)", "unresolved"],
         ["awaitable", "await sub_agent_tools.register_many(sub_agent_entries, runtime, settings=settings, fallback_profile=active_profile, model_registry=model_registry, initialization=initialization, on_initialization_progress=_sub_progress, on_registered=_sub_agent_registered)", "unresolved"],
         ["awaitable", "await _progress(AGENT_LOAD_PHASE_MCP, 'Connecting MCP servers', total=len(enabled_mcp), status=AGENT_LOAD_STATUS_RUNNING)", "unresolved"],
         ["awaitable", "await mcp_adapter.connect_all(profile.tools.mcp, progress=_mcp_progress, acquisition_scope=initialization.mcp)", "unresolved"],
@@ -740,10 +740,10 @@
         ["awaitable", "await emitter.publish(InvocationRetryAttempt(origin=emitter.origin, message=f'LAST_WORDS compaction: {info.reason}', attempt=info.attempt, max_attempts=info.max_attempts, delay_seconds=int(info.delay_seconds), scope='compaction', session_id=session_id, display_message=_RETRY_LAST_WORDS_COMPACTION.bind(reason=DisplayBlock(info.reason)), detail=info.reason, facts=info.facts))", "unresolved"]
       ],
       "build_agent._acquire._sub_agent_registered": [
-        ["awaitable", "await _progress(AGENT_LOAD_PHASE_SUB_AGENTS, f'Loaded sub-agent {ref.profile}', server_name=ref.profile, current=resolved_count, total=sub_agent_total, status=AGENT_LOAD_STATUS_DONE, subject=ref.profile)", "unresolved"]
+        ["awaitable", "await _progress(AGENT_LOAD_PHASE_SUB_AGENTS, f'Loaded subagent {ref.profile}', server_name=ref.profile, current=resolved_count, total=sub_agent_total, status=AGENT_LOAD_STATUS_DONE, subject=ref.profile)", "unresolved"]
       ],
       "build_agent._acquire._sub_progress": [
-        ["awaitable", "await _progress(AGENT_LOAD_PHASE_SUB_AGENTS, f'Loading sub-agent {ref.profile}', server_name=ref.profile, current=resolved_count, total=sub_agent_total, status=AGENT_LOAD_STATUS_RUNNING, subject=ref.profile, stage=stage, stage_subject=subject, stage_status=status)", "unresolved"]
+        ["awaitable", "await _progress(AGENT_LOAD_PHASE_SUB_AGENTS, f'Loading subagent {ref.profile}', server_name=ref.profile, current=resolved_count, total=sub_agent_total, status=AGENT_LOAD_STATUS_RUNNING, subject=ref.profile, stage=stage, stage_subject=subject, stage_status=status)", "unresolved"]
       ]
     },
     "chrys.orchestration.engine.build.construction": {
@@ -1569,7 +1569,7 @@
         ["wrapper", "await self._wait_for_pre_admission_gate(self._turn_state.lease.wait_for_prompt_admission_open, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._wait_for_pre_admission_gate"],
         ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.CANCELLED)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
         ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.CONFLICT)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
-        ["awaitable", "await self._bus.publish(Warning(code='sub_agent_paused', message='Resolve paused sub-agent(s) first (Retry/Abort on the card) before retrying the main run.', display_message=_RETRY_SUB_AGENT_PAUSED.bind(), session_id=self._session.session_id))", "unresolved"],
+        ["awaitable", "await self._bus.publish(Warning(code='sub_agent_paused', message='Resolve paused subagent(s) first (Retry/Abort on the card) before retrying the main run.', display_message=_RETRY_SUB_AGENT_PAUSED.bind(), session_id=self._session.session_id))", "unresolved"],
         ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.CONFLICT)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
         ["awaitable", "await self._bus.publish(error)", "unresolved"],
         ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.REJECTED)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
@@ -1833,7 +1833,7 @@
         ["awaitable", "await commit_workspace.save_async(validate_restore)", "unresolved"],
         ["awaitable", "await self._bus.publish(replace(warning, session_id=self._session.session_id))", "unresolved"],
         ["awaitable", "await self._bus.publish(Warning(code='service_session_incompatible', message=format_message(service_warning), display_message=service_warning, session_id=event.session_id))", "unresolved"],
-        ["awaitable", "await self._bus.publish(Warning(code='sub_agents_reload_discarded', message=f'{len(paused_records)} paused sub-agent(s) from a previous session were discarded: {tool_names}', display_message=_RESTORE_SUB_AGENTS_DISCARDED.bind(discarded=len(paused_records), names=DisplaySequence(tuple(discarded_tools))), session_id=event.session_id))", "unresolved"],
+        ["awaitable", "await self._bus.publish(Warning(code='sub_agents_reload_discarded', message=f'{len(paused_records)} paused subagent(s) from a previous session were discarded: {tool_names}', display_message=_RESTORE_SUB_AGENTS_DISCARDED.bind(discarded=len(paused_records), names=DisplaySequence(tuple(discarded_tools))), session_id=event.session_id))", "unresolved"],
         ["awaitable", "await self._writer.save_current_session(raise_on_error=bool(paused_records))", "unresolved"],
         ["awaitable", "await store.load_session_for_replay(event.session_id, include_state=interactive)", "unresolved"],
         ["thread_pool", "await asyncio.to_thread(SessionReplay.from_saved_state, checkpoint.saved_state, meta, include_state=interactive)", "unresolved"],
@@ -3217,7 +3217,7 @@
         ["awaitable", "await self._shell.finalize_cancellation()", "unresolved"]
       ],
       "KernelSubAgentPolicy.finalize_cancellation": [
-        ["awaitable", "await self._tool_event_middleware.reject_hosted_attempt('Sub-agent execution interrupted')", "unresolved"],
+        ["awaitable", "await self._tool_event_middleware.reject_hosted_attempt('Subagent execution interrupted')", "unresolved"],
         ["awaitable", "await self._shell.publish_cascade_event()", "unresolved"],
         ["wrapper", "await self._write_log(status='cancelled', ended=True)", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._write_log"]
       ],
@@ -3228,7 +3228,7 @@
         ["awaitable", "await self._shell.cascade_abort()", "unresolved"]
       ],
       "KernelSubAgentPolicy.prepare_pause": [
-        ["wrapper", "await self._reject_hosted_attempt(self._last_error or 'Sub-agent execution paused')", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._reject_hosted_attempt"]
+        ["wrapper", "await self._reject_hosted_attempt(self._last_error or 'Subagent execution paused')", "unresolved", "chrys.orchestration.sub_agents.kernel_policy.KernelSubAgentPolicy._reject_hosted_attempt"]
       ],
       "KernelSubAgentPolicy.project_result": [
         ["awaitable", "await self._child_result.finish(self.origin, self._tool_name, text, self._trajectory_boundary_operation_id)", "unresolved"],

@@ -42,7 +42,7 @@ to send a literal slash.
 - `/workflows` lists workflows. `/workflow ID [input]` runs a built-in or a
   workflow already confirmed on the host.
 
-A completed sub-agent card marked as not included in the reply means the main model did not receive that report.
+A completed subagent card marked as not included in the reply means the main model did not receive that report.
 
 While restoring history, the terminal pauses reading when its display buffer
 fills. During a live turn, a full buffer causes the terminal to disconnect
@@ -95,8 +95,8 @@ Append any of these options after `acp`:
 
 ## Interact through the client
 
-- **Streaming and retries**: Replies and readable main-agent reasoning stream in real time (sub-agent reasoning is omitted). If a reply fails partway, partial text stays visible, and retrying continues or regenerates while keeping completed tool calls. Canceling from the client interrupts the active task.
-- **Errors and sub-agents**: Failures report the underlying cause (for example, `Error code: 402 - Insufficient Balance`) along with error category and retry hints. Sub-agent failures return to the main agent unless the client supports pausing for **Retry** / **Abort**.
+- **Streaming and retries**: Replies and readable main-agent reasoning stream in real time (subagent reasoning is omitted). If a reply fails partway, partial text stays visible, and retrying continues or regenerates while keeping completed tool calls. Canceling from the client interrupts the active task.
+- **Errors and subagents**: Failures report the underlying cause (for example, `Error code: 402 - Insufficient Balance`) along with error category and retry hints. Subagent failures return to the main agent unless the client supports pausing for **Retry** / **Abort**.
 - **Image input**: With vision-capable models, prompts accept PNG, JPEG, GIF, or WebP images up to 32 MB each and about 35 MB total per prompt (other formats are rejected; exceeding the total limit breaks the connection). Images exceeding the configured size limit (256 KB by default) are automatically compressed before being sent to the model; see [Create a model profile](../configuration/models.md#create-a-model-profile).
 - **Session management**: When supported by the client, closed sessions can be restored in the same directory; deleting a session permanently removes iCode's local record.
 - **Questions and approvals**:

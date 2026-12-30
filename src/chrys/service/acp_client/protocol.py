@@ -230,7 +230,7 @@ def _validate_notification_payload_caps(value: Any) -> None:
     No notification is retained whole: the translator keeps bounded previews of
     tool calls, message text has its own per-attempt budget, and extension
     notifications are dropped. The stdio frame limit and the update buffer's
-    byte budget bound their size, so a long string, such as a file a sub-agent
+    byte budget bound their size, so a long string, such as a file a subagent
     writes, never ends the transport.
     """
     _validate_payload_shape(value, max_string_chars=None, max_total_items=_MAX_AGENT_MESSAGE_ITEMS)

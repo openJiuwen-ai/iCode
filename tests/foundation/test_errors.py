@@ -177,7 +177,7 @@ async def test_clean_error_message_shows_the_socket_error_below_all_connection_a
 
 async def test_the_socket_error_never_names_the_peer_address() -> None:
     # asyncio's message names the address it dialed; this text reaches the
-    # model through sub-agent results, MCP startup errors and ACP.
+    # model through subagent results, MCP startup errors and ACP.
     exc = await openai_network(_refuse_v4)
     leaves = [node for node in iter_explicit_graph(exc) if isinstance(node, ConnectionRefusedError)]
 

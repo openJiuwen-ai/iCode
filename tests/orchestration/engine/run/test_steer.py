@@ -80,7 +80,7 @@ class _HeldTool:
         self.release = asyncio.Event()
         self.cancelled: list[str] = []
         self.end_cancelled = False
-        """Released, end the call cancelled from inside, as a sub-agent's tool does when the child is aborted."""
+        """Released, end the call cancelled from inside, as a subagent's tool does when the child is aborted."""
 
         async def hold(message: Annotated[str, "What to hold"]) -> str:
             self.entered.set()
@@ -609,7 +609,7 @@ async def test_a_steer_once_the_final_answer_landed_aborts_nothing_while_the_att
 async def test_a_steer_stands_once_accepted_though_its_message_is_cancelled_while_sub_agents_stop(
     tmp_path: Path, agent_engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Aborting a running sub-agent ends the parent's tool call; a cancel then must not leave the turn half-stopped."""
+    """Aborting a running subagent ends the parent's tool call; a cancel then must not leave the turn half-stopped."""
     held = _HeldTool()
     client = MockChatClient(
         responses=[MockResponse(tool_calls=[("hold", "c1", {"message": "x"})]), MockResponse(text="Went on.")]
@@ -687,7 +687,7 @@ async def test_a_steered_pass_that_fails_while_sub_agents_stop_ends_in_the_steer
     ) -> AbortResult:
         async def cascade() -> None:
             await before_abort()
-            # While sub-agents stop, the tool ends and the pass's next model call fails.
+            # While subagents stop, the tool ends and the pass's next model call fails.
             held.release.set()
             await wait_for(
                 lambda: self._attempt_handle.task is None, timeout=ENGINE_TURN_TIMEOUT, description="the attempt ended"
@@ -749,7 +749,7 @@ async def test_a_stop_while_the_steered_pass_gives_up_its_answer_ends_the_turn_w
 
 
 class _HeldCascade:
-    """Sub-agent tools whose first abort cascade the test holds, as children slow to stop do."""
+    """Subagent tools whose first abort cascade the test holds, as children slow to stop do."""
 
     def __init__(self) -> None:
         self.entered = asyncio.Event()
@@ -775,7 +775,7 @@ class _HeldCascade:
 async def test_a_steer_accepted_while_stop_waits_for_sub_agents_ends_the_turn_after_its_pass(
     tmp_path: Path, agent_engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Stop holds the turn before it waits for sub-agents to stop: a steer it meets there starts no next pass."""
+    """Stop holds the turn before it waits for subagents to stop: a steer it meets there starts no next pass."""
     held = _HeldTool()
     client = MockChatClient(
         responses=[MockResponse(tool_calls=[("hold", "c1", {"message": "x"})]), MockResponse(text="never")]
@@ -792,7 +792,7 @@ async def test_a_steer_accepted_while_stop_waits_for_sub_agents_ends_the_turn_af
         await wait_for(
             lambda: sub_agents.entered.is_set() or stop.done(),
             timeout=ENGINE_TURN_TIMEOUT,
-            description="Stop waiting for sub-agents",
+            description="Stop waiting for subagents",
         )
         assert not stop.done()
         await started.bus.publish(UserMessage(text="do this instead", steer=True))

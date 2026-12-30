@@ -114,7 +114,7 @@ def is_valid_session_id(value: object) -> bool:
 
 
 def is_valid_invocation_id(value: object) -> bool:
-    """Return whether *value* is a 12-hex sub-agent invocation identifier."""
+    """Return whether *value* is a 12-hex subagent invocation identifier."""
     return isinstance(value, str) and _INVOCATION_ID_RE.fullmatch(value) is not None
 
 

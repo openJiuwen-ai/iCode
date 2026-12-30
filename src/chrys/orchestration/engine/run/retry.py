@@ -64,7 +64,7 @@ _RETRY_MISSING_USER_ANCHOR = msg(
 )
 _RETRY_SUB_AGENT_PAUSED = msg(
     "retry.sub_agent_paused",
-    fallback="Resolve paused sub-agent(s) first (Retry/Abort on the card) before retrying the main run.",
+    fallback="Resolve paused subagent(s) first (Retry/Abort on the card) before retrying the main run.",
 )
 
 
@@ -368,7 +368,7 @@ class RetryCoordinator:
                     Warning(
                         code="sub_agent_paused",
                         message=(
-                            "Resolve paused sub-agent(s) first (Retry/Abort on the card) before retrying the main run."
+                            "Resolve paused subagent(s) first (Retry/Abort on the card) before retrying the main run."
                         ),
                         display_message=_RETRY_SUB_AGENT_PAUSED.bind(),
                         session_id=self._session.session_id,

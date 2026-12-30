@@ -7,7 +7,7 @@ kernel or ACP conversation for the node's agent and model binding, :meth:`run`
 executes one pass per scheduler attempt, :meth:`abort` converges the in-flight
 pass with a caller cause, and :meth:`close` unbinds and releases everything in
 reverse. The shell is the third caller of the invoker contract after the main
-turn and the sub-agent tool. Inside a pass a kernel node retries a failed
+turn and the subagent tool. Inside a pass a kernel node retries a failed
 request as the chat agent does, in place on the wire or as a whole run under
 service-side storage; across passes the scheduler decides from the
 :class:`FailureReport` each attempt yields, and the shell resumes what the
@@ -17,11 +17,11 @@ starts a new session.
 Every scheduler attempt publishes under its own origin, so a presentation
 never folds one attempt's late facts into another.
 
-Kernel nodes are built like the chat agent — builtin, sub-agent, MCP and skill
+Kernel nodes are built like the chat agent — builtin, subagent, MCP and skill
 tools plus the profile's auto-loaded memory — and the ``ask_user`` tool is
 dropped whenever the run is headless. No workflow surface shows a per-child
 card, so a failed child ends at once instead of pausing; the shell routes the
-engine's approval mode and the run's abort to the node's own sub-agents.
+engine's approval mode and the run's abort to the node's own subagents.
 """
 
 from __future__ import annotations
@@ -571,7 +571,7 @@ class WorkflowAgentShell:
         return task is self._run_task or task.get_context().get(_PASS_SHELL) is self
 
     def set_approval_mode(self, mode: ApprovalMode) -> Path | None:
-        """Apply the engine's launch policy to the live pass's subsequent tool calls, sub-agents included."""
+        """Apply the engine's launch policy to the live pass's subsequent tool calls, subagents included."""
         if isinstance(self._parts, KernelNodeParts):
             return self._parts.set_approval_mode(mode)
         return None
@@ -581,14 +581,14 @@ class WorkflowAgentShell:
             self._abort_cause = cause
 
     async def abort(self, cause: AbortCause) -> None:
-        """Latch *cause* and converge the in-flight pass, if any, tearing its live sub-agents down first."""
+        """Latch *cause* and converge the in-flight pass, if any, tearing its live subagents down first."""
         self._latch(cause)
         if cause in _TERMINAL_CAUSES:
             self._activation_latch.invalidate(cause.value)
         backend = self._backend
         if backend is None:
             return
-        # Synchronously invalidate the active pass BEFORE awaiting sub-agent
+        # Synchronously invalidate the active pass BEFORE awaiting subagent
         # cascade so neither the node nor its children can commit during teardown.
         backend.invalidate_active(cause.value)
         if isinstance(self._parts, KernelNodeParts) and self._parts.sub_agent_tools is not None:
@@ -768,7 +768,7 @@ class WorkflowAgentShell:
                 callbacks=self._kernel_callbacks(),
                 stats=self._stats,
             )
-        # Construction awaits sub-agent registration, MCP connection and skill discovery; a mode
+        # Construction awaits subagent registration, MCP connection and skill discovery; a mode
         # change that arrived meanwhile found no parts to apply to, so the launch policy is re-read.
         self.set_approval_mode(self._resources.approval_mode())
         return conversation
@@ -886,7 +886,7 @@ class WorkflowAgentShell:
             self._ticket = None
             self._invalidate_service_session_if_prefix_rewritten()
             if isinstance(outcome.backend_payload, AgentResponse):
-                # The node's value is the final segment, as a sub-agent's result is; what the agent wrote
+                # The node's value is the final segment, as a subagent's result is; what the agent wrote
                 # between tool calls is already in the transcript.
                 segment = FinalSegment.of(outcome.backend_payload)
                 value, transcript = segment.result, segment.transcript

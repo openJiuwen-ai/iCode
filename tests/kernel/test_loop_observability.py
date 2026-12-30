@@ -203,7 +203,7 @@ class TestInvocationLogging:
     @pytest.mark.asyncio
     async def test_termination_through_invoke_logs_nothing_above_info(self, caplog: pytest.LogCaptureFixture) -> None:
         """A termination raised inside the tool (e.g. an interrupt propagating
-        out of a nested sub-agent run) is control flow, not a failure — no
+        out of a nested subagent run) is control flow, not a failure — no
         WARNING/ERROR record may be emitted for it."""
         canned = Content.from_function_result(call_id="c1", result="interrupted")
 

@@ -379,7 +379,7 @@ async def test_nested_activity_stays_with_invocation_owner_after_parent_call_id_
     registry.tool_groups_by_call_id["reused"] = old_group
     registry.sub_agent_widgets["old-invocation"] = old_widget
 
-    # Non-tool prose closes the old group, but its sub-agent invocation keeps
+    # Non-tool prose closes the old group, but its subagent invocation keeps
     # running. A later provider exchange then reuses the same parent call id.
     registry.end_group()
     new_group = _FakeToolGroup()
@@ -786,7 +786,7 @@ async def test_tool_registry_delayed_start_does_not_resurrect_cleared_routing(
 async def test_tool_registry_delayed_sub_agent_start_does_not_requeue_after_end_group(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A stale sub-agent start must not repopulate the cleared fallback queue.
+    """A stale subagent start must not repopulate the cleared fallback queue.
 
     ``end_group`` clears ``_unlinked_sub_agents``; a start that was blocked
     in ``add_tool`` across that transition must not append its widget again,
@@ -889,10 +889,10 @@ async def test_invocation_link_fallback_uses_internal_tool_name_queue(
 
 
 def test_end_group_keeps_live_routing_for_running_sub_agent_parents() -> None:
-    """Closing the group must not orphan sub-agent cards whose call still runs.
+    """Closing the group must not orphan subagent cards whose call still runs.
 
     Intermediate prose between tool batches ends the current group; a
-    parallel sub-agent batch split this way still streams progress and
+    parallel subagent batch split this way still streams progress and
     inner tool events by invocation id, so routing entries whose parent
     tool call is running stay live. Finished parents retire as before.
     """
@@ -952,7 +952,7 @@ def test_sub_agent_link_after_group_split_routes_by_parent_call_id() -> None:
 
 
 def test_interrupt_cancels_older_groups_retained_by_live_sub_agent_routes() -> None:
-    """Interrupt must cancel every group a live sub-agent route keeps open.
+    """Interrupt must cancel every group a live subagent route keeps open.
 
     After a mid-batch split, ``end_group`` retains invocations whose parent
     call still runs in an already-closed group. Cancelling only the current
@@ -983,7 +983,7 @@ def test_interrupt_cancels_older_groups_retained_by_live_sub_agent_routes() -> N
 def test_interrupt_cancels_unlinked_older_group_via_call_id_ownership() -> None:
     """Interrupt must cancel older groups even when no invocation has linked.
 
-    A sub-agent whose invocation-start event has not arrived yet has no
+    A subagent whose invocation-start event has not arrived yet has no
     ``_sub_agent_widgets`` entry, and an earlier ``end_group`` cleared the
     unlinked queue — the running record is reachable only through the
     call-id ownership map. Discovering older groups solely through linked

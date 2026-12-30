@@ -251,13 +251,13 @@ class PluginManifest:
             )
 
     def sub_agent_problem(self, ref: str) -> str | None:
-        """Check constraints specific to using a component as a sub-agent."""
+        """Check constraints specific to using a component as a subagent."""
         if "." in ref:
-            return f"Cannot use {ref} as a sub-agent. Invocation aliases cannot contain dots."
+            return f"Cannot use {ref} as a subagent. Invocation aliases cannot contain dots."
         if ref.removeprefix("agent/") in reserved_delegation_names():
-            return f"Cannot use {ref} as a sub-agent. The name is reserved by iCode."
+            return f"Cannot use {ref} as a subagent. The name is reserved by iCode."
         if self.bindings.get(ref, {}).get("sub_agents"):
-            return f"Nested sub-agent dispatch via {ref} is not supported."
+            return f"Nested subagent dispatch via {ref} is not supported."
         return None
 
     def validate_setting(self, key: str, value: Any) -> None:

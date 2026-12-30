@@ -94,7 +94,7 @@ def test_kernel_evidence_and_continuation_never_import_service_or_higher() -> No
 
 
 def test_all_three_production_build_paths_wire_scope_fingerprint_and_ask_user_registry() -> None:
-    """Main turn, sub-agent, and workflow-node build paths all wire scope fingerprinting and live ask_user evidence."""
+    """Main turn, subagent, and workflow-node build paths all wire scope fingerprinting and live ask_user evidence."""
     for path in _THREE_BUILD_PATHS:
         source = path.read_text(encoding="utf-8")
         tree = _parse_tree(path)

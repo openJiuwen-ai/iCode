@@ -124,7 +124,7 @@ class _FileStamp(NamedTuple):
 
 
 class _TranscriptStamp(NamedTuple):
-    """A sub-agent transcript's file name and written state."""
+    """A subagent transcript's file name and written state."""
 
     name: str
     stamp: _FileStamp
@@ -132,7 +132,7 @@ class _TranscriptStamp(NamedTuple):
 
 @dataclass(frozen=True, slots=True)
 class _ProjectionSignature:
-    """The written state of the session document and of each sub-agent transcript beside it."""
+    """The written state of the session document and of each subagent transcript beside it."""
 
     document: _FileStamp
     sub_agents: tuple[_TranscriptStamp, ...]
@@ -144,7 +144,7 @@ class _SessionProjectionCache:
     The live dashboard refreshes twice a second; the events scan is
     incremental, but the companion ``session.json`` parse is not, so an
     unchanged document must not be reparsed on every append batch. The
-    store replaces the document — and each sub-agent transcript beside it —
+    store replaces the document — and each subagent transcript beside it —
     whole, so one (device, inode, size, mtime) signature per file
     identifies one written state; a stat failure or a loose log disables
     reuse instead of trusting a stale parse. The stat is taken before the
@@ -234,11 +234,11 @@ def _session_transcripts(
     *,
     cancel_event: Event | None,
 ) -> Iterator[list[dict[Any, Any]]]:
-    """The session's own transcripts, then each sub-agent's.
+    """The session's own transcripts, then each subagent's.
 
-    A sub-agent's calls — its shell commands, skill names and context items —
+    A subagent's calls — its shell commands, skill names and context items —
     persist only in its own transcript under ``sub_agents/sessions``. Each one
-    is read when the walk reaches it, so only one sub-agent history is held at
+    is read when the walk reaches it, so only one subagent history is held at
     a time; an unreadable one contributes no joins.
     """
     yield from _state_transcripts(state)

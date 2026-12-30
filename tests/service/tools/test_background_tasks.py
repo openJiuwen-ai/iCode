@@ -417,7 +417,7 @@ async def test_each_change_of_a_task_is_told_with_the_main_agents_tasks_as_they_
 
         child = tasks.adopt(HeldProcess(), command="pytest", trigger="timeout", scope=_SUB_AGENT)
         assert child is not None
-        await wait_for(lambda: len(told) == 2, description="the sub-agent's start was told")
+        await wait_for(lambda: len(told) == 2, description="the subagent's start was told")
         assert [view.id for view in told[-1][0]] == [main.id]
 
         server.outlive(0, (7, 8))

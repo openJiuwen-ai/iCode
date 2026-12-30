@@ -501,7 +501,7 @@ class StubAgent:
             )
             await self._send_text("local")
         elif self._scenario == "large_payloads":
-            # A sub-agent writing a large file: the content rides an extension
+            # A subagent writing a large file: the content rides an extension
             # notification, a tool call and a permission request, each string
             # past 256 Ki characters and each payload past 1 MiB.
             content = "z" * (1024 * 1024 + 64)

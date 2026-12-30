@@ -164,8 +164,8 @@ async def test_shared_sub_agent_reload_reports_nested_stages_and_keeps_tools_cal
         finally:
             await session.bus.unsubscribe(ev.AgentLoadProgress, record)
         assert len(starts(state)) == 2
-        # Sub-agents prepare together, so a nested stage reports how many siblings are
-        # already done: never the sub-agent itself, and never a count that goes back.
+        # Subagents prepare together, so a nested stage reports how many siblings are
+        # already done: never the subagent itself, and never a count that goes back.
         sub_agent_counts = [event.current for event in progress if event.subject in ("Explore", "Review")]
         assert sub_agent_counts == sorted(sub_agent_counts)
         completed_counts = []

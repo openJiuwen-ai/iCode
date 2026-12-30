@@ -2,7 +2,7 @@
 
 Hooks let users run external commands (scripts, argv, or shell strings) at
 well-defined points in the agent lifecycle: session boundaries, turn
-boundaries, prompt submission, tool calls, sub-agent invocations, and context
+boundaries, prompt submission, tool calls, subagent invocations, and context
 compaction.
 
 This document describes **how** the hook system works. For the YAML format see
@@ -74,13 +74,13 @@ Names in YAML are the lowercase string values.
 | `before_turn` | At the start of a new user turn or retry | No | No |
 | `after_turn` | After turn completes (or fails / is interrupted) | No | No |
 | `user_prompt_submit` | When the user submits a prompt (new turn or mid-turn injection) | Yes | reminders |
-| `before_tool_call` | Before a tool runs (main or sub-agent) | Yes | tool args |
+| `before_tool_call` | Before a tool runs (main or subagent) | Yes | tool args |
 | `approval_requested` | A native tool approval still needs a human after automatic review, if any | No | No |
 | `approval_resolved` | That human approval wait ends with acceptance or rejection | No | No |
 | `after_tool_call` | After a tool returns | No (blocking hooks can append to or replace the result) | extra_context, result_override |
 | `tool_error` | When a tool raises | No | extra_context, result_override |
-| `sub_agent_start` | When a sub-agent invocation begins | No | No |
-| `sub_agent_end` | When a sub-agent invocation finishes | No | No |
+| `sub_agent_start` | When a subagent invocation begins | No | No |
+| `sub_agent_end` | When a subagent invocation finishes | No | No |
 | `pre_compact` | Before each compaction phase fires | No | No |
 | `user_interrupt` | After the user presses interrupt | No (dispatch is scheduled in the background) | No |
 

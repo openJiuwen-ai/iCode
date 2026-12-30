@@ -608,7 +608,7 @@ class AcpSessionManager:
         # Editor snapshots outlive the registry shared by all sessions.
         self._model_edit_baselines: dict[str, ModelProfile] = {}
         self._on_successful_turn = on_successful_turn
-        # Whether the client answers a failed sub-agent's Retry/Abort, as its
+        # Whether the client answers a failed subagent's Retry/Abort, as its
         # handshake declares; sessions created afterwards follow it.
         self.pause_failed_sub_agents = False
         self._sessions: dict[str, ManagedSession] = {}
@@ -1460,7 +1460,7 @@ class AcpSessionManager:
                     session.release_turn()
 
     async def retry_sub_agent(self, session_id: str, invocation_id: str, pause_event_id: str = "") -> None:
-        """Request retry for a paused sub-agent invocation."""
+        """Request retry for a paused subagent invocation."""
         session = self.get(session_id)
         await session.events.respond(
             InvocationRetryRequested(
@@ -1469,7 +1469,7 @@ class AcpSessionManager:
         )
 
     async def abort_sub_agent(self, session_id: str, invocation_id: str, pause_event_id: str = "") -> None:
-        """Request abort for a paused sub-agent invocation."""
+        """Request abort for a paused subagent invocation."""
         session = self.get(session_id)
         await session.events.respond(
             InvocationAbortRequested(

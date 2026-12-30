@@ -1,6 +1,6 @@
 # Agent profile reference
 
-An agent profile is a local YAML file defining an agent's name, instructions, model, tools, approval policy, skills, memory, compaction, and sub-agents. This page documents loading rules and all public fields, defaults, and constraints.
+An agent profile is a local YAML file defining an agent's name, instructions, model, tools, approval policy, skills, memory, compaction, and subagents. This page documents loading rules and all public fields, defaults, and constraints.
 
 To configure agents in the TUI, see [Configure agents](../guides/configuration/agents.md). Use this reference when editing YAML directly.
 
@@ -66,11 +66,11 @@ If "Code review" appears, the profile loaded; otherwise check startup logs for p
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `name` | String | Required | Profile name and canonical filename stem; referenced by sub-agents. |
+| `name` | String | Required | Profile name and canonical filename stem; referenced by subagents. |
 | `id` | String | Auto-assigned | Stable 12-hex-character identifier (reuses the built-in ID when matching a built-in name). Remove `id` when copying a profile to create a new one. |
 | `display_name` | String | Empty | Display name. |
-| `description` | String | Empty | Purpose summary; also used as default `tool_description` when referenced as a sub-agent. |
-| `sub_agent_only` | Boolean | `false` | If `true`, cannot be selected as the main agent (callable as sub-agent only). Forced `true` for external ACP agents. |
+| `description` | String | Empty | Purpose summary; also used as default `tool_description` when referenced as a subagent. |
+| `sub_agent_only` | Boolean | `false` | If `true`, cannot be selected as the main agent (callable as subagent only). Forced `true` for external ACP agents. |
 | `instructions` | String or list of strings | Empty | Primary instructions for built-in-type agents (lists join one item per line). Ignored by external ACP agents. |
 | `model` | Object | `{}` | Model binding. See [model](#model). |
 | `tools` | Object | `{}` | Built-in tools, MCP, shell filtering, and web tools. See [tools](#tools). |
@@ -79,7 +79,7 @@ If "Code review" appears, the profile loaded; otherwise check startup logs for p
 | `skills` | Object | See below | Skill sources and inline skills. See [skills](#skills). |
 | `memory` | Object | `{}` | Reference files loaded automatically. See [memory](#memory). |
 | `compaction` | Object | See below | Context compaction settings. See [compaction](#compaction). |
-| `sub_agents` | Object | See below | Callable sub-agents. See [sub_agents](#sub_agents). |
+| `sub_agents` | Object | See below | Callable subagents. See [sub_agents](#sub_agents). |
 | `acp` | Object | Disabled | Marks the profile as an external ACP agent (including `acp: {}` or empty value, though `command` is required to start). See [acp](#acp). |
 
 ## model
@@ -95,7 +95,7 @@ model:
 | --- | --- | --- | --- |
 | `profile_id` | String | Empty | Target model profile ID (run `icode model list` to inspect IDs). |
 
-If omitted, empty, or not found (logged as a warning), the main agent uses the active session model and a sub-agent inherits its parent's active model. See [Configure models](../guides/configuration/models.md).
+If omitted, empty, or not found (logged as a warning), the main agent uses the active session model and a subagent inherits its parent's active model. See [Configure models](../guides/configuration/models.md).
 
 ## tools
 
@@ -432,7 +432,7 @@ memory:
 | `files` | List of strings or `null` | `[]` | Individual `.md` or `.txt` files (`null` loads none). |
 | `folders` | List of strings or `null` | `[]` | Directories scanned for `.md` and `.txt` files (`null` loads none). |
 
-Paths may be absolute or relative to the working directory (relative paths cannot escape the working directory). Main agents and workflow agent nodes load memory; sub-agents do not. See [Configure memory](../guides/configuration/memory.md) for depth, file count, and token limits.
+Paths may be absolute or relative to the working directory (relative paths cannot escape the working directory). Main agents and workflow agent nodes load memory; subagents do not. See [Configure memory](../guides/configuration/memory.md) for depth, file count, and token limits.
 
 ## compaction
 
@@ -468,16 +468,16 @@ sub_agents:
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `max_total_concurrency` | Positive integer | `3` | Maximum concurrent calls across all sub-agents. |
-| `agents` | List of objects | `[]` | Callable sub-agent definitions. |
+| `max_total_concurrency` | Positive integer | `3` | Maximum concurrent calls across all subagents. |
+| `agents` | List of objects | `[]` | Callable subagent definitions. |
 | `agents[].profile` | String | Required | Use a loaded agent’s `name`. A missing `profile` causes a configuration error. A parent cannot reference itself. Give each use of the same profile a distinct alias. |
-| `agents[].tool_name` | String | Sub-agent `name` | Invocation alias for `sub_agent`. Use a single line with no surrounding whitespace and a unique alias within this parent. |
-| `agents[].tool_description` | String | Sub-agent `description` | Helps the parent decide when to invoke this sub-agent. |
-| `agents[].max_concurrency` | Positive integer | `3` | Max concurrent calls to this sub-agent. |
+| `agents[].tool_name` | String | Subagent `name` | Invocation alias for `sub_agent`. Use a single line with no surrounding whitespace and a unique alias within this parent. |
+| `agents[].tool_description` | String | Subagent `description` | Helps the parent decide when to invoke this subagent. |
+| `agents[].max_concurrency` | Positive integer | `3` | Max concurrent calls to this subagent. |
 
-Keep existing `tool_name` and `tool_description` values when migrating. Aliases such as `docs-v2`, `code.review` and `代码检查` are valid. For a configuration error, check the reported entry for a missing `profile`, a concurrency limit other than a positive integer, or a duplicate or reserved alias. Built-in names, `web_search` and `web_fetch` are reserved. Update custom prompts, hooks and approval rules when renaming an alias. See [Sub-agent tool names](./tool-kinds-and-names.md#sub-agent-tool-names).
+Keep existing `tool_name` and `tool_description` values when migrating. Aliases such as `docs-v2`, `code.review` and `代码检查` are valid. For a configuration error, check the reported entry for a missing `profile`, a concurrency limit other than a positive integer, or a duplicate or reserved alias. Built-in names, `web_search` and `web_fetch` are reserved. Update custom prompts, hooks and approval rules when renaming an alias. See [Subagent tool names](./tool-kinds-and-names.md#subagent-tool-names).
 
-Non-ACP sub-agents inherit their parent's `approval` policy (their own `approval` is ignored) and return their final reply (or all emitted text if the final reply is empty). ACP sub-agents return what [`result_mode`](#acp) specifies. See [Configure sub-agents](../guides/configuration/agents.md#configure-sub-agents-for-an-agent).
+Non-ACP subagents inherit their parent's `approval` policy (their own `approval` is ignored) and return their final reply (or all emitted text if the final reply is empty). ACP subagents return what [`result_mode`](#acp) specifies. See [Configure subagents](../guides/configuration/agents.md#configure-subagents-for-an-agent).
 
 ## acp
 

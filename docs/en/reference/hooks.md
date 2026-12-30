@@ -105,7 +105,7 @@ See [Tool event fields](#tool-event-fields) for `tool` and `result` schemas.
 | `after_tool_call` | After a tool returns, fails, is rejected by approval, or is blocked by `before_tool_call`. | `tool`, `origin`, `result` |
 | `tool_error` | After a tool raises a runtime exception (`after_tool_call` fires first, then `tool_error`). | `tool`, `origin`, `result` (`result.error` is `true`) |
 
-`origin` identifies the calling invocation: `kind` (`turn`, `sub_agent`, or `workflow_node`), `session_id`, `invocation_id`, `attempt`, and recursive `parent` (`null` at root or when unbound). Key per-sub-agent state on `origin.invocation_id` rather than `session_id` to avoid collisions across concurrent sub-agents.
+`origin` identifies the calling invocation: `kind` (`turn`, `sub_agent`, or `workflow_node`), `session_id`, `invocation_id`, `attempt`, and recursive `parent` (`null` at root or when unbound). Key per-subagent state on `origin.invocation_id` rather than `session_id` to avoid collisions across concurrent subagents.
 
 ### Approval events
 
@@ -118,18 +118,18 @@ Approval events cover tool approvals handled by iCode (excluding approvals forwa
 
 In `auto` mode, these fire only if human input is still required. Hooks on approval events are read-only and cannot alter the approval decision.
 
-### Sub-agent events
+### Subagent events
 
 | Event | When it runs | Additional fields |
 | --- | --- | --- |
-| `sub_agent_start` | When a sub-agent invocation starts. | `sub_agent`: `name`, `tool_name`, `invocation_id`, `parent_call_id`, `parent_provider_call_id` |
-| `sub_agent_end` | When a sub-agent invocation ends. | `sub_agent` (same), `status` (`ok`/`failed`/`cancelled`), `result_summary` (up to 500 chars) |
+| `sub_agent_start` | When a subagent invocation starts. | `sub_agent`: `name`, `tool_name`, `invocation_id`, `parent_call_id`, `parent_provider_call_id` |
+| `sub_agent_end` | When a subagent invocation ends. | `sub_agent` (same), `status` (`ok`/`failed`/`cancelled`), `result_summary` (up to 500 chars) |
 
 ### Context compaction events
 
 | Event | When it runs | Additional fields |
 | --- | --- | --- |
-| `pre_compact` | Immediately before context compaction. | `trigger` (below), `usage_pct` (ratio where `1` = 100%), `tokens_before`, `sub_agent` (only for sub-agent compaction: `name`, `tool_name`) |
+| `pre_compact` | Immediately before context compaction. | `trigger` (below), `usage_pct` (ratio where `1` = 100%), `tokens_before`, `sub_agent` (only for subagent compaction: `name`, `tool_name`) |
 
 | `trigger` | Meaning |
 | --- | --- |
@@ -177,7 +177,7 @@ Async hooks (`mode: async`) launch concurrently without blocking the current ste
 | `tool_name` | String | Tool, approval | Tool name equals value |
 | `args` | Object | Tool, approval | Tool arguments match conditions; see [Matching tool arguments](#matching-tool-arguments) |
 
-For sub-agent events and tool/approval/compaction events inside a sub-agent, the agent name is the sub-agent's profile name. See [Tool kinds and names](./tool-kinds-and-names.md).
+For subagent events and tool/approval/compaction events inside a subagent, the agent name is the subagent's profile name. See [Tool kinds and names](./tool-kinds-and-names.md).
 
 ### Matching tool arguments
 
@@ -346,7 +346,7 @@ execution:
 | `best_effort` (default) | No retries. |
 | `durable` | Persists pending tasks and retries unfinished ones on later startup per [Global settings](#global-settings) (valid only for `async` and `fire_and_forget`; already-failed or timed-out tasks are not retried). Scripts must be idempotent. |
 
-With the process sandbox active, iCode manages the hook's input files and delivery records. The hook command runs in the calling workspace, including when you edit arguments during approval or a sub-agent triggers the hook.
+With the process sandbox active, iCode manages the hook's input files and delivery records. The hook command runs in the calling workspace, including when you edit arguments during approval or a subagent triggers the hook.
 
 A detached worker in the process sandbox records the command's exit status. If iCode has already exited, it processes this receipt during the next outbox recovery before retrying unfinished tasks. A pending job with a saved working directory waits until you reopen that directory as the primary workspace. Opening another workspace does not use up retries.
 
@@ -384,7 +384,7 @@ Every event payload contains:
 | `event` | Event name |
 | `timestamp` | UTC timestamp |
 | `session_id` | Current session ID |
-| `profile` | Agent profile name (sub-agent name for sub-agent events) |
+| `profile` | Agent profile name (subagent name for subagent events) |
 | `cwd` | Current session working directory (unaffected by `run.cwd`) |
 | `confirmation_available` | `user_prompt_submit` / `before_tool_call` only: `true` if this blocking hook can [ask you to confirm](#asking-you-to-confirm) (`false` in `icode run` and CLI workflows) |
 | `extra_context_available` | `before_tool_call` only: `true` if `extra_context` from this blocking hook will be delivered to the model |

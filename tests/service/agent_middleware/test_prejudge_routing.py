@@ -1722,7 +1722,7 @@ async def test_session_policy_snapshot_shared_by_middleware_instances(monkeypatc
     bus = EventBus()
     policy = ApprovalPolicy(ApprovalConfig(default="require"))
     first = ApprovalMiddleware(policy, bus)
-    # A later on-disk edit would produce v2 on reload. The next sub-agent
+    # A later on-disk edit would produce v2 on reload. The next subagent
     # middleware must instead see the same session snapshot as the main agent.
     version[0] = "v2"
     second = ApprovalMiddleware(policy, bus)

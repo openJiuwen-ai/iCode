@@ -96,7 +96,7 @@ ApprovalDialog {
     scrollbar-size-vertical: 0;
 }
 
-.approval-sub-agent-prompt {
+.approval-subagent-prompt {
     width: 100%;
     height: auto;
     border: round $tui-border-warning 50%;
@@ -106,14 +106,14 @@ ApprovalDialog {
     margin: 1 1 0 1;
 }
 
-.approval-sub-agent-help {
+.approval-subagent-help {
     width: 100%;
     height: auto;
     color: $text-muted;
     margin-bottom: 1;
 }
 
-#approval-sub-agent-prompt-input {
+#approval-subagent-prompt-input {
     width: 100%;
     height: 16;
     max-height: 30;

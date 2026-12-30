@@ -182,7 +182,7 @@ def exchange_connection_facts(profile: ModelProfile) -> dict[str, str]:
 
     Only the profile's opaque id and its wire dialect: never its name or
     address, which the user writes. Every client reports them, so the usage of
-    a sub-agent, a workflow node or a side call counts under the profile that
+    a subagent, a workflow node or a side call counts under the profile that
     served it, as the main agent's does.
     """
     facts = {"provider": profile.provider, "api_style": profile.api_style}

@@ -1,6 +1,6 @@
 # Configure agents
 
-Agent profiles define an agent's name, system instructions, model binding, available tools, and sub-agents. This guide explains how to create, clone, edit, switch, and delete agent profiles in the TUI, and how to configure models and sub-agents.
+Agent profiles define an agent's name, system instructions, model binding, available tools, and subagents. This guide explains how to create, clone, edit, switch, and delete agent profiles in the TUI, and how to configure models and subagents.
 
 ## Open the agent configuration window
 
@@ -18,7 +18,7 @@ The list on the left shows existing agent profiles; tabs on the right display th
 | `/agents instructions` | Instructions |
 | `/agents tools` | Tools |
 | `/agents plugins` | Plugins |
-| `/agents sub-agents` | Sub-Agents |
+| `/agents subagents` | Subagents |
 | `/agents skills` | Skills |
 | `/agents mcp` | MCP |
 | `/agents memory` | Memory |
@@ -30,23 +30,23 @@ While a task is running, the window opens in read-only mode. Wait for the task t
 
 All new, cloned, and edited profiles take effect only after you click **Save**; closing the window discards unsaved changes. Edits to the active agent apply to subsequent requests.
 
-The sub-agent picker follows the agent you chose even if you rename it again before saving. iCode checks that a main agent will still be available when you save or delete a profile.
+The subagent picker follows the agent you chose even if you rename it again before saving. iCode checks that a main agent will still be available when you save or delete a profile.
 
 If another editor changes an affected profile, adds a reference to it, or takes the new filename, iCode stops the edit. Check the files, keep a copy of your unsaved changes, close the window and run `/reload` before trying again. Save and delete operations require regular files. They will leave symbolic links in place.
 
 ### Create an agent profile
 
-These steps create a **Built-in** agent. To connect an external program as a sub-agent, see [Configure external ACP agents](../extensions/external-acp-agents.md).
+These steps create a **Built-in** agent. To connect an external program as a subagent, see [Configure external ACP agents](../extensions/external-acp-agents.md).
 
 1. Click **New**.
 2. Fill in the **Basic** tab:
    - **Name**, **Display Name**, and **Description** (all required). **Name** must start with an ASCII letter or digit, contain only letters, digits, `-`, and `_`, and be unique (case-insensitive). **Display Name** appears in the UI.
-   - **Sub-Agent only**: Check if the agent should only be called by other agents (see [Main agents and sub-agents](#main-agents-and-sub-agents)).
+   - **Subagent only**: Check if the agent should only be called by other agents (see [Main agents and subagents](#main-agents-and-subagents)).
    - **Model**: Uses the active model profile by default; see [Set the model an agent uses](#set-the-model-an-agent-uses) to bind a fixed model.
 3. Enter non-empty system instructions on the **Instructions** tab.
 4. Configure additional tabs as needed:
    - **Tools**: Enable built-in tools and [Local Tool Extensions](../extensions/python-extensions.md) (see [Configure tools](./tools.md)).
-   - **Sub-Agents**: Add sub-agents this agent can delegate to (see [Configure sub-agents for an agent](#configure-sub-agents-for-an-agent)).
+   - **Subagents**: Add subagents this agent can delegate to (see [Configure subagents for an agent](#configure-subagents-for-an-agent)).
    - **Skills**: Choose where to load skills from (see [Install and use skills](../extensions/skills.md)).
    - **MCP**: Manage MCP servers and tools (see [Connect MCP servers](../extensions/mcp.md)).
    - **Memory**: Add files or folders loaded automatically into context (see [Configure memory](./memory.md)).
@@ -76,7 +76,7 @@ For built-in agents (such as Code Agent and Q&A Agent), **Name**, **Agent Type**
 Deleting a custom agent removes its local file and cannot be undone. Built-in agents cannot be deleted. Before deleting:
 
 - Keep at least one usable main agent.
-- Remove any references to this agent from other agents' sub-agent lists.
+- Remove any references to this agent from other agents' subagent lists.
 
 Select the custom agent, click **Delete**, and confirm. If you delete the active agent, iCode switches to another available main agent when you close the window.
 
@@ -86,7 +86,7 @@ The system and compaction prompts for Code, QA, Explore, and General are read-on
 
 To customize built-in prompts, clone the agent into a custom profile (clicking the read-only prompt area offers **Clone and edit**). Custom agents do not receive built-in prompt updates.
 
-## Configure models and sub-agents
+## Configure models and subagents
 
 ### Set the model an agent uses
 
@@ -99,17 +99,17 @@ New agents follow the active model profile by default. To bind an agent to a spe
 
 When the active main agent is bound to a specific model, the model name in the status bar is grayed out and cannot be switched from the status bar or with `$`. Re-enable **Use active model profile** and save to restore free switching.
 
-### Main agents and sub-agents
+### Main agents and subagents
 
-Main agents interact directly with you; sub-agents are invoked by other agents for delegated work. An agent can fill both roles unless **Sub-Agent only** is checked, which hides it from the main-agent picker.
+Main agents interact directly with you; subagents are invoked by other agents for delegated work. An agent can fill both roles unless **Subagent only** is checked, which hides it from the main-agent picker.
 
-Code Agent and Q&A Agent can serve as main agents; Explore, General, and [external ACP agents](../extensions/external-acp-agents.md) are sub-agents only.
+Code Agent and Q&A Agent can serve as main agents; Explore, General, and [external ACP agents](../extensions/external-acp-agents.md) are subagents only.
 
-### Configure sub-agents for an agent
+### Configure subagents for an agent
 
-1. Select the agent on the left and open the **Sub-Agents** tab.
-2. Click **+ Add** and choose a sub-agent.
-3. Configure **Invocation Alias**, **Profile Description** (defaults to the sub-agent's own name and description if blank), and **Max Concurrency**.
+1. Select the agent on the left and open the **Subagents** tab.
+2. Click **+ Add** and choose a subagent.
+3. Configure **Invocation Alias**, **Profile Description** (defaults to the subagent's own name and description if blank), and **Max Concurrency**.
 4. Adjust **Max Total Concurrency** at the top if needed.
 5. Click **Save**.
 

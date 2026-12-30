@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Tests for sub-agent audit log storage helpers."""
+"""Tests for subagent audit log storage helpers."""
 
 from __future__ import annotations
 

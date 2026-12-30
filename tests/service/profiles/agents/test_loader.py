@@ -135,7 +135,7 @@ def test_load_names_the_instructions_item_yaml_read_as_a_mapping(tmp_path: Path,
 
 
 def test_load_sub_agents_uses_default_concurrency_limits(tmp_path: Path) -> None:
-    path = tmp_path / "sub-agents.yaml"
+    path = tmp_path / "subagents.yaml"
     path.write_text("name: parent\nsub_agents:\n  agents:\n    - profile: Explore\n", encoding="utf-8")
 
     profile = load_profile_from_yaml(path)

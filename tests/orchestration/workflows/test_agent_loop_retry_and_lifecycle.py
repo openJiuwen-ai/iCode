@@ -412,7 +412,7 @@ async def test_loop_agent_until_failure_keeps_loop_session_alive_for_iter2_after
 async def test_loop_cancel_cascades_to_inflight_subagent_and_closes_idle_and_active_loop_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """TC-FAIL-01 (E-G1): Cancelling while loop node B runs an in-flight sub-agent cascades abort & closes A and B."""
+    """TC-FAIL-01 (E-G1): Cancelling while loop node B runs an in-flight subagent cascades abort & closes A and B."""
     project = make_workdir(tmp_path)
     parent_profile = make_profile(builtins=[])
     parent_profile.sub_agents = SubAgentsConfig(max_total_concurrency=1, agents=[SubAgentRef(profile="Child")])
@@ -492,7 +492,7 @@ async def test_loop_cancel_cascades_to_inflight_subagent_and_closes_idle_and_act
     try:
         await confirm(host, "cancel_subagent_loop")
         run_task = asyncio.create_task(run(host, "cancel_subagent_loop", input_text="go"))
-        await wait_for(child_in_flight.is_set, timeout=ENGINE_TURN_TIMEOUT, description="sub-agent in flight")
+        await wait_for(child_in_flight.is_set, timeout=ENGINE_TURN_TIMEOUT, description="subagent in flight")
         active_run_id = host.engine.workflows.active_run_id
         assert active_run_id is not None
         await host.event_bus.publish(WorkflowCancelRequest(run_id=active_run_id, session_id=host.workflow_session_id))
@@ -848,7 +848,7 @@ async def test_loop_agent_live_approval_mode_switch_while_idle_takes_effect_on_n
 async def test_loop_iter2_inflight_subagent_run_timeout_and_engine_shutdown_close_all_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trigger: str
 ) -> None:
-    """TC-FAIL-01 (E-G1): Iter 2 in-flight sub-agent under run timeout or engine shutdown cascades cancel and closes all sessions."""
+    """TC-FAIL-01 (E-G1): Iter 2 in-flight subagent under run timeout or engine shutdown cascades cancel and closes all sessions."""
     from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED
     from tests.orchestration.workflows._hosting import hold_workflow_deadline
 
@@ -945,7 +945,7 @@ async def test_loop_iter2_inflight_subagent_run_timeout_and_engine_shutdown_clos
             run_kwargs["timeout"] = 3600
         run_task = asyncio.create_task(run(host, "iter2_sub_cancel", **run_kwargs))
         await wait_for(
-            child_iter2_in_flight.is_set, timeout=ENGINE_TURN_TIMEOUT, description="iter2 sub-agent in flight"
+            child_iter2_in_flight.is_set, timeout=ENGINE_TURN_TIMEOUT, description="iter2 subagent in flight"
         )
         if trigger == "run_timeout":
             assert expire is not None

@@ -85,7 +85,7 @@ class MeasurementSource:
 
 @dataclass(frozen=True, slots=True)
 class Actor:
-    """Who produced the event: a main/sub agent, a side call, or the system."""
+    """Who produced the event: a main/subagent, a side call, or the system."""
 
     kind: str
     role: str

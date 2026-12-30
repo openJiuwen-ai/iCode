@@ -162,7 +162,7 @@ def test_clear_user_override() -> None:
 def test_sub_agent_with_subset_tools() -> None:
     """Parent overrides for missing tools should not bleed to other tools of the same kind.
 
-    Reproduces the bug where a sub-agent with only ``read_file`` (kind=filesystem.read)
+    Reproduces the bug where a subagent with only ``read_file`` (kind=filesystem.read)
     inherited ``filesystem.write: require`` and incorrectly required approval
     for ``read_file``.
     """

@@ -282,7 +282,7 @@ class ToolEventMiddleware(FunctionMiddleware):
                 )
             )
         # Stash the Chrys call_id in metadata so downstream middleware
-        # (approval, sub-agent correlation) references the same id as the
+        # (approval, subagent correlation) references the same id as the
         # published InvocationToolCallStart/InvocationToolCallResult events.
         set_call_id(context, call_id)
 
@@ -412,9 +412,9 @@ class ToolEventMiddleware(FunctionMiddleware):
                 )
             raise
 
-        # Propagate parent call_id into the sub-agent's ``_invoke`` via
+        # Propagate parent call_id into the subagent's ``_invoke`` via
         # ContextVar so it can bind invocation_id ↔ parent call_id for the
-        # TUI.  Reset on the way out — parallel sub-agent siblings each get
+        # TUI.  Reset on the way out — parallel subagent siblings each get
         # their own asyncio-task context, so the token would be auto-released
         # anyway, but explicit reset keeps non-task call sites clean.
         sub_agent_token = None

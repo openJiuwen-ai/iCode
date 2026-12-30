@@ -61,7 +61,7 @@ Headers also support command placeholders, such as `{"X-Api-Token": "{{!tokenpro
 
 ### Which requests use Chat Options
 
-All requests made with a model profile share its Chat Options, including the main agent, sub-agents, workflow agents, session title generation, automatic approval review, and context compaction (individual operations may override specific fields). Higher reasoning effort also increases latency and cost for these auxiliary calls.
+All requests made with a model profile share its Chat Options, including the main agent, subagents, workflow agents, session title generation, automatic approval review, and context compaction (individual operations may override specific fields). Higher reasoning effort also increases latency and cost for these auxiliary calls.
 
 ## Prompt caching
 

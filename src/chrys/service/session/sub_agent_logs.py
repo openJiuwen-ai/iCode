@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Sub-agent audit log storage."""
+"""Subagent audit log storage."""
 
 from __future__ import annotations
 
@@ -69,7 +69,7 @@ _AUDIT_ERROR_CODES = {
 # file is same-uid, but a same-uid ACP child is UNTRUSTED (it may plant a
 # huge/sparse record), so restore/fork reads must be bounded to stop one
 # small-on-disk file from forcing an unbounded allocation. Pending records
-# are tiny metadata; audit envelopes may embed a kernel sub-agent's full
+# are tiny metadata; audit envelopes may embed a kernel subagent's full
 # serialized history (including images), so they get far more headroom.
 _MAX_PENDING_RECORD_BYTES = 4 * 1024 * 1024
 MAX_SUB_AGENT_AUDIT_BYTES = 128 * 1024 * 1024
@@ -118,7 +118,7 @@ def audit_duration_ms(meta: dict[str, Any]) -> int:
 
 @dataclass(slots=True)
 class SubAgentLogStats:
-    """In-memory counters snapshotted into sub-agent audit logs."""
+    """In-memory counters snapshotted into subagent audit logs."""
 
     tool_call_count: int = 0
     total_tokens: int = 0
@@ -147,7 +147,7 @@ class SubAgentLogStats:
 
 @dataclass(frozen=True, slots=True)
 class SubAgentModelProvenance:
-    """Non-sensitive model provenance stored in sub-agent audit metadata."""
+    """Non-sensitive model provenance stored in subagent audit metadata."""
 
     provider: str = ""
     api_style: str = ""
@@ -156,7 +156,7 @@ class SubAgentModelProvenance:
 
 
 class SubAgentSessionLogWriter:
-    """Cancellation-safe per-invocation writer for one sub-agent log file."""
+    """Cancellation-safe per-invocation writer for one subagent log file."""
 
     def __init__(
         self,
@@ -263,7 +263,7 @@ class SubAgentSessionLogWriter:
                     write_task.result()
             except Exception as exc:
                 logger.warning(
-                    "Failed to write sub-agent audit log %s: %s",
+                    "Failed to write subagent audit log %s: %s",
                     redact_single_line_log_text(path.name),
                     format_exception_log_summary(exc),
                 )
@@ -474,7 +474,7 @@ def _update_terminal_log(parent_session_dir: Path, alias: str, run_id: str, upda
     try:
         _atomic_write_json(sessions_dir(parent_session_dir) / make_sub_agent_log_file_name(alias, run_id), envelope)
     except (OSError, ValueError, RecursionError) as exc:
-        logger.warning("Failed to update sub-agent settlement %s: %s", run_id, format_exception_log_summary(exc))
+        logger.warning("Failed to update subagent settlement %s: %s", run_id, format_exception_log_summary(exc))
         return False
     return True
 
@@ -759,7 +759,7 @@ def scan_bounded_json_files(
     except FileNotFoundError, NotADirectoryError:
         return [], False
     except OSError:
-        logger.warning("Failed to scan sub-agent directory %s", directory.name, exc_info=True)
+        logger.warning("Failed to scan subagent directory %s", directory.name, exc_info=True)
         return [], False
     return sorted(paths), truncated
 
@@ -787,7 +787,7 @@ class SubAgentSessionArtifactService:
             )
             if truncated:
                 logger.warning(
-                    "Paused sub-agent scan of %s truncated; a later restore drains the rest",
+                    "Paused subagent scan of %s truncated; a later restore drains the rest",
                     directory.name,
                 )
             candidates.extend(paths)
@@ -801,7 +801,7 @@ class SubAgentSessionArtifactService:
             # consumed this restore, letting the remainder drain later.
             if len(records) >= MAX_PENDING_RECORDS or total_bytes >= MAX_PENDING_RECORDS_TOTAL_BYTES:
                 logger.warning(
-                    "Deferring %d paused sub-agent record(s) past the per-restore cap (%d drained, %d bytes)",
+                    "Deferring %d paused subagent record(s) past the per-restore cap (%d drained, %d bytes)",
                     len(candidates) - index,
                     len(records),
                     total_bytes,
@@ -813,7 +813,7 @@ class SubAgentSessionArtifactService:
                 # ValueError == over the per-record read ceiling (an over-cap
                 # planted record); OSError == I/O failure. _archive drops the
                 # over-cap file via its own ceiling and quarantines the rest.
-                logger.warning("Failed to read paused sub-agent %s", path.name, exc_info=True)
+                logger.warning("Failed to read paused subagent %s", path.name, exc_info=True)
                 self._archive(path, "corrupt")
                 continue
             try:
@@ -822,11 +822,11 @@ class SubAgentSessionArtifactService:
                 # RecursionError (not a ValueError) covers a deeply nested but
                 # byte-bounded record whose json.loads blows the stack; quarantine
                 # it like any other unreadable record rather than aborting restore.
-                logger.warning("Failed to load paused sub-agent %s", path.name, exc_info=True)
+                logger.warning("Failed to load paused subagent %s", path.name, exc_info=True)
                 self._archive(path, "corrupt")
                 continue
             if not isinstance(data, dict) or not _paused_record_is_well_formed(data):
-                logger.warning("Quarantining malformed paused sub-agent record %s", path.name)
+                logger.warning("Quarantining malformed paused subagent record %s", path.name)
                 self._archive(path, "corrupt")
                 continue
             total_bytes += len(raw)
@@ -894,7 +894,7 @@ class SubAgentSessionArtifactService:
             max_total_bytes=MAX_AUDIT_SCAN_TOTAL_BYTES,
         )
         if truncated:
-            logger.warning("Sub-agent audit reconcile scan truncated; a later restore repairs the rest")
+            logger.warning("Subagent audit reconcile scan truncated; a later restore repairs the rest")
         for path in paths:
             if path in seen:
                 continue
@@ -931,7 +931,7 @@ class SubAgentSessionArtifactService:
             if isinstance(meta, dict) and meta.get("runner") == "acp":
                 acp_state = envelope.get("acp_state")
                 if not isinstance(acp_state, dict):
-                    raise ValueError("ACP sub-agent log is missing ACP state")
+                    raise ValueError("ACP subagent log is missing ACP state")
                 validate_acp_state_file_references(
                     acp_state,
                     parent_session_dir=self._session_dir,
@@ -978,14 +978,14 @@ class SubAgentSessionArtifactService:
                 if record is not None:
                     record[SUB_AGENT_REPAIR_FAILED_KEY] = True
                 logger.warning(
-                    "Failed to write reconciled sub-agent audit log %s; keeping its pending record for retry",
+                    "Failed to write reconciled subagent audit log %s; keeping its pending record for retry",
                     path.name,
                     exc_info=True,
                 )
                 return False
             return True
         except OSError, ValueError:
-            logger.warning("Failed to reconcile sub-agent audit log %s", path.name, exc_info=True)
+            logger.warning("Failed to reconcile subagent audit log %s", path.name, exc_info=True)
             return False
 
     def finalize_restored_paused_records(self, records: list[dict[str, Any]]) -> None:
@@ -1037,18 +1037,18 @@ class SubAgentSessionArtifactService:
         except ValueError:
             # read_owner_verified_bounded raises a plain ValueError before any
             # decode/parse when the file is over the ceiling — drop it.
-            logger.warning("Dropping over-sized sub-agent audit log %s", path.name)
+            logger.warning("Dropping over-sized subagent audit log %s", path.name)
             secure_unlink_owner_verified(path)
             return None
         except OSError:
-            logger.warning("Failed to read sub-agent audit log %s", path.name, exc_info=True)
+            logger.warning("Failed to read subagent audit log %s", path.name, exc_info=True)
             return None
         try:
             envelope = json.loads(raw.decode("utf-8"))
         except UnicodeError, ValueError, RecursionError:
             # Malformed / oversized-int / deeply nested but byte-bounded:
             # preserve in place for later inspection (never delete).
-            logger.warning("Skipping malformed sub-agent audit log %s", path.name, exc_info=True)
+            logger.warning("Skipping malformed subagent audit log %s", path.name, exc_info=True)
             return None
         return envelope if isinstance(envelope, dict) else None
 
@@ -1066,7 +1066,7 @@ class SubAgentSessionArtifactService:
             max_total_bytes=MAX_AUDIT_SCAN_TOTAL_BYTES,
         )
         if truncated:
-            logger.warning("Sub-agent audit log-file scan truncated; some records may lack a log backlink this restore")
+            logger.warning("Subagent audit log-file scan truncated; some records may lack a log backlink this restore")
         for path in paths:
             envelope = self._read_audit_envelope_or_drop(path)
             if envelope is None:
@@ -1076,7 +1076,7 @@ class SubAgentSessionArtifactService:
                 acp_state = envelope.get("acp_state")
                 try:
                     if not isinstance(acp_state, dict):
-                        raise ValueError("ACP sub-agent log is missing ACP state")
+                        raise ValueError("ACP subagent log is missing ACP state")
                     validate_acp_state_file_references(
                         acp_state,
                         parent_session_dir=self._session_dir,
@@ -1102,11 +1102,11 @@ class SubAgentSessionArtifactService:
         except ValueError:
             # Over the read ceiling: an over-cap file is exactly why we are
             # quarantining it — never copy it forward, just drop the source.
-            logger.warning("Dropping over-sized sub-agent pending record %s", path.name)
+            logger.warning("Dropping over-sized subagent pending record %s", path.name)
             secure_unlink_owner_verified(path)
             return
         except OSError:
-            logger.warning("Failed to read sub-agent pending record %s", path, exc_info=True)
+            logger.warning("Failed to read subagent pending record %s", path, exc_info=True)
             return
         try:
             destination_dir = pending_dir(self._session_dir) / category
@@ -1120,7 +1120,7 @@ class SubAgentSessionArtifactService:
         except FileNotFoundError:
             return
         except OSError:
-            logger.warning("Failed to archive sub-agent pending record %s", path, exc_info=True)
+            logger.warning("Failed to archive subagent pending record %s", path, exc_info=True)
 
 
 def _secure_read_bytes(path: Path, *, max_bytes: int = _MAX_PENDING_RECORD_BYTES) -> bytes:
@@ -1219,7 +1219,7 @@ def _atomic_write_json(path: Path, envelope: dict[str, Any]) -> None:
             del meta["card_text"]
             payload = encode()
     if payload is None:
-        raise ValueError("Sub-agent audit exceeds the read ceiling")
+        raise ValueError("Subagent audit exceeds the read ceiling")
     atomic_write_owner_only_bytes(path, payload)
 
 

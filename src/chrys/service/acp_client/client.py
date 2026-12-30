@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Hardened, owned ACP client connection for one external sub-agent attempt."""
+"""Hardened, owned ACP client connection for one external subagent attempt."""
 
 from __future__ import annotations
 

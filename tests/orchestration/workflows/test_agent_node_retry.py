@@ -954,7 +954,7 @@ async def test_an_acp_agent_its_connection_retries_cannot_reach_is_not_retried_b
         async with capture_event_sequence(host.event_bus, WorkflowNodeStateChanged) as events:
             result, _stream = await run(host, "review", input_text="x")
         assert (result.outcome.value, result.node_id) == ("node_failed", "review")
-        # The attempt's own connection retries already ran; the launch is broken, as a chat sub-agent treats it.
+        # The attempt's own connection retries already ran; the launch is broken, as a chat subagent treats it.
         assert _node_states(events) == [("running", 1, ""), ("failed", 1, "agent_non_transient")]
         assert connects == 6
     finally:

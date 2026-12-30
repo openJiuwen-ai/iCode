@@ -196,7 +196,7 @@ def test_runtime_details_dialog_lists_context_tools_before_sub_agent_tools() -> 
     assert [str(section.border_title) for section in sections] == [
         "sleep",
         "Context management tools",
-        "Sub-agent tools",
+        "Subagent tools",
     ]
     assert _section_text(sections[1]).splitlines() == ["compress_context", "recall_context", "list_compressed_contexts"]
 

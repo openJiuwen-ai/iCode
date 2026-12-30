@@ -33,7 +33,7 @@ The terminal tab displays your latest message or the session title, prefixed wit
 | --- | --- |
 | Spinning dots (e.g. `⠋`) | Agent is working |
 | `?` | Waiting for tool approval or an answer |
-| `!` | A sub-agent failed and is waiting for Retry or Abort |
+| `!` | A subagent failed and is waiting for Retry or Abort |
 | `✓` | Task completed |
 | `✗` | Task failed |
 
@@ -152,7 +152,7 @@ Run `/usage` to view totals across all sessions (switch tabs by clicking or pres
   - **New**: Uncached input tokens plus output (including thinking)—the main usage figure; cached input is shown separately.
   - **Hit**: Share of input served from provider cache.
   - **Trend**: New tokens over time (hourly, daily, or weekly; press **t** to toggle).
-  - **Group**: Totals by model, source (main agent, sub-agents, workflow nodes, background tasks), working directory, or model profile (press **g** to cycle). A model used across multiple profiles is split per profile so you can compare them.
+  - **Group**: Totals by model, source (main agent, subagents, workflow nodes, background tasks), working directory, or model profile (press **g** to cycle). A model used across multiple profiles is split per profile so you can compare them.
   - **TPS**: Average streaming output speed in tokens per second (depends on provider and network).
 - **Calendar**: Monthly heatmap of new tokens (**[** / **]** to switch months); select a day to view its totals and top models.
 

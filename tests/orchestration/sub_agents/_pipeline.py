@@ -1,10 +1,10 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The parent + sub-agent engine pipeline that sub-agent integration tests drive.
+"""The parent + subagent engine pipeline that subagent integration tests drive.
 
-The parent and its ``Explore`` sub-agent each get an :class:`ErrorMockChatClient`, so a test scripts both sides'
-responses and failures and drives the full chain: UserMessage → engine → parent ``agent.run()`` → sub-agent tool →
-``SubAgentToolShell`` → sub-agent ``agent.run()`` → retry / pause / resume / abort → the parent's tool result.
+The parent and its ``Explore`` subagent each get an :class:`ErrorMockChatClient`, so a test scripts both sides'
+responses and failures and drives the full chain: UserMessage → engine → parent ``agent.run()`` → subagent tool →
+``SubAgentToolShell`` → subagent ``agent.run()`` → retry / pause / resume / abort → the parent's tool result.
 """
 
 from __future__ import annotations
@@ -79,7 +79,7 @@ def use_fast_sub_agent_policy(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class _SubAgentPipelineCtx:
-    """Holds everything a sub-agent integration test needs."""
+    """Holds everything a subagent integration test needs."""
 
     def __init__(
         self,
@@ -144,11 +144,11 @@ async def _make_ctx(
     allow_user_interaction: bool = True,
     agent_engine,
 ) -> _SubAgentPipelineCtx:
-    """Build a parent+sub-agent engine with independent mock clients.
+    """Build a parent+subagent engine with independent mock clients.
 
-    The parent invokes the sub-agent tool ``Explore`` (arg ``prompt``).
+    The parent invokes the subagent tool ``Explore`` (arg ``prompt``).
     Clients are routed by ``ModelProfile.id``: the parent's active
-    profile is ``"main-mock-profile"`` and the sub-agent pins
+    profile is ``"main-mock-profile"`` and the subagent pins
     ``"sub-mock-profile"`` via its ``ModelConfig.profile_id``. So a
     single ``create_client`` patch can return the right client to each
     caller.
@@ -211,7 +211,7 @@ async def _make_ctx(
 
     parent_profile = AgentProfile(
         name="Parent",
-        instructions="You are the parent. Use the Explore sub-agent.",
+        instructions="You are the parent. Use the Explore subagent.",
         tools=ToolsConfig(builtins=[]),
         approval=ApprovalConfig(default="auto"),
         compaction=CompactionConfig(enabled=False),
@@ -228,7 +228,7 @@ async def _make_ctx(
         approval=ApprovalConfig(default="auto"),
         compaction=sub_compaction or CompactionConfig(enabled=False),
         extensions=sub_extensions or [],
-        # Pin sub-agent to its own model profile so create_client routes correctly.
+        # Pin subagent to its own model profile so create_client routes correctly.
         model=ModelConfig(profile_id="sub-mock-profile"),
     )
     agent_registry = AgentProfileRegistry()
@@ -300,7 +300,7 @@ def _sub_tool_call(prompt: str, call_id: str = "call-1") -> MockResponse:
 
 
 def _child_answer_segments(ctx: _SubAgentPipelineCtx) -> list[tuple[int, str]]:
-    """Each streamed sub-agent answer segment: the index of its first delta and its whole text."""
+    """Each streamed subagent answer segment: the index of its first delta and its whole text."""
     segments: dict[str, tuple[int, str]] = {}
     for index, event in enumerate(ctx.events):
         if isinstance(event, InvocationContentDelta) and event.origin.kind == "sub_agent" and event.channel == "answer":

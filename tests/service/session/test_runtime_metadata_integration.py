@@ -7,7 +7,7 @@ round-trip across every lifecycle path that touches usage metadata:
 
 * save → shutdown → restore in a fresh engine
 * soft-restart via ``AgentProfileSwitch`` / ``SettingsReload``
-* sub-agent usage accumulation
+* subagent usage accumulation
 * rollback to a prior snapshot and to the welcome state
 * defensive recovery from a corrupt persisted ``last_usage``
 * session deletion via the event bus
@@ -533,7 +533,7 @@ async def test_consecutive_profile_switches_preserve_cumulative_totals(
 
 
 # ---------------------------------------------------------------------------
-# Sub-agent usage
+# Subagent usage
 # ---------------------------------------------------------------------------
 
 
@@ -543,7 +543,7 @@ async def test_sub_agent_usage_accumulates_without_replacing_last_usage(
     patch_create_client: list[MockChatClient],
     agent_engine,
 ) -> None:
-    """Sub-agent usage updates session totals and emits live events without replacing parent last_usage."""
+    """Subagent usage updates session totals and emits live events without replacing parent last_usage."""
     bus = EventBus()
     seen: list[UsageUpdate] = []
     await bus.subscribe(UsageUpdate, lambda e: collect_events(seen, e))
@@ -571,7 +571,7 @@ async def test_sub_agent_usage_accumulates_without_replacing_last_usage(
         usage_source_id="sub-usage-1",
     )
     assert await wait_until(lambda: any(e.total_tokens == 10 and e.max_context_tokens == 50 for e in seen)), (
-        "second sub-agent UsageUpdate never arrived"
+        "second subagent UsageUpdate never arrived"
     )
 
     assert engine.session.runtime_meta.total_session_tokens == 40 + 30 + 10
@@ -586,7 +586,7 @@ async def test_sub_agent_usage_accumulates_without_replacing_last_usage(
     assert live_sub_usage[-1].system_overhead_tokens == 2
     assert live_sub_usage[-1].agent_profile == ""
     assert live_sub_usage[-1].usage_source_id == "sub-usage-1"
-    # Sub-agent usage must not overwrite the parent-agent's last per-call snapshot.
+    # Subagent usage must not overwrite the parent-agent's last per-call snapshot.
     assert engine.session.runtime_meta.last_usage_details == parent_last_usage
 
 
@@ -611,7 +611,7 @@ async def test_sub_agent_aggregate_usage_emits_window_context_and_accumulates_ra
         usage_source_id="sub-deepseek",
         use_local_context_estimate=True,
     )
-    assert await wait_until(lambda: bool(seen)), "sub-agent aggregate UsageUpdate never arrived"
+    assert await wait_until(lambda: bool(seen)), "subagent aggregate UsageUpdate never arrived"
 
     event = seen[-1]
     assert (event.input_tokens, event.output_tokens, event.total_tokens) == (10_000, 500, 10_500)

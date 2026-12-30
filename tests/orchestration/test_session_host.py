@@ -79,7 +79,7 @@ pytestmark = pytest.mark.timeout(120)
 
 
 def _hand_out_sub_agent_client(monkeypatch: pytest.MonkeyPatch, client: MockChatClient) -> None:
-    """The parent's delegation creates the child's client through the sub-agent module."""
+    """The parent's delegation creates the child's client through the subagent module."""
 
     async def create_client(
         model_profile: ModelProfile,

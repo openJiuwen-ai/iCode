@@ -32,7 +32,7 @@ class ToolActionBridge:
     async def request_sub_agent_retry(
         self, invocation_id: str, *, session_id: str = "", pause_event_id: str = ""
     ) -> None:
-        """Publish a sub-agent retry request."""
+        """Publish a subagent retry request."""
         await self._events.respond(
             InvocationRetryRequested(invocation_id=invocation_id, session_id=session_id, pause_event_id=pause_event_id)
         )
@@ -41,7 +41,7 @@ class ToolActionBridge:
     async def request_sub_agent_abort(
         self, invocation_id: str, *, session_id: str = "", pause_event_id: str = ""
     ) -> None:
-        """Publish a sub-agent abort request."""
+        """Publish a subagent abort request."""
         await self._events.respond(
             InvocationAbortRequested(invocation_id=invocation_id, session_id=session_id, pause_event_id=pause_event_id)
         )

@@ -58,15 +58,15 @@ async def test_child_stage_keeps_outer_progress_active_until_registration_finish
         assert detail is not None
         completed = dialog.update_progress(detail, phase="sub_agents", current=0, total=1, status="running")
         assert completed is False
-        assert _line_text(dialog) == ["▸ Loading sub-agent Explore → Connected MCP server search: 0/1"]
+        assert _line_text(dialog) == ["▸ Loading subagent Explore → Connected MCP server search: 0/1"]
         assert dialog._progress_entries[0].status == "active"
         detail = sub_agent_load_stage_message("Explore", "skills", "", "done")
         assert detail is not None
         assert dialog.update_progress(detail, phase="sub_agents", current=0, total=1, status="running") is False
-        assert _line_text(dialog) == ["▸ Loading sub-agent Explore → Skills loaded: 0/1"]
-        assert dialog.update_progress("Loaded sub-agent Explore", phase="sub_agents", current=1, total=1, status="done")
+        assert _line_text(dialog) == ["▸ Loading subagent Explore → Skills loaded: 0/1"]
+        assert dialog.update_progress("Loaded subagent Explore", phase="sub_agents", current=1, total=1, status="done")
         assert dialog._progress_entries[0].status == "done"
-        assert "Sub-agents loaded: 1/1" in _message(dialog)
+        assert "Subagents loaded: 1/1" in _message(dialog)
 
 
 @pytest.mark.parametrize(
@@ -185,13 +185,13 @@ def test_agent_load_dialog_collapses_progress_into_professional_summary() -> Non
     dialog.update_progress("Capturing workspace context", phase="runtime")
     dialog.update_progress("Loading built-in tools", phase="tools")
     dialog.update_progress("Built-in tools loaded", phase="tools", current=10, total=10, status=AGENT_LOAD_STATUS_DONE)
-    dialog.update_progress("Loading sub-agent tools", phase="sub_agents", current=0, total=3)
-    dialog.update_progress("Loading sub-agent Explore", phase="sub_agents", current=0, total=3)
-    dialog.update_progress("Loaded sub-agent Explore", phase="sub_agents", current=1, total=3)
-    dialog.update_progress("Loading sub-agent Plan", phase="sub_agents", current=1, total=3)
-    dialog.update_progress("Loaded sub-agent Plan", phase="sub_agents", current=2, total=3)
-    dialog.update_progress("Loading sub-agent General", phase="sub_agents", current=2, total=3)
-    dialog.update_progress("Loaded sub-agent General", phase="sub_agents", current=3, total=3)
+    dialog.update_progress("Loading subagent tools", phase="sub_agents", current=0, total=3)
+    dialog.update_progress("Loading subagent Explore", phase="sub_agents", current=0, total=3)
+    dialog.update_progress("Loaded subagent Explore", phase="sub_agents", current=1, total=3)
+    dialog.update_progress("Loading subagent Plan", phase="sub_agents", current=1, total=3)
+    dialog.update_progress("Loaded subagent Plan", phase="sub_agents", current=2, total=3)
+    dialog.update_progress("Loading subagent General", phase="sub_agents", current=2, total=3)
+    dialog.update_progress("Loaded subagent General", phase="sub_agents", current=3, total=3)
     dialog.update_progress("Connecting MCP servers", phase="mcp", current=0, total=2)
     dialog.update_progress("Connecting MCP server playground-sleepy-stdio", phase="mcp", current=0, total=2)
     dialog.update_progress("Connecting MCP server playground-sleepy-http", phase="mcp", current=0, total=2)
@@ -204,7 +204,7 @@ def test_agent_load_dialog_collapses_progress_into_professional_summary() -> Non
     assert dialog._messages == [
         "Model profile resolved",
         "Built-in tools loaded: 10/10",
-        "Sub-agents loaded: 3/3",
+        "Subagents loaded: 3/3",
         "MCP servers connected: 2/2",
         "Skills loaded: 4/4",
     ]
@@ -228,9 +228,9 @@ def test_agent_load_dialog_tracks_session_availability_step() -> None:
 def test_agent_load_dialog_shows_zero_completed_sub_agents() -> None:
     dialog = AgentLoadDialog(title="Initializing Agent", subtitle="Code")
 
-    dialog.update_progress("Loading sub-agent tools", phase="sub_agents", current=0, total=1)
+    dialog.update_progress("Loading subagent tools", phase="sub_agents", current=0, total=1)
 
-    assert dialog._messages == ["Loading sub-agents: 0/1"]
+    assert dialog._messages == ["Loading subagents: 0/1"]
     assert [entry.status for entry in dialog._progress_entries] == ["active"]
 
 
@@ -248,7 +248,7 @@ def test_agent_load_dialog_does_not_report_failed_mcp_as_connected() -> None:
 def test_agent_load_dialog_uses_dash_for_zero_total_counts() -> None:
     dialog = AgentLoadDialog(title="Initializing Agent", subtitle="Code")
 
-    dialog.update_progress("Loading sub-agent tools", phase="sub_agents", current=0, total=0)
+    dialog.update_progress("Loading subagent tools", phase="sub_agents", current=0, total=0)
     dialog.update_progress("Connecting MCP servers", phase="mcp", current=0, total=0)
     dialog.update_progress("Loading skills", phase="skills")
     dialog.update_progress(
@@ -260,7 +260,7 @@ def test_agent_load_dialog_uses_dash_for_zero_total_counts() -> None:
     )
 
     assert dialog._messages == [
-        "Sub-agents loaded: -",
+        "Subagents loaded: -",
         "MCP servers connected: -",
         "Skills loaded: -",
     ]

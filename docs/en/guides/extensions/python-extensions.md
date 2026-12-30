@@ -75,7 +75,7 @@ For extensions installed with `icode plugin install`, use [F2 → Plugins](./usi
 2. Under **Local Tool Extensions**, check the extensions to enable (duplicate installations cannot be checked).
 3. Click **Save**.
 
-This corresponds to the top-level `extensions` list in the agent profile (see [extensions](../../reference/agent-profile.md#extensions)). Uninstalled extensions stay in the profile so you can enable them before installing. Each agent has its own list—sub-agents and workflow nodes only get extensions listed in their own profile.
+This corresponds to the top-level `extensions` list in the agent profile (see [extensions](../../reference/agent-profile.md#extensions)). Uninstalled extensions stay in the profile so you can enable them before installing. Each agent has its own list—subagents and workflow nodes only get extensions listed in their own profile.
 
 iCode imports an extension the first time an agent using it starts; listing extensions in the **Tools** tab runs no code. Restart iCode after editing or updating an extension.
 
@@ -126,7 +126,7 @@ async def pyproject_version(
 
 The first line of the module docstring is shown as the extension description in the **Tools** tab. Use `@extension.tool` for defaults, or pass options:
 
-- **Name**: Function name by default, or `@extension.tool(name="...")`. Up to 64 characters (letters, digits, `_`, `-`); must not collide with built-in tools, sub-agents, MCP tools, or other extensions on the same agent. Prefixing with the extension ID avoids clashes.
+- **Name**: Function name by default, or `@extension.tool(name="...")`. Up to 64 characters (letters, digits, `_`, `-`); must not collide with built-in tools, subagents, MCP tools, or other extensions on the same agent. Prefixing with the extension ID avoids clashes.
 - **Description**: Function docstring by default, or `@extension.tool(description="...")`. The model uses this to decide when to call the tool.
 - **Parameters**: Every parameter requires a type annotation; use `Annotated[type, "description"]` to document it for the model. Supported types: `str`, `int`, `float`, `bool`, `None`, `Any`, `Literal[...]`, `list[...]`, `dict[str, ...]`, unions (such as `str | None`), and `TypedDict`. Parameters with defaults are optional; `*args`, `**kwargs`, and positional-only parameters are not allowed.
 - **Context**: Add one parameter typed `ToolContext` (any name) to receive runtime context. It is hidden from the model.
@@ -149,15 +149,15 @@ iCode validates all tools on import. Non-`async def` functions, missing or unsup
 | `cwd` | Current [working directory](../daily-use/workspaces.md); resolve relative paths against it |
 | `workspace_dirs` | Primary working directory followed by any additional working directories |
 | `agent_name` | Profile name of the agent calling the tool |
-| `caller_name` | Main agent profile name, registered sub-agent tool name (e.g., `Explore`), or workflow node ID |
+| `caller_name` | Main agent profile name, registered subagent tool name (e.g., `Explore`), or workflow node ID |
 | `invocation_type` | `turn`, `sub_agent`, or `workflow_node` inside callbacks; `None` outside an invocation |
-| `invocation_id` | Unique ID for the current turn, sub-agent call, or workflow node activation (`None` outside an invocation) |
+| `invocation_id` | Unique ID for the current turn, subagent call, or workflow node activation (`None` outside an invocation) |
 | `session_id` | Current session ID, or `None` |
 | `data_dir` | Persistent per-extension directory across sessions (`extension-data/<extension_id>` in the config dir) |
 | `runtime` | Shared instance for this scope, or `None` if no runtime is declared |
 | `session_data_dir` | Session-scoped directory for extension files (`None` if the session has no directory); copied when forking a session, so store paths relative to it |
 
-For example, when a profile named `Researcher` is registered as sub-agent `Explore`, callbacks receive `agent_name="Researcher"` and `caller_name="Explore"`. Parallel calls to `Explore` share `caller_name` and `invocation_type` but have distinct `invocation_id` values so you can isolate per-call state.
+For example, when a profile named `Researcher` is registered as subagent `Explore`, callbacks receive `agent_name="Researcher"` and `caller_name="Explore"`. Parallel calls to `Explore` share `caller_name` and `invocation_type` but have distinct `invocation_id` values so you can isolate per-call state.
 
 iCode creates `data_dir` and `session_data_dir` on first access (readable only by you). Do not retain a `ToolContext` past the call that received it.
 
@@ -179,7 +179,7 @@ async def open_cache(ctx: ToolContext) -> Cache:
     return Cache()
 ```
 
-The main agent shares its instance across turns in the current session build. Each sub-agent invocation gets a separate instance. Workflow nodes follow their `context_mode`: the default `isolated` mode creates a separate instance for each node activation, reuses it on retries that resume retained work, and creates a new instance with a `restart` history event when starting over; `loop` mode reuses one extension instance across all iterations of the same node within a loop, and fresh retries or whole-iteration rollbacks neither recreate the instance nor emit `restart`—instead, the host restores host-owned conversation history, removes spill records added during the rolled-back iteration (older records already evicted by global FIFO under the shared quota cannot be restored), and notifies observers via `on_history_change` which iteration events were revoked. The host does not automatically roll back an extension instance's internal state or external side effects; extensions must reconcile those themselves while keeping state from earlier committed iterations intact. Synchronize access if parallel tools can modify the same state.
+The main agent shares its instance across turns in the current session build. Each subagent invocation gets a separate instance. Workflow nodes follow their `context_mode`: the default `isolated` mode creates a separate instance for each node activation, reuses it on retries that resume retained work, and creates a new instance with a `restart` history event when starting over; `loop` mode reuses one extension instance across all iterations of the same node within a loop, and fresh retries or whole-iteration rollbacks neither recreate the instance nor emit `restart`—instead, the host restores host-owned conversation history, removes spill records added during the rolled-back iteration (older records already evicted by global FIFO under the shared quota cannot be restored), and notifies observers via `on_history_change` which iteration events were revoked. The host does not automatically roll back an extension instance's internal state or external side effects; extensions must reconcile those themselves while keeping state from earlier committed iterations intact. Synchronize access if parallel tools can modify the same state.
 
 The host calls `await instance.aclose()` on scope exit. Opening and closing each have their own timeout of 10 seconds by default. Clean up partial acquisitions in the factory if it fails or is cancelled before returning. A failed factory disables the whole extension for that scope with a warning. If the extension declares tool hooks, the invocation stops.
 
@@ -227,7 +227,7 @@ async def track_tests(request: ModelRequest):
 
 Return one update, a list or a tuple. Returning `None` keeps existing targets. Call `withdraw(key)` to retire one. Each extension owns its keys, which accept 1–64 ASCII letters, digits, dots, underscores or hyphens. Each body can use up to 4,000 tokens. Delivery may wait for room. Read `request.states` for your extension's target versions, text, visible versions and confirmations. Transparent retries of the same input reuse the collected updates.
 
-The optional `display` accepts up to 160 printable characters. Chat shows one line on delivery and stays silent when it is omitted. The TUI prefixes a sub-agent’s update with its name. The headless `InvocationContextUpdate` event and ACP `chrys/context_update` notification include the source, key, version, action and display, with no model-only body. Replaying a delivered version emits no duplicate notice.
+The optional `display` accepts up to 160 printable characters. Chat shows one line on delivery and stays silent when it is omitted. The TUI prefixes a subagent’s update with its name. The headless `InvocationContextUpdate` event and ACP `chrys/context_update` notification include the source, key, version, action and display, with no model-only body. Replaying a delivered version emits no duplicate notice.
 
 ### Inspect catalogs, reminders and summaries
 
@@ -280,7 +280,7 @@ async def summarize(ctx: ToolContext, text: str) -> str:
 
 The result includes `text`, `truncated` and `usage` (absent if unreported). Failures, timeouts, exhausted budgets and tool requests raise `ModelError`. The host attributes reported usage to the extension and callback, including discarded responses. The usage report groups these requests under **Extensions**. They leave the main context meter unchanged.
 
-Within each turn, sub-agent invocation or workflow node invocation, extensions share two concurrent slots, eight requests and 65,536 tokens of estimated input plus reserved output. Each request accepts up to 128 messages. The output cap is the smaller of the model limit and 4,096 tokens. The maximum timeout is 30 seconds. Callback deadlines still apply. Use explicit tools for longer calls.
+Within each turn, subagent invocation or workflow node invocation, extensions share two concurrent slots, eight requests and 65,536 tokens of estimated input plus reserved output. Each request accepts up to 128 messages. The output cap is the smaller of the model limit and 4,096 tokens. The maximum timeout is 30 seconds. Callback deadlines still apply. Use explicit tools for longer calls.
 
 ### Example: search your team's issue tracker
 
@@ -365,15 +365,15 @@ async def ticket(ctx: TurnContext) -> str | None:
     return f"The current branch {branch} is for ticket {match[0]}. Mention the ticket in commit messages."
 ```
 
-- **When it runs**: Concurrently at the start of every turn (user message, sub-agent task, or workflow node). The turn waits for all contexts to finish, so keep them fast and offload blocking work with `await asyncio.to_thread(...)`.
-- **Available fields**: `ctx.prompt` holds the turn input (user message, sub-agent task, or node prompt); all other fields match [`ToolContext`](#tool-context).
+- **When it runs**: Concurrently at the start of every turn (user message, subagent task, or workflow node). The turn waits for all contexts to finish, so keep them fast and offload blocking work with `await asyncio.to_thread(...)`.
+- **Available fields**: `ctx.prompt` holds the turn input (user message, subagent task, or node prompt); all other fields match [`ToolContext`](#tool-context).
 - **Injection and updates**: Returned text is sent alongside the turn message and resent only when it changes. Returning `None` or blank text (or disabling the extension) clears previous context. Output over 4,000 tokens is truncated.
 - **Name**: Function name by default, or `@extension.context(name="...")` (up to 64 chars of letters, digits, `_`, `-`; unique within the extension). Sessions track contexts by name, so renaming creates a new entry.
 - **Failures**: Raising an exception, timing out (default 10 s; configure with `@extension.context(timeout=...)`), or returning a non-string behaves like returning `None` and displays a warning on the first failure.
 
 ### Check or change tool calls
 
-Tool hooks observe every tool call made by the agent—built-in tools, MCP tools, sub-agents, and extension tools (a sub-agent's own calls go only through hooks enabled on its own profile). Use `@extension.before_tool` to inspect or rewrite arguments before execution, and `@extension.after_tool` to edit what the model reads afterward:
+Tool hooks observe every tool call made by the agent—built-in tools, MCP tools, subagents, and extension tools (a subagent's own calls go only through hooks enabled on its own profile). Use `@extension.before_tool` to inspect or rewrite arguments before execution, and `@extension.after_tool` to edit what the model reads afterward:
 
 ```python
 """Keep .env files unchanged and tokens out of tool results."""

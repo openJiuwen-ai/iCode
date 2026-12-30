@@ -3,7 +3,7 @@
 """Every client names the model profile it sends through on both exchange markers.
 
 The main agent's exchanges always did, from the turn's own facts; a
-sub-agent's, a workflow node's and a side call's did not, so their usage could
+subagent's, a workflow node's and a side call's did not, so their usage could
 not be told apart by profile. The client knows its profile whoever asks.
 """
 

@@ -260,7 +260,7 @@ _RESTORE_SERVICE_USAGE_UNKNOWN = msg(
 )
 _RESTORE_SUB_AGENTS_DISCARDED = msg(
     "restore.sub_agents_discarded",
-    fallback="{discarded} paused sub-agent(s) from a previous session were discarded: {names}",
+    fallback="{discarded} paused subagent(s) from a previous session were discarded: {names}",
 )
 _RESTORE_AGENT_PROFILE_UNRESOLVED_USING_CURRENT = msg(
     "restore.agent_profile_unresolved_using_current",
@@ -3354,7 +3354,7 @@ class SessionLifecycle:
         )
         if artifact_service is not None and self._current.loaded is not None:
             paused_records = artifact_service.drain_paused_records()
-        # Repair dangling sub-agent function_calls even when drain dropped or
+        # Repair dangling subagent function_calls even when drain dropped or
         # quarantined every record (over-cap/corrupt): otherwise the parent
         # assistant call is left with no tool_result and the next turn is
         # provider-invalid. The live tool registry resolves dangling calls whose
@@ -3370,7 +3370,7 @@ class SessionLifecycle:
             if isinstance(tool_name := record.get("tool_name"), str) and tool_name
         }
         # Always attempt injection — never gate it on records/registry being
-        # non-empty. A persisted sub-agent function_call self-identifies via its
+        # non-empty. A persisted subagent function_call self-identifies via its
         # ``_chrys_tool_kind`` marker, so a dangling call must be repaired even
         # when drain lost every record AND the restored profile no longer registers
         # the tool (removed/disabled/depth-skipped). The method self-gates on the
@@ -3381,7 +3381,7 @@ class SessionLifecycle:
         restored_history_changed = restored_history_changed or injected_paused_results > 0
         if paused_records:
             logger.info(
-                "Session restore: loaded %d paused sub-agent record(s), injected %d error tool_result(s)",
+                "Session restore: loaded %d paused subagent record(s), injected %d error tool_result(s)",
                 len(paused_records),
                 injected_paused_results,
             )
@@ -3391,7 +3391,7 @@ class SessionLifecycle:
                 Warning(
                     code="sub_agents_reload_discarded",
                     message=(
-                        f"{len(paused_records)} paused sub-agent(s) from a previous session were discarded: {tool_names}"
+                        f"{len(paused_records)} paused subagent(s) from a previous session were discarded: {tool_names}"
                     ),
                     display_message=_RESTORE_SUB_AGENTS_DISCARDED.bind(
                         discarded=len(paused_records),
@@ -3419,7 +3419,7 @@ class SessionLifecycle:
             if artifact_service is not None:
                 orphaned = artifact_service.reconcile_orphaned_running_logs(self._history.messages, paused_records)
                 if orphaned:
-                    logger.info("Session restore: marked %d sub-agent audit log(s) orphaned", orphaned)
+                    logger.info("Session restore: marked %d subagent audit log(s) orphaned", orphaned)
 
             restored_history_changed = self._history.close_unfinished_turn() or restored_history_changed
             self._restore_terminal_fsm_from_history()
@@ -3433,7 +3433,7 @@ class SessionLifecycle:
             try:
                 saved = await self._writer.save_current_session(raise_on_error=bool(paused_records))
             except Exception:
-                logger.warning("Session restore: failed to save repaired session; preserving paused sub-agent records")
+                logger.warning("Session restore: failed to save repaired session; preserving paused subagent records")
             if saved and paused_records and artifact_service is not None:
                 artifact_service.finalize_restored_paused_records(paused_records)
         elif paused_records and artifact_service is not None:
@@ -3482,7 +3482,7 @@ class SessionLifecycle:
         # already bound the new ``main_usage_source_id`` before classifying it as
         # the session window — otherwise the chat panel keeps stale window tokens
         # from the previous session.  Route through the ordered chain so any
-        # pending sub-agent UsageUpdate that was in-flight before the switch can't
+        # pending subagent UsageUpdate that was in-flight before the switch can't
         # overtake this restored snapshot.
         self._usage_publisher.enqueue_usage_event(self._usage_publisher.make_usage_event(session_id=event.session_id))
         try:

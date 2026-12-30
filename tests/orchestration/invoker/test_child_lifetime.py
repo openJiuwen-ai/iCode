@@ -136,7 +136,7 @@ async def test_returned_child_retains_registry_until_writer_usage_and_end_hook_f
         )
     task = asyncio.create_task(tools.get_tools()[0].func(prompt="work"))
     try:
-        await wait_for_child_window(task, end_entered, "sub-agent end hook entered", acp=backend == "acp")
+        await wait_for_child_window(task, end_entered, "subagent end hook entered", acp=backend == "acp")
         assert not task.done()
         assert tools._total_active == 1
         assert bool(tools._live_approvals) is (backend == "kernel")

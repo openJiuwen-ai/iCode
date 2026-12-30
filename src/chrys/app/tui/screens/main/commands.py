@@ -193,7 +193,7 @@ _AGENTS_TARGET_PLUGINS = msg("tui.commands.agents_target.plugins", fallback="Man
 _AGENTS_TARGET_TOOLS = msg("tui.commands.agents_target.tools", fallback="Open Tools settings")
 _AGENTS_TARGET_SUB_AGENTS = msg(
     "tui.commands.agents_target.sub_agents",
-    fallback="Open Sub-Agents settings",
+    fallback="Open Subagents settings",
 )
 _AGENTS_TARGET_SKILLS = msg("tui.commands.agents_target.skills", fallback="Open Skills settings")
 _AGENTS_TARGET_MCP = msg("tui.commands.agents_target.mcp", fallback="Open MCP server settings")
@@ -478,7 +478,7 @@ _MAN_AGENTS_BODY = msg(
         "        instructions - Edit system instructions\n"
         "        tools        - Configure available tools\n"
         "        plugins      - Manage plugin extensions\n"
-        "        sub-agents   - Manage sub-agent configurations\n"
+        "        subagents    - Manage subagent configurations\n"
         "        skills       - Configure agent skills\n"
         "        mcp          - MCP server settings\n"
         "        memory       - Configure memory files and folders\n"
@@ -857,7 +857,7 @@ class MainSlashCommandRegistry:
                 ("instructions", self._render_message(_AGENTS_TARGET_INSTRUCTIONS.bind())),
                 ("tools", self._render_message(_AGENTS_TARGET_TOOLS.bind())),
                 ("plugins", self._render_message(_AGENTS_TARGET_PLUGINS.bind())),
-                ("sub-agents", self._render_message(_AGENTS_TARGET_SUB_AGENTS.bind())),
+                ("subagents", self._render_message(_AGENTS_TARGET_SUB_AGENTS.bind())),
                 ("skills", self._render_message(_AGENTS_TARGET_SKILLS.bind())),
                 ("mcp", self._render_message(_AGENTS_TARGET_MCP.bind())),
                 ("memory", self._render_message(_AGENTS_TARGET_MEMORY.bind())),
@@ -874,8 +874,8 @@ class MainSlashCommandRegistry:
                 "instructions": "instructions",
                 "tools": "tools",
                 "plugins": "plugins",
-                "sub-agents": "sub-agents",
-                "subagents": "sub-agents",
+                "sub-agents": "subagents",
+                "subagents": "subagents",
                 "skill": "skills",
                 "skills": "skills",
                 "mcp": "mcp",

@@ -167,7 +167,7 @@ class TurnBindings:
     # Resilience: retry on transient network errors (proxy drops,
     # connection resets, timeouts).  Applies to both blocking and
     # streaming paths.  The classifier lives in :mod:`chrys.foundation.errors`
-    # and the loop lives in :mod:`chrys.foundation.retry` so sub-agents share
+    # and the loop lives in :mod:`chrys.foundation.retry` so subagents share
     # the same policy without reaching back into this class.
     _MAX_RETRIES = 5
     _BACKOFF_SCHEDULE = TRANSIENT_RETRY_BACKOFF_SECONDS
@@ -694,7 +694,7 @@ class TurnBindings:
             return
         if self.backend.active_abort_cause is AbortCause.STEER:
             # An accepted steer gives the pass up however it ends (here while
-            # sub-agents stopped first): the turn goes on, so nothing says it failed.
+            # subagents stopped first): the turn goes on, so nothing says it failed.
             logger.warning(
                 "Steered pass failed before the steer stopped it: %s",
                 format_exception_log_summary(e),
@@ -918,7 +918,7 @@ class TurnBindings:
 
         Sets the interrupt flag for the middleware boundary check AND
         cancels the current ``agent.run()`` child task so long-running
-        tools (sub-agents, scripts) are actually terminated instead of
+        tools (subagents, scripts) are actually terminated instead of
         completing in the background.
         """
         generation = self._hosted_run_generation

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Persisted sub-agent transcript normalization tests."""
+"""Persisted subagent transcript normalization tests."""
 
 from __future__ import annotations
 

@@ -187,7 +187,7 @@ iCode automatically attaches `Chrys-Request-Role` (alongside `Chrys-Model-Id`) t
 | `Chrys-Request-Role` | Request |
 | --- | --- |
 | `main_agent` | Main chat agent or workflow node agent |
-| `sub_agent` | Delegated sub-agent |
+| `sub_agent` | Delegated subagent |
 | `compaction` | Context compaction summary |
 | `approval_judge` | Automatic approval review |
 | `pet` | Buddy companion reply |
@@ -197,6 +197,6 @@ iCode automatically attaches `Chrys-Request-Role` (alongside `Chrys-Model-Id`) t
 | `rsi_optimizer` | RSI optimizer request |
 | `model_test` | Model profile **Test** request |
 
-Requests made on behalf of a workflow also carry `Chrys-Request-Scope: workflow` (omitted for non-workflow calls). Combine both headers to target workflow node agents (`main_agent` + `workflow`), or match the scope header alone for all workflow sub-agents, compaction, and approval reviews. Requests sent directly by external ACP agents use those agents' own headers.
+Requests made on behalf of a workflow also carry `Chrys-Request-Scope: workflow` (omitted for non-workflow calls). Combine both headers to target workflow node agents (`main_agent` + `workflow`), or match the scope header alone for all workflow subagents, compaction, and approval reviews. Requests sent directly by external ACP agents use those agents' own headers.
 
 Keep a default gateway route for missing or unfamiliar header values. For stateful Responses calls, keep polls and continuation requests on the upstream holding their state; route compaction requests without rebinding the parent agent's session so cached prompt prefixes can still be reused.

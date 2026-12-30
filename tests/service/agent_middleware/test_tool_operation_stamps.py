@@ -196,7 +196,7 @@ async def test_event_middlewares_close_an_operation_abandoned_before_its_start_m
 
 @pytest.mark.parametrize("kind", ["main", "sub_agent"])
 async def test_event_middlewares_record_file_mutations_under_the_tool_operation(kind: str, tmp_path: Path) -> None:
-    """Sub-agents and workflow nodes share the sub-agent middleware, so both must forward the id."""
+    """Subagents and workflow nodes share the subagent middleware, so both must forward the id."""
     tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
     tracker.start_turn(1)
     middleware = _execution_stamp_middleware(kind, mutation_tracker=tracker, workspace_cwd=str(tmp_path))

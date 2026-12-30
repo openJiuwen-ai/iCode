@@ -71,7 +71,7 @@ instead of on error codes; `chrys/request_input` is a callback the server sends,
 not a method it dispatches, so it is not listed. `apiVersion` changes only when a
 declared name's meaning changes incompatibly, not when one is added — a client
 gates on presence per name. The lists are pinned to the code by a test.
-Version 2: a failed sub-agent pauses only for a client that declares it (below).
+Version 2: a failed subagent pauses only for a client that declares it (below).
 The same object always carries `sandbox` (`state`: `active`, `degraded` or
 `inactive`; `requested`; `mechanism`; `reasons`), and the notification list always
 includes `chrys/sandbox_denied`. These entries advertise protocol support, not
@@ -86,9 +86,9 @@ The client declares what it handles under `clientCapabilities._meta.chrys`:
 {"subAgentPause": true}
 ```
 
-`subAgentPause: true` (exactly `true`) says the client shows a paused sub-agent
+`subAgentPause: true` (exactly `true`) says the client shows a paused subagent
 and answers it with `sub_agent/retry` or `sub_agent/abort`. Without it a failed
-sub-agent ends immediately. The parent model receives a failure report.
+subagent ends immediately. The parent model receives a failure report.
 The client receives `chrys/sub_agent_settled` and a compatibility
 `chrys/sub_agent_aborted` notification. A session keeps
 what the `initialize` before it declared, for its whole life; a client
@@ -416,14 +416,14 @@ All routed through `ext_method`.
 
 Formal evaluates individual risk checks using the configured approval model and the available runtime evidence. If evidence is insufficient, a rule requires confirmation, the model still returns an invalid response after format retries, or the review fails or times out, the ACP client asks the user to decide.
 
-For external ACP agents used as sub-agents or workflow nodes, individual risk
+For external ACP agents used as subagents or workflow nodes, individual risk
 checks append local audit entries to `acp_state.translated_updates`. Each entry
 uses the internal marker `update.sessionUpdate="permission_review"`, with
 `request_id` and `formal_judge` inside `update`. These entries are retained in a
-bounded audit ring and persisted in local sub-agent or workflow-node records.
-A sub-agent Retry that withdraws the answer its failed attempt showed after its
+bounded audit ring and persisted in local subagent or workflow-node records.
+A subagent Retry that withdraws the answer its failed attempt showed after its
 last tool card appends `update.sessionUpdate="answer_withdrawn"`, and a reopened
-sub-agent transcript drops that answer too.
+subagent transcript drops that answer too.
 They are not sent as ACP `session/update` notifications; frontend clients do not
 need to handle `permission_review` or `answer_withdrawn` as protocol events.
 
@@ -454,7 +454,7 @@ Changes detected after preview invalidate the selection or leave the affected fi
 | `session/diff` | `sessionId`, `path?`, `turn?` | Before/after text diff entries (binary-aware). Entries whose content backup was withheld by snapshot policy (oversized/binary files) are omitted; entries whose backup blob is missing or unreadable on disk (for example after idle cleanup) are retained with empty `beforeText`/`afterText` and `contentUnavailable: true`. Each entry carries the same folded `contested`/`inferred` badges as the `session/mutations` `files` list, so clients can badge diffs without joining the two endpoints. |
 | `session/history` | `sessionId`, `cwd?` | Persisted history scoped to the requesting workspace cwd, like `load` and `delete`. Returns `{sessionId, turns, messages, compressedBlocks}`. See **Rendering persisted history** below. |
 | `workflows/list` | `sessionId` | Active `workflows` with the same id, source kind, layout, title and path as CLI JSON, plus `skipped` diagnostics. Uses the active workspace. No workflow code runs and no trust is granted. |
-| `session/turns` | `sessionId`, `cwd?`, `turnId?` | Per-turn model-request data read from the session's trajectory log: `{sessionId, coverage, gapCount, turns, supersededTurns, unassignedPasses, sessionLevel}`. `turns` preserves log start order even when an older registry overwrote a same-numbered turn; each turn is `{turnId, turnNumber, userMessageId, inheritedFrom, traceAvailable, coverage, status, startedAt, endedAt, usage, usageUnreportedCalls, modelCallCount, failedModelCallCount, requestAttemptCount, retryCount, passes, modelCalls, retries}`. A turn holds one entry per **pass** (a retry adds a pass to the same `turnId`). Its `endedAt` is the latest pass’s end time, or `null` while that pass is unfinished. `turnNumber` comes from the registry when available, otherwise from the first logged pass that supplies it, including for superseded turns. `modelCalls[].attempts[]` are HTTP attempts of one call; `requestAttemptId` is the model request's id and has nothing to do with JSON-RPC `id`. A `modelCall` whose `model.exchange.started` the log lost is reported with `startedAt: null`; readable request attempts survive even when both exchange markers are missing. A readable terminal recovers missing `agentProfile`, `provider` and `requestModel` without replacing facts from a readable start. A call with no terminal has `endedAt: null` and `outcome: null`. Either missing boundary makes its turn and session `partial`. The request retains its envelope pass id: an unplaceable pass belongs in `unassignedPasses`, and a request outside every pass belongs in `sessionLevel`. Each `retries[]` entry is `{retryId, passId, reasonCode, delayMs, retryMode, started}` (no timestamp — the trajectory records none for a retry) and is counted in `retryCount` only when `started` is `true`: a `retry.scheduled` whose `retry.started` never arrived is a backoff an interrupt cancelled mid-sleep, so it is reported with `started: false` and the session is `partial` while it is open. For a retry without `passId`, the branch turn observed at `retry.scheduled` fixes its ownership: later turns and rollbacks cannot move or drop an assigned retry. If the schedule is missing, the branch at `retry.started` is used. `sessionLevel` holds calls outside every turn (a title generated afterwards). Coverage: `exact` only when the scan found no corruption, no unaccounted gap, no unsupported record, no torn tail and nothing unplaceable, and nothing is left outstanding; otherwise `partial`. `gapCount` counts explicit gaps only, so `gapCount == 0` does not mean `exact`. A turn is `partial` when damage overlaps any of its passes or it holds a call with a missing boundary or an unfinished backoff. Each pass ends at its finish record; an unfinished pass extends to the next pass start or the scan tail. An unfinished retry is checked independently of earlier finished passes, and a gap between finished passes and their retries touches neither pass. `coverage`, `usage` and every count cover **this** session's log only — a fork-inherited turn (`inheritedFrom` set, `traceAvailable: false`) brings no source-session numbers or calls, and its `coverage` describes the absence of a local record, not damage to one; read `traceAvailable` first. `supersededTurns` are the turns a rollback discarded, plus a failed or cancelled turn that left nothing and was dropped when the next prompt started (that prompt reuses its `turnNumber`); a turn a fork inherited and then removed either way has no local record of either, so it appears in neither list. Rollback records written before this upgrade used the ordinals of their day, so their superseded set can be off by one turn. Model calls made inside an external ACP sub-agent are invisible here — only the invocation granularity is recorded. `turnId` returns just that turn (`invalid_params` when no turn matches) and keeps it in the list it belongs to — a superseded turn appears in `supersededTurns` with `turns` empty, while a fork-inherited turn appears in `turns`. Filtered responses have empty `unassignedPasses`, and the session-level `coverage` still describes the whole scan. Replayed history carries the same ids: `session/load` and `session/rollback` stamp `_meta.chrys.turnId`/`turnNumber` on replayed user text and images, answers, tool cards and the synthesized terminal update of a call whose result was never persisted. Scoped to the requesting workspace cwd, like `session/history`. |
+| `session/turns` | `sessionId`, `cwd?`, `turnId?` | Per-turn model-request data read from the session's trajectory log: `{sessionId, coverage, gapCount, turns, supersededTurns, unassignedPasses, sessionLevel}`. `turns` preserves log start order even when an older registry overwrote a same-numbered turn; each turn is `{turnId, turnNumber, userMessageId, inheritedFrom, traceAvailable, coverage, status, startedAt, endedAt, usage, usageUnreportedCalls, modelCallCount, failedModelCallCount, requestAttemptCount, retryCount, passes, modelCalls, retries}`. A turn holds one entry per **pass** (a retry adds a pass to the same `turnId`). Its `endedAt` is the latest pass’s end time, or `null` while that pass is unfinished. `turnNumber` comes from the registry when available, otherwise from the first logged pass that supplies it, including for superseded turns. `modelCalls[].attempts[]` are HTTP attempts of one call; `requestAttemptId` is the model request's id and has nothing to do with JSON-RPC `id`. A `modelCall` whose `model.exchange.started` the log lost is reported with `startedAt: null`; readable request attempts survive even when both exchange markers are missing. A readable terminal recovers missing `agentProfile`, `provider` and `requestModel` without replacing facts from a readable start. A call with no terminal has `endedAt: null` and `outcome: null`. Either missing boundary makes its turn and session `partial`. The request retains its envelope pass id: an unplaceable pass belongs in `unassignedPasses`, and a request outside every pass belongs in `sessionLevel`. Each `retries[]` entry is `{retryId, passId, reasonCode, delayMs, retryMode, started}` (no timestamp — the trajectory records none for a retry) and is counted in `retryCount` only when `started` is `true`: a `retry.scheduled` whose `retry.started` never arrived is a backoff an interrupt cancelled mid-sleep, so it is reported with `started: false` and the session is `partial` while it is open. For a retry without `passId`, the branch turn observed at `retry.scheduled` fixes its ownership: later turns and rollbacks cannot move or drop an assigned retry. If the schedule is missing, the branch at `retry.started` is used. `sessionLevel` holds calls outside every turn (a title generated afterwards). Coverage: `exact` only when the scan found no corruption, no unaccounted gap, no unsupported record, no torn tail and nothing unplaceable, and nothing is left outstanding; otherwise `partial`. `gapCount` counts explicit gaps only, so `gapCount == 0` does not mean `exact`. A turn is `partial` when damage overlaps any of its passes or it holds a call with a missing boundary or an unfinished backoff. Each pass ends at its finish record; an unfinished pass extends to the next pass start or the scan tail. An unfinished retry is checked independently of earlier finished passes, and a gap between finished passes and their retries touches neither pass. `coverage`, `usage` and every count cover **this** session's log only — a fork-inherited turn (`inheritedFrom` set, `traceAvailable: false`) brings no source-session numbers or calls, and its `coverage` describes the absence of a local record, not damage to one; read `traceAvailable` first. `supersededTurns` are the turns a rollback discarded, plus a failed or cancelled turn that left nothing and was dropped when the next prompt started (that prompt reuses its `turnNumber`); a turn a fork inherited and then removed either way has no local record of either, so it appears in neither list. Rollback records written before this upgrade used the ordinals of their day, so their superseded set can be off by one turn. Model calls made inside an external ACP subagent are invisible here — only the invocation granularity is recorded. `turnId` returns just that turn (`invalid_params` when no turn matches) and keeps it in the list it belongs to — a superseded turn appears in `supersededTurns` with `turns` empty, while a fork-inherited turn appears in `turns`. Filtered responses have empty `unassignedPasses`, and the session-level `coverage` still describes the whole scan. Replayed history carries the same ids: `session/load` and `session/rollback` stamp `_meta.chrys.turnId`/`turnNumber` on replayed user text and images, answers, tool cards and the synthesized terminal update of a call whose result was never persisted. Scoped to the requesting workspace cwd, like `session/history`. |
 | `settings/options` | `sessionId?` | Supported config keys under all three names (`key`, `envKey`, `settingKey`). Each entry carries the durable document `value` plus `baseValue`/`baseSource` — the manager's base settings, deliberately not called any session's view. With `sessionId`, entries add `sessionValue`/`sessionSource` read from that session's own loaded settings. |
 | `mcp/list` | `sessionId` | MCP tools + failures from runtime details. |
 | `skills/list` | `sessionId` | Skill sources + details from runtime details. |
@@ -500,7 +500,7 @@ source and plugin bindings on the host. A remote request cannot grant trust.
   to its callback. A retry has a new request ID. Agent node approvals use independent
   permission cards with `workflowSessionId` and `invocationId` in `_meta.chrys`.
   For delegated tools and hook confirmations, these fields identify the parent
-  node while `runId` and `profile` identify the sub-agent.
+  node while `runId` and `profile` identify the subagent.
   A card settles when the decision is made, independently of tool execution.
 
 Admission failures are RPC errors. After acceptance, the terminal response
@@ -511,7 +511,7 @@ ends its own workflow session while the chat remains available. For large
 outputs, set the Python SDK's subprocess reader limit as described below for
 model catalogs.
 
-### Sub-agent control
+### Subagent control
 
 | Method | Params | Effect |
 |---|---|---|
@@ -754,7 +754,7 @@ array, `cancelled: true`, a response without `answers`, or a failed callback
 all mean no response; the model receives the retryable `ask_user_no_response`
 tool error. There is no fabricated answer-text sentinel.
 
-When a live chat or sub-agent question expires, `chrys/input_withdrawn`
+When a live chat or subagent question expires, `chrys/input_withdrawn`
 identifies its `sessionId` and `requestId`. Dismiss only that question, even
 if queued, and reply with `{"cancelled": true}`. Workflows use the existing
 `chrys/workflow_event` with kind `input_withdrawn`.
@@ -781,7 +781,7 @@ tool. `toolCall._meta.chrys.approvalRequestId` carries the approval `requestId`
 so clients can pair a flagged `chrys/approval_reviewed` verdict with the
 permission dialog that follows.
 
-Sub-agent permissions use separate cards keyed by
+Subagent permissions use separate cards keyed by
 `subagent-permission-<requestId>`, even if a local tool call has the same ID
 as a parent call or a remote agent supplies no call ID. The permission's
 `toolCall._meta.chrys` identifies the owner with `runId` and `profile`, and
@@ -976,14 +976,14 @@ treat one it doesn't know as `unknown`:
 The same four fields ride every failure notification, so a client can act on a
 failure as it happens instead of waiting for the request to answer:
 `chrys/error` (sent when the turn fails, before it is saved), and
-`chrys/sub_agent_paused` and `chrys/sub_agent_aborted` (the sub-agent's last
-failure; `null` for an external ACP sub-agent, whose `lastError` tells it, and
+`chrys/sub_agent_paused` and `chrys/sub_agent_aborted` (the subagent's last
+failure; `null` for an external ACP subagent, whose `lastError` tells it, and
 `reason` too on `chrys/sub_agent_paused`). `chrys/retry_attempt` and
 `chrys/sub_agent_retry_attempt` carry `kind`, `statusCode` and `hint` but no
 `retryable`: the failure is being retried whatever its verdict (a context
 overflow is resent once after compacting). They are `null` on a retry of one of
 iCode's own checks (a compaction note that broke its format) and on an external
-ACP sub-agent's.
+ACP subagent's.
 
 ## Extension notifications (backend → client)
 
@@ -1008,7 +1008,7 @@ One-way `ext_notification` pushes, bridged from `EventBus`:
   (`running`, `done`, or `failed`) fields to `chrys/agent_load_progress`.
   These fields are omitted when there is no nested stage. `current`, `total`,
   and `failed` keep their outer progress meaning; a nested stage finishing
-  does not mean the owning sub-agent has finished loading. `message` remains
+  does not mean the owning subagent has finished loading. `message` remains
   the English compatibility text.
 - Diagnostics: `chrys/error`, `chrys/warning`, `chrys/context_compressed`,
   `chrys/context_pressure`, `chrys/tool_compacted`,
@@ -1020,7 +1020,7 @@ One-way `ext_notification` pushes, bridged from `EventBus`:
 - Edits / turns: `chrys/rollback_result`, `chrys/user_inject_result`,
   `chrys/turn_started`, `chrys/user_messages_dropped`, `chrys/retry_attempt`,
   `chrys/messages_retracted`.
-- Sub-agent lifecycle: `chrys/sub_agent_invocation_start`,
+- Subagent lifecycle: `chrys/sub_agent_invocation_start`,
   `chrys/sub_agent_tool_call_start`, `chrys/sub_agent_tool_call_result`,
   `chrys/sub_agent_progress`, `chrys/sub_agent_retry_attempt`,
   `chrys/sub_agent_compaction_started`, `chrys/sub_agent_compaction_finished`,
@@ -1056,15 +1056,15 @@ Notes:
   separate request/response contract).
 - `chrys/usage_update` is dual-path for parent-agent session-window updates —
   emitted as a notification *and* projected through the standard
-  `session/update` bridge. Sub-agent usage updates are extension-only so
+  `session/update` bridge. Subagent usage updates are extension-only so
   standard ACP clients do not replace the parent session-window gauge with a
-  sub-agent window.
+  subagent window.
   Its extension payload includes `agentProfile` for display and `usageSourceId`
   for identity, so clients can distinguish parent-agent usage from concurrent
-  same-profile sub-agent usage.
-- Sub-agent events are dual-path too: each `chrys/sub_agent_*` notification is
+  same-profile subagent usage.
+- Subagent events are dual-path too: each `chrys/sub_agent_*` notification is
   emitted *and* the bridge projects standard `session/update` tool-call progress
-  onto the parent sub-agent tool call, so standard-only clients still see progress.
+  onto the parent subagent tool call, so standard-only clients still see progress.
 - Use the full `invocationId` from `chrys/sub_agent_invocation_start` as the run
   ID and `parentCallId` to locate the original delegation card. A start receipt
   acknowledges admission. Keep showing progress on that card. On
@@ -1080,7 +1080,7 @@ Notes:
   `unknown`. A later `reportUnsent: true` marks a result that never reached
   the parent model. Preserve the card's existing status and output.
 - `chrys/sub_agent_tool_call_start` can repeat for the same `invocationId` and
-  `callId` when an ACP sub-agent changes how a call shows (its title, kind,
+  `callId` when an ACP subagent changes how a call shows (its title, kind,
   arguments or hosted-tool details) before its result: the latest start updates
   that call; it is not a new call.
 - Free-form values are sent as plain JSON: tool arguments (`rawInput` on tool
@@ -1117,7 +1117,7 @@ Notes:
   LAST_WORDS note was accepted, in which case it carries the bounded,
   single-line violation left when the corrective retry process stops. The
   parent event also carries a successful generated note in `lastWords`;
-  sub-agent notes remain private to their invocation.
+  subagent notes remain private to their invocation.
 - Both `*_compaction_finished` payloads also include `failureReason` — a
   short human-readable cause set on `failed` outcomes tripped by a known
   safety limit (per-turn compaction round limit, side-call spend budget).
@@ -1142,7 +1142,7 @@ extensions because ACP has no equivalent concept.
 **Standard (already migrated):** approval mode (`set_session_mode` + session
 modes), model switch (`set_session_model` + session models).
 
-**Extension by necessity (no ACP concept):** rollback, mutations/diff, sub-agent
+**Extension by necessity (no ACP concept):** rollback, mutations/diff, subagent
 hierarchy + retry/abort, runtime details (tools/MCP/skills introspection), agent
 profile CRUD, `mcp/test`, mid-run injection, agent-load progress, context/tool
 compaction, structured errors/warnings.

@@ -231,7 +231,7 @@ _InvocationProse = (
     | InvocationContentAbandoned
     | InvocationAnswerWithdrawn
 )
-"""Model output a sub-agent keeps private: only its own invocation's stream shows it."""
+"""Model output a subagent keeps private: only its own invocation's stream shows it."""
 
 WORKSPACE_WARNING_CODES: frozenset[str] = frozenset(
     {
@@ -277,7 +277,7 @@ def allows_workflow_node_event(event: Event) -> bool:
     """Whether a workflow agent node's own activity may reach a headless workflow stream that asked for it.
 
     The complement of what :func:`allows_headless_event` drops for workflow-rooted invocations: tool calls,
-    retries, compaction and sub-agent lifecycle, and the node's own prose. A node's sub-agents keep their prose
+    retries, compaction and subagent lifecycle, and the node's own prose. A node's subagents keep their prose
     private, as a chat turn's do.
     """
     if not isinstance(event, InvocationEvent) or not isinstance(event, _HEADLESS_RUN_EVENT_TYPES):

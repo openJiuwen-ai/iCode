@@ -52,7 +52,7 @@ _RESULT_STATUS_KEYS = frozenset(
         RESULT_SUB_AGENT_INVOCATION_ID_METADATA_KEY,
         RESULT_SUB_AGENT_LOG_FILE_METADATA_KEY,
         RESULT_SUB_AGENT_AUDIT_COMPLETE_METADATA_KEY,
-        # A restored sub-agent card shows its run's counters from this.
+        # A restored subagent card shows its run's counters from this.
         SUB_AGENT_PROGRESS_METADATA_KEY,
         PROCESS_EXIT_CODE_METADATA_KEY,
         PROCESS_TIMED_OUT_METADATA_KEY,

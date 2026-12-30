@@ -204,7 +204,7 @@ class ModelConfig:
 
     - for the main agent: use the session-active profile
       (``Settings.model_profile``);
-    - for sub-agents: inherit the parent agent's resolved profile.
+    - for subagents: inherit the parent agent's resolved profile.
 
     If the id is set but missing from the registry (e.g. the referenced
     profile was deleted), resolution falls back to the same rule as an
@@ -263,19 +263,19 @@ def valid_sub_agent_name(value: object) -> bool:
 
 @dataclass
 class SubAgentRef:
-    """Reference to another agent profile to be used as a sub-agent tool."""
+    """Reference to another agent profile to be used as a subagent tool."""
 
     profile: str  # Profile name (must be registered in AgentProfileRegistry)
     tool_name: str = ""  # Invocation alias for sub_agent (defaults to profile name)
     tool_description: str = ""  # Profile hint (defaults to profile.description)
-    max_concurrency: int = DEFAULT_SUB_AGENT_CONCURRENCY  # Max concurrent calls for THIS sub-agent
+    max_concurrency: int = DEFAULT_SUB_AGENT_CONCURRENCY  # Max concurrent calls for THIS subagent
 
 
 @dataclass
 class SubAgentsConfig:
-    """Sub-agent configuration for an agent profile."""
+    """Subagent configuration for an agent profile."""
 
-    max_total_concurrency: int = DEFAULT_SUB_AGENT_CONCURRENCY  # Max concurrent calls across all sub-agents
+    max_total_concurrency: int = DEFAULT_SUB_AGENT_CONCURRENCY  # Max concurrent calls across all subagents
     agents: list[SubAgentRef] = field(default_factory=list)
 
 

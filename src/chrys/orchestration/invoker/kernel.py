@@ -227,7 +227,7 @@ class KernelConversation:
         """Abort *handle*'s pass for a steer, accepted only while :meth:`can_steer` holds.
 
         Accepting latches the cause at once, before *before_abort* (the
-        caller's sub-agent cascade, which can end the pass's attempt itself)
+        caller's subagent cascade, which can end the pass's attempt itself)
         runs: from then on the pass ends ``Aborted(STEER)`` whatever its
         attempt does, and :meth:`abort` keeps that cause.
         """

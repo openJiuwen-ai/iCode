@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Approval dialog body for sub-agent delegation in developer mode."""
+"""Approval dialog body for subagent delegation in developer mode."""
 
 from __future__ import annotations
 
@@ -24,26 +24,26 @@ if TYPE_CHECKING:
 _DELEGATION_PROMPT = msg("tui.approval.sub_agent.prompt_title", fallback="Delegation Prompt")
 _DELEGATION_REVIEW = msg(
     "tui.approval.sub_agent.review",
-    fallback="Review or edit the message before it is sent to the sub-agent. Edits apply only to this delegation.",
+    fallback="Review or edit the message before it is sent to the subagent. Edits apply only to this delegation.",
 )
 _DELEGATION_DETAIL = msg(
     "tui.approval.sub_agent.detail",
-    fallback="Review sub-agent delegation",
+    fallback="Review subagent delegation",
 )
 
 
 class SubAgentPromptEditor(VerticalGroup):
-    """Editable prompt field for a pending sub-agent delegation."""
+    """Editable prompt field for a pending subagent delegation."""
 
     def __init__(self, prompt: str) -> None:
-        super().__init__(classes="approval-sub-agent-prompt")
+        super().__init__(classes="approval-subagent-prompt")
         # The field shows the prompt with its control, bidi and zero-width
         # characters marked, so none of them can hide or reorder what is
         # approved; the prompt goes out as given unless the user edits it.
         self._shown_prompt = mark_hidden_format(sanitize_terminal_block(prompt))
         self._prompt_input = EnhancedTextArea(
             self._shown_prompt,
-            id="approval-sub-agent-prompt-input",
+            id="approval-subagent-prompt-input",
             soft_wrap=True,
             show_line_numbers=False,
         )
@@ -53,7 +53,7 @@ class SubAgentPromptEditor(VerticalGroup):
         self.border_title = render_text(localizer, _DELEGATION_PROMPT.bind())
         yield Static(
             render_text(localizer, _DELEGATION_REVIEW.bind()),
-            classes="approval-sub-agent-help",
+            classes="approval-subagent-help",
         )
         yield self._prompt_input
 

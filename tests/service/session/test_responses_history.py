@@ -186,7 +186,7 @@ def test_restore_warning_display_references_match_protocol_prose_and_localize() 
         discarded=2,
         names=DisplaySequence(("alpha", "beta")),
     )
-    assert format_message(discarded) == "2 paused sub-agent(s) from a previous session were discarded: alpha, beta"
+    assert format_message(discarded) == "2 paused subagent(s) from a previous session were discarded: alpha, beta"
 
     chinese = Localizer("zh-Hans")
     assert chinese.render(discarded) == "已丢弃上一会话遗留的 2 个暂停子智能体：alpha, beta"  # noqa: RUF001

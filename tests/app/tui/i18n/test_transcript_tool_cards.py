@@ -75,7 +75,7 @@ async def test_tool_copy_sections_render_shared_titles_and_empty_placeholders(
 ) -> None:
     generic = ToolCall("generic", "remote")
     ask = AskUserToolCall("ask", "ask_user", args={})
-    sub_agent = SubAgentToolCall("sub-agent", "sub_agent", args={})
+    sub_agent = SubAgentToolCall("subagent", "sub_agent", args={})
     skill = SkillToolCall("skill", "load_skill", args={})
     file_edit = EditFileToolCall("file", "edit_file", args={"path": "a.py"})
     app = _LocalizedHost(generic, ask, sub_agent, skill, file_edit, locale=locale)

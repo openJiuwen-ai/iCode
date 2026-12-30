@@ -213,7 +213,7 @@ async def _populate_panel(panel: ChatPanel, args: argparse.Namespace) -> None:
         )
     elif args.workload == "process-history":
         await _populate_process_history(panel, turns=args.turns, markdown_lines=args.markdown_lines)
-    elif args.workload == "sub-agent-markdown":
+    elif args.workload == "subagent-markdown":
         await _populate_sub_agent_markdown(
             panel,
             turns=args.turns,
@@ -253,7 +253,7 @@ def _expected_tool_calls(args: argparse.Namespace) -> int:
         return args.turns * args.tool_sets_per_turn * 3
     if args.workload == "realistic-session":
         return args.turns * 6
-    if args.workload == "sub-agent-markdown":
+    if args.workload == "subagent-markdown":
         return args.turns * args.tool_sets_per_turn
     return 0
 
@@ -395,7 +395,7 @@ async def run_profile(args: argparse.Namespace) -> Metrics:
             settle_delay_seconds=args.settle_delay,
             tracemalloc_enabled=not args.no_tracemalloc,
             markdown_lines=args.markdown_lines
-            if args.workload in {"sub-agent-markdown", "table-markdown", "mixed-markdown"}
+            if args.workload in {"subagent-markdown", "table-markdown", "mixed-markdown"}
             else 0,
             markdown_fence_lines=args.markdown_fence_lines if args.workload == "mixed-markdown" else 0,
             markdown_table_columns=args.markdown_table_columns
@@ -443,7 +443,7 @@ def _parse_args() -> argparse.Namespace:
         choices=(
             "file-diff",
             "realistic-session",
-            "sub-agent-markdown",
+            "subagent-markdown",
             "table-markdown",
             "mixed-markdown",
             "process-history",

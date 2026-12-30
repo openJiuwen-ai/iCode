@@ -2,7 +2,7 @@
 
 """Tests for :class:`SubAgentTools`' per-invocation dispatch.
 
-When the user clicks Retry / Abort on a paused sub-agent card, the engine
+When the user clicks Retry / Abort on a paused subagent card, the engine
 routes the event by ``invocation_id`` through the ``SubAgentTools``
 registry (:attr:`_controllers`). The tools module is a thin dispatcher:
 it looks up the right :class:`SubAgentToolShell` and calls the matching
@@ -233,7 +233,7 @@ def test_pending_dir_is_session_dir_sub_agents_pending(tmp_path) -> None:
 async def test_parallel_sub_agent_invocations_prepare_independent_runtime_snapshots(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Each sub-agent invocation prepares runtime-only reminders in its own task context."""
+    """Each subagent invocation prepares runtime-only reminders in its own task context."""
     import chrys.orchestration.sub_agents.tools as sub_agent_module
 
     runtime = SessionEnvironment(cwd=str(tmp_path), platform=get_platform())
@@ -371,7 +371,7 @@ async def test_sub_agent_concurrency_limit_rejects_excess_and_releases_slot(
 
     rejected = await tool.func(prompt="three")
 
-    assert rejected.startswith("Error: total sub-agent concurrency limit reached (2/2 active).")
+    assert rejected.startswith("Error: total subagent concurrency limit reached (2/2 active).")
     release.set()
     assert await asyncio.gather(first, second) == ["done", "done"]
     assert await tool.func(prompt="four") == "done"
@@ -710,7 +710,7 @@ async def test_sub_agent_last_words_retry_callback_publishes_current_invocation(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
-    """LAST_WORDS retry events should attach to the live sub-agent invocation."""
+    """LAST_WORDS retry events should attach to the live subagent invocation."""
     bus = EventBus()
     starts: list[InvocationStarted] = []
     retries: list[InvocationRetryAttempt] = []
@@ -907,7 +907,7 @@ async def test_sub_agent_compaction_status_callback_publishes_current_invocation
         max_transient_retries=9,
     )
     runtime = SessionEnvironment(cwd=str(tmp_path), platform=get_platform())
-    supplement = "Preserve exact sub-agent search evidence."
+    supplement = "Preserve exact subagent search evidence."
     await tools.register(
         SubAgentRef(profile="Explore", tool_name="Explore"),
         AgentProfile(

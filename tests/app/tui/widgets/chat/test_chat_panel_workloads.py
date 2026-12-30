@@ -61,7 +61,7 @@ _TURN = ["intermediate", "answer"]
             0,
         ),
     ],
-    ids=["realistic-session", "file-diff", "sub-agent-markdown", "table-markdown", "mixed-markdown"],
+    ids=["realistic-session", "file-diff", "subagent-markdown", "table-markdown", "mixed-markdown"],
 )
 async def test_a_workload_builds_its_turns_through_the_live_chat_api(
     populate: Callable[[ChatPanel], Awaitable[None]],

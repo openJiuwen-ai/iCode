@@ -118,7 +118,7 @@ class HookEvent(StrEnum):
     ``"turn"`` | ``"sub_agent"`` | ``"workflow_node"``, ``session_id``,
     ``invocation_id``, ``attempt``) with its bound ancestry nested under
     ``parent`` (``null`` at the root), or ``null`` when the call has no
-    bound invocation.  A sub-agent's tool calls carry the ``invocation_id``
+    bound invocation.  A subagent's tool calls carry the ``invocation_id``
     its ``sub_agent_start`` announced, so concurrent instances of one
     profile stay distinguishable.  Denied calls still publish rejected tool
     events with the final call id for UI and history consistency.
@@ -143,15 +143,15 @@ class HookEvent(StrEnum):
     :data:`AFTER_TOOL_CALL`.
     """
 
-    # ── Sub-agent lifecycle ──────────────────────────────────────────
+    # ── Subagent lifecycle ──────────────────────────────────────────
     SUB_AGENT_START = "sub_agent_start"
-    """A sub-agent invocation began.  Payload: base envelope plus
+    """A subagent invocation began.  Payload: base envelope plus
     ``sub_agent`` (``name`` / ``tool_name`` / ``invocation_id`` /
     ``parent_call_id``).
     """
 
     SUB_AGENT_END = "sub_agent_end"
-    """A sub-agent invocation finished.  Payload: as
+    """A subagent invocation finished.  Payload: as
     :data:`SUB_AGENT_START` plus ``status`` and ``result_summary``.
     """
 

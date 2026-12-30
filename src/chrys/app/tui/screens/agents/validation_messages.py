@@ -238,7 +238,7 @@ ZERO_OR_GREATER = msg("tui.agent_config.validation.zero_or_greater", fallback="z
 GREATER_THAN_ZERO = msg("tui.agent_config.validation.greater_than_zero", fallback="greater than zero")
 ACP_NO_NESTED_SUBAGENTS = msg(
     "tui.agent_config.validation.acp.no_nested_subagents",
-    fallback="ACP profiles cannot configure nested sub-agents.",
+    fallback="ACP profiles cannot configure nested subagents.",
 )
 ACP_NO_MCP = msg(
     "tui.agent_config.validation.acp.no_mcp",
@@ -302,8 +302,8 @@ DUPLICATE_KEY_ROW = msg(
     multiline=True,
 )
 
-# Sub-agent validation.
-SUB_AGENT_CONTEXT = msg("tui.agent_config.validation.sub_agent_context", fallback="Sub-Agent {index}")
+# Subagent validation.
+SUB_AGENT_CONTEXT = msg("tui.agent_config.validation.sub_agent_context", fallback="Subagent {index}")
 PROFILE_SELECTION_REQUIRED = msg(
     "tui.agent_config.validation.profile_selection_required",
     fallback="profile selection is required.",
@@ -315,12 +315,12 @@ PROFILE_DOES_NOT_EXIST = msg(
 )
 DUPLICATE_SUB_AGENT_TOOL = msg(
     "tui.agent_config.validation.duplicate_sub_agent_tool",
-    fallback="Duplicate sub-agent alias: '{name}'.",
+    fallback="Duplicate subagent alias: '{name}'.",
     multiline=True,
 )
 DUPLICATE_SUB_AGENT_TOOL_LOWER = msg(
     "tui.agent_config.validation.duplicate_sub_agent_tool_lower",
-    fallback="duplicate sub-agent alias: '{name}'.",
+    fallback="duplicate subagent alias: '{name}'.",
     multiline=True,
 )
 INVALID_SUB_AGENT_ALIAS = msg(

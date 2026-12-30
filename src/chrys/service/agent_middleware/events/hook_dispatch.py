@@ -119,8 +119,8 @@ async def apply_before_tool_hooks(
     in the call's metadata, for :func:`before_tool_context` to deliver with
     the result; each check replaces what an earlier one kept.
     *origin* is the invoking call, given to the payload as ``origin`` for every event. The
-    ``HookOperation`` keeps it only for a sub-agent, which is what its field has always
-    meant (a confirmation names the sub-agent its tool call belongs to, or None for the
+    ``HookOperation`` keeps it only for a subagent, which is what its field has always
+    meant (a confirmation names the subagent its tool call belongs to, or None for the
     main agent); widening that would change an existing field's meaning.
     """
     metadata = context.metadata if isinstance(context.metadata, dict) else None
@@ -587,7 +587,7 @@ def final_tool_args(context: FunctionInvocationContext, args: dict[str, Any]) ->
     ``args`` local (``ApprovalMiddleware`` rebinds ``context.arguments`` and
     records the edit under ``_APPROVAL_MODIFIED_ARGS_KEY``). Both event
     middlewares use this one helper for after-tool hook payloads and
-    persisted call provenance so main-agent and sub-agent inner calls stay
+    persisted call provenance so main-agent and subagent inner calls stay
     behaviorally identical.
     """
     if isinstance(context.metadata, dict):
@@ -691,7 +691,7 @@ def _build_payload(
 def origin_payload(origin: InvocationOrigin | None) -> dict[str, Any] | None:
     """The calling invocation and its bound ancestry, as hooks receive it; None when unbound.
 
-    A sub-agent's tool calls name the invocation its ``sub_agent_start`` announced, so
+    A subagent's tool calls name the invocation its ``sub_agent_start`` announced, so
     concurrent instances of one profile stay apart, and ``parent`` walks back to the
     chat turn or workflow node the call ultimately belongs to.
     """

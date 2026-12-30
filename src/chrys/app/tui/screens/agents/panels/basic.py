@@ -61,11 +61,11 @@ _EXTERNAL_ACP = msg("tui.agent_config.basic.external_acp", fallback="External AC
 _AGENT_TYPE_NOTE = msg(
     "tui.agent_config.basic.agent_type_note",
     fallback=(
-        "Switching an existing profile to External ACP clears its model-driven instructions, tools, sub-agents, "
+        "Switching an existing profile to External ACP clears its model-driven instructions, tools, subagents, "
         "skills, MCP, memory, compaction, model, and approval settings."
     ),
 )
-_SUB_AGENT_ONLY = msg("tui.agent_config.basic.sub_agent_only", fallback="Sub-Agent only")
+_SUB_AGENT_ONLY = msg("tui.agent_config.basic.sub_agent_only", fallback="Subagent only")
 _SUB_AGENT_ONLY_DESCRIPTION = msg(
     "tui.agent_config.basic.sub_agent_only_description",
     fallback="Focused helper agent called by other agents; cannot be selected as the main agent",
@@ -323,7 +323,7 @@ class BasicConfigPanel(VerticalScroll):
         sub_agent_only = Checkbox(
             render_str(localizer, _SUB_AGENT_ONLY.bind()),
             value=True if is_acp else p.sub_agent_only,
-            id="bc-sub-agent-only",
+            id="bc-subagent-only",
         )
         sub_agent_only.disabled = is_acp
         yield sub_agent_only
@@ -378,7 +378,7 @@ class BasicConfigPanel(VerticalScroll):
         self._apply_agent_type_state(event.value == "acp")
 
     def _apply_agent_type_state(self, is_acp: bool) -> None:
-        sub_agent_only = self.query_one("#bc-sub-agent-only", Checkbox)
+        sub_agent_only = self.query_one("#bc-subagent-only", Checkbox)
         if is_acp:
             sub_agent_only.value = True
             sub_agent_only.disabled = True
@@ -422,7 +422,7 @@ class BasicConfigPanel(VerticalScroll):
 
         sub_agent_only = self._profile.sub_agent_only
         with contextlib.suppress(NoMatches):
-            sub_agent_only = bool(self.query_one("#bc-sub-agent-only", Checkbox).value)
+            sub_agent_only = bool(self.query_one("#bc-subagent-only", Checkbox).value)
 
         agent_type = "acp" if self._profile.acp is not None else "builtin"
         with contextlib.suppress(NoMatches):

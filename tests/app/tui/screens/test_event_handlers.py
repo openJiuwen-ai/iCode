@@ -138,7 +138,7 @@ def test_settings_reloaded_reprojects_the_verify_command_word_list() -> None:
 # ──────────── on_sub_agent_paused (interrupt-race gate) ─────────────────
 #
 # During a user interrupt the screen flips ``agent_running`` to False
-# BEFORE the backend cascade tears down live sub-agent controllers.  A
+# BEFORE the backend cascade tears down live subagent controllers.  A
 # ``InvocationPaused`` event that was already in-flight when the interrupt
 # fired can therefore arrive at the TUI handler AFTER the UI has already
 # considered the run stopped.  Without a gate the card would flicker
@@ -208,7 +208,7 @@ def test_on_sub_agent_paused_gated_after_interrupt() -> None:
 
 
 def test_on_sub_agent_paused_ignores_a_workflow_node_child() -> None:
-    """A workflow node's sub-agent has no card in the chat transcript: its pause is dropped
+    """A workflow node's subagent has no card in the chat transcript: its pause is dropped
     even while a chat turn is running."""
     handler, calls = _make_pause_handler(agent_running=True)
     asyncio.run(_run_pause(handler, parent=InvocationOrigin("workflow_node", "", "node-run", None)))
@@ -231,7 +231,7 @@ def test_on_sub_agent_paused_ignores_a_workflow_node_child() -> None:
             [],
         ),
     ],
-    ids=["turn", "chat-sub-agent", "workflow-node", "workflow-child"],
+    ids=["turn", "chat-subagent", "workflow-node", "workflow-child"],
 )
 def test_a_withdrawn_answer_leaves_the_view_that_shows_it(origin: InvocationOrigin, expected: list[tuple]) -> None:
     calls: list[tuple] = []

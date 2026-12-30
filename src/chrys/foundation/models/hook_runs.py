@@ -45,7 +45,7 @@ class HookRunRecord:
     tool_name: str
     """The tool of a tool event; empty for other events."""
     sub_agent: str
-    """The sub-agent that fired it; empty for the main agent."""
+    """The subagent that fired it; empty for the main agent."""
     retry: bool
     """An outbox retry of an earlier run."""
     registered_at: float

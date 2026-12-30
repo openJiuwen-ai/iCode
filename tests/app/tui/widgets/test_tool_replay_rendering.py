@@ -236,7 +236,7 @@ async def test_replay_interrupted_non_hosted_tool_is_not_recorded_as_successful(
 
 
 async def test_replay_failed_subagent_uses_persisted_duration() -> None:
-    """A rebuilt sub-agent error must not replace persisted timing with widget elapsed time."""
+    """A rebuilt subagent error must not replace persisted timing with widget elapsed time."""
     register_kind_renderer(KIND_SUB_AGENT, SubAgentToolCall)
     async with ChatPanelApp().run_test() as pilot:
         panel = pilot.app.query_one(ChatPanel)
@@ -246,7 +246,7 @@ async def test_replay_failed_subagent_uses_persisted_duration() -> None:
             "failed-subagent",
             "explore_agent",
             KIND_SUB_AGENT,
-            result="Error: sub-agent failed",
+            result="Error: subagent failed",
             duration_ms=987,
             duration_known=True,
             timestamp="- 9:02 AM",

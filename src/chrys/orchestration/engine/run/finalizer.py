@@ -346,7 +346,7 @@ class TurnFinalizer:
         _clear_post_compaction_history_start_index(self._current)
 
     def _clear_parent_sub_agent_state(self) -> None:
-        """Clear parent sub-agent pause state before terminal markers are inserted."""
+        """Clear parent subagent pause state before terminal markers are inserted."""
         sub_agents.clear_parent_paused_state(self._turn_state, self._history)
 
     def _apply_terminal_history_state(self, *, failed: bool, interrupted: bool) -> None:

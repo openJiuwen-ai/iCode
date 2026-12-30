@@ -30,7 +30,7 @@ Only reminders not already visible are added to the last user message:
 - the profile-switch notice while the latest switch notice the turn shows
   differs — a switch made before a retry reaches the retried request, and
   Code → QA → Code → QA across retries sends the last notice again;
-- catalogs — standing context: runtime environment, configured memory, sub-agent tip, todo
+- catalogs — standing context: runtime environment, configured memory, subagent tip, todo
   list, background commands, skill catalog, MCP server instructions, the
   agent's extension contexts, archive-catalog pointer —
   whenever the latest version of that catalog in view differs: a changed
@@ -75,7 +75,7 @@ record existed) is sent on the last user message and recorded on delivery.
 
 Escaping scope: this middleware defangs ``<system-reminder>`` tags in
 user-role message content only.  Tool-result content (web fetches, file
-reads, sub-agent output) is passed through verbatim — treat reminder-shaped
+reads, subagent output) is passed through verbatim — treat reminder-shaped
 text in tool results as untrusted in downstream prompts and rely on the
 model's own judgement, not on this middleware, to discount it.
 """
@@ -1833,7 +1833,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         """Snapshot the turn-level reminders, with the pending switch and its notice if included.
 
         The returned state holds the turn line, the context-usage warning,
-        the standing runtime/sub-agent/todo context and the switch; the
+        the standing runtime/subagent/todo context and the switch; the
         caller adds the rest.
         """
         state = TurnReminderState(

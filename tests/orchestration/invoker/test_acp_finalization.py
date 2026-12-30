@@ -71,7 +71,7 @@ async def test_acp_abort_result_and_cancel_active_finalize_once(tmp_path, monkey
     running = asyncio.create_task(caller(), name="abort-result")
     cancelling = None
     try:
-        await wait_for_child_window(running, paused, "ACP sub-agent paused")
+        await wait_for_child_window(running, paused, "ACP subagent paused")
         assert shell.request_abort() is True
         await asyncio.wait_for(abort_entered.wait(), 5)
         cancelling = asyncio.create_task(cancel(), name="cancel-active")

@@ -346,8 +346,8 @@ class HookManager:
             trajectory_context: Explicit recording owner for blocking hooks.
                 Non-blocking turn-scoped hooks deliberately retain the normal
                 provider context so response-fence membership remains resolvable.
-            origin: The invocation that fired the event, when a sub-agent
-                did; the run log names that sub-agent. None is the main agent.
+            origin: The invocation that fired the event, when a subagent
+                did; the run log names that subagent. None is the main agent.
             operation: For a gating event, the operation the hooks check
                 (use :func:`check_operation`): an ``ask`` asks about it, an
                 argument change makes its new version, and a check through to
@@ -729,7 +729,7 @@ class HookManager:
         if isinstance(tool, dict):
             tool_name = _text_field(tool, "name")
             tool_call_id = _text_field(tool, "call_id")
-        # Every event a sub-agent fires carries its profile name; only some carry its display name.
+        # Every event a subagent fires carries its profile name; only some carry its display name.
         sub_agent = _text_field(fields, "profile") if origin is not None and origin.kind == "sub_agent" else ""
         try:
             # DEPRECATED: with_retired_names shows a script the shell's retired argument names too.

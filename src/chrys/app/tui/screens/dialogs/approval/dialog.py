@@ -135,7 +135,7 @@ _PRESENTATION_LABELS: dict[str, MessageDef] = {
 }
 
 # The bridged tool_name is ``acp:`` + the remote-chosen title (spoof-proof
-# namespace, mandated by the sub-agent design §9.2) — display strips it.
+# namespace, mandated by the subagent design §9.2) — display strips it.
 _ACP_TITLE_PREFIX = "acp:"
 
 _REMOTE_TITLE_MAX_CHARS = 160

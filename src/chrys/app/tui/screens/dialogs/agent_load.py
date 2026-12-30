@@ -53,8 +53,8 @@ _STAGE_RESOLVING_MODEL = msg("tui.agent_load.stage.resolving_model_profile", fal
 _STAGE_MODEL_RESOLVED = msg("tui.agent_load.stage.model_profile_resolved", fallback="Model profile resolved")
 _STAGE_LOADING_TOOLS = msg("tui.agent_load.stage.loading_builtin_tools", fallback="Loading built-in tools")
 _STAGE_TOOLS_LOADED = msg("tui.agent_load.stage.builtin_tools_loaded", fallback="Built-in tools loaded")
-_STAGE_LOADING_SUB_AGENTS = msg("tui.agent_load.stage.loading_sub_agents", fallback="Loading sub-agents")
-_STAGE_SUB_AGENTS_LOADED = msg("tui.agent_load.stage.sub_agents_loaded", fallback="Sub-agents loaded")
+_STAGE_LOADING_SUB_AGENTS = msg("tui.agent_load.stage.loading_sub_agents", fallback="Loading subagents")
+_STAGE_SUB_AGENTS_LOADED = msg("tui.agent_load.stage.sub_agents_loaded", fallback="Subagents loaded")
 _STAGE_CONNECTING_MCP = msg("tui.agent_load.stage.connecting_mcp_servers", fallback="Connecting MCP servers")
 _STAGE_MCP_CONNECTED = msg("tui.agent_load.stage.mcp_servers_connected", fallback="MCP servers connected")
 _STAGE_MCP_FAILED = msg("tui.agent_load.stage.mcp_servers_failed", fallback="MCP servers failed")
@@ -66,36 +66,36 @@ _STAGE_CAPTURING_WORKSPACE = msg(
     fallback="Capturing workspace context",
 )
 _STAGE_FINALIZING_AGENT = msg("tui.agent_load.stage.finalizing_agent", fallback="Finalizing agent")
-_STAGE_LOADING_SUB_AGENT = msg("tui.agent_load.stage.loading_sub_agent", fallback="Loading sub-agent {name}")
+_STAGE_LOADING_SUB_AGENT = msg("tui.agent_load.stage.loading_sub_agent", fallback="Loading subagent {name}")
 _STAGE_SUB_AGENT_MCP_CONNECTING = msg(
     "tui.agent_load.stage.sub_agent_mcp_connecting",
-    fallback="Loading sub-agent {name} → Connecting MCP server {server}",
+    fallback="Loading subagent {name} → Connecting MCP server {server}",
 )
 _STAGE_SUB_AGENT_MCP_CONNECTED = msg(
     "tui.agent_load.stage.sub_agent_mcp_connected",
-    fallback="Loading sub-agent {name} → Connected MCP server {server}",
+    fallback="Loading subagent {name} → Connected MCP server {server}",
 )
 _STAGE_SUB_AGENT_MCP_FAILED = msg(
     "tui.agent_load.stage.sub_agent_mcp_failed",
-    fallback="Loading sub-agent {name} → Failed MCP server {server}",
+    fallback="Loading subagent {name} → Failed MCP server {server}",
 )
 _STAGE_SUB_AGENT_SKILLS_LOADING = msg(
     "tui.agent_load.stage.sub_agent_skills_loading",
-    fallback="Loading sub-agent {name} → Loading skills",
+    fallback="Loading subagent {name} → Loading skills",
 )
 _STAGE_SUB_AGENT_SKILLS_LOADED = msg(
     "tui.agent_load.stage.sub_agent_skills_loaded",
-    fallback="Loading sub-agent {name} → Skills loaded",
+    fallback="Loading subagent {name} → Skills loaded",
 )
 _STAGE_SUB_AGENT_SKILLS_FAILED = msg(
     "tui.agent_load.stage.sub_agent_skills_failed",
-    fallback="Loading sub-agent {name} → Failed to load skills",
+    fallback="Loading subagent {name} → Failed to load skills",
 )
-_STAGE_LOADED_SUB_AGENT = msg("tui.agent_load.stage.loaded_sub_agent", fallback="Loaded sub-agent {name}")
-_STAGE_SKIPPED_SUB_AGENT = msg("tui.agent_load.stage.skipped_sub_agent", fallback="Skipped sub-agent {name}")
+_STAGE_LOADED_SUB_AGENT = msg("tui.agent_load.stage.loaded_sub_agent", fallback="Loaded subagent {name}")
+_STAGE_SKIPPED_SUB_AGENT = msg("tui.agent_load.stage.skipped_sub_agent", fallback="Skipped subagent {name}")
 _STAGE_SKIPPED_SUB_AGENT_REASON = msg(
     "tui.agent_load.stage.skipped_sub_agent_reason",
-    fallback="Skipped sub-agent {name}: {reason}",
+    fallback="Skipped subagent {name}: {reason}",
 )
 _STAGE_CONNECTING_MCP_SERVER = msg(
     "tui.agent_load.stage.connecting_mcp_server",
@@ -141,7 +141,7 @@ _PROTOCOL_MESSAGE_KINDS = {
     "Session availability checked": _KIND_SESSION_CHECKED,
     "Resolving model profile": _KIND_MODEL_RESOLVING,
     "Loading built-in tools": _KIND_TOOLS_LOADING,
-    "Loading sub-agents": _KIND_SUB_AGENTS_LOADING,
+    "Loading subagents": _KIND_SUB_AGENTS_LOADING,
     "Connecting MCP servers": _KIND_MCP_CONNECTING,
     "Loading skills": _KIND_SKILLS_LOADING,
 }
@@ -152,7 +152,7 @@ _REFERENCE_MESSAGE_KINDS = {
 }
 
 # Status-bar mapping for the same protocol prose: exact stage sentences plus
-# the name-carrying families the backend formats per sub-agent / MCP server.
+# the name-carrying families the backend formats per subagent / MCP server.
 _STATUS_PROSE_EXACT: dict[str, MessageDef] = {
     "Preparing agent": _STAGE_PREPARING_AGENT,
     "Checking session availability": _STAGE_CHECKING_SESSION,
@@ -162,9 +162,9 @@ _STATUS_PROSE_EXACT: dict[str, MessageDef] = {
     "Capturing workspace context": _STAGE_CAPTURING_WORKSPACE,
     "Loading built-in tools": _STAGE_LOADING_TOOLS,
     "Built-in tools loaded": _STAGE_TOOLS_LOADED,
-    "Loading sub-agents": _STAGE_LOADING_SUB_AGENTS,
-    "Loading sub-agent tools": _STAGE_LOADING_SUB_AGENTS,
-    "Sub-agents loaded": _STAGE_SUB_AGENTS_LOADED,
+    "Loading subagents": _STAGE_LOADING_SUB_AGENTS,
+    "Loading subagent tools": _STAGE_LOADING_SUB_AGENTS,
+    "Subagents loaded": _STAGE_SUB_AGENTS_LOADED,
     "Connecting MCP servers": _STAGE_CONNECTING_MCP,
     "MCP servers connected": _STAGE_MCP_CONNECTED,
     "MCP servers failed": _STAGE_MCP_FAILED,
@@ -174,9 +174,9 @@ _STATUS_PROSE_EXACT: dict[str, MessageDef] = {
     "Agent finalized": _STAGE_AGENT_FINALIZED,
 }
 _STATUS_PROSE_NAME_PREFIXES: tuple[tuple[str, MessageDef], ...] = (
-    ("Loading sub-agent ", _STAGE_LOADING_SUB_AGENT),
-    ("Loaded sub-agent ", _STAGE_LOADED_SUB_AGENT),
-    ("Skipped sub-agent ", _STAGE_SKIPPED_SUB_AGENT),
+    ("Loading subagent ", _STAGE_LOADING_SUB_AGENT),
+    ("Loaded subagent ", _STAGE_LOADED_SUB_AGENT),
+    ("Skipped subagent ", _STAGE_SKIPPED_SUB_AGENT),
     ("Connecting MCP server ", _STAGE_CONNECTING_MCP_SERVER),
     ("Connected MCP server ", _STAGE_CONNECTED_MCP_SERVER),
     ("Failed MCP server ", _STAGE_FAILED_MCP_SERVER),

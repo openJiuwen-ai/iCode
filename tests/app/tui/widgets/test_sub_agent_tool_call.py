@@ -557,7 +557,7 @@ async def test_sub_agent_inner_tool_status_rules(
             "complete",
             id="failed-false-suppresses-error-text",
         ),
-        pytest.param("sub-agent failed after retries", True, "error", id="failed-true-renders-error-without-prefix"),
+        pytest.param("subagent failed after retries", True, "error", id="failed-true-renders-error-without-prefix"),
     ],
 )
 async def test_sub_agent_card_status_follows_structured_failure_metadata(
@@ -581,16 +581,17 @@ async def test_sub_agent_card_status_follows_structured_failure_metadata(
     ("result_text", "expected"),
     [
         pytest.param(
-            "Error: sub-agent 'Explore' failed — Streaming response produced no progress for 300s",
+            "Error: subagent 'Explore' failed — Streaming response produced no progress for 300s",
             "Errored: Streaming response produced no progress for 300s",
             id="policy-failure-shows-its-cause",
         ),
         pytest.param(
-            "Error: sub-agent 'Explore' aborted by user after failure — Error code: 400",
+            "Error: subagent 'Explore' aborted by user after failure — Error code: 400",
             "Errored: aborted by user after failure — Error code: 400",
             id="user-abort-keeps-the-abort",
         ),
-        pytest.param("Error: sub-agent 'Explore' failed — ", "Errored", id="no-cause-falls-back"),
+        pytest.param("Error: sub-agent 'Explore' failed — offline", "Errored: offline", id="legacy-history"),
+        pytest.param("Error: subagent 'Explore' failed — ", "Errored", id="no-cause-falls-back"),
         pytest.param("Error: cancelled (global interrupt)", "Errored: cancelled (global interrupt)", id="other-error"),
     ],
 )
@@ -796,7 +797,7 @@ def _panel_subtitle(tc: SubAgentToolCall) -> str:
 
 @pytest.mark.parametrize(
     ("result", "status"),
-    [("A story.", "complete"), ("Error: sub-agent 'Explore' failed — boom", "error")],
+    [("A story.", "complete"), ("Error: subagent 'Explore' failed — boom", "error")],
     ids=["complete", "error"],
 )
 async def test_a_restored_card_shows_the_counters_its_saved_result_keeps(result: str, status: str) -> None:
@@ -903,7 +904,7 @@ async def test_sub_agent_error_copy_preserves_result_duration(monkeypatch: pytes
 
         tc = pilot.app.query_one(SubAgentToolCall)
         tc.tool_kind = KIND_SUB_AGENT
-        tc.set_complete("Error: sub-agent failed", duration_ms=1234)
+        tc.set_complete("Error: subagent failed", duration_ms=1234)
         await pilot.pause()
 
         assert tc.duration_ms == 1234
@@ -918,4 +919,4 @@ async def test_sub_agent_error_copy_preserves_result_duration(monkeypatch: pytes
         payload = copied[-1]
         assert "- **Status:** `error`" in payload
         assert "- **Duration:** `1s`" in payload
-        assert "Error: sub-agent failed" in payload
+        assert "Error: subagent failed" in payload

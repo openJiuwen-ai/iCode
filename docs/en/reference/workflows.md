@@ -270,13 +270,13 @@ Regular iCode agent nodes apply profile settings as follows (see [Agent profile 
 | `tools.web_search`, `tools.web_fetch` | Applies web search and fetch settings |
 | `approval` | Uses standard [tool approval rules](../guides/configuration/approval.md) |
 | `compaction` | Applies context compaction settings |
-| `sub_agents` | Exposes one [`sub_agent` tool](tool-kinds-and-names.md#sub-agent-tool-names). Each node attempt owns its children and receives automatic completion or failure reports. |
+| `sub_agents` | Exposes one [`sub_agent` tool](tool-kinds-and-names.md#subagent-tool-names). Each node attempt owns its children and receives automatic completion or failure reports. |
 | `skills` | Loads skills and provides `load_skill` |
 | `memory` | Loads configured memory files and directories |
 
 ##### External ACP agents
 
-`profile` can reference any configured external ACP agent, including those marked sub-agent-only (see [External ACP agents](../guides/extensions/external-acp-agents.md) and [`acp` configuration](agent-profile.md#acp)).
+`profile` can reference any configured external ACP agent, including those marked subagent-only (see [External ACP agents](../guides/extensions/external-acp-agents.md) and [`acp` configuration](agent-profile.md#acp)).
 
 Differences for ACP nodes:
 

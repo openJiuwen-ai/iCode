@@ -360,11 +360,11 @@ async def test_retry_after_restored_awaiting_sub_agents_marker_starts_model_call
     agent_engine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Restored awaiting-sub-agents markers should become retryable terminal history."""
+    """Restored awaiting-subagents markers should become retryable terminal history."""
     state_store = JsonFileStateStore(tmp_path)
-    session_id = f"restore-awaiting-sub-agents-session-{has_trailing_turn_marker}"
+    session_id = f"restore-awaiting-subagents-session-{has_trailing_turn_marker}"
     user = Message("user", ["Run the child agent"])
-    awaiting = Message("assistant", ["Awaiting 1 sub-agent(s)"])
+    awaiting = Message("assistant", ["Awaiting 1 subagent(s)"])
     awaiting.additional_properties[HistoryMarkerKind.KEY] = HistoryMarkerKind.AWAITING_SUB_AGENTS
     awaiting.additional_properties["_invocation_ids"] = ["inv-1"]
     messages = [user, awaiting]

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Tool, approval, hook, wait and sub-agent trace helpers recording under an in-memory sink."""
+"""Tool, approval, hook, wait and subagent trace helpers recording under an in-memory sink."""
 
 from __future__ import annotations
 

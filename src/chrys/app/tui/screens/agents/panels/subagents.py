@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Sub-Agents configuration panel — composable widget for the Sub-Agents tab."""
+"""Subagents configuration panel — composable widget for the Subagents tab."""
 
 from __future__ import annotations
 
@@ -59,18 +59,18 @@ _DEFAULTS_TO_DESCRIPTION = msg(
     multiline=True,
 )
 _NO_DESCRIPTION = msg("tui.agent_config.subagents.no_description", fallback="No description")
-_SUB_AGENT = msg("tui.agent_config.subagents.sub_agent", fallback="Sub-Agent")
+_SUB_AGENT = msg("tui.agent_config.subagents.sub_agent", fallback="Subagent")
 _PROFILE = msg("tui.agent_config.subagents.profile", fallback="Profile")
 _TOOL_NAME = msg("tui.agent_config.subagents.tool_name", fallback="Invocation Alias")
 _TOOL_DESCRIPTION = msg("tui.agent_config.subagents.tool_description", fallback="Profile Description")
 _MAX_CONCURRENCY = msg("tui.agent_config.subagents.max_concurrency", fallback="Max Concurrency")
-_SUB_AGENTS = msg("tui.agent_config.subagents.title", fallback="Sub-Agents")
+_SUB_AGENTS = msg("tui.agent_config.subagents.title", fallback="Subagents")
 _DESCRIPTION = msg(
     "tui.agent_config.subagents.description",
-    fallback="Configure sub-agents available to this profile",
+    fallback="Configure subagents available to this profile",
 )
 _ADD = msg("tui.agent_config.subagents.add", fallback="+ Add")
-_EMPTY = msg("tui.agent_config.subagents.empty", fallback="No sub-agents configured")
+_EMPTY = msg("tui.agent_config.subagents.empty", fallback="No subagents configured")
 
 
 def _render_context_error(widget: object, context: str, reference: MessageRef) -> str:
@@ -85,7 +85,7 @@ def _render_context_error(widget: object, context: str, reference: MessageRef) -
 
 
 class SubAgentCard(ConfigCard):
-    """A single sub-agent reference entry."""
+    """A single subagent reference entry."""
 
     DEFAULT_CSS = """
     SubAgentCard .sa-header-row {
@@ -324,7 +324,7 @@ class SubAgentCard(ConfigCard):
         return cfg["tool_name"] or (selected.name if selected is not None else cfg["profile"])
 
     def validate(self) -> list[str]:
-        """Validate this sub-agent entry."""
+        """Validate this subagent entry."""
         errors: list[str] = []
         localizer = widget_localizer(self)
         display = render_str(localizer, SUB_AGENT_CONTEXT.bind(index=self._index + 1))
@@ -366,7 +366,7 @@ class SubAgentCard(ConfigCard):
 
 
 class SubAgentsConfigPanel(VerticalScroll):
-    """Composable widget for the Sub-Agents configuration tab."""
+    """Composable widget for the Subagents configuration tab."""
 
     DEFAULT_CSS = """
     SubAgentsConfigPanel {
@@ -530,7 +530,7 @@ class SubAgentsConfigPanel(VerticalScroll):
         await self._rebuild_cards()
 
     def _collect_agent_ref_snapshots(self) -> tuple[list[SubAgentRef], list[str | None]]:
-        """Snapshot current sub-agent rows plus UI-only max concurrency text."""
+        """Snapshot current subagent rows plus UI-only max concurrency text."""
         from chrys.service.profiles.agents.schema import SubAgentRef
 
         cards = list(self.query(SubAgentCard))
@@ -564,7 +564,7 @@ class SubAgentsConfigPanel(VerticalScroll):
         return refs, max_concurrency_overrides
 
     def _collect_agent_refs(self) -> list[SubAgentRef]:
-        """Snapshot current sub-agent rows, preserving blanks for row indices."""
+        """Snapshot current subagent rows, preserving blanks for row indices."""
         refs, _max_concurrency_overrides = self._collect_agent_ref_snapshots()
         return refs
 
@@ -590,7 +590,7 @@ class SubAgentsConfigPanel(VerticalScroll):
         return SAC(max_total_concurrency=max_total, agents=self._collect_agent_refs())
 
     def validate(self) -> list[str]:
-        """Validate all sub-agent entries."""
+        """Validate all subagent entries."""
         localizer = widget_localizer(self)
         errors: list[str] = []
         try:

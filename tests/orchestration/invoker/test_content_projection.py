@@ -321,7 +321,7 @@ async def test_answer_text_a_cancel_cuts_off_mid_publish_stays_unlanded() -> Non
 
 
 async def test_whole_segment_answer_text_is_shown_only_once_its_segment_completes() -> None:
-    """Sub-agent views show each answer segment whole: a failed pass keeps only the segments that completed."""
+    """Subagent views show each answer segment whole: a failed pass keeps only the segments that completed."""
     projector, events = await _projector(shows_whole_segments=True)
     first, second = Content.from_text("Let me "), Content.from_text("look.")
 

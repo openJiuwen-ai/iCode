@@ -224,13 +224,13 @@ class TestTrimToLastCompleteToolResults:
         assert history.messages == expected
 
     def test_awaiting_marker_shields_dangling_sub_agent_call(self):
-        """Checkpoint trim must leave a paused sub-agent call for reload repair."""
+        """Checkpoint trim must leave a paused subagent call for reload repair."""
         user_message = self._make_user_msg("delegate")
         call_message = Message(
             "assistant",
             [Content.from_function_call("sub-1", "Explore", arguments={})],
         )
-        awaiting_marker = Message("assistant", ["Awaiting 1 sub-agent"])
+        awaiting_marker = Message("assistant", ["Awaiting 1 subagent"])
         awaiting_marker.additional_properties[HistoryMarkerKind.KEY] = HistoryMarkerKind.AWAITING_SUB_AGENTS
         history = SessionHistoryManager()
         history.bind({"messages": [user_message, call_message, awaiting_marker]})

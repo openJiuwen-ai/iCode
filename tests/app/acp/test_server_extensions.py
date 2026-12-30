@@ -352,7 +352,7 @@ async def test_session_history_forwards_cwd_for_workspace_scoping() -> None:
 
 @pytest.mark.anyio
 async def test_sub_agent_events_also_emit_standard_parent_tool_call_updates() -> None:
-    """Sub-agent events are dual-path: ext notification AND standard bridge updates.
+    """Subagent events are dual-path: ext notification AND standard bridge updates.
 
     A standard-only ACP client relies on `session/update` tool-call progress on
     the parent sub_agent call; the Chrys extension handler must not suppress it.
@@ -468,7 +468,7 @@ async def test_compaction_events_emit_extension_notifications() -> None:
 
 @pytest.mark.anyio
 async def test_sub_agent_compaction_events_are_dual_path() -> None:
-    """Sub-agent compaction events emit ext notifications AND standard parent tool-call updates."""
+    """Subagent compaction events emit ext notifications AND standard parent tool-call updates."""
     host = _FakeHost(event_bus=EventBus())
     client = _FakeClient()
     server = ChrysAcpServer(_FakeManager(host), initial_vision=False)  # type: ignore[arg-type]
@@ -1297,7 +1297,7 @@ async def test_sub_agent_initialization_stage_reaches_acp_without_changing_outer
         "s1",
         AgentLoadProgress(
             phase="sub_agents",
-            message="Loading sub-agent Explore",
+            message="Loading subagent Explore",
             server_name="Explore",
             subject="Explore",
             current=0,
@@ -1317,7 +1317,7 @@ async def test_sub_agent_initialization_stage_reaches_acp_without_changing_outer
             {
                 "sessionId": "s1",
                 "phase": "sub_agents",
-                "message": "Loading sub-agent Explore",
+                "message": "Loading subagent Explore",
                 "serverName": "Explore",
                 "current": 0,
                 "total": 3,

@@ -3,7 +3,7 @@
 """LLM client factory — creates chat clients for supported providers.
 
 Takes a ``ModelProfile`` (not ``Settings``) so each call site can pass
-its own profile — main agent, sub-agent, approval judge, last-words
+its own profile — main agent, subagent, approval judge, last-words
 generator, recall-context call, buddy reply — without sharing global
 env state.  All HTTP transport, model id, headers, and credentials are
 read from the profile.
@@ -28,7 +28,7 @@ Four provider types are supported:
 All four providers share the same chrys touch surfaces (request
 reporting and intermediate text, ``function_invocation`` config, default
 headers) so the engine, executor, approval judge, last-words, recall and
-sub-agents behave identically regardless of provider.  What differs per
+subagents behave identically regardless of provider.  What differs per
 provider id as plain data (credential and endpoint fallbacks, SDK family,
 API styles) lives in ``chrys.service.llm.providers``.
 """
@@ -511,12 +511,12 @@ async def create_client(
             loop sees it, streamed or not. Must not block.
         session_id: Current session ID for the ``X-Session-ID`` and
             ``Chrys-Session-Id`` headers.
-        parent_session_id: Optional parent session ID for sub-agent LLM
+        parent_session_id: Optional parent session ID for subagent LLM
             requests. Sent as ``X-Parent-Session-ID`` and
             ``Chrys-Parent-Session-Id``.
         use_route_session_context: Whether the wire client should prefer
             per-invocation route-session ContextVars over its default
-            session ids. Intended for shared sub-agent clients.
+            session ids. Intended for shared subagent clients.
         session_dir: Optional active session directory. Used by raw HTTP
             logging so tests and custom stores can keep logs beside the
             session artifacts.
@@ -728,7 +728,7 @@ def _assemble_stack(
     """Wrap the wire client over *sdk_client* in the chrys loop + chat-middleware stack.
 
     Every call path — the main agent, judges, last-words, recall and
-    compression, sub-agents — gets the same request headers, reporting and
+    compression, subagents — gets the same request headers, reporting and
     telemetry, whether or not it asks for intermediate text.
     """
     from chrys.kernel import ChatMiddlewareLayer, ToolLoopLayer

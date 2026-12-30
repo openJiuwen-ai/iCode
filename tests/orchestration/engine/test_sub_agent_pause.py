@@ -1,8 +1,8 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Engine-level tests for sub-agent pause / resume / abort handlers.
+"""Engine-level tests for subagent pause / resume / abort handlers.
 
-``AgentEngine`` glues three moving parts together when a sub-agent pauses:
+``AgentEngine`` glues three moving parts together when a subagent pauses:
 
 1. The ``SUB_AGENT_PAUSED`` / ``SUB_AGENT_RESOLVED`` FSM transitions
 2. The ``awaiting_sub_agents`` history marker (upsert on pause, remove
@@ -146,7 +146,7 @@ async def test_last_resolution_drops_marker_and_returns_to_running(*, engine_ser
 
 @pytest.mark.asyncio
 async def test_a_workflow_node_child_pause_never_touches_the_chat_turn(*, engine_services) -> None:
-    """A workflow run's sub-agents pause under their node's shell, not the chat FSM: the engine's
+    """A workflow run's subagents pause under their node's shell, not the chat FSM: the engine's
     handlers ignore them even while a chat turn happens to be running."""
     engine = _make_engine(engine_services=engine_services)
     node = InvocationOrigin("workflow_node", "", "node-run", None)
@@ -213,7 +213,7 @@ async def test_late_pause_after_run_terminated_is_ignored(*, engine_services) ->
     INTERRUPTED / FAILED) must not re-insert a marker on top of the
     terminal one, nor repopulate ``turn_state.paused_sub_agents``.
 
-    The controller-side invariant "parent run awaits every sub-agent"
+    The controller-side invariant "parent run awaits every subagent"
     should keep this unreachable in practice, but the engine guards
     defensively so history stays well-formed if that invariant ever
     breaks (e.g. a bus-dispatch reordering bug).
@@ -246,7 +246,7 @@ async def test_late_pause_after_interrupt_is_ignored(*, engine_services) -> None
 
 @pytest.mark.asyncio
 async def test_user_retry_refused_while_awaiting_sub_agents(*, engine_services) -> None:
-    """While a sub-agent is paused the parent tool call is still in flight.
+    """While a subagent is paused the parent tool call is still in flight.
     A main-agent retry in this state would hang forever; the handler must
     refuse and publish a Warning instead."""
     engine = _make_engine(engine_services=engine_services)
@@ -274,7 +274,7 @@ async def test_user_retry_refused_while_awaiting_sub_agents(*, engine_services) 
     warning = warnings[0]
     assert (warning.code, warning.message, warning.session_id) == (
         "sub_agent_paused",
-        "Resolve paused sub-agent(s) first (Retry/Abort on the card) before retrying the main run.",
+        "Resolve paused subagent(s) first (Retry/Abort on the card) before retrying the main run.",
         None,
     )
     assert warning.display_message is not None

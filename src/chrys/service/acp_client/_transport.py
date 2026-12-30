@@ -497,7 +497,7 @@ class _ObserverBuffer:
     def put_update(self, params: dict[str, Any]) -> None:
         # Updates ride the notification caps (nesting and item count) plus the
         # id and tool-image checks. Their size is bounded by the stdio frame
-        # limit and this buffer's byte budget, not per string: a sub-agent
+        # limit and this buffer's byte budget, not per string: a subagent
         # writing a large file streams one long string that the translator
         # only previews. The budget charges the bytes the frame spent, so one
         # frame at the stdio limit fits an empty buffer whatever its script.

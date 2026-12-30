@@ -246,7 +246,7 @@ def _shell_call_message(carrier_id: str, content_id: str, command: str) -> dict[
 
 
 def test_sub_agent_transcripts_join_their_calls_and_refresh_the_cache(tmp_path) -> None:
-    """A sub-agent's shell commands persist only in its own transcript; the
+    """A subagent's shell commands persist only in its own transcript; the
     projection reads them, and a transcript written later invalidates the
     cached projection like a rewritten session document does."""
     path = installed_events_path(tmp_path / ".chrys")

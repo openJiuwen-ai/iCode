@@ -770,7 +770,7 @@ def fail_before_response_on_nth(ctx: PipelineTestContext, n: int, *, interrupt: 
 def fail_nested_before_response_on_nth(
     monkeypatch: pytest.MonkeyPatch, n: int, *, main: ResponseValidationMiddleware | None = None
 ) -> None:
-    """Make the ``n``-th model request of a sub-agent or workflow node fail before its response starts.
+    """Make the ``n``-th model request of a subagent or workflow node fail before its response starts.
 
     ``fail_before_response_on_nth`` for a middleware built after this call:
     every response validation middleware but *main*, the chat turn's own,

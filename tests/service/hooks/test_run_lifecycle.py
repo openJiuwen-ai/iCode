@@ -235,7 +235,7 @@ async def test_a_sub_agent_has_one_name_on_every_event_it_fires(hooks_dir: Path)
     turn = InvocationOrigin(kind="turn", session_id="s1", invocation_id="turn-1", parent=None)
     child = InvocationOrigin(kind="sub_agent", session_id="s1", invocation_id="child-1", parent=turn)
 
-    # A tool payload carries the sub-agent's profile name; pre_compact its display name too.
+    # A tool payload carries the subagent's profile name; pre_compact its display name too.
     await manager.fire(
         HookEvent.BEFORE_TOOL_CALL,
         {"profile": "Explore", "tool": {"name": "read_file", "call_id": "r1", "args": {}}},

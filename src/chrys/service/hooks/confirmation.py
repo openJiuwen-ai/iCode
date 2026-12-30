@@ -3,7 +3,7 @@
 """The session's one place where a hook's ``ask`` waits for the user.
 
 Every ask, from any entry (new input, injected message, retry note, a tool
-call of the main agent, a sub-agent or a workflow node), goes through
+call of the main agent, a subagent or a workflow node), goes through
 :meth:`HookConfirmationService.ask` the same way:
 
 1. Refused at once (``unavailable``) when the session cannot ask the user,
@@ -148,7 +148,7 @@ class HookConfirmationService:
     """An engine's confirmations: what is pending, and the one way each ends.
 
     One per engine (one event bus), attached to every hook manager the
-    engine builds, so the main agent, its sub-agents and its workflow nodes
+    engine builds, so the main agent, its subagents and its workflow nodes
     share it. Each request carries its operation's session id, and only an
     answer from that session counts. With ``enabled=False`` (a headless run)
     every ask is ``unavailable``; it is the same service either way.

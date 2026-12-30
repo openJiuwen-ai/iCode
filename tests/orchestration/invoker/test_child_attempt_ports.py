@@ -171,7 +171,7 @@ async def test_child_stall_preserves_final_attempt_and_timeout_payload(monkeypat
 async def test_a_child_stall_is_retried_as_a_whole_run_only_while_no_answer_segment_showed(
     monkeypatch: pytest.MonkeyPatch, completed: bool, shows_answer_text: bool
 ) -> None:
-    """Sub-agent views show an answer segment once it completes; one still streaming, or nowhere shown, never showed."""
+    """Subagent views show an answer segment once it completes; one still streaming, or nowhere shown, never showed."""
     bus = EventBus()
     calls: list[list[Message]] = []
     paused: list[InvocationPaused] = []

@@ -281,7 +281,7 @@ async def test_real_stdio_cache_key_separates_different_effective_env(tmp_path: 
 
 
 async def test_real_stdio_parent_and_sub_agent_share_connection_but_not_wrappers(tmp_path: Path) -> None:
-    """A real parent/sub-agent build shares one MCP session while keeping wrappers isolated."""
+    """A real parent/subagent build shares one MCP session while keeping wrappers isolated."""
     cache = MCPConnectionCache()
     state_file = tmp_path / "stdio-parent-sub-probe.jsonl"
     config = _stdio_probe_config(state_file)

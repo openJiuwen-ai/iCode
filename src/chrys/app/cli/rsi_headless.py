@@ -149,7 +149,7 @@ def build_candidate_runner_factory(
 ) -> Callable[[AgentProfile], HeadlessCaseRunner]:
     """Return a runner factory that evaluates each candidate profile headlessly.
 
-    Builtins and user profiles are loaded first so declared sub-agents
+    Builtins and user profiles are loaded first so declared subagents
     (e.g. Code → Explore/General) resolve like a normal iCode session. The
     candidate is registered as an independent custom agent so its experimental
     prompts never overwrite a package-owned builtin.

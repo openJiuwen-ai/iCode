@@ -3,7 +3,7 @@
 """CompressibleHistoryProvider — History provider with marker-based context compression.
 
 Supports automatic turn markers, stacking context compression, and
-recall via sub-agent queries on compressed blocks.
+recall via subagent queries on compressed blocks.
 """
 
 from __future__ import annotations

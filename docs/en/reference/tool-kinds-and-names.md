@@ -2,7 +2,7 @@
 
 iCode groups tools by purpose or source using tool kinds (`tool_kind`) and identifies each tool by its tool name (`tool_name`). For example, `filesystem.write` includes `write_file` and `edit_file`.
 
-In the TUI, enter `/runtime` (or click the tool count on the right side of the status bar) to open "Runtime Details". The "Tools" tab lists built-in, extension, context, and sub-agent tools; the "MCP" tab lists MCP tool names by server (skill tools are not listed). An agent can only call tools that are currently loaded.
+In the TUI, enter `/runtime` (or click the tool count on the right side of the status bar) to open "Runtime Details". The "Tools" tab lists built-in, extension, context, and subagent tools; the "MCP" tab lists MCP tool names by server (skill tools are not listed). An agent can only call tools that are currently loaded.
 
 ## Overview of kinds and names
 
@@ -20,7 +20,7 @@ In the TUI, enter `/runtime` (or click the tool count on the right side of the s
 | `sleep` | No; every agent has it | Wait | `sleep` |
 | `doc_converter` | Yes | Convert PDF and Office documents | `convert_document` |
 | `todo` | Yes | Maintain to-do items | `todo_write` |
-| `sub_agent` | No | Call sub-agents | `sub_agent` |
+| `sub_agent` | No | Call subagents | `sub_agent` |
 | `mcp` | No | MCP server tools and on-demand loading controls | Determined by the MCP server and its configuration |
 | `extension.<extension id>` | No; enabled with `extensions` | Tools from a [Python extension](../guides/extensions/python-extensions.md) | Determined by the extension |
 | `skill` | No | Load skills, read resources, and run scripts | `load_skill`, `read_skill_resource`, `run_skill_script` |
@@ -38,9 +38,9 @@ The primary tool in `shell` takes the detected shell name, such as `zsh`, `bash`
 
 When a session has additional working folders (workspace reference folders or extra directories from an ACP client), `list_workspace_dirs` is also provided to list those folders and flag any unavailable ones.
 
-## Sub-agent tool names
+## Subagent tool names
 
-Chat and workflow nodes with sub-agents expose one `sub_agent` tool. The previous [`tool_name`](./agent-profile.md#sub_agents) becomes the `profile` argument and defaults to the profile name. The system reminder lists available aliases, descriptions and concurrency limits. In custom instructions, replace `explore_agent(prompt="Check tests")` with `sub_agent(action="start", profile="explore_agent", prompt="Check tests")`. Existing synchronous calls still replay in saved sessions.
+Chat and workflow nodes with subagents expose one `sub_agent` tool. The previous [`tool_name`](./agent-profile.md#sub_agents) becomes the `profile` argument and defaults to the profile name. The system reminder lists available aliases, descriptions and concurrency limits. In custom instructions, replace `explore_agent(prompt="Check tests")` with `sub_agent(action="start", profile="explore_agent", prompt="Check tests")`. Existing synchronous calls still replay in saved sessions.
 
 `start` immediately returns a `run_id`. The parent can keep working or call `sleep` in the next batch. Completion wakes `sleep` and delivers a report automatically. If the parent tries to finish while work remains active, it receives a reminder. Interrupting the parent stops its children. CLI progress goes to stderr. Only the final answer reaches stdout or the workflow node output.
 
@@ -52,7 +52,7 @@ External ACP tasks are single-use. When a native task reports `can_follow_up=tru
 
 ## Extension tool names
 
-Each [Python extension](../guides/extensions/python-extensions.md) has its own kind `extension.<extension id>` (for example, `extension.tracker`), and defines its own tool names. Extension tools cannot collide with built-in tools, sub-agents, MCP tools, or tools from other extensions on the same agent; any collision prevents the extension from loading.
+Each [Python extension](../guides/extensions/python-extensions.md) has its own kind `extension.<extension id>` (for example, `extension.tracker`), and defines its own tool names. Extension tools cannot collide with built-in tools, subagents, MCP tools, or tools from other extensions on the same agent; any collision prevents the extension from loading.
 
 In `approval.overrides` and a hook's `match.tool_kind`, `extension.<extension id>` is valid whether or not the extension is installed.
 

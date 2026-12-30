@@ -18,7 +18,7 @@
 | `/agents instructions` | 提示词 |
 | `/agents tools` | 工具 |
 | `/agents plugins` | 插件 |
-| `/agents sub-agents` | 子智能体 |
+| `/agents subagents` | 子智能体 |
 | `/agents skills` | Skills |
 | `/agents mcp` | MCP |
 | `/agents memory` | 记忆 |

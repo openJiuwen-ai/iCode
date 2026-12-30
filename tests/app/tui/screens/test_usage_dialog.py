@@ -772,7 +772,7 @@ async def test_the_groups_list_their_numbers_and_cycle_with_g() -> None:
         await pilot.press("g")
         assert _chosen(dialog, "usage-groups") == "Source"
         assert _headers(dialog) == ["Source", "", "New", "Input", "Output", "Hit", "Calls", "Failed"]
-        assert _row_names(dialog)[0] == "Sub-agent"
+        assert _row_names(dialog)[0] == "Subagent"
 
         await pilot.press("g")
         assert _chosen(dialog, "usage-groups") == "Working directory"

@@ -482,7 +482,7 @@ def _project_hook_sample(tmp_path, hook_event: HookEvent, execution_mode: str):
 
 
 def test_compaction_inside_an_in_process_sub_agent_keeps_the_turn_exact(tmp_path) -> None:
-    # An in-process sub-agent records no model.run of its own, so a compaction
+    # An in-process subagent records no model.run of its own, so a compaction
     # it runs between cycles names the sub_agent operation as its parent.
     log = _base_log()
     log.span("sub_agent", "3" * 32, 3 * _NS, 8 * _NS, parent_operation_id="d" * 32)

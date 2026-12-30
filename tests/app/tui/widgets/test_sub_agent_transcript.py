@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Tests for the sub-agent detail transcript: final-result placement, transcript journal retention, persisted ACP transcript replay, and terminal audit fallbacks."""
+"""Tests for the subagent detail transcript: final-result placement, transcript journal retention, persisted ACP transcript replay, and terminal audit fallbacks."""
 
 from __future__ import annotations
 
@@ -430,7 +430,7 @@ async def test_sub_agent_surface_preserves_message_tool_boundaries() -> None:
         await wait_for(
             lambda: len(surface.direct_children()) == 5,
             pilot=pilot,
-            description="sub-agent message and tool boundaries",
+            description="subagent message and tool boundaries",
         )
         assert [type(widget) for widget in surface.direct_children()] == [
             UserMessage,
@@ -568,7 +568,7 @@ async def test_sub_agent_detail_replays_persisted_transcript_without_duplicate_f
         await wait_for(
             lambda: len(detail.query(AgentMessage)) == 2 and len(detail.query(ToolGroup)) == 1,
             pilot=pilot,
-            description="persisted sub-agent detail replay",
+            description="persisted subagent detail replay",
         )
 
         assert loaded == ["Explore_a1b2c3d4e5f6.json"]
@@ -726,7 +726,7 @@ async def test_running_sub_agent_detail_stays_live_when_terminal_audit_is_alread
                 and not detail._drain_scheduled
             ),
             pilot=pilot,
-            description="live sub-agent terminal result drained",
+            description="live subagent terminal result drained",
         )
 
         assert loaded == []
@@ -760,7 +760,7 @@ async def test_running_sub_agent_detail_captures_completion_before_surface_mount
                 and not detail._drain_scheduled
             ),
             pilot=pilot,
-            description="pre-mount sub-agent completion drained",
+            description="pre-mount subagent completion drained",
         )
 
         assert [message.text for message in detail.query(AgentMessage)] == [
@@ -787,7 +787,7 @@ async def test_terminal_sub_agent_keeps_bounded_fallback_with_display_name() -> 
         await wait_for(
             lambda: len(detail.query(AgentMessage)) == 2,
             pilot=pilot,
-            description="terminal sub-agent final result fallback",
+            description="terminal subagent final result fallback",
         )
 
         messages = list(detail.query(AgentMessage))

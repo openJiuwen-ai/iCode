@@ -219,7 +219,7 @@ If an SSH disconnect closes the terminal on Linux or macOS, iCode exits and stop
 
 You have installed iCode, configured a model, and completed your first task. Continue exploring:
 
-- [Configure agents](../guides/configuration/agents.md) to customize instructions, models, tools, and sub-agents
+- [Configure agents](../guides/configuration/agents.md) to customize instructions, models, tools, and subagents
 - [Configure models](../guides/configuration/models.md) to connect and switch between model services
 - [Working directory](../guides/daily-use/workspaces.md) to switch directories and organize workspaces
 - [Configure approval modes](../guides/configuration/approval.md) to control tool approval behavior

@@ -84,7 +84,7 @@ _NO_MODEL_PROFILE = msg(
     fallback="No active model profile details are available.",
 )
 _CONTEXT_TOOLS = msg("tui.runtime_details.section.context_tools", fallback="Context management tools")
-_SUB_AGENT_TOOLS = msg("tui.runtime_details.section.sub_agent_tools", fallback="Sub-agent tools")
+_SUB_AGENT_TOOLS = msg("tui.runtime_details.section.sub_agent_tools", fallback="Subagent tools")
 _UNAVAILABLE_EXTENSIONS = msg("tui.runtime_details.section.unavailable_extensions", fallback="Unavailable extensions")
 _EXTENSION_CONTEXT = msg("tui.runtime_details.extension.context", fallback="Context each turn: {name}")
 _EXTENSION_SESSION = msg("tui.runtime_details.extension.session", fallback="Can stay open when switching agents")
@@ -93,7 +93,7 @@ _EXTENSION_BEFORE_TOOL = msg("tui.runtime_details.extension.before_tool", fallba
 _EXTENSION_AFTER_TOOL = msg("tui.runtime_details.extension.after_tool", fallback="After tool calls: {name}")
 _NO_TOOLS = msg(
     "tui.runtime_details.empty.tools",
-    fallback="No built-in or sub-agent tools loaded.",
+    fallback="No built-in or subagent tools loaded.",
 )
 _NO_EXPOSED_TOOLS = msg(
     "tui.runtime_details.empty.exposed_tools",

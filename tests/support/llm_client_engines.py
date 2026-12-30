@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""An engine whose main agent, sub-agent and judge build real OpenAI client stacks.
+"""An engine whose main agent, subagent and judge build real OpenAI client stacks.
 
 Every model profile points at a loopback address (by default one nothing
 listens on): builds never send a request, so the HTTP pools

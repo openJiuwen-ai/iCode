@@ -511,7 +511,7 @@ def test_a_tool_status_records_when_it_came() -> None:
 
 
 async def test_a_view_opened_during_a_sleep_counts_down_from_when_it_started(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A view built later, as a sub-agent's details or a workflow node's transcript, counts from the recorded start."""
+    """A view built later, as a subagent's details or a workflow node's transcript, counts from the recorded start."""
     clock = ModuleType("time")
     clock.monotonic = lambda: 1040.0  # type: ignore[attr-defined]
     monkeypatch.setattr(tool_call_module, "time", clock)
@@ -537,7 +537,7 @@ async def test_a_view_opened_during_a_sleep_counts_down_from_when_it_started(mon
         ("interrupted", "▸ Slept 10s · 1 interrupted"),
         ("error", "▸ Slept 10s · 1 interrupted"),
         ("resumed", "▸ Slept 10s · 1 interrupted"),
-        # A sub-agent cancelled, or ended before its calls' results came, settles them by status.
+        # A subagent cancelled, or ended before its calls' results came, settles them by status.
         ("status_interrupted", "▸ Slept 10s · 1 interrupted"),
         ("status_completed", "▸ Slept 10s"),
     ],
@@ -558,7 +558,7 @@ async def test_a_view_opened_later_counts_a_stopped_sleep_up_to_when_it_stopped(
     elif stop == "error":
         journal.record(TranscriptErrorOp("Failed", stopped_at=1010.0))
     elif stop.startswith("status_"):
-        # As a sub-agent's card ends: it settles the calls still running by status, then records the answer.
+        # As a subagent's card ends: it settles the calls still running by status, then records the answer.
         journal.record(TranscriptToolStatusOp("s1", stop.removeprefix("status_"), stopped_at=1010.0))
         journal.record(TranscriptAssistantOp(text="Done.", final=True, streamed=False))
     else:

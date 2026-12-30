@@ -816,7 +816,7 @@ def format_workspace_change_notice(notice: WorkspaceChangeNotice, *, cwd: str) -
 
     lines = ["Workspace changes since the previous turn (contents not shown):"]
     if notice.agent_changes or notice.agent_omitted:
-        lines.extend(("", "Changed by you or your sub-agents:"))
+        lines.extend(("", "Changed by you or your subagents:"))
         for entry in notice.agent_changes:
             suffix = " [content not compared]" if entry.content_not_compared else ""
             if entry.contested:

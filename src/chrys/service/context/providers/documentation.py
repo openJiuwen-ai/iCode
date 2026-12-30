@@ -42,7 +42,7 @@ class DocumentationProvider(ContextProvider):
                 self._instructions += "Use read_file to consult the topic index and relevant pages. "
             else:
                 self._instructions += (
-                    "This agent has no read_file tool. If a suitable sub-agent is available, "
+                    "This agent has no read_file tool. If a suitable subagent is available, "
                     "delegate the lookup with the index path and question. Otherwise explain "
                     "that docs could not be checked and suggest /help or F8 in the TUI. "
                 )

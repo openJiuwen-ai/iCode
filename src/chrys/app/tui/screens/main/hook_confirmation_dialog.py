@@ -48,7 +48,7 @@ _SOURCE_WORKDIR = msg("tui.hook_confirmation.source.workdir", fallback="working 
 _SOURCE_GLOBAL = msg("tui.hook_confirmation.source.global", fallback="global")
 _NO_REASON = msg("tui.hook_confirmation.no_reason", fallback="(no reason given)")
 _TOOL = msg("tui.hook_confirmation.tool", fallback="Tool: {tool}")
-_SUB_AGENT_TOOL = msg("tui.hook_confirmation.sub_agent_tool", fallback="Tool: {tool} (sub-agent {agent})")
+_SUB_AGENT_TOOL = msg("tui.hook_confirmation.sub_agent_tool", fallback="Tool: {tool} (subagent {agent})")
 _ASKED_AGAIN = msg(
     "tui.hook_confirmation.asked_again",
     fallback="Asked again: the arguments changed after you continued.",

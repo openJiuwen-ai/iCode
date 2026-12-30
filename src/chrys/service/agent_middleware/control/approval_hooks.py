@@ -36,7 +36,7 @@ async def await_approval_with_hooks(
 ) -> ApprovalResponse:
     """Wait for the existing decision future, notifying only actual human waits.
 
-    *origin* is the invocation whose tool waits; it names a sub-agent in the hook run log.
+    *origin* is the invocation whose tool waits; it names a subagent in the hook run log.
     """
     if manager is None or not (
         manager.has_hooks_for(HookEvent.APPROVAL_REQUESTED) or manager.has_hooks_for(HookEvent.APPROVAL_RESOLVED)

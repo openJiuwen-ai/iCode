@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Sub-agent event middleware — publishes InvocationToolCallStart/InvocationToolCallResult events."""
+"""Subagent event middleware — publishes InvocationToolCallStart/InvocationToolCallResult events."""
 
 from __future__ import annotations
 
@@ -109,7 +109,7 @@ if TYPE_CHECKING:
 
 
 class SubAgentStatsMiddleware(FunctionMiddleware):
-    """Record sub-agent inner tool completions without publishing events."""
+    """Record subagent inner tool completions without publishing events."""
 
     def __init__(self, stats: SubAgentLogStats) -> None:
         self._stats = stats
@@ -131,9 +131,9 @@ class SubAgentStatsMiddleware(FunctionMiddleware):
 
 
 class SubAgentEventMiddleware(FunctionMiddleware):
-    """Publishes InvocationToolCallStart/InvocationToolCallResult events for sub-agent tool invocations.
+    """Publishes InvocationToolCallStart/InvocationToolCallResult events for subagent tool invocations.
 
-    Lightweight variant of ToolEventMiddleware for sub-agents. Created fresh per ``_invoke()``
+    Lightweight variant of ToolEventMiddleware for subagents. Created fresh per ``_invoke()``
     call with a unique ``invocation_id``, then passed as per-run middleware to
     ``agent.run()``.
 
@@ -141,7 +141,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
     after each tool result so the TUI can display live stats.
 
     When a ``mutation_tracker`` is provided, records file mutations (write_file,
-    edit_file) and shell command changes so that ``/diff`` picks up sub-agent
+    edit_file) and shell command changes so that ``/diff`` picks up subagent
     modifications.
     """
 
@@ -272,7 +272,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
     async def _publish_hosted_operation(
         self, operation: PresentationSinkOperation, origin: InvocationOrigin, bridge: HostedPresentationBridge
     ) -> None:
-        """Map one hosted presentation operation to sub-agent events."""
+        """Map one hosted presentation operation to subagent events."""
         if isinstance(operation, FinalTextOp):
             return
         view = operation.view
@@ -373,7 +373,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
         self._tool_call_count += 1
 
     def record_usage(self, total_tokens: int, total_usage_tokens: int) -> None:
-        """Record sub-agent usage and publish progress from the usage callback."""
+        """Record subagent usage and publish progress from the usage callback."""
         if self._stats is not None:
             self._stats.record_usage(total_tokens, total_usage_tokens)
         self._total_tokens = total_tokens
@@ -586,7 +586,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
         preamble: PreparationTrace | None,
         origin: InvocationOrigin,
     ) -> None:
-        """Core tool-call processing for sub-agents."""
+        """Core tool-call processing for subagents."""
         tool_kind = get_tool_kind(context.function) or ""
         is_shell = tool_kind == KIND_SHELL
         is_sub_agent = tool_kind == KIND_SUB_AGENT and not isinstance(context.function, DelegationTool)
@@ -634,7 +634,7 @@ class SubAgentEventMiddleware(FunctionMiddleware):
                 )
             raise
 
-        # A delegation from this invocation (a workflow node's, or a nested sub-agent's) binds its
+        # A delegation from this invocation (a workflow node's, or a nested subagent's) binds its
         # child to this call the same way ToolEventMiddleware binds a chat turn's: the child reads
         # the parent call ids from these ContextVars and writes its invocation id back for the result.
         sub_agent_token = None

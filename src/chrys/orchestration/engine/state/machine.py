@@ -75,8 +75,8 @@ TRANSITIONS: dict[tuple[EngineState, Trigger], EngineState] = {
     # terminal state from saved markers before admitting retry.
     (EngineState.IDLE, Trigger.RESTORE_INTERRUPTED): EngineState.INTERRUPTED,
     (EngineState.IDLE, Trigger.RESTORE_FAILED): EngineState.FAILED,
-    # Sub-agent pause / resolve.  The parent ``agent.run()`` is still in
-    # flight when a sub-agent pauses, so these transition on top of the
+    # Subagent pause / resolve.  The parent ``agent.run()`` is still in
+    # flight when a subagent pauses, so these transition on top of the
     # "running-ish" states.  ``AWAITING_SUB_AGENTS`` is only driven by
     # the edge transitions (0 ↔ 1 paused); multi-pause / partial resolve
     # bookkeeping lives in ``AgentEngine`` via a paused-id set.
@@ -88,14 +88,14 @@ TRANSITIONS: dict[tuple[EngineState, Trigger], EngineState] = {
     # injected into the running executor (see ``AgentEngine._on_user_message``
     # gated on ``EngineStateMachine.is_running``) rather than starting a
     # fresh run that would collide with the live parent task.
-    # Parent run outcomes while awaiting sub-agents (e.g. user interrupt
-    # cascades, or all sub-agents aborted and the parent's tool call
+    # Parent run outcomes while awaiting subagents (e.g. user interrupt
+    # cascades, or all subagents aborted and the parent's tool call
     # returned error → parent finished its run).
     (EngineState.AWAITING_SUB_AGENTS, Trigger.RUN_COMPLETED): EngineState.IDLE,
     (EngineState.AWAITING_SUB_AGENTS, Trigger.RUN_INTERRUPTED): EngineState.INTERRUPTED,
     (EngineState.AWAITING_SUB_AGENTS, Trigger.RUN_FAILED): EngineState.FAILED,
     # Shutdown is accepted from every state.  ``AgentEngine.shutdown``
-    # cascade-aborts paused sub-agents and cancels the running executor
+    # cascade-aborts paused subagents and cancels the running executor
     # before the trigger fires, so in practice the FSM is usually already
     # in IDLE/INTERRUPTED/FAILED by the time SHUTDOWN arrives — but the
     # in-flight transitions below make the trigger a true no-refusal
@@ -172,7 +172,7 @@ class EngineStateMachine:
 
         Includes ``PENDING_RETRY`` (retry queued while current run still
         finishing) and ``AWAITING_SUB_AGENTS`` (the parent's tool call is
-        still awaiting a paused sub-agent's decision — the run is
+        still awaiting a paused subagent's decision — the run is
         logically in-flight even though no tokens are streaming).
         """
         return self._state in (
@@ -182,7 +182,7 @@ class EngineStateMachine:
         )
 
     def is_awaiting_sub_agents(self) -> bool:
-        """True iff at least one sub-agent is paused waiting on user input."""
+        """True iff at least one subagent is paused waiting on user input."""
         return self._state is EngineState.AWAITING_SUB_AGENTS
 
     def restore_terminal_state(self, *, failed: bool) -> EngineState | None:

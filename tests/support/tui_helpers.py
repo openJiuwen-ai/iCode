@@ -1088,7 +1088,7 @@ async def mount_sub_agent_detail(card: SubAgentToolCall, pilot: object) -> Agent
     await wait_for(
         lambda: surface.is_mounted,
         pilot=pilot,
-        description="sub-agent detail transcript mounted",
+        description="subagent detail transcript mounted",
     )
     return surface
 

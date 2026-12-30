@@ -1,7 +1,7 @@
 name: General
 id: b0119e4e0004
 display_name: "General Agent"
-description: "General-purpose sub-agent with full read/write tools for delegated implementation tasks"
+description: "General-purpose subagent with full read/write tools for delegated implementation tasks"
 sub_agent_only: true
 
 instructions: |

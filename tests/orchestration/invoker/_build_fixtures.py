@@ -100,7 +100,7 @@ async def build_recipe_engine(
 
     def client_for(profile: ModelProfile, **kwargs: object) -> CountedClient:
         client = main_client if profile.id == "root-model" else child_client
-        # Only the main client numbers tool batches; a sub-agent's is built without the callbacks.
+        # Only the main client numbers tool batches; a subagent's is built without the callbacks.
         client._on_intermediate_text = kwargs.get("on_intermediate_text")
         return client
 

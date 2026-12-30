@@ -404,7 +404,7 @@ class WorkflowRunner:
             self._reason = reason
             self._cause = _CANCEL_CAUSES.get(reason, AbortCause.USER_CANCEL)
             # Invalidate the run latch synchronously before queueing the scheduler
-            # input so live nodes and their sub-agents cannot commit while waiting
+            # input so live nodes and their subagents cannot commit while waiting
             # for the scheduler lock.
             self._run_validity_latch.invalidate(self._cause.value)
             self._cancel_task = self._spawn(self._feed(self._scheduler.cancel))

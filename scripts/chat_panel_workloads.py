@@ -57,9 +57,9 @@ def _read_file_result(path: str, turn: int, tool_index: int) -> str:
 
 
 def _large_markdown_result(turn: int, tool_index: int, target_lines: int) -> str:
-    """Build a deterministic large markdown final answer for sub-agent cards."""
+    """Build a deterministic large markdown final answer for subagent cards."""
     lines = [
-        f"# Sub-agent report {turn}-{tool_index}",
+        f"# Subagent report {turn}-{tool_index}",
         "",
         "This synthetic result mixes headings, paragraphs, lists, block quotes, tables, and fenced code.",
         "",
@@ -326,7 +326,7 @@ async def _populate_realistic_session(
 
     Per turn: user message, intermediate agent message, read_file, grep,
     edit_file (inline diff), write_file (inline diff), shell output, a
-    sub-agent markdown report, and a final agent message with mixed markdown
+    subagent markdown report, and a final agent message with mixed markdown
     (prose, quotes, a table, and a highlighted fence).
     """
     register_kind_renderer(KIND_SUB_AGENT, SubAgentToolCall)
@@ -423,11 +423,11 @@ async def _populate_sub_agent_markdown(
 ) -> None:
     register_kind_renderer(KIND_SUB_AGENT, SubAgentToolCall)
     panel.set_tool_kinds({"explore_agent": KIND_SUB_AGENT})
-    await panel.add_user_message("Start synthetic long session with many sub-agent final reports.")
+    await panel.add_user_message("Start synthetic long session with many subagent final reports.")
     for turn in range(turns):
         await _stream_answer(panel, f"intro-{turn}", f"Turn {turn}: delegating focused investigations.")
         for tool_index in range(tool_sets_per_turn):
-            call_id = f"sub-agent-{turn}-{tool_index}"
+            call_id = f"subagent-{turn}-{tool_index}"
             prompt = (
                 f"Investigate scrolling and loading behavior for turn {turn}, case {tool_index}. "
                 "Return a structured markdown report."

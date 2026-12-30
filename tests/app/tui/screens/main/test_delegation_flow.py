@@ -150,7 +150,7 @@ async def test_open_details_during_approval_and_queue_second_task(tmp_path):
         )
         approval = app.screen
         container = approval.query_one("#approval-container")
-        assert not approval.query("#view-sub-agent")
+        assert not approval.query("#view-subagent")
         subtitle = str(container.border_subtitle)
         assert one.short_id in subtitle and "View subagent" in subtitle
         assert "Ctrl+O" not in subtitle
@@ -297,9 +297,9 @@ async def test_stop_confirmation_keeps_enter_and_drops_expired_question(tmp_path
         await bus.publish(paused)
         main.open_delegation(child.invocation_id)
         await wait_for(lambda: isinstance(app.screen, SubAgentDetail) and app.screen.is_mounted, pilot=pilot)
-        hint = str(app.screen.query_one("#sub-agent-hint").render())
+        hint = str(app.screen.query_one("#subagent-hint").render())
         assert "test.local" in hint and "iCode" in hint and "raw provider error" not in hint
-        await click_when_settled(pilot, "#sub-agent-stop")
+        await click_when_settled(pilot, "#subagent-stop")
         await wait_for(lambda: isinstance(app.screen, ConfirmDialog) and app.screen.is_mounted, pilot=pilot)
         confirm = app.screen
         await bus.publish(

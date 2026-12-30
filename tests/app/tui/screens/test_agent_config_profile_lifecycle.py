@@ -410,10 +410,10 @@ async def test_agent_config_save_during_clone_hydration_uses_staged_draft(
 @pytest.mark.parametrize("source", ["builtin", "custom"])
 async def test_agent_config_clone_increments_existing_clone_suffix(source: str, tmp_path: Path) -> None:
     if source == "builtin":
-        # Clones Explore (no sub-agents) rather than Code: repeated cloning of a
-        # sub-agent-bearing profile mounts a Textual Select per ref, which trips an
+        # Clones Explore (no subagents) rather than Code: repeated cloning of a
+        # subagent-bearing profile mounts a Textual Select per ref, which trips an
         # upstream Mount-time race (SelectOverlay queried before compose) on some
-        # platforms. The sub-agent-bearing clone path is exercised separately by
+        # platforms. The subagent-bearing clone path is exercised separately by
         # test_agent_config_clone_builtin_saves_editable_custom_copy.
         registry = _registry()
         source_name = "Explore"

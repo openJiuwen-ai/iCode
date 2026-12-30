@@ -515,7 +515,7 @@ def test_a_call_belongs_to_the_folder_its_pass_ran_in(tmp_path: Path) -> None:
     _exchange(log, turn_id=TURN_ID, model="in-first")
     _pass_started(log, _OTHER_PASS, "/w/second")
     _exchange(log, turn_id=_OTHER_PASS, model="in-second")
-    # The earlier pass's sub-agent can still report after a later pass began.
+    # The earlier pass's subagent can still report after a later pass began.
     _exchange(log, turn_id=TURN_ID, model="late-in-first")
     _write_session(tmp_path, "moved", log)
 

@@ -547,7 +547,7 @@ async def test_workflow_runner_cancel_invalidates_run_latch_before_scheduler_loc
     assert scheduled_called.is_set()
 
     # Verify WorkflowAgentShell.abort(CALLER_TIMEOUT) invalidates only active pass (preserving activation latch),
-    # while abort(USER_CANCEL) invalidates the activation latch synchronously before sub-agent cascade awaits.
+    # while abort(USER_CANCEL) invalidates the activation latch synchronously before subagent cascade awaits.
     run_latch = ExecutionValidityLatch()
     shell = object.__new__(WorkflowAgentShell)
     shell._activation_latch = ExecutionValidityLatch(run_latch.validity)
@@ -684,7 +684,7 @@ async def test_engine_steer_rejects_late_remember_while_cascade_is_blocked(
     agent_engine: Any,
     sandbox_access: bool,
 ) -> None:
-    """Real AgentEngine STEER rejects late human allow+remember arriving while sub-agent cascade is blocked."""
+    """Real AgentEngine STEER rejects late human allow+remember arriving while subagent cascade is blocked."""
     from unittest.mock import create_autospec
 
     from chrys.foundation.config.settings import Settings
@@ -1052,7 +1052,7 @@ async def test_kernel_sub_agent_parent_invalidation_before_cascade_publishes_sin
         await bus.subscribe(InvocationCascadeAborted, _on_cascade)
         await bus.subscribe(ApprovalRequest, _on_approval)
 
-        # Two-level ancestor chain (e.g. workflow/turn -> parent sub-agent -> grandchild shell).
+        # Two-level ancestor chain (e.g. workflow/turn -> parent subagent -> grandchild shell).
         grandparent_latch = ExecutionValidityLatch()
         parent_latch = ExecutionValidityLatch(grandparent_latch.validity)
         origin = InvocationOrigin(
@@ -1144,7 +1144,7 @@ async def test_acp_sub_agent_parent_invalidation_before_cascade_publishes_single
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ACP sub-agent unwinding on ancestor invalidation before cascade_abort emits one InvocationCascadeAborted."""
+    """ACP subagent unwinding on ancestor invalidation before cascade_abort emits one InvocationCascadeAborted."""
     from chrys.foundation.events.types import InvocationCascadeAborted
     from chrys.orchestration.invoker.contracts import SubAgentStatus
     from chrys.service.acp_client import AcpPromptOutcome

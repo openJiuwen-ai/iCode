@@ -218,7 +218,7 @@ async def test_fork_session_copies_and_rewrites_session_identity(tmp_path: Path)
                 },
                 "state": {
                     "messages": [
-                        serialize_message(Message("user", [f"sub-agent saw {parent_mention}"])),
+                        serialize_message(Message("user", [f"subagent saw {parent_mention}"])),
                     ]
                 },
             }

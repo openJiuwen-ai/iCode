@@ -78,11 +78,11 @@ _STOPPED: dict[StopCause, str] = {
 
 @dataclass(frozen=True, slots=True)
 class TaskScope:
-    """The agent a task belongs to: the main agent across its turns, or one sub-agent call or workflow node."""
+    """The agent a task belongs to: the main agent across its turns, or one subagent call or workflow node."""
 
     kind: Literal["main", "sub_agent", "workflow_node"] = "main"
     invocation_id: str = ""
-    """The sub-agent call, or the workflow node activation whose attempts all share the scope."""
+    """The subagent call, or the workflow node activation whose attempts all share the scope."""
 
     @classmethod
     def of(cls, origin: InvocationOrigin) -> TaskScope:

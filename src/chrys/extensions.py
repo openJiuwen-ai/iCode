@@ -242,15 +242,15 @@ class ToolContext:
     workspace_dirs: tuple[Path, ...]
     """Every workspace folder, ``cwd`` first."""
     agent_name: str
-    """The calling agent's profile name (a sub-agent or workflow node names its own profile)."""
+    """The calling agent's profile name (a subagent or workflow node names its own profile)."""
     session_id: str | None
     """The saved session the call belongs to, or None outside one."""
     caller_name: str | None = None
-    """The main profile name, registered sub-agent tool name, or workflow node ID, when known."""
+    """The main profile name, registered subagent tool name, or workflow node ID, when known."""
     invocation_type: InvocationType | None = None
     """The host invocation kind, or None outside an invocation."""
     invocation_id: str | None = None
-    """The current chat turn, sub-agent call or workflow node activation ID, or None outside an invocation."""
+    """The current chat turn, subagent call or workflow node activation ID, or None outside an invocation."""
     runtime: Any = field(default=None, repr=False, compare=False)
     """This extension's live instance, or None in its factory and for extensions without a runtime."""
     model: Model | None = field(default=None, repr=False, compare=False)
@@ -338,7 +338,7 @@ class TurnContext(ToolContext):
     """Where and for whom the turn an ``@extension.context`` function is asked about runs; valid for that call only."""
 
     prompt: str
-    """What the turn was asked to do: the user's message, a sub-agent's task or a workflow step's prompt."""
+    """What the turn was asked to do: the user's message, a subagent's task or a workflow step's prompt."""
 
     @classmethod
     def for_testing(

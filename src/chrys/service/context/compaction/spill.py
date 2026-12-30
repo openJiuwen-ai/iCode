@@ -162,7 +162,7 @@ class SpillQuota:
     records can never be followed by a fresh quota's worth of writes.
 
     The separate ``catalog_lock`` serializes the session's append-only catalog
-    and its ``manifest.md`` projections across main and sub-agent workers. It is
+    and its ``manifest.md`` projections across main and subagent workers. It is
     intentionally distinct from the quota ledger lock so catalog work may call
     reserve/commit/reclaim without lock recursion.
     """
@@ -555,7 +555,7 @@ def dropped_turn_relative_path(absolute_turn: int) -> Path:
 
 
 def sub_agent_dropped_turn_relative_path(tool_name: str, invocation_id: str, absolute_turn: int) -> Path:
-    """Return the isolated dropped-record directory for one sub-agent invocation."""
+    """Return the isolated dropped-record directory for one subagent invocation."""
     return (
         Path(COMPACTIONS_DIR_NAME)
         / SUB_AGENTS_DIR_NAME
@@ -1644,7 +1644,7 @@ def _is_safe_scope_segment(segment: str) -> bool:
 
 
 def _parse_dropped_root(path: Path) -> _ParsedSpillRoot | None:
-    """Parse an owned main, sub-agent, or workflow dropped-record root once."""
+    """Parse an owned main, subagent, or workflow dropped-record root once."""
     parts = path.parts
     if parts == (COMPACTIONS_DIR_NAME, DROPPED_DIR_NAME):
         return _ParsedSpillRoot(kind="main", root_key=f"{COMPACTIONS_DIR_NAME}/{DROPPED_DIR_NAME}")
@@ -1766,12 +1766,12 @@ def _safe_record_relative_path(value: str) -> bool:
 
 
 def _safe_record_directory_relative_path(path: Path) -> bool:
-    """Return whether *path* is an owned main/sub-agent/workflow turn directory."""
+    """Return whether *path* is an owned main/subagent/workflow turn directory."""
     return _parse_dropped_root(path.parent) is not None and _TURN_DIRECTORY_RE.fullmatch(path.name) is not None
 
 
 def _safe_dropped_directory_relative_path(path: Path) -> bool:
-    """Return whether *path* is an owned main/sub-agent/workflow dropped-record root."""
+    """Return whether *path* is an owned main/subagent/workflow dropped-record root."""
     return _parse_dropped_root(path) is not None
 
 
@@ -1966,7 +1966,7 @@ def _reconcile_workflow_catalog_projections(
 ) -> None:
     """Reconcile all workflow ``catalog.jsonl`` files during full session hydration and recovery.
 
-    Sub-agent records remain solely in the session root catalog alongside their
+    Subagent records remain solely in the session root catalog alongside their
     per-turn ``manifest.md`` files.
     """
     records_by_root: dict[Path, list[CatalogRecord]] = {}

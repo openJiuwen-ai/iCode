@@ -357,7 +357,7 @@ def test_display_fields_returns_message_and_hint(monkeypatch: pytest.MonkeyPatch
 def test_only_a_retry_notice_names_a_stalled_stream(
     monkeypatch: pytest.MonkeyPatch, retry_notice: bool, key: str | None
 ) -> None:
-    # A paused sub-agent's card already labels a stall by its pause reason.
+    # A paused subagent's card already labels a stall by its pause reason.
     _classified(monkeypatch, ErrorKind.STREAM_STALLED, None)
 
     message, hint = display_fields(RuntimeError("stand-in"), retry_notice=retry_notice)

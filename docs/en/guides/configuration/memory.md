@@ -6,7 +6,7 @@ This guide explains how to configure memory for the main agent.
 
 Memories are sent in the conversation as system reminders, count toward context, and have their original text saved locally in session history. Once an edit or clear takes effect, later requests stop replaying outdated text and keep a replacement or withdrawal notice instead, though content already sent cannot be undone. The system prompt stays stable, while the turn in which memories change may reduce history cache reuse. Start a new session when you want isolation, and do not store secrets in memory.
 
-**Sub-agents do not load memory.** Sub-agents neither inherit the main agent's memory nor load their own; agent nodes in [workflows](../running/workflows.md) do load their own configured memory.
+**Subagents do not load memory.** Subagents neither inherit the main agent's memory nor load their own; agent nodes in [workflows](../running/workflows.md) do load their own configured memory.
 
 **Store stable, reusable information.** Only `.md` and `.txt` files are loaded. Keep project conventions and shared context concise and up to date; put one-off task instructions directly in your message.
 
@@ -57,5 +57,5 @@ Auto memory lets the main agent remember your preferences and project notes acro
 Enable it in user settings via **Settings → Models & Agents → Memory → Auto memory**, or set `memory.enabled: true` in `~/.chrys/settings.yaml` (Windows: `%APPDATA%\chrys\settings.yaml`). Working-directory settings cannot enable it.
 
 - **Scope:** Separates global preferences from project notes across the primary working directory and workspace reference folders. Folders in the same Git repository share one project memory (including subdirectories and linked worktrees), while non-Git folders are isolated per folder. Unresolvable folders are skipped.
-- **Permissions and limits:** When the agent reads or writes memory files through file tools, it follows your existing approval mode and file permissions. Automatically loading the `MEMORY.md` index does not prompt for approval. In `icode run`, the agent receives read-only guidance, though standard bypass approval still applies. Auto memory is not used for sub-agents, workflow nodes, external ACP backends, or when the process file sandbox is enabled.
+- **Permissions and limits:** When the agent reads or writes memory files through file tools, it follows your existing approval mode and file permissions. Automatically loading the `MEMORY.md` index does not prompt for approval. In `icode run`, the agent receives read-only guidance, though standard bypass approval still applies. Auto memory is not used for subagents, workflow nodes, external ACP backends, or when the process file sandbox is enabled.
 - **Diff and rollback:** Auto-memory files are excluded from `/diff` and `/rollback` even when Auto memory is off, so reverting a session does not overwrite cross-session notes. Do not store secrets in memory.

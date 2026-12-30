@@ -125,7 +125,7 @@ class _PrejudgeSnapshot:
     policy: Policy
 
 
-# Main, sub-agent and workflow middleware sharing an EventBus use one
+# Main, subagent and workflow middleware sharing an EventBus use one
 # snapshot. The TUI retains its bus across /new; weak keys release the
 # snapshot when the owning application/session host is gone.
 _session_prejudge_policies: WeakKeyDictionary[EventBus, _PrejudgeSnapshot] = WeakKeyDictionary()

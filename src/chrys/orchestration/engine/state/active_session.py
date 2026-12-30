@@ -87,7 +87,7 @@ class ActiveSession(SessionResources[SessionRuntimeMetadata]):
         self.surface = surface
         self._surface_mark: tuple[str, SessionSurface] | None = None
         # Launch policy: whether this launch's frontend can answer a failed
-        # sub-agent's Retry/Abort. An ACP client says so in its handshake; a
+        # subagent's Retry/Abort. An ACP client says so in its handshake; a
         # frontend that can't would leave the paused child waiting forever.
         self.pause_failed_sub_agents = pause_failed_sub_agents
         self.async_subagents = async_subagents

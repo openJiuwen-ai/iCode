@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Safe, runner-neutral replay input for persisted sub-agent transcripts.
+"""Safe, runner-neutral replay input for persisted subagent transcripts.
 
 Kernel replay contract
 ----------------------
@@ -76,7 +76,7 @@ _TERMINAL_AUDIT_STATUSES = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class PersistedSubAgentTranscript:
-    """Canonical messages loaded from one sub-agent audit envelope."""
+    """Canonical messages loaded from one subagent audit envelope."""
 
     messages: list[dict[str, Any]] = field(default_factory=list)
     profile_name: str = ""
@@ -204,7 +204,7 @@ def _load_persisted_sub_agent_transcript(
         raw = read_owner_verified_bounded(path, max_bytes=MAX_SUB_AGENT_AUDIT_BYTES)
         envelope = json.loads(raw)
     except OSError, UnicodeDecodeError, ValueError:
-        logger.debug("Unable to load persisted sub-agent transcript %s", log_file, exc_info=True)
+        logger.debug("Unable to load persisted subagent transcript %s", log_file, exc_info=True)
         return None
     if not isinstance(envelope, dict):
         return None
@@ -217,7 +217,7 @@ def _load_persisted_sub_agent_transcript(
 def project_agent_transcript(envelope: dict[str, Any]) -> PersistedSubAgentTranscript | None:
     """Project a validated agent archive, independently of its caller and storage layout.
 
-    Sub-agent tools and workflow nodes share message occurrence identity,
+    Subagent tools and workflow nodes share message occurrence identity,
     compressed-history expansion, ACP translation and replay metadata.
     """
     meta = envelope.get("meta")
@@ -330,7 +330,7 @@ def complete_kernel_messages(
     """Restore the full chronological transcript from compacted kernel state.
 
     Compaction moves original messages into append-ordered blocks and leaves a
-    summary placeholder in the live history. A sub-agent details modal is an
+    summary placeholder in the live history. A subagent details modal is an
     audit view, so it needs the originals (including local tool calls), not the
     compacted prompt view used for future model requests.
     """

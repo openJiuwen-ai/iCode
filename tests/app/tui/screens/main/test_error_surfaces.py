@@ -1037,7 +1037,7 @@ def test_submit_blocking_warning_returns_only_injection_and_retry_drafts(kind: S
         handler.on_warning(
             Warning(
                 code="sub_agent_paused",
-                message="Resolve paused sub-agent(s) first.",
+                message="Resolve paused subagent(s) first.",
             )
         ),
     )
@@ -1049,7 +1049,7 @@ def test_submit_blocking_warning_returns_only_injection_and_retry_drafts(kind: S
         assert input_bar.value == text
         assert input_bar.unlocked is True
     assert pushed == []
-    assert notifications == [("Resolve paused sub-agent(s) first.", "Warning", "warning")]
+    assert notifications == [("Resolve paused subagent(s) first.", "Warning", "warning")]
 
 
 def test_error_event_empty_message_uses_code_fallback() -> None:

@@ -766,7 +766,7 @@ def compile_bindings(
                             raise ManifestError(problem, code="unsupported_component")
                         _check(
                             children.setdefault(ref, provider) == provider,
-                            f"Duplicate sub-agent tool name for {ref!r}.",
+                            f"Duplicate subagent tool name for {ref!r}.",
                         )
                     optional_binding = item.get("optional", False) and ("import" in item or ref not in comp.requires)
                     exports = target_package.components[ref].exports or {}

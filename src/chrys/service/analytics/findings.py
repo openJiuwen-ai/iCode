@@ -49,7 +49,7 @@ _CONTEXT_CARRYING_LOAD_MIN_TOKENS: Final = 100_000
 # Calls whose result depends only on state another call would have to change.
 _REPEATABLE_READ_KINDS: Final = frozenset({KIND_FILESYSTEM_READ, KIND_SEARCH, KIND_WEB_SEARCH, KIND_WEB_FETCH})
 # Work that cannot change what such a read returns; anything else running
-# between two identical reads (an edit, a shell command, a sleep, a sub-agent,
+# between two identical reads (an edit, a shell command, a sleep, a subagent,
 # a question to the user) may have, so the second read is not redundant.
 _STATE_NEUTRAL_KINDS: Final = _REPEATABLE_READ_KINDS | {KIND_TODO}
 _NS_PER_MS: Final = 1_000_000
@@ -355,8 +355,8 @@ def _repeated_reads(
     one a crash left without an end. Re-reading a file after an edit, polling
     after a sleep, re-reading a background task's growing log, reading again
     what compaction dropped or retrying a failed read is expected work. The
-    call that started a sub-agent does not count against that sub-agent's own
-    reads; whatever the sub-agent changes is an action of its own.
+    call that started a subagent does not count against that subagent's own
+    reads; whatever the subagent changes is an action of its own.
     Each group lists the first call and then every redundant repeat of it.
     """
     by_turn: dict[str | None, list[ActionOperation]] = {}
@@ -380,7 +380,7 @@ def _repeated_reads(
         )
         change_starts = [change.first for change in changes]
         latest_change_end = list(accumulate((inf if change.last is None else change.last for change in changes), max))
-        # Sub-agent calls are checked one by one: a repeat inside one is exempt
+        # Subagent calls are checked one by one: a repeat inside one is exempt
         # from the calls enclosing it.
         sub_agent_calls = [action for action in ordered if action.tool_kind == KIND_SUB_AGENT]
         previous_by_key: dict[_ReadKey, ActionOperation] = {}

@@ -1208,7 +1208,7 @@ def _stale_mounts(
         if imported:
             if cid not in owner.public or owner.missing_host_features:
                 return False
-            # Mounts target chat agents. Imported agents below them are sub-agents.
+            # Mounts target chat agents. Imported agents below them are subagents.
             if cid.startswith("agent/") and owner.sub_agent_problem(cid):
                 return False
         if cid in owner.resources:

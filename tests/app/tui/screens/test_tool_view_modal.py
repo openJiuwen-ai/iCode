@@ -293,7 +293,7 @@ async def test_sub_agent_detail_uses_one_scroll_owner_and_pauses_gc_during_scrol
         await wait_for(
             lambda: _at_bottom(surface),
             pilot=pilot,
-            description="scrollable sub-agent detail transcript at its newest content",
+            description="scrollable subagent detail transcript at its newest content",
         )
         # Its own moves to the bottom are no scroll gesture.
         assert not scroll_gc_paused()
@@ -568,7 +568,7 @@ async def test_running_sub_agent_tool_view_disables_whole_payload_copy(monkeypat
         await wait_for(
             modal_mounted,
             pilot=pilot,
-            description="running sub-agent tool detail modal",
+            description="running subagent tool detail modal",
         )
         modal = mounted[0]
         assert modal._copy_enabled is False
@@ -656,7 +656,7 @@ async def test_sub_agent_running_header_view_opens_live_collapsed_transcript() -
         await wait_for(
             lambda: len(surface.query(ToolGroup)) == 1,
             pilot=pilot,
-            description="sub-agent modal transcript group",
+            description="subagent modal transcript group",
         )
         group = surface.query_one(ToolGroup)
         assert group.collapsed is True
@@ -699,7 +699,7 @@ async def test_sub_agent_terminal_header_view_opens_full_transcript() -> None:
         await wait_for(
             lambda: len(surface.query(AgentMessage)) == 2 and len(surface.query(ToolGroup)) == 1,
             pilot=pilot,
-            description="terminal sub-agent full transcript",
+            description="terminal subagent full transcript",
         )
         assert [message.text for message in surface.query(AgentMessage)] == [
             "I will inspect the file.",

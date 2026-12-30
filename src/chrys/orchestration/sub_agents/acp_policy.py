@@ -163,7 +163,7 @@ class AcpSubAgentPolicy:
             # restore experience, not crash the pause flow (and an OSError
             # here may embed a filesystem path the model must never see).
             logger.warning(
-                "Failed to persist paused ACP sub-agent %s: %s", self._invocation_id, format_exception_log_summary(exc)
+                "Failed to persist paused ACP subagent %s: %s", self._invocation_id, format_exception_log_summary(exc)
             )
 
     def _project_terminal(self, result: AcpExecutionResult) -> None:
@@ -203,7 +203,7 @@ class AcpSubAgentPolicy:
                 await self._pause_callback()
             except Exception as exc:
                 logger.warning(
-                    "Failed to record paused status for ACP sub-agent %s: %s",
+                    "Failed to record paused status for ACP subagent %s: %s",
                     self._invocation_id,
                     format_exception_log_summary(exc),
                 )
@@ -255,11 +255,11 @@ class AcpSubAgentPolicy:
         if by_user:
             return tool_error(
                 "sub_agent_aborted",
-                f"sub-agent '{self._tool_name}' aborted by user after failure — {self.backend.last_error}",
+                f"subagent '{self._tool_name}' aborted by user after failure — {self.backend.last_error}",
                 details=details,
             )
         return tool_error(
-            "sub_agent_failed", f"sub-agent '{self._tool_name}' failed — {self.backend.last_error}", details=details
+            "sub_agent_failed", f"subagent '{self._tool_name}' failed — {self.backend.last_error}", details=details
         )
 
     def latch_abort(self, cause: AbortCause) -> None:

@@ -2,11 +2,11 @@
 
 """Free-form values reach ACP clients as plain JSON.
 
-Tool arguments, sub-agent tool-result metadata and profile metadata are typed
+Tool arguments, subagent tool-result metadata and profile metadata are typed
 ``Any`` and can hold dataclasses, enum members, dates, sets or paths. The ACP
 SDK writes every payload with ``json.dumps``, so each of these fields is
 converted on its way out; a value that slipped through would fail the send and,
-inside a prompt, the whole turn. Sub-agent results leave file contents behind,
+inside a prompt, the whole turn. Subagent results leave file contents behind,
 so a large edit or a command that touches many files still fits what a client
 accepts.
 """
@@ -173,7 +173,7 @@ def test_to_json_value_falls_back_to_text() -> None:
 
 
 def _sub_agent_edit_result(metadata: dict[str, Any] | None = None) -> InvocationToolCallResult:
-    """A sub-agent write as the mutation tracker reports it, enum skip reasons included."""
+    """A subagent write as the mutation tracker reports it, enum skip reasons included."""
     return InvocationToolCallResult(
         agent_name="General",
         tool_name="edit_file",

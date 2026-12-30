@@ -152,7 +152,7 @@ class ToolResultCommit(Protocol):
     ``commit_raw`` runs as soon as the tool returns, before function
     middleware unwinds; ``commit_final`` records the terminal result;
     ``commit_interrupted`` records a call cancelled before it settled. A
-    sub-agent tool calls ``commit_interrupted`` again for the same call, through
+    subagent tool calls ``commit_interrupted`` again for the same call, through
     ``SUB_AGENT_RESULT_COMMIT_CALLBACK_KEY``, to add result metadata that
     arrives late; the slot must merge it into the interrupted result it
     already holds, even after the exchange was sealed.

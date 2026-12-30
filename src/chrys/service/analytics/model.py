@@ -494,8 +494,8 @@ class ActionOperation:
     payload_truncated: bool | None = None
     payload_spilled: bool | None = None
     actor_id: str | None = None
-    # The tool calls this action ran inside, nearest first: a sub-agent's
-    # actions sit under the parent's call that started the sub-agent.
+    # The tool calls this action ran inside, nearest first: a subagent's
+    # actions sit under the parent's call that started the subagent.
     enclosing_operation_ids: tuple[str, ...] = ()
 
     @property

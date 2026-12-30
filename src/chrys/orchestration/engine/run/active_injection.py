@@ -187,7 +187,7 @@ class ActiveTurnInjector:
         stopping) or once another pass runs: the message then reaches the next
         model call, or misses the run. The check and the backend's acceptance
         run with no ``await`` between; once accepted, the steer stands, and
-        running sub-agents are aborted first, as for Stop, so none is left
+        running subagents are aborted first, as for Stop, so none is left
         paused on a decision. A message cancelled after that is just not sent:
         the next pass goes on without it.
         """

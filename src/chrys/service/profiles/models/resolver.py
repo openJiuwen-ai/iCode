@@ -3,7 +3,7 @@
 """Model profile resolution — pick the active profile for a given role.
 
 Resolution lives here (rather than in ``ModelProfileRegistry``) so the
-registry stays a pure data store.  Callers (``AgentEngine``, sub-agent
+registry stays a pure data store.  Callers (``AgentEngine``, subagent
 construction, the approval judge, the buddy's replies) ask the resolver
 for the right ``ModelProfile`` to use; resolution policy can grow new
 roles or override layers without touching the registry.
@@ -309,7 +309,7 @@ def resolve_selection_for_agent(
     2. ``agent_profile.model.profile_id`` if non-empty **and** the id is
        registered.  A set-but-missing id (e.g. the referenced profile was
        deleted) logs a warning and falls through — never raises.
-    3. ``fallback`` if provided (sub-agents pass the parent's resolved
+    3. ``fallback`` if provided (subagents pass the parent's resolved
        profile here so they transparently inherit).
     4. :func:`resolve_active_profile` — the session-active profile from
        ``settings.model_profile``.

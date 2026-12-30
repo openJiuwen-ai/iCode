@@ -91,7 +91,7 @@ async def test_basic_sub_agent_only_description_matches_option_format() -> None:
             lambda: desc.size.height > 1,
             pilot=pilot,
             timeout=_DEFAULT_WAIT_TIMEOUT,
-            description="sub-agent-only description wrap",
+            description="subagent-only description wrap",
         )
 
         assert desc.render().plain == (

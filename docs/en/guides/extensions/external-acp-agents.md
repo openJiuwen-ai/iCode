@@ -1,8 +1,8 @@
 # Configure external ACP agents
 
-This guide explains how to connect an external agent that supports ACP (Agent Client Protocol) in the TUI and add it as a sub-agent.
+This guide explains how to connect an external agent that supports ACP (Agent Client Protocol) in the TUI and add it as a subagent.
 
-**External ACP agents can be used as sub-agents or workflow nodes, not as the main chat agent.** You do not need to start a server in advance: when testing or invoking the agent, iCode automatically spawns the configured process over stdio, exchanges approval requests, progress, and results over ACP, and terminates the process when the call finishes.
+**External ACP agents can be used as subagents or workflow nodes, not as the main chat agent.** You do not need to start a server in advance: when testing or invoking the agent, iCode automatically spawns the configured process over stdio, exchanges approval requests, progress, and results over ACP, and terminates the process when the call finishes.
 
 ## Prepare the external agent
 
@@ -18,7 +18,7 @@ Check the agent's documentation for its startup command, authentication requirem
 ### Create an external ACP agent profile
 
 1. Open **Agent Configuration**, click **New**, and fill in the name, display name, and description.
-2. Change **Agent Type** to **External ACP** (iCode automatically enables **Sub-Agent only**).
+2. Change **Agent Type** to **External ACP** (iCode automatically enables **Subagent only**).
 3. Open the **ACP Settings** tab and enter **Executable** and **Arguments** separately. For example, for `example-agent acp --model example-model`, enter `example-agent` as the executable and add `acp`, `--model`, and `example-model` as separate arguments—do not put the entire command in **Executable**.
 4. Add any environment variables required for authentication (external agents do not inherit iCode's environment; see [Use environment variables](#use-environment-variables)).
 5. Leave **Session Mode**, **Model ID**, and **Config Options** blank for now, then click **Test**.
@@ -82,4 +82,4 @@ By default, testing fails if the external agent does not support the chosen sess
 
 ## Add the external ACP agent to the main agent
 
-Save the profile and follow [Configure sub-agents for an agent](../configuration/agents.md#configure-sub-agents-for-an-agent) to attach it to your main agent. External ACP agents appear with an `(ACP)` suffix in the **Profile** dropdown.
+Save the profile and follow [Configure subagents for an agent](../configuration/agents.md#configure-subagents-for-an-agent) to attach it to your main agent. External ACP agents appear with an `(ACP)` suffix in the **Profile** dropdown.

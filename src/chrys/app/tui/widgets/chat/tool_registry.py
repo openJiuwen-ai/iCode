@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Live tool group and sub-agent routing for chat transcripts.
+"""Live tool group and subagent routing for chat transcripts.
 
 Concurrency contract: in the live pipeline a tool's InvocationToolCallStart and
 InvocationToolCallResult are published from the tool's own invocation task
@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
 
 class ToolGroupRegistry:
-    """Own live tool groups, call-id routing, sub-agent links, and tool kinds."""
+    """Own live tool groups, call-id routing, subagent links, and tool kinds."""
 
     def __init__(
         self,
@@ -95,12 +95,12 @@ class ToolGroupRegistry:
 
     @property
     def sub_agent_widgets(self) -> dict[str, SubAgentToolCall]:
-        """Live invocation-id to sub-agent widget map."""
+        """Live invocation-id to subagent widget map."""
         return self._sub_agent_widgets
 
     @property
     def unlinked_sub_agents(self) -> dict[str, list[SubAgentToolCall]]:
-        """FIFO fallback queues for not-yet-linked sub-agent widgets."""
+        """FIFO fallback queues for not-yet-linked subagent widgets."""
         return self._unlinked_sub_agents
 
     @property
@@ -169,7 +169,7 @@ class ToolGroupRegistry:
         # them (cleared with the transcript in reset_for_clear).
         # Invocations whose parent tool call is still running stay live:
         # closing the group (intermediate prose between tool batches) must
-        # not orphan an in-flight sub-agent card — its progress and inner
+        # not orphan an in-flight subagent card — its progress and inner
         # tool events still route by invocation_id. The interrupt path marks
         # records cancelled before calling here (cancel_running_and_end_group),
         # so cancelled invocations retire as before.
@@ -189,7 +189,7 @@ class ToolGroupRegistry:
         """Cancel in-progress tools in every open group and close them, stopped at *stopped_at*, now if not given.
 
         Besides the current group, older groups can still hold running
-        records: ``end_group`` retains sub-agent invocations whose parent
+        records: ``end_group`` retains subagent invocations whose parent
         call is in flight, so after a mid-batch group split those parents
         live in an already-closed group. Stable discovery starts with the
         widget-identity ownership map. The call-id map is a secondary scan
@@ -255,7 +255,7 @@ class ToolGroupRegistry:
         # logical record before mounting. A result arriving during mount can
         # update the record immediately and the card picks it up afterward.
         # The continuation leaves routing alone: clear or a newer start may
-        # have changed it while the mount awaited. The sub-agent fallback
+        # have changed it while the mount awaited. The subagent fallback
         # queue belongs to the generation in which the group opened.
         self._tool_groups_by_call_id[call_id] = group
         if provider_hosted:
@@ -614,7 +614,7 @@ class ToolGroupRegistry:
         return self._sub_agent_widgets.get(invocation_id)
 
     def add_sub_agent_answer(self, agent_name: str, invocation_id: str, segment_id: str, text: str) -> None:
-        """Route one whole answer segment to one sub-agent transcript."""
+        """Route one whole answer segment to one subagent transcript."""
         widget = self._resolve_sub_agent(invocation_id)
         if widget is not None:
             activity = widget.add_answer(segment_id, text, profile_name=agent_name)
@@ -664,7 +664,7 @@ class ToolGroupRegistry:
                 )
 
     def update_sub_agent_tool_args(self, invocation_id: str, call_id: str, args: dict[str, Any]) -> None:
-        """Route nested argument snapshots to the owning sub-agent card."""
+        """Route nested argument snapshots to the owning subagent card."""
         widget = self._sub_agent_widgets.get(invocation_id)
         if widget is not None:
             widget.update_inner_tool_args(call_id, args)
@@ -681,7 +681,7 @@ class ToolGroupRegistry:
         metadata: dict[str, Any] | None = None,
         provider_status: str = "",
     ) -> None:
-        """Route nested lifecycle status to the owning sub-agent card."""
+        """Route nested lifecycle status to the owning subagent card."""
         widget = self._sub_agent_widgets.get(invocation_id)
         if widget is not None:
             widget.update_inner_tool_status(
@@ -704,7 +704,7 @@ class ToolGroupRegistry:
         snapshot_metadata: dict[str, Any] | None = None,
         provider_status: str = "",
     ) -> None:
-        """Route nested progress snapshots to the owning sub-agent card."""
+        """Route nested progress snapshots to the owning subagent card."""
         widget = self._sub_agent_widgets.get(invocation_id)
         if widget is not None:
             widget.update_inner_tool_progress(
@@ -716,7 +716,7 @@ class ToolGroupRegistry:
             )
 
     def add_sub_agent_compaction_start(self, agent_name: str, invocation_id: str, compaction_id: str) -> None:
-        """Route a Phase-4 compaction start line to the correct sub-agent card."""
+        """Route a Phase-4 compaction start line to the correct subagent card."""
         widget = self._resolve_sub_agent(invocation_id)
         if widget is not None:
             widget.add_compaction_start(compaction_id)
@@ -735,7 +735,7 @@ class ToolGroupRegistry:
         format_violation: str = "",
         failure_reason: str = "",
     ) -> None:
-        """Flip the compaction line on the matching sub-agent card."""
+        """Flip the compaction line on the matching subagent card."""
         widget = self._sub_agent_widgets.get(invocation_id)
         if widget is not None:
             widget.complete_compaction(
@@ -747,7 +747,7 @@ class ToolGroupRegistry:
             )
 
     def record_sub_agent_compaction_committed(self, invocation_id: str, compaction_id: str) -> None:
-        """Bump the compaction counter on the matching sub-agent card.
+        """Bump the compaction counter on the matching subagent card.
 
         Falls back to retired routing entries: the committed signal rides a
         detached task, so an interrupt can close the group before it lands
@@ -815,7 +815,7 @@ class ToolGroupRegistry:
         max_attempts: int,
         delay_seconds: int,
     ) -> None:
-        """Dispatch a sub-agent auto-retry banner to the correct card."""
+        """Dispatch a subagent auto-retry banner to the correct card."""
         widget = self._sub_agent_widgets.get(invocation_id)
         if widget is not None:
             widget.set_retry_attempt(message, attempt, max_attempts, delay_seconds)
@@ -836,7 +836,7 @@ class ToolGroupRegistry:
             self._set_sub_agent_action_required(widget, required=True)
 
     def sub_agent_answer_withdrawn(self, invocation_id: str, segment_ids: tuple[str, ...]) -> None:
-        """Withdraw the answer a sub-agent's retry dropped from its transcript and its latest activity."""
+        """Withdraw the answer a subagent's retry dropped from its transcript and its latest activity."""
         widget = self._sub_agent_widgets.get(invocation_id)
         if widget is not None and widget.withdraw_answer(segment_ids):
             group = self._sub_agent_owning_group(widget)

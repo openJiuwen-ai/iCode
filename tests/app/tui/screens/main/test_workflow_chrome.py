@@ -361,7 +361,7 @@ async def test_workflow_frame_and_controls_center_after_resize(tmp_path: Path, m
 
 
 @pytest.mark.parametrize(
-    "chat_tab", ["tab-workspace", "tab-toc", "tab-sub-agents", "tab-tasks", "tab-context", "tab-debug"]
+    "chat_tab", ["tab-workspace", "tab-toc", "tab-subagents", "tab-tasks", "tab-context", "tab-debug"]
 )
 async def test_workflow_sidebar_hides_chat_tabs_and_restores_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chat_tab: str
@@ -381,7 +381,7 @@ async def test_workflow_sidebar_hides_chat_tabs_and_restores_selection(
         await wait_for(lambda: tabs.active == expected and tabs.get_pane(expected).display, pilot=pilot)
         assert not tabs.get_pane("tab-workspace").display
         assert not tabs.get_pane("tab-toc").display
-        assert not tabs.get_pane("tab-sub-agents").display
+        assert not tabs.get_pane("tab-subagents").display
         assert not tabs.get_pane("tab-tasks").display
         assert not tabs.get_pane("tab-context").display
         assert [tab.label_text for tab in tabs.query_one(Tabs).query(Tab) if tab.display] == [
@@ -400,7 +400,7 @@ async def test_workflow_sidebar_hides_chat_tabs_and_restores_selection(
         await switch_mode(main, pilot)
         await wait_for(lambda: tabs.active == chat_tab and tabs.get_pane(chat_tab).display, pilot=pilot)
         assert tabs.get_tab("tab-toc").display and tabs.get_tab("tab-tasks").display
-        assert tabs.get_tab("tab-sub-agents").display
+        assert tabs.get_tab("tab-subagents").display
         assert tabs.get_tab("tab-context").display
         assert not tabs.query_one(Tabs).can_focus
 

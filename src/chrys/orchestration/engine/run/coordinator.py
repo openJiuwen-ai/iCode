@@ -489,7 +489,7 @@ class TurnCoordinator:
                 return False
 
             # A run is in-flight — FSM covers RUNNING, PENDING_RETRY, and
-            # AWAITING_SUB_AGENTS (parent task pinned on a sub-agent's
+            # AWAITING_SUB_AGENTS (parent task pinned on a subagent's
             # ``pending_decision`` future). Gate on the FSM so the intent
             # travels with the state contract, not with the executor's
             # ``_running`` implementation detail — a new state that should
@@ -789,8 +789,8 @@ class TurnCoordinator:
     async def on_user_interrupt(self, event: UserInterrupt) -> None:
         """Handle user interrupt.
 
-        Cascades to every live sub-agent controller first so paused
-        sub-agents resolve via the cascade-abort branch (otherwise their
+        Cascades to every live subagent controller first so paused
+        subagents resolve via the cascade-abort branch (otherwise their
         ``pending_decision`` future would keep their ``_invoke``
         coroutine pinned forever and the subsequent task cancel below
         would leak). The interrupt is bound to the exact run task before that
@@ -826,7 +826,7 @@ class TurnCoordinator:
             # Latched for the run task before any wait: a pass not yet running never starts, and
             # one a steer gives up meanwhile (its cause stays STEER) ends the turn instead of going on.
             self._turn_state.lease.request_pre_executor_interrupt(interrupt_task)
-            # Invalidate the active parent pass synchronously BEFORE awaiting sub-agent cascade,
+            # Invalidate the active parent pass synchronously BEFORE awaiting subagent cascade,
             # preserving any already-latched STEER cause while blocking all descendant commits.
             executor.backend.invalidate_active(AbortCause.USER_CANCEL.value)
         if self._current.loaded is not None and self._current.loaded.sub_agent_tools is not None:
@@ -1357,7 +1357,7 @@ class TurnCoordinator:
         await sub_agent_coordination.on_sub_agent_abort(self._current, event)
 
     async def on_sub_agent_paused(self, event: InvocationPaused) -> None:
-        """Track a newly paused sub-agent and drive FSM / marker.
+        """Track a newly paused subagent and drive FSM / marker.
 
         Idempotent on the paused set — if the same id arrives twice
         (controller re-publishes after retry exhaustion, for example)
@@ -1368,7 +1368,7 @@ class TurnCoordinator:
         before the parent's task was cancelled and ``_post_run`` ran),
         drop the event silently rather than re-inserting a marker on top
         of an already-terminal ``interrupted``/``error`` marker.  The
-        parent invariant ("parent run ends only after all sub-agents
+        parent invariant ("parent run ends only after all subagents
         resolve") should make this unreachable, but defense in depth
         keeps history well-formed if that invariant ever breaks.
         """
@@ -1382,7 +1382,7 @@ class TurnCoordinator:
     ) -> None:
         """Common handler — retry/abort/cascade all remove the invocation from the paused set.
 
-        FSM transitions only on the N→0 edge (last paused sub-agent
+        FSM transitions only on the N→0 edge (last paused subagent
         resolved).  Marker is updated or stripped accordingly.
         """
         await sub_agent_coordination.on_sub_agent_unpaused(

@@ -191,7 +191,7 @@ async def build_agent(
     succeeds. A failure closes both candidate resource groups before escaping.
     """
     if profile.acp is not None:
-        raise ValueError(f"ACP profile {profile.name!r} is sub-agent-only and cannot be launched as the main agent")
+        raise ValueError(f"ACP profile {profile.name!r} is subagent-only and cannot be launched as the main agent")
 
     batch_counter = ResponseBatchCounter()
     intermediate_texts: dict[int, str] = {}
@@ -419,7 +419,7 @@ async def build_agent(
             # `icode run` holds a reply's text until it knows whether it is the final answer; the TUI and ACP stream it.
             shows_answer_text=session.surface is not SessionSurface.CLI,
             include_managed_skills=session.surface in (SessionSurface.CLI, SessionSurface.TUI),
-            # Only the TUI's chat cards show a sub-agent's answer text; `icode run` and ACP show none of it.
+            # Only the TUI's chat cards show a subagent's answer text; `icode run` and ACP show none of it.
             sub_agent_shows_answer_text=session.surface not in (SessionSurface.CLI, SessionSurface.ACP),
             pause_failed_sub_agents=session.pause_failed_sub_agents,
             async_subagents=session.async_subagents,

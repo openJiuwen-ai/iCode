@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Context variables shared between sub-agent event middleware and tools."""
+"""Context variables shared between subagent event middleware and tools."""
 
 from __future__ import annotations
 
@@ -12,19 +12,19 @@ from typing import Any
 SUB_AGENT_RESULT_COMMIT_CALLBACK_KEY = "_chrys_sub_agent_result_commit_callback"
 SUB_AGENT_TRANSCRIPT_FINAL_TEXT_METADATA_KEY = "sub_agent_transcript_final_text"
 SUB_AGENT_PROGRESS_METADATA_KEY = "sub_agent_progress"
-"""Parent result metadata: the sub-agent run's final counters (:class:`SubAgentProgressTotals`)."""
+"""Parent result metadata: the subagent run's final counters (:class:`SubAgentProgressTotals`)."""
 
-# Carries the parent tool call id into the sub-agent tool body. Tool event
-# middleware sets it before invoking KIND_SUB_AGENT tools; the sub-agent tool
+# Carries the parent tool call id into the subagent tool body. Tool event
+# middleware sets it before invoking KIND_SUB_AGENT tools; the subagent tool
 # reads it when emitting InvocationStarted.
 sub_agent_parent_call_id: ContextVar[str] = ContextVar("sub_agent_parent_call_id", default="")
 
 
 @dataclass(frozen=True, slots=True)
 class SubAgentProgressTotals:
-    """A sub-agent run's final counters: the ones its card shows live, kept with the parent result.
+    """A subagent run's final counters: the ones its card shows live, kept with the parent result.
 
-    A restored session has no live progress to show, so its sub-agent cards
+    A restored session has no live progress to show, so its subagent cards
     read these back from the persisted parent result.
     """
 
@@ -70,7 +70,7 @@ class SubAgentProgressTotals:
 
 @dataclass(slots=True)
 class SubAgentParentResultMetadata:
-    """Mutable parent-call metadata populated by sub-agent tool invocations."""
+    """Mutable parent-call metadata populated by subagent tool invocations."""
 
     parent_provider_call_id: str = ""
     parent_event_call_id: str = ""

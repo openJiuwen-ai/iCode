@@ -185,7 +185,7 @@ def session_group(node: dict[str, Any]) -> str:
     if node.get("exports", {}).get("runtime") != "session":
         return ""
     consumer = node["consumer"]
-    # Only a direct chat binding has one hop. Native sub-agent mounts name the child in the root.
+    # Only a direct chat binding has one hop. Native subagent mounts name the child in the root.
     hops = node["path"]["hops"]
     if len(hops) != 1 or not consumer.startswith("chat:") or "/sub_agents:" in consumer:
         return ""
@@ -569,7 +569,7 @@ def prepare_profiles(
         sub = catalog.private_agents.get(consumer) if ":agent/" in name else agents.get(name)
         if not sub:
             if ":agent/" in name:
-                raise ValueError("A bound sub-agent is unavailable.")
+                raise ValueError("A bound subagent is unavailable.")
             continue
         if sub.acp is not None:
             continue

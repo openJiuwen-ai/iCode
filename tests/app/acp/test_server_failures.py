@@ -415,7 +415,7 @@ async def test_a_failed_sub_agent_pauses_only_for_a_client_that_declares_it_answ
         await wait_for(
             lambda: server.notifications("chrys/sub_agent_paused") or turn.done(),
             timeout=ENGINE_TURN_TIMEOUT,
-            description="the failed sub-agent paused",
+            description="the failed subagent paused",
         )
         # Paused, it waits for the client's answer: the turn is still running.
         assert not turn.done()

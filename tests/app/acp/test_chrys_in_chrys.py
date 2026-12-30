@@ -1213,7 +1213,7 @@ async def test_chrys_acp_sub_agent_bridges_card_permission_question_result_and_u
                 diagnostic = Path(pauses[-1].diagnostic_path).read_text(encoding="utf-8", errors="replace")
             assert not pauses, f"{pauses[-1].last_error}\n{diagnostic}"
             await engine.wait_for_run_task()
-            await wait_for(lambda: card.status == "complete", description="completed nested sub-agent card")
+            await wait_for(lambda: card.status == "complete", description="completed nested subagent card")
 
             results = [
                 event

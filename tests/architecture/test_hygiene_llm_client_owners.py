@@ -25,7 +25,7 @@ _LLM_CLIENT_OWNER_ALLOWLIST = {
         "the build's PreparedAgent (prepared.own_or_release)"
     ),
     "src/chrys/orchestration/sub_agents/tools.py::SubAgentTools._prepare._acquire": (
-        "the sub-agent build's PreparedAgent (prepared.own_or_release)"
+        "the subagent build's PreparedAgent (prepared.own_or_release)"
     ),
     "src/chrys/orchestration/workflows/agent_node_build.py::_build_kernel_node": (
         "the node attempt's Conversation (conversation.own_or_release)"

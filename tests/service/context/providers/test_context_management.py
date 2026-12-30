@@ -100,7 +100,7 @@ class TestBeforeRun:
         # Compaction + cross-turn compression awareness
         assert "compaction and compression" in text.lower()
         assert "LAST_WORDS" in text
-        assert "sub-agent" in text
+        assert "subagent" in text
         # Must not leak context management details to the user
         assert "silently" in text
         # The platform compacts by itself: no usage figure tells the model to fold.

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""The ``sub_agents`` catalog: the tip naming the sub-agents the agent can delegate to."""
+"""The ``sub_agents`` catalog: the tip naming the subagents the agent can delegate to."""
 
 from __future__ import annotations
 
@@ -11,25 +11,25 @@ if TYPE_CHECKING:
 
 
 class SubAgentsSource:
-    """The sub-agent tip one middleware offers."""
+    """The subagent tip one middleware offers."""
 
     name = "sub_agents"
     """The catalog's record name."""
-    withdrawn = "No sub-agents are available to the current agent; earlier sub-agent tips no longer apply."
-    """Replaces the tip once the current agent has no sub-agents."""
+    withdrawn = "No subagents are available to the current agent; earlier subagent tips no longer apply."
+    """Replaces the tip once the current agent has no subagents."""
 
     def __init__(self, sub_agent_names: Sequence[str] | None) -> None:
         self._sub_agent_names = sub_agent_names
 
     def snapshot(self) -> str | None:
-        """The tip naming the sub-agents available for delegation, or None without any."""
+        """The tip naming the subagents available for delegation, or None without any."""
         if not self._sub_agent_names:
             return None
         if isinstance(self._sub_agent_names, str):
             return self._sub_agent_names
         names = ", ".join(f"`{n}`" for n in self._sub_agent_names)
         return (
-            f"TIP: Sub-agents are available ({names}). Delegate only a scoped task whose "
+            f"TIP: Subagents are available ({names}). Delegate only a scoped task whose "
             "benefit outweighs coordination; handle routine lookups directly. "
             "High context usage alone does not require delegation."
         )

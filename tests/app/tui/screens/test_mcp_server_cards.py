@@ -715,7 +715,7 @@ async def test_save_failing_on_another_agent_unfolds_no_card() -> None:
 
 
 async def test_save_unfolds_a_card_of_the_agent_a_rename_retargeted() -> None:
-    # Renaming the sub-agent it calls makes this agent's draft part of the saved-draft check.
+    # Renaming the subagent it calls makes this agent's draft part of the saved-draft check.
     registry = _two_agent_registry(
         _servers("strasse", "Straße"), sub_agents=SubAgentsConfig(agents=[SubAgentRef(profile="other-agent")])
     )

@@ -97,7 +97,7 @@ class RequestHeaders:
 
     *use_route_session_context* makes the per-invocation route-session
     ContextVars win over the client's own session ids, for clients that
-    several sub-agent invocations share.
+    several subagent invocations share.
     """
 
     session_id: str | None = None

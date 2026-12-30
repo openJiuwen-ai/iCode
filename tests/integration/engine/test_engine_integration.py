@@ -816,10 +816,10 @@ async def test_chrys_engine_with_tool_calls(agent_engine, monkeypatch: pytest.Mo
 
 
 # ---------------------------------------------------------------------------
-# Sub-agent Phase 4 wiring (regression): SubAgentTools.register must bind
-# a LAST_WORDS generator + SystemReminderMiddleware onto the sub-agent's
+# Subagent Phase 4 wiring (regression): SubAgentTools.register must bind
+# a LAST_WORDS generator + SystemReminderMiddleware onto the subagent's
 # compaction strategy.  Without these bindings Phase 4's ``have_note``
-# guard is always False and the sub-agent silently blows past the context
+# guard is always False and the subagent silently blows past the context
 # limit when its tool-loop accumulates too much data.
 # ---------------------------------------------------------------------------
 
@@ -873,9 +873,9 @@ async def test_sub_agent_register_wires_phase4_collaborators() -> None:
         strategy = tools._context_managers["explore"].compaction_strategy
         # Phase 4 collaborators must be bound — not None.
         assert strategy._reminder_middleware is not None, (
-            "Sub-agent compaction strategy has no reminder_middleware — Phase 4 would silently no-op"
+            "Subagent compaction strategy has no reminder_middleware — Phase 4 would silently no-op"
         )
-        assert strategy._last_words_generator is not None, "Sub-agent compaction strategy has no last_words_generator"
+        assert strategy._last_words_generator is not None, "Subagent compaction strategy has no last_words_generator"
         assert isinstance(strategy._last_words_generator, LastWordsGenerator)
         # The LAST_WORDS state must be the one the chain's reminder
         # middleware renders, so the strategy's updates surface on the next
@@ -888,12 +888,12 @@ async def test_sub_agent_register_wires_phase4_collaborators() -> None:
 
 @pytest.mark.asyncio
 async def test_sub_agent_phase4_drops_groups_with_generated_note() -> None:
-    """End-to-end: with collaborators wired, a sub-agent compaction strategy
+    """End-to-end: with collaborators wired, a subagent compaction strategy
     actually drops current-turn groups during Phase 4.
 
-    Mirrors the single-turn sub-agent scenario from test_compaction, but
+    Mirrors the single-turn subagent scenario from test_compaction, but
     drives it through the exact wiring path that SubAgentTools.register
-    sets up — catching a regression where the sub-agent path forgets to
+    sets up — catching a regression where the subagent path forgets to
     bind one of the collaborators.
     """
     from chrys.foundation.config.settings import Settings
@@ -908,7 +908,7 @@ async def test_sub_agent_phase4_drops_groups_with_generated_note() -> None:
     )
 
     # Use the default CompactionConfig (compaction enabled) so the
-    # sub-agent's ContextManager builds a strategy with compaction_enabled=True.
+    # subagent's ContextManager builds a strategy with compaction_enabled=True.
     profile = AgentProfile(
         name="Explore",
         instructions="Search.",
@@ -976,7 +976,7 @@ async def test_sub_agent_phase4_drops_groups_with_generated_note() -> None:
         changed = await strategy(msgs)
         assert changed
         assert any(m.additional_properties.get(EXCLUDE_REASON_KEY) == "current_turn_drop" for m in msgs), (
-            "Sub-agent Phase 4 failed to drop current-turn tool calls"
+            "Subagent Phase 4 failed to drop current-turn tool calls"
         )
         # User message must be preserved.
         assert not msgs[0].additional_properties.get(EXCLUDED_KEY, False)

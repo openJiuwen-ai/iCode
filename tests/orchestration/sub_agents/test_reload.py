@@ -2,14 +2,14 @@
 
 """Tests for the reload-recovery path: drain paused records + inject error tool-results.
 
-On session reload, any sub-agent that was paused in the previous session
+On session reload, any subagent that was paused in the previous session
 has a serialized record under ``{session_dir}/sub_agents/pending/*.json``
 or the legacy ``{session_dir}/sub_agents/*.json`` path, but no live
 controller to resume.  The engine's strategy is to:
 
 1. :meth:`SubAgentSessionArtifactService.drain_paused_records` — load every valid record
 2. :meth:`SessionHistoryManager.inject_error_results_for_sub_agents` —
-   append a synthetic ``Error:`` tool-result for each dangling sub-agent
+   append a synthetic ``Error:`` tool-result for each dangling subagent
    function_call, matched to records by ``tool_name`` in appearance order
 3. Publish a ``Warning`` so the user sees what was discarded (engine-level,
    not tested here)
@@ -300,7 +300,7 @@ def test_inject_appends_error_result_matched_by_tool_name(tmp_path):
     result = tool_msg.contents[0]
     assert result.type == "function_result"
     assert result.call_id == "call-1"
-    assert "Error: sub-agent 'Explore'" in result.result
+    assert "Error: subagent 'Explore'" in result.result
     assert "whoops" in result.result
 
 
@@ -323,11 +323,11 @@ def test_inject_neutralizes_surrogate_last_error_for_provider_encode(tmp_path):
     result.encode("utf-8")
     assert "\udcff" not in result
     assert "\udcfe" not in result
-    assert "Error: sub-agent 'Explore'" in result
+    assert "Error: subagent 'Explore'" in result
 
 
 def test_inject_handles_dangling_call_with_no_matching_record(tmp_path):
-    """Dangling sub-agent call with no persisted record still gets a generic error."""
+    """Dangling subagent call with no persisted record still gets a generic error."""
     h = _history_with_dangling_call("Explore", "call-1")
     injected = h.inject_error_results_for_sub_agents([], {"Explore"})
     assert injected == 1
@@ -381,7 +381,7 @@ def test_inject_previous_duplicate_call_id_does_not_resolve_current_call(tmp_pat
 
 
 def test_inject_skips_non_sub_agent_tools(tmp_path):
-    """Dangling calls for non-sub-agent tools are left alone (trim path handles them)."""
+    """Dangling calls for non-subagent tools are left alone (trim path handles them)."""
     h = _history_with_dangling_call("write_file", "call-1")
     injected = h.inject_error_results_for_sub_agents([{"tool_name": "write_file", "last_error": "x"}], {"Explore"})
     assert injected == 0
@@ -418,7 +418,7 @@ def test_inject_pairs_multiple_records_by_order(tmp_path):
 
 
 def test_inject_handles_multiple_calls_on_one_assistant_message(tmp_path):
-    """Two parallel sub-agent calls in one assistant message → two tool results
+    """Two parallel subagent calls in one assistant message → two tool results
     inserted consecutively right after the assistant message."""
     h = SessionHistoryManager()
     parallel = Message(
@@ -524,7 +524,7 @@ def test_inject_duplicate_parent_provider_call_id_is_ambiguous_and_generic(tmp_p
     assert injected == 1
     result = h.messages[2].contents[0]
     assert (
-        result.result == "Error: sub-agent 'Explore' was paused when the session was saved; state discarded on reload."
+        result.result == "Error: subagent 'Explore' was paused when the session was saved; state discarded on reload."
     )
     assert "_chrys_tool_result_metadata" not in result.additional_properties
     assert SUB_AGENT_RESTORE_CONSUMED_KEY not in records[0]
@@ -600,7 +600,7 @@ def test_inject_no_op_when_empty_tool_name_set(tmp_path):
 
 
 def test_inject_repairs_dangling_call_from_registry_with_no_records(tmp_path):
-    """A dangling sub-agent call is repaired from the live tool registry even
+    """A dangling subagent call is repaired from the live tool registry even
     when drain returned ZERO records (the over-cap/corrupt drop path).
 
     This is the mechanism the restore handler relies on: it now passes the
@@ -616,7 +616,7 @@ def test_inject_repairs_dangling_call_from_registry_with_no_records(tmp_path):
 
 
 def test_inject_repairs_kind_marked_call_with_empty_records_and_registry(tmp_path):
-    """A persisted sub-agent call is repaired by its OWN _chrys_tool_kind marker
+    """A persisted subagent call is repaired by its OWN _chrys_tool_kind marker
     even when BOTH the drained records AND the live registry are empty.
 
     Failure mode this pins: drain lost every record (over-cap/corrupt) AND the
@@ -640,7 +640,7 @@ def test_inject_repairs_kind_marked_call_with_empty_records_and_registry(tmp_pat
 
 
 def test_inject_ignores_non_sub_agent_call_with_empty_candidates(tmp_path):
-    """A plain (non-sub-agent) dangling call is NOT repaired when records and
+    """A plain (non-subagent) dangling call is NOT repaired when records and
     registry are empty — kind-based detection must not over-inject."""
     h = SessionHistoryManager()
     call = Content.from_function_call("call-1", "write_file", arguments={})
@@ -671,7 +671,7 @@ def test_inject_scan_never_slices_history_tail(tmp_path):
 
     ``_immediate_tool_result_call_ids`` used to do ``messages[assistant_idx+1:]``
     once per assistant across two passes — Θ(N²) copying. Since r7 lifecycle
-    calls inject on EVERY restore (even sessions with no dangling sub-agent
+    calls inject on EVERY restore (even sessions with no dangling subagent
     calls), that quadratic runs every time. Pin it: zero slice reads over the
     whole scan of a fully-resolved alternating history.
     """
@@ -808,7 +808,7 @@ def test_inject_places_repair_before_history_markers() -> None:
         "assistant",
         [Content.from_function_call("call-1", "Explore", arguments={})],
     )
-    awaiting_marker = Message("assistant", ["Awaiting 1 sub-agent"])
+    awaiting_marker = Message("assistant", ["Awaiting 1 subagent"])
     awaiting_marker.additional_properties[HistoryMarkerKind.KEY] = HistoryMarkerKind.AWAITING_SUB_AGENTS
     turn_marker = Message("assistant", [""])
     turn_marker.additional_properties[HistoryMarkerKind.KEY] = HistoryMarkerKind.TURN
@@ -959,7 +959,7 @@ def test_inject_embedded_result_resolves_call_without_duplicate():
 
 
 def test_inject_empty_id_sub_agent_call_repaired():
-    """An empty-id dangling sub-agent call is visible to recovery."""
+    """An empty-id dangling subagent call is visible to recovery."""
     messages = [Message("user", ["go"]), Message("assistant", [_sub_call("")])]
     h = _bound_history(messages)
     injected = h.inject_error_results_for_sub_agents([], {"Explore"})

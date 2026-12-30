@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""A restored session's sub-agent cards show the counters their live cards showed."""
+"""A restored session's subagent cards show the counters their live cards showed."""
 
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
 
 
 def _counters(main: object) -> dict[str, str]:
-    """Each sub-agent card's counters line, by the prompt it was given."""
+    """Each subagent card's counters line, by the prompt it was given."""
     return {card._task_prompt: card._render_subtitle() for card in main.query(SubAgentToolCall)}  # type: ignore[attr-defined]
 
 

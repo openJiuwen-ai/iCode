@@ -255,7 +255,7 @@ ACP_EXTENSION_NOTIFICATIONS: tuple[str, ...] = (
 # The version of the Chrys extension surface itself. It changes when the
 # meaning of a declared method or notification changes incompatibly, not when
 # one is added — a client gates on presence per name.
-# 2: a failed sub-agent pauses only for a client that declares
+# 2: a failed subagent pauses only for a client that declares
 #    ``subAgentPause`` in its handshake (see _declares_sub_agent_pause).
 ACP_EXTENSION_API_VERSION = 2
 
@@ -265,7 +265,7 @@ ACP_EXTENSION_API_VERSION = 2
 _RESUME_TOOL_CARD_TIMEOUT_SECONDS = 5.0
 
 
-# Sub-agent tool-result metadata keys whose values carry whole file contents.
+# Subagent tool-result metadata keys whose values carry whole file contents.
 _FILE_SNAPSHOT_KEY = "file_snapshot"
 _SHELL_FILE_SNAPSHOTS_KEY = "shell_file_snapshots"
 _SHELL_FILE_SNAPSHOTS_OMITTED_KEY = "shell_file_snapshots_omitted"
@@ -279,7 +279,7 @@ _MAX_SHELL_SNAPSHOT_SUMMARY_BYTES = 256 * 1024
 
 
 def _sub_agent_result_metadata(metadata: Mapping[str, Any]) -> dict[str, JsonValue]:
-    """Project a sub-agent tool result's metadata for the ACP wire.
+    """Project a subagent tool result's metadata for the ACP wire.
 
     File contents stay in-process: both sides of every edited file would ride
     every result to every client. The operation, hashes and skip reasons still
@@ -477,7 +477,7 @@ class ChrysAcpServer:
             and client_info.name == "chrys"
             and (not isinstance(chrys_meta, dict) or chrys_meta.get("humanOnlyPermission") is not True)
         )
-        # Only a client that answers a paused sub-agent's sub_agent/retry or
+        # Only a client that answers a paused subagent's sub_agent/retry or
         # sub_agent/abort may be left waiting on one; any other would wait forever.
         self._manager.pause_failed_sub_agents = _declares_sub_agent_pause(client_capabilities)
         if self._client is not None:
@@ -2035,7 +2035,7 @@ class ChrysAcpServer:
             return True
         if isinstance(event, InvocationEvent) and event.origin.kind != "sub_agent":
             return False
-        # Sub-agent events are dual-path (like UsageUpdate): the Chrys extension
+        # Subagent events are dual-path (like UsageUpdate): the Chrys extension
         # notification carries the rich nested detail, and returning False lets
         # AcpEventBridge also project standard `session/update` tool-call progress
         # onto the parent tool call — so standard-only clients aren't regressed.
@@ -3186,7 +3186,7 @@ def _diff_entry_payload(entry: DiffFileEntry) -> dict[str, Any]:
 
 
 def _declares_sub_agent_pause(capabilities: acp_schema.ClientCapabilities | None) -> bool:
-    """Whether the client's handshake says it answers paused sub-agents: ``_meta.chrys.subAgentPause: true``."""
+    """Whether the client's handshake says it answers paused subagents: ``_meta.chrys.subAgentPause: true``."""
     meta = capabilities.field_meta if capabilities is not None else None
     chrys = meta.get("chrys") if isinstance(meta, dict) else None
     return isinstance(chrys, dict) and chrys.get("subAgentPause") is True

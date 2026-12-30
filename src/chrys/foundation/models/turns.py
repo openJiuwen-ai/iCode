@@ -12,7 +12,7 @@ must never open a turn:
 - **Continuation** (``HistoryMarkerKind.CONTINUATION_KEY``): the synthetic
   ``"continue"`` nudge the orchestration sends to resume an interrupted run.  Never
   user-authored; normally removed post-run.
-- **Sub-agent notice** (``HistoryMarkerKind.SUB_AGENT_NOTICE_KEY``): a report
+- **Subagent notice** (``HistoryMarkerKind.SUB_AGENT_NOTICE_KEY``): a report
   or reminder delivered to the parent while its current turn is in progress.
 
 Design rule: turn-boundary resolution and injected/continue classification go

@@ -372,7 +372,7 @@ async def test_phase4_noop_when_collaborators_unbound() -> None:
     """When the strategy has no reminder middleware and no generator,
     Phase 4 must not silently drop current-turn work.
 
-    This is the scenario the sub-agent path fell into before the fix —
+    This is the scenario the subagent path fell into before the fix —
     without collaborators ``have_note`` is False and the ``if have_note:``
     guard must prevent any exclusions.
     """

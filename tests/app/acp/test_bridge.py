@@ -508,7 +508,7 @@ def test_bridge_sub_agent_failed_status_keeps_parent_running_and_preserves_parti
 
 
 def test_bridge_sub_agent_hosted_blocks_survive_later_notes_until_parent_result() -> None:
-    # All sub-agent notes replace the same parent card's content collection:
+    # All subagent notes replace the same parent card's content collection:
     # accumulated hosted blocks must ride every later note (paused, stats)
     # and the final parent result, then be dropped with the invocation.
     bridge = AcpEventBridge()
@@ -593,7 +593,7 @@ def test_bridge_sub_agent_hosted_blocks_survive_later_notes_until_parent_result(
 
 
 def test_bridge_sub_agent_blocks_do_not_leak_across_reused_parent_call_ids() -> None:
-    # call_ids are per-run counters, so two concurrent sub-agents can share a
+    # call_ids are per-run counters, so two concurrent subagents can share a
     # parent call_id; notes, the final projection, and cleanup must all key on
     # the invocation, never the parent call_id.
     bridge = AcpEventBridge()
@@ -687,9 +687,9 @@ def test_bridge_metadata_less_sibling_result_does_not_drop_reused_parent_call_id
         )
     )
 
-    # A non-sub-agent sibling can legally reuse the parent call_id.  With no
+    # A non-subagent sibling can legally reuse the parent call_id.  With no
     # exact invocation metadata, the bridge must fail closed rather than guess
-    # ownership and tear down the live sub-agent.
+    # ownership and tear down the live subagent.
     bridge.updates_for_event(
         InvocationToolCallResult(
             tool_name="shell", call_id="c1", result="ok", origin=InvocationOrigin("turn", "", "turn-test", None)
@@ -1185,9 +1185,9 @@ def test_bridge_folds_sub_agent_updates_into_parent_tool_call() -> None:
 @pytest.mark.parametrize(
     ("result", "note"),
     [
-        ("\n  first line\nsecond line", "Sub-agent Explore completed tool read_file: first line"),
-        ("x" * 500, "Sub-agent Explore completed tool read_file: " + "x" * 159 + "…"),
-        ("", "Sub-agent Explore completed tool read_file."),
+        ("\n  first line\nsecond line", "Subagent Explore completed tool read_file: first line"),
+        ("x" * 500, "Subagent Explore completed tool read_file: " + "x" * 159 + "…"),
+        ("", "Subagent Explore completed tool read_file."),
     ],
 )
 def test_a_nested_tool_result_shows_only_its_first_line_on_the_parent_card(result: str, note: str) -> None:

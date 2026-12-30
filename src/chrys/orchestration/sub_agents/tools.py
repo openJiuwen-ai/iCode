@@ -1,12 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""SubAgentTools — manages sub-agent instances and concurrency control.
+"""SubAgentTools — manages subagent instances and concurrency control.
 
-Creates FunctionTool wrappers around sub-agents so the parent agent can
+Creates FunctionTool wrappers around subagents so the parent agent can
 delegate tasks via tool calls.  Enforces two levels of concurrency limits:
 
-- **Global**: ``max_total_concurrency`` caps total active sub-agent calls.
-- **Per-agent**: ``SubAgentRef.max_concurrency`` caps calls to a single sub-agent.
+- **Global**: ``max_total_concurrency`` caps total active subagent calls.
+- **Per-agent**: ``SubAgentRef.max_concurrency`` caps calls to a single subagent.
 
 When either limit is exceeded, the tool returns an error string immediately
 rather than blocking.
@@ -186,12 +186,12 @@ _ACP_AUDIT_ATTEMPT_ITEMS = 50
 
 
 def _execution_note(per_agent_max: int, max_total: int) -> str:
-    """Describe execution and concurrency limits for either sub-agent backend."""
+    """Describe execution and concurrency limits for either subagent backend."""
     return (
         f"\n(Concurrency limits: max {per_agent_max} concurrent calls to this tool, "
-        f"max {max_total} concurrent sub-agent calls total. "
+        f"max {max_total} concurrent subagent calls total. "
         "Exceeding either limit returns an error.)\n"
-        "This call waits for the sub-agent's result. Calls in the same response are dispatched "
+        "This call waits for the subagent's result. Calls in the same response are dispatched "
         "together with no guaranteed execution order. The calling agent resumes only after the entire "
         "batch returns. Calls that depend on this result or could conflict through shared state must go "
         "in a later response. No asynchronous task handle is provided."
@@ -279,7 +279,7 @@ async def _finish_cancellation_cleanup(awaitable: Coroutine[Any, Any, None]) -> 
     try:
         task.result()
     except Exception:
-        logger.debug("sub-agent cancellation finalization failed", exc_info=True)
+        logger.debug("subagent cancellation finalization failed", exc_info=True)
 
 
 def _acp_stderr_path(
@@ -381,12 +381,12 @@ class SubAgentTools:
         self._session_dir = session_dir
         self._on_sub_agent_usage = on_sub_agent_usage
         self._on_side_call_usage = on_side_call_usage
-        # Awaited before ``_invoke`` returns so the sub-agent's final
+        # Awaited before ``_invoke`` returns so the subagent's final
         # ``UsageUpdate`` — queued on the parent engine's
         # ``_usage_publish_tail`` via ``_track_usage_publish`` — is delivered
         # before the parent's ``InvocationToolCallResult``.  Without this, a slow
         # subscriber can let the parent tool result overtake the trailing
-        # sub-agent usage event.
+        # subagent usage event.
         self._drain_parent_usage_publishes = drain_parent_usage_publishes
         self._parent_approval = parent_approval
         self._mutation_tracker = mutation_tracker
@@ -431,7 +431,7 @@ class SubAgentTools:
         self._tool_kinds: dict[str, dict[str, str]] = {}  # tool_name → {fn_name → kind}
         self._display_names: dict[str, str] = {}  # tool_name → human-readable agent name
         self._tools: list[ProfileTool] = []
-        # Live ApprovalMiddleware instances for in-flight sub-agent runs.
+        # Live ApprovalMiddleware instances for in-flight subagent runs.
         # Mid-run mode switches must propagate into these so subsequent tool
         # calls within the same run pick up the new mode.
         self._live_approvals: list[ApprovalMiddleware] = []
@@ -463,15 +463,15 @@ class SubAgentTools:
         initialization: AgentInitialization | None = None,
         on_initialization_progress: Callable[[str, str, str], Awaitable[None]] | None = None,
     ) -> None:
-        """Build a sub-agent from a profile and register it as a tool.
+        """Build a subagent from a profile and register it as a tool.
 
         ``fallback_profile`` is the parent agent's resolved
-        ``ModelProfile`` — used when this sub-agent's
+        ``ModelProfile`` — used when this subagent's
         ``profile.model.profile_id`` is empty or references a deleted
-        profile.  Sub-agents with their own model binding use that profile;
-        unbound sub-agents inherit the parent's resolved profile.  The
+        profile.  Subagents with their own model binding use that profile;
+        unbound subagents inherit the parent's resolved profile.  The
         command-line ``--model`` flag changes only the active fallback model,
-        so it does not replace sub-agent model bindings.
+        so it does not replace subagent model bindings.
         """
         if initialization is None:
             async with initialize_dependencies(self._mcp_cache) as scoped:
@@ -510,18 +510,18 @@ class SubAgentTools:
         on_initialization_progress: Callable[[SubAgentRef, str, str, str], Awaitable[None]] | None = None,
         on_registered: Callable[[SubAgentRef], Awaitable[None]] | None = None,
     ) -> None:
-        """Prepare every sub-agent at once, then register them in the declared order.
+        """Prepare every subagent at once, then register them in the declared order.
 
-        Preparation is where a sub-agent waits on anything outside the process — its MCP
+        Preparation is where a subagent waits on anything outside the process — its MCP
         servers, its skills folders, its model client.  Overlapping those waits keeps one
-        slow server from holding back sub-agents that do not use it; *initialization* is
-        what makes the sub-agents that do use it share one attempt and one skills scan,
+        slow server from holding back subagents that do not use it; *initialization* is
+        what makes the subagents that do use it share one attempt and one skills scan,
         so a server that fails costs one wait and one warning rather than one per
-        sub-agent that asks for it.  Without one, the batch opens its own.  Installing
+        subagent that asks for it.  Without one, the batch opens its own.  Installing
         the results keeps the declared order: the tool list the parent's model sees must
-        not depend on which sub-agent happened to finish first.
+        not depend on which subagent happened to finish first.
 
-        ``on_initialization_progress`` reports a sub-agent's own MCP and skills stages,
+        ``on_initialization_progress`` reports a subagent's own MCP and skills stages,
         tagged with its ref.  ``on_registered`` runs as each record is ready, before any
         of them is installed.  A failure propagates as that same exception, never a
         group: the other preparations are cancelled and drained first, and every record
@@ -609,7 +609,7 @@ class SubAgentTools:
         initialization: AgentInitialization,
         on_initialization_progress: Callable[[str, str, str], Awaitable[None]] | None,
     ) -> _SubAgentRegistration:
-        """Open a sub-agent's resources and describe it, writing nothing into the registry."""
+        """Open a subagent's resources and describe it, writing nothing into the registry."""
         prepared = PreparedAgent()
 
         async def _acquire(conversation: Conversation) -> _SubAgentRegistration:
@@ -655,7 +655,7 @@ class SubAgentTools:
                 base_url_origin=sanitize_base_url_origin(effective_model_base_url(sub_active_profile)),
             )
 
-            # Build sub-agent's own tools from its profile
+            # Build subagent's own tools from its profile
             tool_build = tool_packs.ToolBuild(
                 tools=profile.tools,
                 agent_name=profile.name,
@@ -678,7 +678,7 @@ class SubAgentTools:
 
             tools = list(assembled_tools.tools)
 
-            # Load MCP tools from the sub-agent's profile
+            # Load MCP tools from the subagent's profile
             mcp_adapter: MCPAdapter | None = None
             if profile.tools.mcp:
                 mcp_adapter = MCPAdapter(
@@ -721,9 +721,9 @@ class SubAgentTools:
                     await self._bus.publish(warning)
             tools.extend(extensions.tools)
 
-            # Wire compaction + usage tracking for sub-agents.  Compression
+            # Wire compaction + usage tracking for subagents.  Compression
             # tools (compress_context, recall_context, list_compressed_contexts)
-            # are disabled — sub-agents are single-turn and don't need cross-turn
+            # are disabled — subagents are single-turn and don't need cross-turn
             # context management.
             # The registered template runs no invocation of its own, so no origin to name.
             async def _on_pre_compact(info: PreCompactInfo) -> None:
@@ -772,7 +772,7 @@ class SubAgentTools:
                 tool_result_ceiling_tokens=self._tool_result_ceiling_tokens,
             )
 
-            # Load skills from the sub-agent's profile
+            # Load skills from the subagent's profile
             shared_providers = []
             progressive_resume_provider = mcp_adapter.create_resume_provider() if mcp_adapter is not None else None
             from chrys.service.skills.adapter import create_skills_provider
@@ -795,7 +795,7 @@ class SubAgentTools:
                 shared_providers.append(progressive_resume_provider)
             await publish_skill_warnings(self._bus, skill_warnings, session_id=self._session_id)
 
-            # Sub-agents get their own SystemReminderMiddleware for runtime
+            # Subagents get their own SystemReminderMiddleware for runtime
             # context injection (no usage/switch — single-turn agents).
             shell_tool_enabled = any(get_tool_kind(t) == KIND_SHELL for t in tools)
             reminder_inputs = ReminderInputs(
@@ -811,16 +811,16 @@ class SubAgentTools:
                 extension_contexts=extensions.contexts,
             )
 
-            # Wire Phase 4 LAST_WORDS for the sub-agent.  Sub-agents run long
+            # Wire Phase 4 LAST_WORDS for the subagent.  Subagents run long
             # tool loops (e.g. Explore searching many files) that absolutely can
             # trigger Phase 4.  Without this wiring the compaction strategy's
             # `have_note` guard is always False and Phase 4 silently no-ops —
-            # leaving the sub-agent to blow past the API context limit.
+            # leaving the subagent to blow past the API context limit.
             #
             # NOTE: LAST_WORDS generation retries transient failures internally
             # against the same compaction input.  If that local retry budget is
             # exhausted, the controller pauses and the user decides (Retry / Abort)
-            # without first replaying the whole sub-agent attempt.
+            # without first replaying the whole subagent attempt.
             async def _publish_last_words_retry(info: RetryAttemptInfo, *, _tool_name=tool_name) -> None:
                 invocation_id = invocation_routing_key.get()
                 if self._bus is None or not invocation_id:
@@ -880,7 +880,7 @@ class SubAgentTools:
             await prepared.own_or_release(lambda: agent.__aexit__(None, None, None))
 
             per_agent_max = ref.max_concurrency
-            # Use the parent's approval config so sub-agents inherit the same
+            # Use the parent's approval config so subagents inherit the same
             # approval rules (e.g. shell: require) as the main agent.
             approval_config = self._parent_approval if self._parent_approval is not None else profile.approval
 
@@ -900,7 +900,7 @@ class SubAgentTools:
                 owner: Conversation,
                 invocation_id: str,
             ) -> KernelRuntime:
-                """Create per-invocation runtime state for registered sub-agents.
+                """Create per-invocation runtime state for registered subagents.
 
                 ``Agent`` instances are cheap wrappers around the shared client and
                 tools.  Building a fresh context manager/reminder per invocation
@@ -921,7 +921,7 @@ class SubAgentTools:
                     owner.own(sub_mcp.disconnect_all)
                     fresh = await sub_mcp.connect_all(invocation_servers)
                     if any(registered_names.get(name) != names for name, names in sub_mcp.tool_names_by_server.items()):
-                        raise ValueError("Sub-agent MCP tools changed. Reload the agent.")
+                        raise ValueError("Subagent MCP tools changed. Reload the agent.")
                     invocation_reminders["mcp_instructions_provider"] = sub_mcp.render_instructions_reminder
                     active_tools = [*assembled_tools.tools, *fresh, *extensions.tools]
                     resume = sub_mcp.create_resume_provider()
@@ -1097,7 +1097,7 @@ class SubAgentTools:
         self._prepared_by_tool[tool_name] = record.prepared
         self._tools.append(record.tool)
         logger.debug(
-            "Registered sub-agent tool: %s (profile=%s, max=%d)",
+            "Registered subagent tool: %s (profile=%s, max=%d)",
             tool_name,
             record.hook_profile_name,
             record.per_agent_max,
@@ -1108,7 +1108,7 @@ class SubAgentTools:
         try:
             skill_warnings = await provider.refresh_context()
         except Exception:
-            logger.exception("Failed to refresh runtime skills for sub-agent '%s'", tool_name)
+            logger.exception("Failed to refresh runtime skills for subagent '%s'", tool_name)
             return provider.for_invocation()
         snapshot = provider.for_invocation()
         await publish_skill_warnings(self._bus, skill_warnings, session_id=self._session_id)
@@ -1135,7 +1135,7 @@ class SubAgentTools:
         profile: AgentProfile,
         runtime: SessionEnvironment,
     ) -> _SubAgentRegistration:
-        """Describe an external ACP sub-agent; it opens nothing, so this never waits."""
+        """Describe an external ACP subagent; it opens nothing, so this never waits."""
         if profile.acp is None:
             raise ValueError("register_acp requires an ACP agent profile")
         self._runtime = runtime
@@ -1158,8 +1158,8 @@ class SubAgentTools:
                 return tool_error(
                     "sub_agent_concurrency_limit",
                     (
-                        f"total sub-agent concurrency limit reached ({self._total_active}/{self._max_total} active). "
-                        "Wait for a running sub-agent to complete before starting another."
+                        f"total subagent concurrency limit reached ({self._total_active}/{self._max_total} active). "
+                        "Wait for a running subagent to complete before starting another."
                     ),
                     retryable=True,
                     details={"active": self._total_active, "limit": self._max_total},
@@ -1338,7 +1338,7 @@ class SubAgentTools:
                     await sub_agent_trace.started(tool_name=tool_name, agent_profile=profile.name)
                 config = profile.acp
                 if config is None:
-                    raise RuntimeError("An ACP sub-agent requires ACP configuration.")
+                    raise RuntimeError("An ACP subagent requires ACP configuration.")
                 if self._session_dir is not None:
                     log_writer = SubAgentSessionLogWriter(
                         asynchronous=dispatch is not None,
@@ -1407,7 +1407,7 @@ class SubAgentTools:
                     target_operation_id=sub_agent_trace.operation_id if sub_agent_trace is not None else None,
                 )
                 if self._bus is None:
-                    raise RuntimeError("ACP sub-agents require an EventBus")
+                    raise RuntimeError("ACP subagents require an EventBus")
                 broker = AcpPermissionBroker(
                     event_bus=self._bus,
                     session_id=self._session_id,
@@ -1595,7 +1595,7 @@ class SubAgentTools:
                     except asyncio.CancelledError:
                         cleanup_cancelled = True
                     except Exception as exc:
-                        logger.error("Failed to fire ACP sub-agent end hook: %s", format_exception_log_summary(exc))
+                        logger.error("Failed to fire ACP subagent end hook: %s", format_exception_log_summary(exc))
                 self._invocation_emitters.pop(invocation_id, None)
                 if dispatch is None:
                     self._controllers.pop(invocation_id, None)
@@ -1631,7 +1631,7 @@ class SubAgentTools:
         model_provenance: SubAgentModelProvenance | None = None,
         begin_web_pass: Callable[[], None] | None = None,
     ) -> ProfileTool:
-        """Create a FunctionTool that invokes the sub-agent with concurrency control."""
+        """Create a FunctionTool that invokes the subagent with concurrency control."""
 
         def _route_profile_name() -> str:
             return profile.name if profile is not None else self._hook_profile_names.get(tool_name, tool_name)
@@ -1848,7 +1848,7 @@ class SubAgentTools:
                     )
                     middleware.append(sub_event_mw)
                     if dispatch is None:
-                        # AskUser middleware — sub-agent ask_user calls show the
+                        # AskUser middleware — subagent ask_user calls show the
                         # same dialog as the main agent via the shared EventBus.
                         ask_user_mw = create_ask_user(
                             conversation,
@@ -1861,11 +1861,11 @@ class SubAgentTools:
                             ),
                         )
                         middleware.append(ask_user_mw)
-                    # Approval middleware — gates sub-agent tool calls with
+                    # Approval middleware — gates subagent tool calls with
                     # user approval via the same EventBus flow as the main agent.
                     # Reads current approval_mode/judge off self so mid-session
                     # mode switches (MANUAL ↔ AUTO ↔ BYPASS) take effect on the
-                    # next sub-agent invocation.
+                    # next subagent invocation.
                     approval_policy = self._approval_policies.get(tool_name)
                     if approval_policy is not None:
                         approval_mw = await create_approval(
@@ -1882,7 +1882,7 @@ class SubAgentTools:
                                 approval_judge=self._approval_judge,
                                 approval_log_dir=self._approval_log_dir,
                                 workspace_cwd=self._workspace_cwd,
-                                # Developer-mode handoff review is scoped to main-agent → sub-agent delegation.
+                                # Developer-mode handoff review is scoped to main-agent → subagent delegation.
                                 dev_mode=False,
                                 hook_manager=self._hook_manager,
                                 profile_name=self._hook_profile_names.get(tool_name, tool_name),
@@ -1913,10 +1913,10 @@ class SubAgentTools:
                 # Wire usage callback so token counts flow to TUI via
                 # InvocationProgress.  Per-invocation UsageTrackingMiddleware
                 # — adding it to run-scoped middleware gives each concurrent
-                # invocation its own callback state, so parallel sub-agent
+                # invocation its own callback state, so parallel subagent
                 # runs no longer clobber each other's totals through the
                 # registered tool's shared ``ctx.usage_middleware``.  For
-                # registered sub-agents, ``ctx`` is also fresh per invocation,
+                # registered subagents, ``ctx`` is also fresh per invocation,
                 # so calibration/overhead/LAST_WORDS state cannot leak between
                 # same-tool concurrent runs.
                 ctx = invocation_ctx
@@ -1991,7 +1991,7 @@ class SubAgentTools:
                 run_kwargs: AgentRunKwargs = {}
                 run_kwargs["session"] = sub_session
                 # Per-invocation channel for the chrys ToolLoopLayer — parallel
-                # sub-agents share one client stack, so the recorder must ride
+                # subagents share one client stack, so the recorder must ride
                 # the run, never the client.
                 run_client_kwargs: dict[str, Any] = {"loop_recorder": loop_recorder}
                 if sub_agent_trace is not None:
@@ -2035,7 +2035,7 @@ class SubAgentTools:
                 if self._max_transient_retries is not None:
                     retry_kwargs["max_retries"] = self._max_transient_retries
                 if controller is None:
-                    raise RuntimeError("The sub-agent invocation has no controller.")
+                    raise RuntimeError("The subagent invocation has no controller.")
                 controller.bind_parent_interrupt_commit(_commit_parent_interruption)
                 policy = KernelSubAgentPolicy(
                     shell=controller,
@@ -2134,7 +2134,7 @@ class SubAgentTools:
                         for task in stopped
                     )
                     result += (
-                        f"\n\n[Background commands this sub-agent started were stopped when it finished: {commands}]"
+                        f"\n\n[Background commands this subagent started were stopped when it finished: {commands}]"
                     )
                 segment = policy.final_segment
                 if parent_result_metadata is not None and segment is not None and segment.transcript != segment.result:
@@ -2169,7 +2169,7 @@ class SubAgentTools:
                 _commit_interrupted_parent_result(parent_result_metadata)
                 if policy is not None:
                     if controller is None:
-                        raise RuntimeError("The sub-agent invocation has no controller.") from exc
+                        raise RuntimeError("The subagent invocation has no controller.") from exc
                     await _finish_cancellation_cleanup(controller.finalize_cancellation())
                 elif log_writer is not None:
                     with contextlib.suppress(Exception):
@@ -2212,7 +2212,7 @@ class SubAgentTools:
                     except asyncio.CancelledError:
                         cleanup_cancelled = True
                     except Exception:
-                        logger.debug("sub-agent progress flush failed for invocation %s", invocation_id, exc_info=True)
+                        logger.debug("subagent progress flush failed for invocation %s", invocation_id, exc_info=True)
                 if parent_result_metadata is not None:
                     # Final now: every usage callback and tool completion has run.
                     parent_result_metadata.progress = log_stats.totals()
@@ -2239,9 +2239,9 @@ class SubAgentTools:
                         )
                     except asyncio.CancelledError:
                         cleanup_cancelled = True
-                        logger.debug("sub-agent end hook cancelled for invocation %s", invocation_id)
+                        logger.debug("subagent end hook cancelled for invocation %s", invocation_id)
                     except Exception:
-                        logger.warning("sub-agent end hook failed for invocation %s", invocation_id, exc_info=True)
+                        logger.warning("subagent end hook failed for invocation %s", invocation_id, exc_info=True)
                 if invocation_id:
                     self._controllers.pop(invocation_id, None)
                     self._invocation_emitters.pop(invocation_id, None)
@@ -2278,7 +2278,7 @@ class SubAgentTools:
                 if approval_mw is not None:
                     try:
                         if conversation is None:
-                            raise RuntimeError("Closing sub-agent approvals requires their owning conversation.")
+                            raise RuntimeError("Closing subagent approvals requires their owning conversation.")
                         await conversation.release(approval_mw.close)
                     except asyncio.CancelledError:
                         cleanup_cancelled = True
@@ -2457,11 +2457,11 @@ class SubAgentTools:
         )
 
     def get_tools(self) -> list[FunctionTool]:
-        """Return all registered sub-agent tools."""
+        """Return all registered subagent tools."""
         return list(self._tools)
 
     def tool_names(self) -> list[str]:
-        """Return the tool names of all registered sub-agents."""
+        """Return the tool names of all registered subagents."""
         return [tool.name for tool in self._tools]
 
     # -- Per-invocation dispatch (used by engine event handlers) ------
@@ -2489,7 +2489,7 @@ class SubAgentTools:
             )
         controller = self._controllers.get(invocation_id)
         if controller is None:
-            logger.info("Sub-agent retry: no controller for invocation_id=%s", invocation_id)
+            logger.info("Subagent retry: no controller for invocation_id=%s", invocation_id)
             return False
         return controller.request_retry()
 
@@ -2501,7 +2501,7 @@ class SubAgentTools:
             return run.stop(user=True, pause_event_id=pause_event_id)
         controller = self._controllers.get(invocation_id)
         if controller is None:
-            logger.info("Sub-agent abort: no controller for invocation_id=%s", invocation_id)
+            logger.info("Subagent abort: no controller for invocation_id=%s", invocation_id)
             return False
         return controller.request_abort()
 
@@ -2522,7 +2522,7 @@ class SubAgentTools:
                 continue
             except OSError:
                 pass
-            logger.warning("Failed to delete finalized sub-agent pending record %s", path)
+            logger.warning("Failed to delete finalized subagent pending record %s", path)
             remaining.add(path)
         self._pending_cleanup_paths = remaining
 
@@ -2544,7 +2544,7 @@ class SubAgentTools:
         return invocation_ids, log_files
 
     async def cascade_abort_all(self) -> None:
-        """Tear down every live sub-agent — used by global :class:`UserInterrupt`.
+        """Tear down every live subagent — used by global :class:`UserInterrupt`.
 
         Paused controllers resolve via the cascade decision path; running
         controllers cancel their active attempt directly so long-running
@@ -2559,7 +2559,7 @@ class SubAgentTools:
         )
         for result in results:
             if isinstance(result, BaseException):
-                logger.debug("sub-agent cascade abort failed: %s", result)
+                logger.debug("subagent cascade abort failed: %s", result)
 
     @property
     def approval_mode(self) -> ApprovalMode:
@@ -2567,10 +2567,10 @@ class SubAgentTools:
         return self._approval_mode
 
     def set_approval_mode(self, mode: ApprovalMode) -> None:
-        """Update the active approval mode for sub-agent invocations.
+        """Update the active approval mode for subagent invocations.
 
         Propagates to **live** ``ApprovalMiddleware`` instances so in-flight
-        sub-agent runs pick up the new mode on their next tool call.  New
+        subagent runs pick up the new mode on their next tool call.  New
         invocations read the stored value at construction time.
         """
         self._approval_mode = mode
@@ -2578,7 +2578,7 @@ class SubAgentTools:
             mw.set_approval_mode(mode)
 
     async def cleanup(self) -> None:
-        """Shut down all sub-agent instances and disconnect MCP servers."""
+        """Shut down all subagent instances and disconnect MCP servers."""
         cancelled: asyncio.CancelledError | None = None
         for prepared in reversed(tuple(self._prepared_by_tool.values())):
             try:

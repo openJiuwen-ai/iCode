@@ -63,7 +63,7 @@ _LOADING = msg("tui.agent_config.plugins.loading", fallback="Checking installed 
 _SAVED = msg("tui.agent_config.plugins.saved", fallback="Save this agent before managing its plugin extensions.")
 _SUB_AGENT = msg(
     "tui.agent_config.plugins.sub_agent",
-    fallback="This agent only runs as a sub-agent. Use {command} plugin configure to manage its extensions.",
+    fallback="This agent only runs as a subagent. Use {command} plugin configure to manage its extensions.",
 )
 _SHADOWED = msg("tui.agent_config.plugins.shadowed", fallback="Edit this version under global defaults.")
 _SOURCE_CHANGED = msg(

@@ -204,7 +204,7 @@ _IMAGE_NOT_ATTACHED = msg("tui.vision_unsupported.title.not_attached", fallback=
 
 
 def _chat_sub_agent(origin: InvocationOrigin) -> bool:
-    """A sub-agent with a card in the chat transcript: a workflow node's children have none."""
+    """A subagent with a card in the chat transcript: a workflow node's children have none."""
     return origin.kind == "sub_agent" and origin.root.kind != "workflow_node"
 
 
@@ -326,13 +326,13 @@ class BackendEventHandler:
         self._runtime_info = runtime_info or RegistryRuntimeInfoProvider(services)
         self._live_diff = live_diff or LiveDiffTracker()
         self._seen_warnings: set[_WarningDedupeKey] = set()
-        # Chat sub-agents paused for the user's Retry/Abort decision.
+        # Chat subagents paused for the user's Retry/Abort decision.
         self._paused_sub_agents: set[str] = set()
         self._sub_agent_answers = AnswerSegments()
 
     def attention_mark(self) -> AttentionMark:
-        """Why the live run waits for the user: ``!`` a paused sub-agent, ``?`` an approval or question."""
-        # Only chat sub-agents pause, and a cancel can end one without an event:
+        """Why the live run waits for the user: ``!`` a paused subagent, ``?`` an approval or question."""
+        # Only chat subagents pause, and a cancel can end one without an event:
         # past its chat run, a pause no longer waits.
         if self.agent_running and (self._paused_sub_agents or self._callbacks.has_paused_delegation()):
             return RETRY_MARK
@@ -345,7 +345,7 @@ class BackendEventHandler:
         return ""
 
     def reset_chat_attention(self) -> None:
-        """A new run starts with no paused sub-agent from the last one."""
+        """A new run starts with no paused subagent from the last one."""
         self._paused_sub_agents.clear()
 
     def sub_agent_decided(self, invocation_id: str) -> None:
@@ -1409,7 +1409,7 @@ class BackendEventHandler:
     async def on_sub_agent_invocation_start(self, event: InvocationStarted) -> None:
         """Link the just-started invocation to its mounted widget.
 
-        Fires before the sub-agent's first LLM call so the widget lookup
+        Fires before the subagent's first LLM call so the widget lookup
         by ``invocation_id`` works for every subsequent event — including
         ``InvocationRetryAttempt`` banners that would otherwise be dropped
         when the first LLM call hits transient errors.
@@ -1432,7 +1432,7 @@ class BackendEventHandler:
         )
 
     async def on_sub_agent_content(self, event: InvocationContentDelta | InvocationContentFinished) -> None:
-        """Show a sub-agent's answer in its nested transcript, each segment whole once it ends."""
+        """Show a subagent's answer in its nested transcript, each segment whole once it ends."""
         if not _chat_sub_agent(event.origin):
             return
         # Taken even once the run stopped: a cancelled child still ends its segment, which releases its text.
@@ -1548,7 +1548,7 @@ class BackendEventHandler:
         )
 
     async def on_sub_agent_compaction_started(self, event: InvocationCompactionStarted) -> None:
-        """Show a live compaction line inside the owning sub-agent card."""
+        """Show a live compaction line inside the owning subagent card."""
         if not _chat_sub_agent(event.origin):
             return
         s = self
@@ -1559,7 +1559,7 @@ class BackendEventHandler:
         s.debug("InvocationCompactionStarted", f"{event.agent_name} {event.phase}")
 
     async def on_sub_agent_compaction_finished(self, event: InvocationCompactionFinished) -> None:
-        """Flip the sub-agent compaction line to its terminal state.
+        """Flip the subagent compaction line to its terminal state.
 
         Deliberately not gated on ``agent_running``: a cancel-outcome signal
         can land while the run is tearing down, and finalizing a line on an
@@ -1586,7 +1586,7 @@ class BackendEventHandler:
         )
 
     async def on_sub_agent_compaction_committed(self, event: InvocationCompactionCommitted) -> None:
-        """Bump the sub-agent card's compaction counter for a committed round.
+        """Bump the subagent card's compaction counter for a committed round.
 
         Like the finished handler, deliberately not gated on
         ``agent_running`` — the committed signal trails finished(ok) and
@@ -1601,7 +1601,7 @@ class BackendEventHandler:
         s.debug("InvocationCompactionCommitted", f"{event.agent_name} {event.compaction_id}")
 
     async def on_sub_agent_retry_attempt(self, event: InvocationRetryAttempt) -> None:
-        """Render an auto-retry banner inside the owning sub-agent card."""
+        """Render an auto-retry banner inside the owning subagent card."""
         if not _chat_sub_agent(event.origin):
             return
         message = (
@@ -1623,9 +1623,9 @@ class BackendEventHandler:
         )
 
     async def on_sub_agent_paused(self, event: InvocationPaused) -> None:
-        """Flip the sub-agent card into its paused state with Retry/Abort buttons.
+        """Flip the subagent card into its paused state with Retry/Abort buttons.
 
-        The parent is normally still running (awaiting the sub-agent's
+        The parent is normally still running (awaiting the subagent's
         tool call result), so in the happy path no gate is needed.  But
         during a user interrupt the frontend flips the run state's
         ``agent_running`` to False BEFORE the backend cascade finishes, so a late
@@ -1689,14 +1689,14 @@ class BackendEventHandler:
         self._ui().sub_agent_resumed_after_pause(event.origin.invocation_id)
 
     async def on_sub_agent_cascade_aborted(self, event: InvocationCascadeAborted) -> None:
-        """Mark the sub-agent card as cancelled by a global interrupt."""
+        """Mark the subagent card as cancelled by a global interrupt."""
         if not _chat_sub_agent(event.origin):
             return
         self._paused_sub_agents.discard(event.origin.invocation_id)
         self._ui().sub_agent_cascade_aborted(event.origin.invocation_id)
 
     async def on_sub_agent_aborted(self, event: InvocationAborted) -> None:
-        """Mark the sub-agent card as aborted by the user after a pause.
+        """Mark the subagent card as aborted by the user after a pause.
 
         Cleared independently of the parent :class:`InvocationToolCallResult` so the
         paused banner disappears the moment the controller publishes
@@ -1866,7 +1866,7 @@ class BackendEventHandler:
         is_session_window = bool(s.main_usage_source_id) and (event.usage_source_id == s.main_usage_source_id)
         if is_session_window:
             s.last_usage_tokens = event.total_tokens
-        # Session totals advance with every UsageUpdate (parent or sub-agent) —
+        # Session totals advance with every UsageUpdate (parent or subagent) —
         # the cumulative figure is global, not per-source.
         s.last_total_session_tokens = event.total_session_tokens
         if is_session_window:
@@ -1882,9 +1882,9 @@ class BackendEventHandler:
                 )
             )
         else:
-            # Sub-agent: keep the main session's used/max gauge & sparkline,
+            # Subagent: keep the main session's used/max gauge & sparkline,
             # but let the cumulative totals row advance.  Without this gate the
-            # sidebar gauge would flicker between parent and sub-agent windows.
+            # sidebar gauge would flicker between parent and subagent windows.
             self._ui().set_context_usage_state(
                 ContextUsageState.session_totals_only(
                     s.context_usage_state,
@@ -2063,7 +2063,7 @@ class BackendEventHandler:
         # The breaker already deduplicates this event once per logical turn.
         # Do not route it through ``on_warning``: that handler's screen-lifetime
         # cache would suppress the same pressure reason in every later turn or
-        # sibling sub-agent invocation.
+        # sibling subagent invocation.
         s.notify(message, title=_WARNING_TITLE.bind(), severity="warning", timeout=8)
         s.debug(
             "InvocationContextPressure",
@@ -2476,10 +2476,10 @@ class BackendEventHandler:
         # Finalise pending widgets from the failed attempt BEFORE mounting
         # the retry notice.  The backend's ``StreamRetryLoop`` rolls history
         # back before the next attempt, so any still-running tool cards
-        # (especially sub-agents cancelled by the stream cleanup hooks) and
+        # (especially subagents cancelled by the stream cleanup hooks) and
         # the open intermediate assistant message would otherwise act as
         # stale attach points for the re-run's tool calls, causing new
-        # sub-agent cards to appear under the old assistant block.
+        # subagent cards to appear under the old assistant block.
         retry_msg = (
             event.message
             if event.display_message is None

@@ -86,7 +86,7 @@ class RuntimeConfigCallbacks:
 
     Only the ``#`` and ``$`` pickers choose one. A settings dialog's ``"switched"`` result is not a
     choice: both dialogs return it only when they fall back after the session's profile was deleted,
-    renamed or (agents) retired to sub-agent use, so no dialog result calls this."""
+    renamed or (agents) retired to subagent use, so no dialog result calls this."""
 
 
 def resolve_approval_mode(arg: str, current: ApprovalMode) -> ApprovalMode:

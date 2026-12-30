@@ -474,9 +474,9 @@ def test_session_ready_for_new_session_resets_terminal_title_to_cwd(tmp_path: Pa
 
 
 def test_usage_update_uses_source_id_for_session_window() -> None:
-    """Same-profile sub-agent usage must not replace the main session window.
+    """Same-profile subagent usage must not replace the main session window.
 
-    Sub-agent UsageUpdates only update the session totals row in the sidebar;
+    Subagent UsageUpdates only update the session totals row in the sidebar;
     the used/max gauge stays at the main session's value so it does not
     flicker between contexts.  Session totals advance on every event because
     the cumulative figure is global.
@@ -506,7 +506,7 @@ def test_usage_update_uses_source_id_for_session_window() -> None:
             handler.on_usage_update(
                 UsageUpdate(
                     agent_profile="Code",
-                    usage_source_id=f"sub-agent-{idx}",
+                    usage_source_id=f"subagent-{idx}",
                     total_tokens=total_tokens,
                     pct=round(total_tokens / 200_000 * 100, 1),
                     max_context_tokens=200_000,
@@ -518,15 +518,15 @@ def test_usage_update_uses_source_id_for_session_window() -> None:
         context_usage_states.append(screen.context_usage_state)
 
     assert debug_log == [
-        ("Usage[Code]", "72,000 (36.0%) local=71,100 source=sub-agent-1"),
-        ("Usage[Code]", "68,500 (34.2%) local=67,600 source=sub-agent-2"),
-        ("Usage[Code]", "71,250 (35.6%) local=70,350 source=sub-agent-3"),
+        ("Usage[Code]", "72,000 (36.0%) local=71,100 source=subagent-1"),
+        ("Usage[Code]", "68,500 (34.2%) local=67,600 source=subagent-2"),
+        ("Usage[Code]", "71,250 (35.6%) local=70,350 source=subagent-3"),
     ]
-    # Main window must not move while a sub-agent fires usage updates...
+    # Main window must not move while a subagent fires usage updates...
     assert screen_state.usage.last_usage_tokens == 13_614
     # ...but cumulative session totals always advance.
     assert screen_state.usage.last_total_session_tokens == 233_903
-    # Sidebar used/max gauge is NOT touched by sub-agent events; only the
+    # Sidebar used/max gauge is NOT touched by subagent events; only the
     # session-totals state advances.
     assert [(state.used_tokens, state.max_context_tokens, state.update_window) for state in context_usage_states] == [
         (13_614, 180_000, False),

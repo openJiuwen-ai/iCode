@@ -2,14 +2,14 @@
 
 **iCode is a platform for running and building agents.**
 
-Use natural language to work with agents that read and edit files, run shell commands, search codebases, and delegate complex tasks to sub-agents.
+Use natural language to work with agents that read and edit files, run shell commands, search codebases, and delegate complex tasks to subagents.
 
 iCode runs primarily as a TUI, bringing conversations, progress, and tool call cards into one interface. You can also run it headlessly in scripts, connect it to editors over the Agent Client Protocol (ACP), or open the TUI in a browser.
 
 ## Key features
 
 - **Independent agents and models**: An agent defines how to work, while a model provides reasoning and generation. Switch either one at any time within a session via the interface or a quick command.
-- **Configurable agents**: Customize an agent's instructions, model, tools, skills, MCP servers, and sub-agents in the TUI or by editing its YAML profile directly.
+- **Configurable agents**: Customize an agent's instructions, model, tools, skills, MCP servers, and subagents in the TUI or by editing its YAML profile directly.
 
 ## Model support
 

@@ -55,7 +55,7 @@ async def test_real_acp_initialize_new_prompt_close_and_terminal_disposition(tmp
                 outcome.error
                 == {
                     "refusal": "Error: The ACP agent refused the request.",
-                    "empty": "Error: sub-agent 'external' returned no output",
+                    "empty": "Error: subagent 'external' returned no output",
                     "prompt_truncated": "Error: The ACP agent stopped with max_tokens. Partial output: stub response",
                 }[scenario]
             )

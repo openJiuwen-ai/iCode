@@ -398,7 +398,7 @@ async def test_chat_panel_replay_sanitizes_legacy_marker_controls() -> None:
     ("structured_ids", "expected_text"),
     [
         pytest.param({"_invocation_ids": ["first", "second"]}, "正在等待 2 个子智能体", id="structured-count"),
-        pytest.param({}, "Awaiting 99 sub-agent(s)", id="literal-without-ids"),
+        pytest.param({}, "Awaiting 99 subagent(s)", id="literal-without-ids"),
     ],
 )
 async def test_chat_panel_replay_awaiting_status(structured_ids: dict[str, object], expected_text: str) -> None:
@@ -406,7 +406,7 @@ async def test_chat_panel_replay_awaiting_status(structured_ids: dict[str, objec
     raw_messages = [
         {
             "role": "assistant",
-            "contents": [{"type": "text", "text": "Awaiting 99 sub-agent(s)"}],
+            "contents": [{"type": "text", "text": "Awaiting 99 subagent(s)"}],
             "additional_properties": {
                 HistoryMarkerKind.KEY: HistoryMarkerKind.AWAITING_SUB_AGENTS,
                 HistoryMarkerKind.STATUS_CODE_KEY: HistoryMarkerKind.STATUS_AWAITING_SUB_AGENTS,
@@ -421,7 +421,7 @@ async def test_chat_panel_replay_awaiting_status(structured_ids: dict[str, objec
         await pilot.pause()
 
         assert panel.query_one(AgentMessage).text == expected_text
-        assert raw_messages[0]["contents"][0]["text"] == "Awaiting 99 sub-agent(s)"
+        assert raw_messages[0]["contents"][0]["text"] == "Awaiting 99 subagent(s)"
 
 
 async def test_chat_panel_replay_downgraded_first_injection_makes_following_user_injection() -> None:
@@ -1541,14 +1541,14 @@ async def test_prepare_retry_cancels_running_tools_and_opens_fresh_group() -> No
     Without ``prepare_retry()`` the panel would carry ``_current_tool_group``
     across the retry boundary, so the next ``add_tool_start`` after the
     re-emitted intermediate text would merge into the old group, mounting
-    new sub-agent cards under the OLD assistant message.
+    new subagent cards under the OLD assistant message.
     """
     async with ChatPanelApp().run_test() as pilot:
         cp = pilot.app.query_one(ChatPanel)
         await cp.add_user_message("count the lines")
 
-        # Attempt 1: intermediate text + two parallel sub-agent tool calls.
-        await cp.add_answer_delta("seg-1", "I'll launch two sub-agents in parallel.")
+        # Attempt 1: intermediate text + two parallel subagent tool calls.
+        await cp.add_answer_delta("seg-1", "I'll launch two subagents in parallel.")
         await cp.add_tool_start("call_A", "general_agent", "sub_agent")
         await cp.add_tool_start("call_B", "general_agent", "sub_agent")
         old_group = cp._current_tool_group
@@ -1569,7 +1569,7 @@ async def test_prepare_retry_cancels_running_tools_and_opens_fresh_group() -> No
 
         # Attempt 2: the re-emitted intermediate text mounts a new assistant
         # widget, and new tool calls open a fresh group beneath it.
-        await cp.add_answer_delta("seg-2", "I'll launch two sub-agents in parallel.")
+        await cp.add_answer_delta("seg-2", "I'll launch two subagents in parallel.")
         await cp.add_tool_start("call_C", "general_agent", "sub_agent")
         await cp.add_tool_start("call_D", "general_agent", "sub_agent")
         new_group = cp._current_tool_group
@@ -1586,7 +1586,7 @@ async def test_prepare_retry_cancels_running_tools_and_opens_fresh_group() -> No
 
 async def test_prepare_retry_preserves_completed_tool_results() -> None:
     """Tools that finished BEFORE the retry fires (e.g. one of two parallel
-    sub-agents that completed while the other was still running) should
+    subagents that completed while the other was still running) should
     retain their final results — only the still-running ones transition
     to the cancelled state."""
     async with ChatPanelApp().run_test() as pilot:
@@ -1596,7 +1596,7 @@ async def test_prepare_retry_preserves_completed_tool_results() -> None:
         await cp.add_tool_start("done_call", "general_agent", "sub_agent")
         await cp.add_tool_start("running_call", "general_agent", "sub_agent")
 
-        # First sub-agent finishes, second still running.
+        # First subagent finishes, second still running.
         await cp.add_tool_result("done_call", "general_agent", "all good", 1200)
 
         group = cp._current_tool_group

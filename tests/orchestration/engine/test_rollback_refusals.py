@@ -543,10 +543,10 @@ class TestRollbackRefusals:
         )
 
     async def test_refused_when_awaiting_sub_agents(self, tmp_path: Path, *, engine_services) -> None:
-        """Parent run is pinned on a paused sub-agent decision → reject rollback.
+        """Parent run is pinned on a paused subagent decision → reject rollback.
 
         Mutating history while a ``pending_decision`` future is
-        outstanding would detach the sub-agent's saved record from
+        outstanding would detach the subagent's saved record from
         the conversation state the user ends up on.  Matches the
         FSM's ``is_running()`` contract that covers this state.
         """

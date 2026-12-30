@@ -1328,7 +1328,7 @@ async def test_create_client_openai_without_callbacks_rejects_a_choiceless_compl
 ) -> None:
     """``create_client`` for OpenAI returns the Chat Completions
     stack (not the DeepSeek subclass) on every path (judges, last-words,
-    sub-agents, recall/compression), not only when intermediate-text callbacks
+    subagents, recall/compression), not only when intermediate-text callbacks
     are wired, and its decoder rejects a gateway error envelope that has no
     ``choices``."""
     from openai.types.chat.chat_completion import ChatCompletion

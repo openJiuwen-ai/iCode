@@ -2,7 +2,7 @@
 
 """Give every agent build a fixed set of local tools.
 
-Every build path (main agent, sub-agent, workflow node) assembles its local
+Every build path (main agent, subagent, workflow node) assembles its local
 tools through ``chrys.service.tools.packs.assemble_tools``, which creates the
 packs' tools in ``create_packs`` alone. Replacing that one step decides what
 any agent built under the patch gets, while the build's real web assembly and

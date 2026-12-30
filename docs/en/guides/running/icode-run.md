@@ -64,7 +64,7 @@ Each progress line shows one step:
 | Plain text | Agent commentary between steps, or partial output on interruption/failure |
 | `→ read   README.md` | Tool call |
 | `✓ 0.1s` or `✗ exit 1 · 2.5s` | Tool outcome and duration |
-| `↳ Explore → grep   TODO` | Sub-agent tool step |
+| `↳ Explore → grep   TODO` | Subagent tool step |
 | `↻ … Retrying in 7s (attempt 2/18)` | Automatic retry after a transient model error |
 | `Todo 1/3 · → Running tests` | To-do list update |
 | `Warning: …` | Non-fatal warning |

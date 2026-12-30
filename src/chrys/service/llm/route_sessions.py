@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from chrys.service.profiles.models.schema import ModelProfile
 
 # Chrys-owned UUIDv5 namespace for deriving opaque LLM routing session ids.
-# Changing this changes every derived auxiliary/sub-agent route session id.
+# Changing this changes every derived auxiliary/subagent route session id.
 _LLM_ROUTE_SESSION_NAMESPACE = UUID("6ddd36f6-03d9-4e49-8558-fb0456857f55")
 _SEPARATOR = "\x1f"
 

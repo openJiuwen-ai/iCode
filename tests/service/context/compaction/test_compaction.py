@@ -364,7 +364,7 @@ async def test_on_pre_compact_called_before_phase4():
 
 
 # ---------------------------------------------------------------------------
-# Whole-pass integration: cascade, multi-turn, sub-agent, debug dump, after_run
+# Whole-pass integration: cascade, multi-turn, subagent, debug dump, after_run
 # ---------------------------------------------------------------------------
 
 
@@ -468,14 +468,14 @@ async def test_multi_turn_progressive_compaction():
 
 
 async def test_single_turn_sub_agent_only_fires_phase4():
-    """Sub-agents are single-turn: only phase 4 should fire (current turn removal).
+    """Subagents are single-turn: only phase 4 should fire (current turn removal).
 
-    Simulates the Explore sub-agent scenario: one user message followed by
+    Simulates the Explore subagent scenario: one user message followed by
     many tool calls.  With only one turn, ``previous_turns`` is empty so
     phases 1-2 are no-ops.  Phase 4 drops every current-turn tool-call
     group once LAST_WORDS has been produced.
     """
-    # Single turn: user + 10 tool groups + assistant (simulates Explore sub-agent)
+    # Single turn: user + 10 tool groups + assistant (simulates Explore subagent)
     messages = _build_single_turn(10, result_size=2000)
     total = _estimate_tokens(messages)
 

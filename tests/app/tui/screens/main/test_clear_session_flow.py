@@ -217,7 +217,7 @@ def test_clear_on_empty_session_warns_without_confirmation(tmp_path: Path) -> No
 
 
 def test_clear_on_empty_chat_with_session_files_still_prompts(tmp_path: Path) -> None:
-    """Empty transcript but files on disk (rollback-to-welcome keeps sub-agent artifacts): /clear proceeds."""
+    """Empty transcript but files on disk (rollback-to-welcome keeps subagent artifacts): /clear proceeds."""
     store = JsonFileStateStore(tmp_path)
     artifact = store.session_dir(_SESSION_ID) / "sub_agents" / "child.json"
     artifact.parent.mkdir(parents=True)

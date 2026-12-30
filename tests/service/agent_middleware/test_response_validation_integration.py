@@ -20,7 +20,7 @@ What these tests guard against:
    the streamed answer segments pass through validation unchanged.
 4. An output-limit stop with nothing generated makes the user's Retry
    compact first; a stop after reasoning does not.
-5. A sub-agent whose response showed nothing twice pauses on that reason,
+5. A subagent whose response showed nothing twice pauses on that reason,
    and the user's Retry recovers it.
 """
 
@@ -459,7 +459,7 @@ class TestOutputTruncationCompaction:
 
 
 # ===========================================================================
-# Sub-agent — a rejected child response pauses on its reason
+# Subagent — a rejected child response pauses on its reason
 # ===========================================================================
 
 
@@ -501,7 +501,7 @@ async def _make_sub_agent_ctx(
     sub_stream: bool,
     agent_engine: Any,
 ) -> _SubAgentMiniCtx:
-    """Build an engine with a parent + one sub-agent, each backed by its own
+    """Build an engine with a parent + one subagent, each backed by its own
     ``MockChatClient`` routed via ``ModelProfile.id``."""
     events: list[Event] = []
 
@@ -595,7 +595,7 @@ async def _make_sub_agent_ctx(
         sub_create_client_patcher.undo()
         raise
 
-    # Restore sub_agent_module so any further sub-agent builds during the
+    # Restore sub_agent_module so any further subagent builds during the
     # test (there shouldn't be any) use the real path; the builder_module
     # patch stays live until cleanup.
     sub_create_client_patcher.undo()
@@ -632,7 +632,7 @@ class TestSubAgentRejectedResponse:
             sub_responses=[
                 MockResponse(text=""),
                 MockResponse(text=""),
-                MockResponse(text="sub-agent final summary"),
+                MockResponse(text="subagent final summary"),
             ],
             sub_stream=sub_stream,
             agent_engine=agent_engine,
@@ -643,13 +643,13 @@ class TestSubAgentRejectedResponse:
             await wait_for(
                 lambda: any(isinstance(e, InvocationPaused) for e in ctx.events),
                 timeout=ENGINE_TURN_TIMEOUT,
-                description="sub-agent paused on the rejected response",
+                description="subagent paused on the rejected response",
             )
 
             [paused] = [e for e in ctx.events if isinstance(e, InvocationPaused)]
             assert paused.last_error == "Subagent execution failed."
             assert ctx.sub_client.call_count == 2
-            # The pause routes to the card the sub-agent's start opened.
+            # The pause routes to the card the subagent's start opened.
             [started] = [
                 e
                 for e in ctx.events
@@ -666,7 +666,7 @@ class TestSubAgentRejectedResponse:
             assert resend.origin == started.origin
             (settled,) = [e for e in ctx.events if isinstance(e, InvocationSettled)]
             assert settled.origin == started.origin
-            assert settled.card_text == "sub-agent final summary"
+            assert settled.card_text == "subagent final summary"
             assert extract_final_messages(ctx.events) == ["parent final"]
             assert ctx.engine.state is EngineState.IDLE
         finally:

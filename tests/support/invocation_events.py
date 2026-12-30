@@ -50,7 +50,7 @@ ORIGIN_IDS = ("turn", "chat_child", "workflow_node", "workflow_child")
 
 
 def has_chat_card(origin: InvocationOrigin) -> bool:
-    """A chat turn's sub-agent has a nested card in every frontend; a workflow node's children have none."""
+    """A chat turn's subagent has a nested card in every frontend; a workflow node's children have none."""
     return origin.kind == "sub_agent" and origin.root.kind != "workflow_node"
 
 

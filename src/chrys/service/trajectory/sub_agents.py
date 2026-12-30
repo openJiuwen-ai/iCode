@@ -41,7 +41,7 @@ class SubAgentStatus:
 
 
 class SubAgentTrace:
-    """One sub-agent invocation seen from the parent."""
+    """One subagent invocation seen from the parent."""
 
     __slots__ = (
         "_child_context",
@@ -71,7 +71,7 @@ class SubAgentTrace:
         self._finished = False
         actor = sub_agent_actor(context.session_id, invocation_id)
         # The child's model cycles hang directly under the boundary: a
-        # sub-agent is single-turn and has no service-side run of its own.
+        # subagent is single-turn and has no service-side run of its own.
         # The parent's profile facts do not describe the child's exchanges.
         self._child_context = context.with_actor(actor).with_run(self._operation_id).with_exchange_facts({})
 

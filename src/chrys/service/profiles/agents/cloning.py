@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Independent profile identities and stable sub-agent interfaces for copies."""
+"""Independent profile identities and stable subagent interfaces for copies."""
 
 from __future__ import annotations
 

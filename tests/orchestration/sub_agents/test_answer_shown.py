@@ -1,9 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Whether a sub-agent's answer text was shown decides whether its call may be sent again.
+"""Whether a subagent's answer text was shown decides whether its call may be sent again.
 
-The TUI chat's sub-agent cards show each answer segment whole once it completes, so there a completed segment
-stops every retry. ``icode run`` and ACP show none of a sub-agent's text, so there the text it wrote never stops
+The TUI chat's subagent cards show each answer segment whole once it completes, so there a completed segment
+stops every retry. ``icode run`` and ACP show none of a subagent's text, so there the text it wrote never stops
 one. Either way a pass the retry gave up never leaves its text in the child's history.
 """
 
@@ -57,7 +57,7 @@ def _cut_stream(
     after_first: list[Content],
     retry_entered: asyncio.Event | None = None,
 ) -> None:
-    """Drop the sub-agent's first stream after its first two text chunks, streaming *after_first* between them.
+    """Drop the subagent's first stream after its first two text chunks, streaming *after_first* between them.
 
     With *retry_entered*, a later stream sets it and then hangs without writing anything.
     """
@@ -107,7 +107,7 @@ def _audit_record(ctx: _SubAgentPipelineCtx) -> str:
 async def test_a_sub_agent_answer_cut_off_before_its_segment_completes_is_retried_in_place(
     tmp_path: Path, fast_sub_agent_controller: None, agent_engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Sub-agent views show an answer segment once it completes: one cut off before then was never shown."""
+    """Subagent views show an answer segment once it completes: one cut off before then was never shown."""
     ctx = await _make_ctx(
         tmp_path,
         main_outcomes=[_sub_tool_call("explore"), MockResponse(text="Parent done.")],
@@ -239,7 +239,7 @@ async def test_text_no_frontend_shows_never_stops_a_sub_agent_retry(
     surface: SessionSurface,
     allow_user_interaction: bool,
 ) -> None:
-    """``icode run`` and ACP show none of a sub-agent's text: a completed segment is no reason to give the call up."""
+    """``icode run`` and ACP show none of a subagent's text: a completed segment is no reason to give the call up."""
     ctx = await _make_ctx(
         tmp_path,
         main_outcomes=[_sub_tool_call("explore"), MockResponse(text="Parent done.")],
@@ -306,7 +306,7 @@ async def test_a_retried_sub_agent_that_ends_keeps_no_answer_from_the_attempt_it
 
         assert [e.origin.kind for e in ctx.events if isinstance(e, InvocationRetryAttempt)] == ["sub_agent"]
         if retry_entered is None:
-            assert _explore_result(ctx).result.startswith("Error: sub-agent")
+            assert _explore_result(ctx).result.startswith("Error: subagent")
         assert "Shown part." not in _audit_record(ctx)
     finally:
         await ctx.cleanup()

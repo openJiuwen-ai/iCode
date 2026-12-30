@@ -134,7 +134,7 @@ async def test_new_parent_reusing_child_name_blocks_delete() -> None:
         await _wait_for_selected_profile_name(screen, pilot, "new-agent")
         await _wait_for_hydrated(screen, pilot)
         await _rename(screen, pilot, "Child")
-        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await _activate_agent_config_tab(screen, pilot, "subagents")
         screen.query_one("#sa-add-btn", Button).press()
         await _wait_for_selectors(screen, pilot, "#sa-profile-0")
         screen.query_one("#sa-profile-0", Select).value = "Helper"
@@ -302,7 +302,7 @@ async def test_select_new_child_during_name_swap_or_chained_rename(destination: 
         await _rename(screen, pilot, destination)
         screen._load_profile(_draft_for_original(screen, "Child").key)
         await _wait_for_hydrated(screen, pilot)
-        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await _activate_agent_config_tab(screen, pilot, "subagents")
         screen.query_one("#sa-add-btn", Button).press()
         await _wait_for_selectors(screen, pilot, "#sa-profile-0")
         select = screen.query_one("#sa-profile-0", Select)
@@ -340,9 +340,9 @@ async def test_self_reference_survives_another_draft_reusing_the_old_name(open_s
         await _choose(screen, pilot, _draft_for_original(screen, "Child").key)
         if open_subagents:
             # Wait for the untouched picker without assuming it still matches the draft.
-            screen.query_one("#ac-tabs", TabbedContent).active = "sub-agents"
+            screen.query_one("#ac-tabs", TabbedContent).active = "subagents"
             await _wait_for_selectors(screen, pilot, "#sa-profile-0")
-            await wait_for(lambda: not screen._hydrating, pilot=pilot, description="sub-agent picker ready")
+            await wait_for(lambda: not screen._hydrating, pilot=pilot, description="subagent picker ready")
         await _submit(screen, pilot, screen.query_one("#ac-save", Button))
     reloaded = AgentProfileRegistry()
     reloaded.load_all_readonly()
@@ -372,10 +372,10 @@ async def test_open_subagent_panel_tracks_a_renamed_self_reference() -> None:
     child.sub_agents.agents = [SubAgentRef("Child"), SubAgentRef("Other")]
     registry.register(child, source=registry.save(child))
     async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
-        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await _activate_agent_config_tab(screen, pilot, "subagents")
         await _activate_agent_config_tab(screen, pilot, "basic")
         await _rename(screen, pilot)
-        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await _activate_agent_config_tab(screen, pilot, "subagents")
         await wait_for(
             lambda: "Helper" in screen.query_one("#sa-tool-name-0", Input).placeholder,
             pilot=pilot,
@@ -395,7 +395,7 @@ async def test_subagent_alias_can_reuse_a_renamed_childs_old_name() -> None:
     async with open_agent_config(registry, current_profile="Child Agent") as (screen, pilot):
         await _rename(screen, pilot)
         await _choose(screen, pilot, _draft_for_original(screen, "Parent").key)
-        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await _activate_agent_config_tab(screen, pilot, "subagents")
         screen.query_one("#sa-tool-name-1", Input).value = "Child"
         await _submit(screen, pilot, screen.query_one("#ac-save", Button))
     saved = load_profile_from_yaml(registry.directory / "Parent.yaml")
@@ -418,7 +418,7 @@ async def test_reusing_a_temporary_name_keeps_the_selected_child(clone: bool) ->
         await _rename(screen, pilot, "Temporary")
         screen.query_one("#bc-display-name", Input).value = "Chosen child"
         await _choose(screen, pilot, parent_key)
-        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await _activate_agent_config_tab(screen, pilot, "subagents")
         screen.query_one("#sa-add-btn", Button).press()
         await _wait_for_selectors(screen, pilot, "#sa-profile-0")
         select = screen.query_one("#sa-profile-0", Select)
@@ -435,7 +435,7 @@ async def test_reusing_a_temporary_name_keeps_the_selected_child(clone: bool) ->
         if clone:
             # Both drafts are temporarily called Child, including the selected clone.
             await _choose(screen, pilot, parent_key)
-            await _activate_agent_config_tab(screen, pilot, "sub-agents")
+            await _activate_agent_config_tab(screen, pilot, "subagents")
             await _wait_for_selectors(screen, pilot, "#sa-profile-0")
             await wait_for(
                 lambda: str(screen.query_one("#sa-profile-0", Select).query_one(SelectCurrent).label) == "Chosen child",
@@ -448,7 +448,7 @@ async def test_reusing_a_temporary_name_keeps_the_selected_child(clone: bool) ->
         await _choose(screen, pilot, _draft_for_original(screen, "Other").key)
         await _rename(screen, pilot, "Temporary")
         await _choose(screen, pilot, parent_key)
-        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await _activate_agent_config_tab(screen, pilot, "subagents")
         await _wait_for_selectors(screen, pilot, "#sa-profile-0")
         await wait_for(
             lambda: screen.query_one("#sa-profile-0", Select).value == "Child",
@@ -591,7 +591,7 @@ async def test_retry_rename_after_related_prompt_backups(monkeypatch: pytest.Mon
 async def test_legacy_child_without_id_cannot_be_replaced_while_adding_a_reference() -> None:
     registry = _profiles(child_id="")
     async with open_agent_config(registry, current_profile="Other Agent") as (screen, pilot):
-        await _activate_agent_config_tab(screen, pilot, "sub-agents")
+        await _activate_agent_config_tab(screen, pilot, "subagents")
         screen.query_one("#sa-add-btn", Button).press()
         await _wait_for_selectors(screen, pilot, "#sa-profile-0")
         screen.query_one("#sa-profile-0", Select).value = "Child"

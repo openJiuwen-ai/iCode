@@ -481,8 +481,8 @@ class ContextPanel(Widget, can_focus=False):
     ) -> None:
         """Update only the cross-source session totals row.
 
-        Use this for sub-agent UsageUpdates \u2014 their used/max belong to the
-        sub-agent's window and must not overwrite the main session's gauge,
+        Use this for subagent UsageUpdates \u2014 their used/max belong to the
+        subagent's window and must not overwrite the main session's gauge,
         but their token costs still accumulate into the session totals shown
         below the gauge.
         """
