@@ -193,8 +193,17 @@ class ModelProfileEdits:
         self._registry.register(saved, source=path)
         return path
 
-    def delete(self, profile_id: str) -> ModelDeletion:
+    def delete(self, profile_id: str, *, baseline: ModelProfile | None = None) -> ModelDeletion:
         with profile_directory_lock(serializer.user_profiles_dir()):
+            # A client may delete from the live session list or from an older open editor.
+            known = baseline or self._registry.get(profile_id)
+            if known is not None:
+                disk = _read_user_models()
+                current = disk.get(profile_id)
+                # Missing aliases are harmless. A new source would survive the deletion.
+                new_sources = set(disk.source_paths(profile_id)).difference(self._registry.source_paths(profile_id))
+                if current is not None and (current != known or new_sources):
+                    raise ValueError("Model profile changed on disk. Read it again before deleting.")
             return self._delete(profile_id)
 
     def _delete(self, profile_id: str) -> ModelDeletion:
@@ -288,16 +297,16 @@ class ModelProfileEdits:
             latest.scan(read_only=True, bound_only=True)
             latest.check_versions()
             models = cast("ModelProfileRegistry", latest.models)
+            # Keep the editor's deletion target while refreshing fallback choices.
+            target = models.get(profile_id)
+            if target is not None and target != self._registry.get(profile_id):
+                raise ConfigValueError(_EDIT_CHANGED.bind())
             edits = ModelProfileEdits(models)
             current = env_bridge.get_global_default_profile_id()
             selected = edits._selected_default(current)
             # If the file itself is already gone, its old name can only be
             # recovered from the open editor, and only if still unclaimed.
-            if (
-                current == default_id
-                and models.get(profile_id) is None
-                and resolve_profile_selector(models, current) is None
-            ):
+            if current == default_id and target is None and resolve_profile_selector(models, current) is None:
                 selected = self._selected_default(default_id)
             removal = edits._delete(profile_id)
             profiles = edits.editable_profiles()

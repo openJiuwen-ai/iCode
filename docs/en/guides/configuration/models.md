@@ -120,6 +120,8 @@ Deleting a profile removes its local file and **cannot be undone**:
 
 iCode requires at least one profile, so "Delete" is disabled when only one remains. Deleting the active profile automatically switches to another available profile when you close the window.
 
+If another window has changed the profile, F4 stops the deletion. Close F4, run `/reload`, and check the updated profile before deleting it.
+
 F4 checks the current default when you delete a profile. If you delete the default, iCode picks another available profile for new sessions. A different default selected in another window stays in effect.
 
 ## Switch and verify model profiles

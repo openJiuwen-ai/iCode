@@ -814,7 +814,9 @@ class AcpSessionManager:
         self.load_registries()
         profile_id = _safe_profile_file_stem(profile_id, field_name="model profile id")
         try:
-            result = ModelProfileEdits(self._model_registry).delete(profile_id)
+            result = ModelProfileEdits(self._model_registry).delete(
+                profile_id, baseline=self._model_edit_baselines.get(profile_id)
+            )
         except (ModelProfileLoadError, OSError, ValueError) as exc:
             raise AcpSessionError(str(exc)) from exc
         self._model_edit_baselines.pop(profile_id, None)

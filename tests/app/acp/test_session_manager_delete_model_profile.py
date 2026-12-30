@@ -186,6 +186,9 @@ def test_stale_rename_merges_latest_model_and_cannot_recreate_deleted_profile() 
     current = registry.get("model")
     assert current is not None and current.name == "After"
     assert current.model_id == "two" and current.base_url == "https://second.invalid"
+    with pytest.raises(AcpSessionError, match="changed on disk"):
+        peer.delete_model_profile("model")
+    assert peer.read_model_profile("model")["name"] == "After"
     peer.delete_model_profile("model")
     for _ in range(2):
         with pytest.raises(AcpSessionError, match="changed on disk"):
@@ -196,6 +199,51 @@ def test_stale_rename_merges_latest_model_and_cannot_recreate_deleted_profile() 
     with pytest.raises(AcpSessionError, match="changed on disk"):
         manager.write_model_profile({"id": "model", "name": "Orphan"})
     assert not path.exists()
+
+
+@pytest.mark.parametrize("added", [False, True])
+def test_delete_checks_for_new_sources_but_allows_a_missing_duplicate(added: bool) -> None:
+    manager, registry = _manager_with_model()
+    path = Path(manager.write_model_profile({"id": "model", "name": "Current"})["path"])
+    duplicate = path.with_name("imported.yml")
+    duplicate.write_bytes(path.read_bytes())
+    if added:
+        with pytest.raises(AcpSessionError, match="changed on disk"):
+            manager.delete_model_profile("model")
+        assert duplicate.exists() and path.exists()
+        manager.read_model_profile("model")
+    else:
+        registry.load_all()
+        duplicate.unlink()
+    assert manager.delete_model_profile("model")["deleted"]
+    assert not path.exists() and not duplicate.exists()
+
+
+@pytest.mark.parametrize("imported", [False, True])
+@pytest.mark.parametrize("source", ["editor", "session", "reloaded_session"])
+async def test_delete_checks_the_model_seen_by_the_client(source: str, imported: bool) -> None:
+    from chrys.service.profiles.reload import ProfileReload
+
+    peer, _ = _manager_with_model()
+    path = Path(
+        peer.write_model_profile({"id": "model", "name": "Original", "model_id": "one", "provider": "mock"})["path"]
+    )
+    original = path.rename(path.with_name("imported.yml")) if imported else path
+    manager, registry = _manager_with_model()
+    registry.load_all()
+    assert manager.list_model_profiles(selectable_only=source != "editor")[0]["modelId"] == "one"
+    peer.write_model_profile({"id": "model", "name": "Original", "model_id": "two"})
+    if source != "session":
+        await ProfileReload.refresh_bound(None, registry)
+
+    # A reload advances the live session list, but not an open editor.
+    if source != "reloaded_session":
+        with pytest.raises(AcpSessionError, match="changed on disk"):
+            manager.delete_model_profile("model")
+        assert original.exists() and path.exists()
+        assert manager.read_model_profile("model")["model_id"] == "two"
+    assert manager.delete_model_profile("model")["deleted"]
+    assert not original.exists() and not path.exists()
 
 
 def test_stale_full_draft_is_rejected_and_duplicate_names_are_checked_on_disk() -> None:

@@ -330,6 +330,46 @@ def test_stale_editor_draft_cannot_overwrite_or_restore_an_external_change(opera
     assert not env_bridge.get_global_default_profile_id()
 
 
+@pytest.mark.parametrize("imported", [False, True])
+def test_editor_delete_requires_reload_after_another_window_changed_the_target(imported: bool) -> None:
+    original = ModelProfile(id="a", name="Alpha", model_id="one")
+    path = ModelProfileEdits(ModelProfileRegistry()).save(original)
+    targets = [path]
+    if imported:
+        targets.append(path.rename(path.with_name("imported.yml")))
+    env_bridge.set_global_default_profile_id("a")
+    registry = ModelProfileRegistry()
+    left = ModelProfileEdits(registry)
+    right = ModelProfileEdits(ModelProfileRegistry())
+    right.save(ModelProfile(id="a", name="Renamed" if imported else "Alpha", model_id="two"))
+    before = [p.read_bytes() for p in targets]
+
+    with pytest.raises(ValueError, match="changed on disk"):
+        left.delete_edit("a", "a")
+    assert [p.read_bytes() for p in targets] == before
+    assert registry.get("a") == original
+    assert env_bridge.get_global_default_profile_id() == "a"
+
+    fresh = ModelProfileEdits(ModelProfileRegistry())
+    right.save(ModelProfile(id="b", name="Beta", model_id="other"))
+    assert fresh.delete_edit("a", "a").default_id == "b"
+    assert not any(p.exists() for p in targets)
+
+
+def test_editor_can_clear_a_missing_target_and_use_the_updated_fallback() -> None:
+    left = ModelProfileEdits(ModelProfileRegistry())
+    left.save(ModelProfile(id="a", name="Alpha", model_id="one"))
+    left.save(ModelProfile(id="b", name="Beta", model_id="two"))
+    env_bridge.set_global_default_profile_id("a")
+    right = ModelProfileEdits(ModelProfileRegistry())
+    right.delete("a")
+    right.save(ModelProfile(id="b", name="Other", model_id="three"))
+    result = left.delete_edit("a", "a")
+    assert result.missing
+    assert result.default_id == env_bridge.get_global_default_profile_id() == "b"
+    assert left.editable_profiles() == [ModelProfile(id="b", name="Other", model_id="three")]
+
+
 @pytest.mark.parametrize("operation", ["save", "delete"])
 def test_new_default_id_matching_old_display_name_is_not_owned_by_the_editor(operation: str) -> None:
     left = ModelProfileEdits(ModelProfileRegistry())
