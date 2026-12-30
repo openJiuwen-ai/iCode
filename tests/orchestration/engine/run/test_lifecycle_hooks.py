@@ -1019,6 +1019,39 @@ async def test_stop_during_prompt_hook_returns_cancelled_receipt(command_type: t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["already_switched", "switch", "reopen", "implicit", "same"])
+async def test_interactive_retry_stays_in_its_session_before_hooks(change: str) -> None:
+    host = _Host(decision=HookDecision())
+    host._turn_state.lease.clear_pending_retry(outcome=PreparationOutcome.DROPPED)
+    await host._bus.subscribe(UserRetry, _coordinator(host).on_user_retry)
+    inputs = TurnInputs(host._bus)
+    command = UserRetry(text="for s1 only", session_id=None if change == "implicit" else "s1")
+    if change == "already_switched":
+        host.session.session_id = "s2"
+
+    async def finish_load() -> None:
+        if change in ("switch", "implicit", "reopen"):
+            host.permits.session_generation += 1
+            if change != "reopen":
+                host.session.session_id = "s2"
+
+    host.permits.wait_for_agent_load_idle = finish_load
+    receipt = await inputs.submit(command)
+    if host._turn_state.lease.run_task is not None:
+        await host._turn_state.lease.run_task
+    if change == "same":
+        assert receipt.status == "retry"
+        assert host.retry_texts == ["for s1 only"]
+        return
+    assert host.session.hook_manager.payloads == []
+    assert host.retry_texts == []
+    assert receipt.status == "refused"
+    assert isinstance(receipt.refusal, Error)
+    assert receipt.refusal.code == "retry_owner_changed"
+    assert receipt.refusal.session_id == "s1"
+
+
+@pytest.mark.asyncio
 async def test_user_retry_text_aborts_when_ordinary_owner_changes_during_hook() -> None:
     host = _Host(decision=HookDecision())
     host._turn_state.lease.clear_pending_retry(outcome=PreparationOutcome.DROPPED)

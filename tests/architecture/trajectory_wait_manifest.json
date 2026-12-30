@@ -1554,7 +1554,7 @@
       ],
       "RetryCoordinator._handle_user_retry": [
         ["wrapper", "await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._wait_for_pre_admission_gate"],
-        ["wrapper", "await self._refuse_changed_retry_owner(event)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._refuse_changed_retry_owner"],
+        ["wrapper", "await self._refuse_changed_retry_owner(event, origin)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._refuse_changed_retry_owner"],
         ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.OWNER_CHANGED)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
         ["wrapper", "await self._wait_for_pre_admission_gate(self._turn_state.lease.wait_for_prompt_admission_open, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._wait_for_pre_admission_gate"],
         ["wrapper", "await self._finish_preparation(preparation, PreparationOutcome.NOT_READY)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._finish_preparation"],
@@ -1608,7 +1608,7 @@
         ["awaitable", "await self._skills.publish_committed_refresh(committed, session_id=session_id)", "unresolved"]
       ],
       "RetryCoordinator._refuse_changed_retry_owner": [
-        ["awaitable", "await self._bus.publish(Error(code='retry_owner_changed', message='The retry target changed. Retry in the original session.', refused_input='retry_note', session_id=event.session_id))", "execution-state-notification"]
+        ["awaitable", "await self._bus.publish(Error(code='retry_owner_changed', message='The retry target changed. Retry in the original session.', refused_input='retry_note', session_id=origin[0]))", "execution-state-notification"]
       ],
       "RetryCoordinator._reject_retry_images": [
         ["awaitable", "await self._content.reject_retry_images(text, session_id=session_id)", "unresolved"]
@@ -1630,10 +1630,10 @@
         ["wrapper", "await self._start_pre_admission_preparation(tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._start_pre_admission_preparation"]
       ],
       "RetryCoordinator.handle_user_retry": [
-        ["wrapper", "await self._refuse_changed_retry_owner(event)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._refuse_changed_retry_owner"],
+        ["wrapper", "await self._refuse_changed_retry_owner(event, origin)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._refuse_changed_retry_owner"],
         ["awaitable", "await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id)", "unresolved"],
         ["wrapper", "await self._start_pre_admission_preparation(preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._start_pre_admission_preparation"],
-        ["wrapper", "await self._handle_user_retry(event, interrupt_revision, preparation_tracker=preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._handle_user_retry"],
+        ["wrapper", "await self._handle_user_retry(event, interrupt_revision, origin=origin, preparation_tracker=preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.retry.RetryCoordinator._handle_user_retry"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.PREPARATION_FAILED)", "unresolved"]
       ]
     },

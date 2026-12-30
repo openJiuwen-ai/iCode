@@ -192,9 +192,11 @@ class RetryCoordinator:
         if preparation is not None:
             await preparation.finished(outcome=outcome)
 
-    async def _refuse_changed_retry_owner(self, event: UserRetry) -> bool:
+    def _retry_pass_is_current(self, event: UserRetry) -> bool:
+        # Only the streaming host binds a particular pass before dispatch.
+        # Interactive clients can also queue behind an in-flight prompt.
         if event.retry_owner is None:
-            return False
+            return True
         lease = self._turn_state.lease
         current = (self._permits.session_generation, lease.next_run_generation, lease.conversation_revision)
         # A streaming retry may target a pass started through TurnInputs
@@ -205,18 +207,18 @@ class RetryCoordinator:
             and self._current.loaded.bindings.state.running
             and lease.turn_busy()
         )
-        if (
-            event.session_id == self._session.session_id
-            and event.retry_owner == current
-            and (self.can_retry() or can_queue)
-        ):
+        return event.retry_owner == current and (self.can_retry() or can_queue)
+
+    async def _refuse_changed_retry_owner(self, event: UserRetry, origin: tuple[str | None, int]) -> bool:
+        current_session = (self._session.session_id, self._permits.session_generation)
+        if origin == current_session and self._retry_pass_is_current(event):
             return False
         await self._bus.publish(
             Error(
                 code="retry_owner_changed",
                 message="The retry target changed. Retry in the original session.",
                 refused_input="retry_note",
-                session_id=event.session_id,
+                session_id=origin[0],
             )
         )
         return True
@@ -227,15 +229,21 @@ class RetryCoordinator:
         event.admission_cancelled = False
         if event.cancel_requested:
             return
+        # Pin even an unaddressed interactive retry before admission can wait.
+        # Keep this local so reusing a command starts a new submission.
+        session_id = event.session_id if event.session_id is not None else self._session.session_id
+        origin = (session_id, self._permits.session_generation)
         interrupt_revision = self._turn_state.interrupt_revision
-        if await self._refuse_changed_retry_owner(event):
+        if await self._refuse_changed_retry_owner(event, origin):
             return
         if await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id):
             return
         preparation_tracker = PreAdmissionPreparationTracker()
         try:
             await self._start_pre_admission_preparation(preparation_tracker)
-            await self._handle_user_retry(event, interrupt_revision, preparation_tracker=preparation_tracker)
+            await self._handle_user_retry(
+                event, interrupt_revision, origin=origin, preparation_tracker=preparation_tracker
+            )
             if not event.accepted and self._turn_state.interrupt_revision != interrupt_revision:
                 event.admission_cancelled = True
         except asyncio.CancelledError:
@@ -277,6 +285,7 @@ class RetryCoordinator:
         event: UserRetry,
         interrupt_revision: int,
         *,
+        origin: tuple[str | None, int],
         preparation_tracker: PreAdmissionPreparationTracker,
     ) -> None:
         """Execute one retry admission under its pre-turn preparation scope."""
@@ -287,7 +296,7 @@ class RetryCoordinator:
         while True:
             await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)
             preparation = preparation_tracker.preparation
-            if await self._refuse_changed_retry_owner(event):
+            if await self._refuse_changed_retry_owner(event, origin):
                 await self._finish_preparation(preparation, PreparationOutcome.OWNER_CHANGED)
                 return
             if self._current.loaded is None or (
