@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from contextlib import contextmanager
 
 import pytest
 from textual.widget import Widget
@@ -466,12 +468,31 @@ async def test_reload_follows_the_user_file_when_a_builtin_is_revealed_and_rejec
         await ask_after_reload(session, "continue with the fallback")
 
 
+@contextmanager
+def _hold_save_step(monkeypatch, owner, step):
+    """Pause the writer at a known step without racing the profile or settings lock timeout."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    def held(*args, **kwargs):
+        entered.set()
+        if not release.wait(ENGINE_TURN_TIMEOUT):
+            raise TimeoutError(f"Test did not release {step.__name__}")
+        return step(*args, **kwargs)
+
+    monkeypatch.setattr(owner, step.__name__, held)
+    try:
+        yield entered
+    finally:
+        release.set()
+
+
 async def _close_during_save(session, dialog, close):
     if close == "escape":
         await session.pilot.press("escape")
     else:
         await click_when_settled(session.pilot, "#mc-cancel" if close == "button" else dialog)
-    assert dialog._close_after_edit
+    await wait_for(lambda: dialog._close_after_edit, pilot=session.pilot, description="pending close during save")
     assert session.app.screen is dialog
 
 
@@ -479,10 +500,10 @@ async def _close_during_save(session, dialog, close):
 async def test_close_during_save_waits_for_settings_and_reloads_once(agent_engine, tmp_path, monkeypatch, close):
     from textual.widgets import Button
 
-    from chrys.foundation.config.yaml_store import lock_path_for
-    from chrys.foundation.util.lock import FileLock
+    from chrys.service.profiles.models import env_bridge
     from chrys.service.profiles.models.loader import stored_profile
 
+    settings_path()
     models = _models_on_disk()
     path = models.directory / f"{MAIN_MODEL}.yaml"
     activate_model_profile(MAIN_MODEL)
@@ -490,9 +511,10 @@ async def test_close_during_save_waits_for_settings_and_reloads_once(agent_engin
         await session.pilot.press("f4")
         dialog = await models_page(session)
         dialog.query_one("#mc-read-timeout", Input).value = "177"
-        with FileLock(lock_path_for(settings_path()), timeout=2):
+        with _hold_save_step(monkeypatch, env_bridge, env_bridge.set_global_default_profile_id) as writing_default:
             dialog.query_one("#mc-save", Button).press()
-            await wait_for(lambda: models.get(MAIN_MODEL).http_read_timeout == 177, description="profile written")
+            await wait_for(writing_default.is_set, description="settings write started")
+            assert models.get(MAIN_MODEL).http_read_timeout == 177
             await _close_during_save(session, dialog, close)
         await wait_for(
             lambda: session.seen.of(ev.SettingsReloaded), timeout=ENGINE_TURN_TIMEOUT, description="reload complete"
@@ -512,7 +534,6 @@ async def test_close_during_conflicting_save_keeps_the_model_draft(agent_engine,
 
     from textual.widgets import Button
 
-    from chrys.foundation.util.lock import FileLock
     from chrys.service.profiles.models import serializer
     from chrys.service.profiles.models.loader import stored_profile
     from tests.app.tui.screens._model_config_support import _capture_notifications
@@ -524,12 +545,12 @@ async def test_close_during_conflicting_save_keeps_the_model_draft(agent_engine,
         dialog = await models_page(session)
         captured = _capture_notifications(dialog)
         dialog.query_one("#mc-read-timeout", Input).value = "177"
-        with FileLock(models.directory / ".profiles.lock", timeout=2):
-            peer = replace(models.get(MAIN_MODEL), name="Peer change")
-            path = serializer.save_profile(peer)
+        with _hold_save_step(monkeypatch, dialog._edits, dialog._edits.save_edit) as saving:
             save = dialog.query_one("#mc-save", Button)
             await click_when_settled(session.pilot, save)
-            await wait_for(lambda: dialog._editing, description="save started")
+            await wait_for(saving.is_set, description="save started")
+            peer = replace(models.get(MAIN_MODEL), name="Peer change")
+            path = serializer.save_profile(peer)
             assert save.disabled
             assert dialog.query_one("#mc-list").is_disabled
             await session.pilot.press("enter")
