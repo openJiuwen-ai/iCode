@@ -18,6 +18,13 @@ from tests.support.waiting import reset_wait_deadline
 
 
 @pytest.fixture
+def immediate_shortcut_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.app.tui.screens._prompt_flow_helpers import use_immediate_shortcut_read
+
+    use_immediate_shortcut_read(monkeypatch)
+
+
+@pytest.fixture
 def isolated_chrys_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep agent-profile serializer paths inside pytest temp dirs.
 

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
@@ -26,6 +27,17 @@ if TYPE_CHECKING:
 
 _A_SIX_LINES = "def f():\n    return 1\n\nprint(f())\n# fifth\n# sixth"
 _TAG = "[Pasted text #1 +5 lines]"
+
+
+def use_immediate_shortcut_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the Textual worker and real files, but remove thread scheduling from the fast-read cases."""
+
+    import chrys.app.tui.screens.main.suggestions as suggestions_module
+
+    async def read[T](_name: str, load: Callable[[], T]) -> T:
+        return load()
+
+    monkeypatch.setattr(suggestions_module, "run_abandonable", read)
 
 
 def _shortcut_pin(name: str) -> ManagedComponentPin:

@@ -42,6 +42,8 @@ from tests.support.waiting import (
 if TYPE_CHECKING:
     from tests.support.engines import AgentEngineFactory
 
+pytestmark = pytest.mark.usefixtures("immediate_shortcut_read")
+
 
 @pytest.mark.parametrize(
     ("builtin", "canonical", "similar", "direct", "closed"),

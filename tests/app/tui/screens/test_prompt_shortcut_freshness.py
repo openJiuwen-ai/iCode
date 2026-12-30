@@ -28,6 +28,7 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import AgentRuntimeDetails, RuntimeSkillDetails, UserMessage, UserRetry
 from chrys.foundation.platform import get_platform
 from chrys.service.prompt_shortcuts import PromptShortcut, load_prompt_shortcuts
+from tests.app.tui.screens._prompt_flow_helpers import use_immediate_shortcut_read
 from tests.support.toasts import shown_toasts
 from tests.support.tui_app_harness import SessionGenerationEngine, make_chrys_app
 from tests.support.tui_helpers import click_when_settled
@@ -171,7 +172,9 @@ async def test_a_workspace_switch_stops_the_old_shortcuts_until_the_new_read_lan
         )
         await _open_list(pilot, main, chat)
         await wait_for(
-            lambda: _shortcut_rows(main) == ["/zzglob", "/zzproj"], pilot=pilot, description="old rows listed"
+            lambda: handler._prompt_shortcuts_loading is None and _shortcut_rows(main) == ["/zzglob", "/zzproj"],
+            pilot=pilot,
+            description="old rows listed",
         )
         await _highlight(pilot, main, "zzproj")
 
@@ -197,8 +200,7 @@ async def test_a_workspace_switch_stops_the_old_shortcuts_until_the_new_read_lan
         await _open_list(pilot, main, chat)
         assert _shortcut_rows(main) == []
         # A new read started for the new workspace; more keystrokes start no more.
-        new_reads = [read for read in loader.reads[reads_before:] if read["workspace"] == str(elsewhere)]
-        assert new_reads
+        await wait_for(lambda: len(loader.reads) > reads_before, pilot=pilot, description="new workspace read started")
         assert all(read["workspace"] == str(elsewhere) for read in loader.reads[reads_before:])
         reads_while_typing = len(loader.reads)
         await pilot.press("o", "t", "h")
@@ -562,6 +564,8 @@ async def test_direct_send_waits_for_an_edited_shortcut(
         finally:
             loader.release.set()
         await wait_for(lambda: handler._prompt_shortcuts_loading is None, pilot=pilot, description="refresh landed")
+        # The first Enter closed the list. The retry starts its own read of the edited file.
+        use_immediate_shortcut_read(monkeypatch)
         await pilot.press("enter")
         await wait_for(
             lambda: published.described() == [("UserMessage", "New body")],

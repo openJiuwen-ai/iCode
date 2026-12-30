@@ -50,6 +50,8 @@ from tests.support.waiting import (
 if TYPE_CHECKING:
     from tests.support.engines import AgentEngineFactory
 
+pytestmark = pytest.mark.usefixtures("immediate_shortcut_read")
+
 
 @pytest.mark.parametrize("next_input", ["", "my next message"])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
