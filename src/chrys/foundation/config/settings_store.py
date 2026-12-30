@@ -451,6 +451,8 @@ class SettingsHandle:
         if base.session_scoped_model and base.source_for(MODEL_POINTER_KEY).layer is Source.SESSION:
             return
         if base.manual_model_revision is None:
+            if base.session_scoped_model:
+                raise ValueError("A session model reload requires its selection revision.")
             return
         if base.model_edit is None:
             check_model_selection_revision(base.manual_model_revision)
@@ -471,23 +473,19 @@ class SettingsHandle:
         if prepared.base.session_scoped_model:
             base = prepared.base
             self.check_prepared(prepared)
-            revision = base.manual_model_revision
-            if revision is None:
-                raise ValueError("A session model reload requires its selection revision.")
             origin = base.source_for(MODEL_POINTER_KEY)
-            # A caller's pin decided this load instead, and says nothing about the default.
-            settled = (
-                base.session_default_model
-                if origin.layer is Source.SESSION
-                else SessionDefaultModel(
+            # A caller's pin says nothing about the default. Only a decision
+            # about that default consumes the revision checked above.
+            settled = base.session_default_model
+            if origin.layer is not Source.SESSION and base.manual_model_revision is not None:
+                settled = SessionDefaultModel(
                     base.settings.model_profile,
                     origin,
-                    revision,
+                    base.manual_model_revision,
                     selector=base.model_edit.value
                     if base.model_edit and base.model_edit.value != base.settings.model_profile
                     else "",
                 )
-            )
             prepared = replace(
                 prepared,
                 base=replace(
@@ -739,7 +737,7 @@ def load_settings(
     # layers off along with the real environment — a test passing ``env={}``
     # must not read the developer's own ``~/.chrys`` *or* the working directory files:
     # hermetic means hermetic, whatever root was passed alongside.
-    revision = model_selection_revision() if manual_reload else None
+    revision = model_selection_revision() if manual_reload or session_scoped_model else None
     # Project settings and discovery notices belong to the actual directory after restoration.
     if user_settings_preview is not None:
         workdir = None

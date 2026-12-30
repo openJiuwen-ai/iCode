@@ -354,7 +354,7 @@ class AgentEngine:
         predicate admits the retry when the request actually arrives. Nothing
         moves the FSM here — see :meth:`RetryCoordinator.can_retry`.
         """
-        return self._turns.can_retry
+        return not self._permits.active_session_deleted and self._turns.can_retry
 
     @property
     def turn_lifecycle_task(self) -> asyncio.Task[None] | None:
@@ -731,7 +731,7 @@ class AgentEngine:
         )
         try:
             lease = self._turns.turn_state.lease
-            if self._deleting_active:
+            if self._deleting_active or self._permits.in_active_delete_callback:
                 transition_complete(
                     Error(
                         code="session_busy",
@@ -874,9 +874,29 @@ class AgentEngine:
         """Return a partial startup restore to a clean, unlocked baseline."""
         await self._lifecycle.reset_after_failed_startup_restore(reload_settings=reload_settings)
 
+    async def _refuse_input_during_delete_callback(self, event: UserMessage | UserRetry) -> bool:
+        # Inline listeners must return before the deletion can reopen admission.
+        # Independent callers still wait at the normal prompt gate.
+        if not self._permits.in_active_delete_callback:
+            return False
+        if isinstance(event, UserRetry):
+            event.accepted = False
+        else:
+            event.started_turn = event.queued = False
+        await self._bus.publish(
+            Error(
+                code="not_ready",
+                message="Active session deletion is in progress.",
+                session_id=self._session.session_id,
+                refused_input="retry_note" if isinstance(event, UserRetry) else "prompt",
+            )
+        )
+        return True
+
     async def _on_user_message(self, event: UserMessage) -> None:
         """Handle a user message by running the executor as an async task."""
-        await self._turns.on_user_message(event)
+        if not await self._refuse_input_during_delete_callback(event):
+            await self._turns.on_user_message(event)
 
     async def _on_user_interrupt(self, _event: UserInterrupt) -> None:
         """Handle user interrupt.
@@ -937,7 +957,8 @@ class AgentEngine:
         becomes the mid-turn continuation prompt, replacing the
         executor's default ``"continue"`` placeholder.
         """
-        await self._turns.on_user_retry(event)
+        if not await self._refuse_input_during_delete_callback(event):
+            await self._turns.on_user_retry(event)
 
     async def _on_user_inject(self, event: UserInject) -> None:
         """Handle user injection (prompt inserted before next model call)."""
@@ -1054,6 +1075,7 @@ class AgentEngine:
         if (
             self._deleting_active
             or self._inflight_transitions
+            or self._turns.turn_state.lease.active_admission_count()
             or (self.is_turn_lifecycle_active and self._turns.turn_state.lease.workflow is None)
         ):
             await self._bus.publish(

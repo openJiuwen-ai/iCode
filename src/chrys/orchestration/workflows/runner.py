@@ -1258,7 +1258,9 @@ class WorkflowRunner:
     def _forget(self, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)
         if task.cancelled():
-            if self._terminal is None:
+            # A worker dispatch can observe invalidation before the scheduler
+            # publishes cancellation. The cancellation publisher itself must finish.
+            if self._terminal is None and (self._cause is None or task is self._cancel_task):
                 self._unexpected_failure("run task was unexpectedly cancelled")
             return
         exc = task.exception()

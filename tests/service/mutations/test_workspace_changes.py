@@ -1962,22 +1962,3 @@ def test_serialize_never_observes_partial_worker_install(tmp_path: Path, monkeyp
     after = tracker.serialize()
     assert during is not None and during["turn_id"] == old.turn_id
     assert after is not None and after["turn_id"] == new.turn_id
-
-
-def test_rollback_retains_machine_readable_paths_until_delivery(tmp_path: Path) -> None:
-    tracker = WorkspaceChangeTracker()
-    tracker.queue_safety_notice("unrelated", cwd=str(tmp_path))
-    paths = (str(tmp_path / "first.txt"), str(tmp_path / "second.txt"))
-    tracker.queue_safety_notice("previous", cwd=str(tmp_path), retained_paths=paths)
-    restored = WorkspaceChangeTracker()
-    restored.restore(tracker.serialize(), _workspace(tmp_path))
-    assert restored.pending_rollback_paths(str(tmp_path / "other")) == ()
-    assert restored.pending_rollback_paths(str(tmp_path)) == paths
-    undelivered = restored.take_pending_notice()
-    assert undelivered is not None
-    restored.requeue_notice(undelivered, cwd=str(tmp_path))
-    assert restored.pending_rollback_paths(str(tmp_path)) == paths
-    restored.discard_rollback_paths()
-    restored.queue_safety_notice("updated", cwd=str(tmp_path), retained_paths=paths[1:])
-    assert restored.take_pending_notice().split() == ["unrelated", "updated"]
-    assert not restored.pending_rollback_paths(str(tmp_path))

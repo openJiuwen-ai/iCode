@@ -31,6 +31,7 @@ from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import (
     publish_file_no_replace,
     replace_with_retry,
+    secure_open_regular_binary,
     surrogate_safe_text,
     unlink_with_retry,
 )
@@ -59,6 +60,8 @@ from chrys.service.tools.session_tmp import SessionTmpFile, session_tmp_candidat
 from chrys.service.tools.workspace_paths import missing_base_cwd_error
 
 if TYPE_CHECKING:
+    from typing import BinaryIO
+
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.foundation.text.encoding import DetectionResult
 
@@ -190,6 +193,16 @@ def _cleanup_write_temp(path: str) -> None:
                 logger.warning("Could not remove temporary file after write (%s)", format_exception_log_summary(exc))
 
 
+def _open_write_source(path: str) -> contextlib.AbstractContextManager[BinaryIO]:
+    """A draining writer must not wait for a named pipe to acquire a peer."""
+    if tmp := approved_tmp_file():
+        if str(tmp.path) != path and str(tmp.path) != file_write_target(path).path:
+            raise ValueError("Session temporary file changed after approval.")
+        return tmp.open()
+    # A final symlink is read through its referent, but replaced at the entry.
+    return secure_open_regular_binary(Path(path).resolve(strict=True))
+
+
 def _atomic_write(
     path: str,
     content: str,
@@ -211,11 +224,8 @@ def _atomic_write(
     def check_source(destination: str) -> None:
         if expected is None:
             return
-        if tmp := approved_tmp_file():
-            with tmp.open() as source:
-                current = source.read()
-        else:
-            current = Path(destination).read_bytes()
+        with _open_write_source(destination) as source:
+            current = source.read(len(expected) + 1)
         if current != expected:
             raise OSError("File changed during editing. Read it again before retrying.")
 
@@ -473,12 +483,8 @@ def plan_write_file(
         overwrites_existing = overwrite and os.path.isfile(source)
         # Determine line ending: preserve existing file's style, or pick a smart default.
         if overwrites_existing:
-            if tmp := approved_tmp_file():
-                with tmp.open() as source_file:
-                    raw = source_file.read()
-            else:
-                with open(source, "rb") as f:
-                    raw = f.read()
+            with _open_write_source(source) as source_file:
+                raw = source_file.read()
             before_display_content, content_only_reason, detected_encoding = _decode_write_preview_before_with_encoding(
                 raw
             )
@@ -506,15 +512,13 @@ def plan_write_file(
         )
 
 
-def _detect_source(path: str) -> tuple[DetectionResult, bytes | None]:
-    """Read approved temporary files through the same verified handle used for detection."""
+def _detect_source(path: str, *, editing: bool = False) -> tuple[DetectionResult, bytes | None]:
+    """Read edits and approved temporary files through the same handle used for detection."""
     from chrys.foundation.text.encoding import EncodingDetector
 
     detector = EncodingDetector()
-    if tmp := approved_tmp_file():
-        if str(tmp.path) != path and str(tmp.path) != file_write_target(path).path:
-            raise ValueError("Session temporary file changed after approval.")
-        with tmp.open() as source:
+    if editing or approved_tmp_file() is not None:
+        with _open_write_source(path) as source:
             detection = detector.detect_stream(source)
             if detection.is_binary:
                 return detection, None
@@ -990,8 +994,8 @@ def plan_edit_file(
                 resolved_path=resolved,
             )
 
-        detection, raw = _detect_source(source)
-        if detection.is_binary:
+        detection, raw = _detect_source(source, editing=True)
+        if detection.is_binary or raw is None:
             return FileToolPreviewError(
                 kind="binary",
                 message=tool_error(
@@ -1003,10 +1007,6 @@ def plan_edit_file(
             )
         encoding = detection.encoding or "utf-8"
 
-        # Read once in binary — detect EOL from raw bytes, then decode.
-        if raw is None:
-            with open(source, "rb") as f:
-                raw = f.read()
         original_eol = _detect_line_ending(raw, resolved, encoding=encoding)
         decode_errors = "replace" if encoding.startswith(("utf-16", "utf-32")) else "surrogateescape"
         content = normalize_line_endings(raw.decode(encoding, errors=decode_errors))
@@ -1147,6 +1147,16 @@ def edit_file(
     By default old_string must occur exactly once; replace_all=true replaces every match.
     Use \\n for line breaks. Existing line endings and POSIX rwx bits are preserved."""
     return _edit_file_impl(path, old_string, new_string, replace_all=replace_all)
+
+
+def uses_file_publication(function: object) -> bool:
+    """Whether this writer brackets its atomic replace with observe_publication."""
+    return isinstance(function, FunctionTool) and function.func in (
+        write_file.func,
+        edit_file.func,
+        FilesystemTools.write_file.func,
+        FilesystemTools.edit_file.func,
+    )
 
 
 class FilesystemTools:

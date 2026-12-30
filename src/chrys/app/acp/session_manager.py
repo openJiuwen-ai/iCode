@@ -638,6 +638,9 @@ class AcpSessionManager:
         # another directory would lose every file it had.
         if not self._agent_registry.list_names():
             self._agent_registry.load_all(self._agent_registry.user_directory)
+        self._load_model_registry()
+
+    def _load_model_registry(self) -> None:
         if not self._model_registry.list_ids():
             self._model_registry.load_all(self._model_registry.user_directory)
 
@@ -750,10 +753,7 @@ class AcpSessionManager:
 
     def get_model_profile(self, profile_id: str) -> ModelProfile:
         """Look up the saved profile used by ACP reads and credential restoration."""
-        if not self._model_registry.list_ids():
-            # Same reason as ``load_registries``: keep the directory this registry
-            # owns instead of silently adopting the host default.
-            self._model_registry.load_all(self._model_registry.user_directory)
+        self._load_model_registry()
         profile = self._model_registry.get(profile_id)
         if profile is None:
             raise _model_profile_not_found(profile_id, self._model_registry)
@@ -761,7 +761,14 @@ class AcpSessionManager:
 
     def read_model_profile(self, profile_id: str) -> dict[str, object]:
         """Return the legacy local editor payload with its API key masked."""
-        data = jsonable_dataclass(self.get_model_profile(profile_id))
+        self._load_model_registry()
+        try:
+            profile = ModelProfileEdits(self._model_registry).read_for_edit(profile_id)
+        except OSError as exc:
+            raise AcpSessionError(str(exc)) from exc
+        if profile is None:
+            raise _model_profile_not_found(profile_id, self._model_registry)
+        data = jsonable_dataclass(profile)
         data["api_key"] = "***" if data.get("api_key") else ""
         # NOTE: only api_key is masked. ``http_headers`` and ``chat_options`` are
         # JSON strings that can also carry auth (e.g. an Authorization header or a
@@ -797,7 +804,7 @@ class AcpSessionManager:
         profile_id = _safe_profile_file_stem(profile_id, field_name="model profile id")
         try:
             result = ModelProfileEdits(self._model_registry).delete(profile_id)
-        except (ModelProfileLoadError, ValueError) as exc:
+        except (ModelProfileLoadError, OSError, ValueError) as exc:
             raise AcpSessionError(str(exc)) from exc
         return {"id": profile_id, "deleted": result.deleted}
 

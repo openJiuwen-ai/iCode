@@ -101,7 +101,7 @@ from chrys.service.profiles.models.options import (
     protected_chat_option_keys_warning_structured,
     uses_responses_compact_continuation,
 )
-from chrys.service.profiles.models.resolver import resolve_selection_for_agent
+from chrys.service.profiles.models.resolver import ModelSelection, resolve_selection_for_agent
 from chrys.service.profiles.models.schema import API_STYLE_CHAT_COMPLETIONS, API_STYLE_RESPONSES
 from chrys.service.session.persistence import agent_profile_context_fingerprint, model_profile_context_fingerprint
 from chrys.service.state.serializers import serialized_message_payload
@@ -271,6 +271,7 @@ async def build_agent(
     missing_working_dirs: tuple[str, ...] = (),
     workspace_folders: tuple[str, ...] = (),
     model_registry: ModelProfileRegistry | None = None,
+    pinned_model: ModelProfile | None = None,
     on_sub_agent_usage: Callable[..., None] | None = None,
     on_side_call_usage: Callable[[Mapping[str, Any]], None] | None = None,
     drain_parent_usage_publishes: Callable[[], Awaitable[None]] | None = None,
@@ -316,6 +317,8 @@ async def build_agent(
         Registry used to resolve the main agent's ``profile_id``
         override and per-sub-agent overrides.  ``None`` → everything
         falls back to the hardcoded default profile.
+    pinned_model:
+        The explicit session override already selected for this build's approval judge.
     workspace:
         Current workspace (used for ``SessionEnvironment``).
     session_id:
@@ -394,9 +397,14 @@ async def build_agent(
 
         await _progress(AGENT_LOAD_PHASE_MODEL, "Resolving model profile", status=AGENT_LOAD_STATUS_RUNNING)
 
-        # Resolve the main agent's ModelProfile: profile override → active.
-        # Missing ids fall back silently to active (no throw).
-        model_selection = resolve_selection_for_agent(model_registry, settings, profile)
+        # Publishing progress can let a peer reload the shared registry. A
+        # removed ID must never resolve again as another profile's display name.
+        if pinned_model is not None:
+            if model_registry is None or model_registry.get(pinned_model.id) != pinned_model:
+                raise ValueError(f"Model profile is unavailable: {pinned_model.id}")
+            model_selection = ModelSelection(pinned_model, "override")
+        else:
+            model_selection = resolve_selection_for_agent(model_registry, settings, profile)
         active_profile = model_selection.profile
 
         # Capture the session environment for this agent build.

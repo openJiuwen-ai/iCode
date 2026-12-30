@@ -117,6 +117,12 @@ def canonical_model_id(registry: ModelProfileRegistry | None, selector: str) -> 
     return profile.id if profile is not None else selector
 
 
+def selectable_profile_by_id(registry: ModelProfileRegistry | None, profile_id: str) -> ModelProfile | None:
+    """Look up a previously selected identity without falling through to a matching display name."""
+    profile = registry.get(profile_id) if registry is not None else None
+    return profile if profile is not None and is_model_profile_selectable(profile) else None
+
+
 def resolve_selectable_profile(registry: ModelProfileRegistry | None, selector: str) -> ModelProfile | None:
     """Resolve a selector to a structurally selectable profile, or ``None``.
 

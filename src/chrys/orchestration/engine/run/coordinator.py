@@ -55,6 +55,7 @@ from chrys.orchestration.engine.execution import (
     PreAdmissionPreparationTracker,
     PromptAdmissionScope,
     RetryInput,
+    RunSubmission,
 )
 from chrys.orchestration.engine.loader import AgentLoader
 from chrys.orchestration.engine.run import sub_agent_coordination
@@ -316,9 +317,9 @@ class TurnCoordinator:
         """Clear the visible run task after shutdown has drained or cancelled it."""
         self._turn_state.lease.release_run_task()
 
-    async def wait_for_run_task(self) -> None:
-        """Wait for the active run-task chain, preserving task failure semantics."""
-        await self._turn_state.lease.observe_run_task_chain(propagate_inner_cancel=True)
+    async def wait_for_run_task(self, submission: RunSubmission | None = None) -> None:
+        """Wait for the active or submitted run-task chain, preserving task failure semantics."""
+        await self._turn_state.lease.observe_run_task_chain(propagate_inner_cancel=True, submission=submission)
         await self._turn_state.lease.settle_notifications()
 
     @property
@@ -480,6 +481,7 @@ class TurnCoordinator:
                         message="Engine not started",
                         display_message=_COORDINATOR_ENGINE_NOT_STARTED.bind(),
                         session_id=self._session.session_id,
+                        refused_input="prompt",
                     )
                 )
                 if preparation is not None:
@@ -697,6 +699,7 @@ class TurnCoordinator:
                 # Retry must find it even before preparation has populated history.
                 self._turn_state.set_current_input(send_text, contents, event.timestamp)
                 self._queue_prompt_hook_reminders(decision, injected=False)
+                self._turn_state.lease.record_admitted_task(event)
                 event.started_turn = True
                 return True
 
@@ -734,6 +737,7 @@ class TurnCoordinator:
             self._turn_state.set_current_input(send_text, contents, event.timestamp)
             self._fsm.try_transition(Trigger.USER_MESSAGE)
             self._queue_prompt_hook_reminders(decision, injected=False)
+            self._turn_state.lease.record_admitted_task(event)
             event.started_turn = True
             return True
         finally:

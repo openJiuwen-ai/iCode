@@ -1817,6 +1817,7 @@ class SessionLifecycle:
                 if session_dir is not None and session_dir.is_dir():
                     try:
                         _delete_reset_session_files(session_dir)
+                        self._side_questions.forget_deleted(session_id)
                         snap_dir = session_dir / "snapshots"
                         if snap_dir.is_dir():
                             shutil.rmtree(snap_dir, ignore_errors=True)
@@ -2283,7 +2284,7 @@ class SessionLifecycle:
                     owner = transition_owner
 
                     async def delete_and_restart() -> None:
-                        failure = await self._delete_session_reporting(outgoing)
+                        failure = await self._delete_active_session(outgoing)
                         if failure is not None:
                             if failure.code != "session_delete_failed":
                                 transition_complete(
@@ -2304,6 +2305,8 @@ class SessionLifecycle:
                         )
                         transition_complete()
 
+                    # Quiescing side questions and running end hooks already
+                    # have effects before disk deletion. Drain the whole step.
                     await self._permits.finish_owned_session_step(delete_and_restart)
                     return
         finally:
@@ -3524,25 +3527,19 @@ class SessionLifecycle:
         if event.session_id is None:
             raise ValueError("This session event requires a session ID.")
         if self._session.guard.owns(event.session_id):
-            owner = await self._permits.prepare_session_transition_if_current(
-                "delete", session_id=self._session.session_id, session_generation=self._permits.session_generation
+            owner = await self._permits.prepare_session_transition(
+                "delete", expected_owner=(self._session.session_id, self._permits.session_generation)
             )
             if owner is None:
                 await self._bus.publish(
                     Error(code="session_busy", message="The active session changed.", session_id=event.session_id)
                 )
                 return
-            target = event.session_id
-            failure: _SessionDeleteFailure | None = None
-
-            async def delete_current() -> None:
-                nonlocal failure
-                failure = await self._delete_session_reporting(target)
+            # The engine already drains the live delete on its own task.
+            try:
+                failure = await self._delete_active_session(event.session_id)
                 if failure is None:
                     self._permits.commit_session_transition(owner, deleted=True)
-
-            try:
-                await self._permits.finish_owned_session_step(delete_current)
             finally:
                 self._permits.finish_session_transition(owner)
         else:
@@ -3551,6 +3548,15 @@ class SessionLifecycle:
             await self._bus.publish(
                 Error(code=failure.code, message=failure.message, session_id=event.session_id),
             )
+
+    async def _delete_active_session(self, session_id: str) -> _SessionDeleteFailure | None:
+        # Check under the fence. A prompt still being admitted could otherwise
+        # start a turn while the caller is waiting to delete its archive.
+        lease = self._turn_state.lease
+        if lease.active_admission_count() or lease.execution_busy():
+            return _SessionDeleteFailure(code="session_busy", message="The active session is busy.")
+        with self._permits.deleting_session():
+            return await self._delete_session_reporting(session_id)
 
     async def _delete_session_reporting(self, session_id: str) -> _SessionDeleteFailure | None:
         """Delete *session_id* from disk, detaching the engine first when it is the active session.
@@ -3642,5 +3648,7 @@ class SessionLifecycle:
                 otel_sink.deactivate()
             except Exception:
                 logger.exception("Failed to deactivate OTel sink after deleting session %s", session_id)
-        await self._bus.publish(SessionDeleted(session_id=session_id))
+        # A listener awaiting a cancelled dependency cannot undo the deletion
+        # or interrupt the handoff to a fresh session.
+        await self._bus.publish(SessionDeleted(session_id=session_id), isolate_handler_cancellation=True)
         return None

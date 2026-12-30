@@ -9,8 +9,9 @@ import json
 import pytest
 
 from chrys.app.cli.run import _write_result
-from chrys.foundation.events.types import InvocationMessage
+from chrys.foundation.events.types import InvocationMessage, UserMessage
 from chrys.orchestration.session_host import ChrysSessionHost
+from chrys.sdk import InputReceipt
 from tests.support.invocation_events import ORIGINS, PHASES, projection_event
 
 
@@ -26,13 +27,14 @@ async def test_cli_child_final_never_replaces_main_result(
     host = ProjectedHost(session_id="s1")
     host._started = True
 
-    async def emit_turn(_message):
+    async def emit_turn(message: UserMessage) -> InputReceipt:
         await host.event_bus.publish(
             InvocationMessage(session_id="s1", origin=ORIGINS[0], text="owned final", is_final=True)
         )
         for origin in ORIGINS[1:]:
             for phase in PHASES:
                 await host.event_bus.publish(projection_event(origin, phase))
+        return InputReceipt("started", message.event_id, message.timestamp, text=message.text)
 
     monkeypatch.setattr(host._inputs, "submit", emit_turn)
     try:

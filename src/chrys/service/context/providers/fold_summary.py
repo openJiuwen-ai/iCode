@@ -20,16 +20,20 @@ holds for the one-line labels made here.
 
 from __future__ import annotations
 
+import json
+import re
 from collections import Counter
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind, read_last_words_record
 from chrys.foundation.models.turns import is_human_user_message, sub_agent_notice
+from chrys.foundation.tool_execution_stamp import EFFECTIVE_ARGS_MAX_CHARS, execution_stamp_from_metadata
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE, TOOL_CALL_KIND_METADATA_KEY
 from chrys.foundation.tool_result_metadata import (
     TOOL_INTERRUPTED_METADATA_KEY,
     TOOL_RESULT_METADATA_KEY,
+    read_tool_result_fact,
     tool_result_metadata_failure_state,
 )
 from chrys.kernel import GROUP_ANNOTATION_KEY, SUMMARY_OF_GROUP_IDS_KEY, TOOL_CALL_CONTENT_TYPES
@@ -46,7 +50,7 @@ from chrys.service.context.sub_agent_reports import REPORT_LABEL, report_rows
 from chrys.service.context.tool_content import tool_call_name
 
 if TYPE_CHECKING:
-    from chrys.kernel import Message
+    from chrys.kernel import Content, Message
 
 EMPTY_FOLD_SUMMARY = "Earlier conversation"
 """What a fold with nothing to extract is summarised as."""
@@ -180,42 +184,63 @@ _WRITE_PAIRING = PairingPolicy(
 )
 
 
+def _confirmed_write_path(call: Content, output: Content) -> str | None:
+    props = output.additional_properties
+    metadata = props.get(TOOL_RESULT_METADATA_KEY, {})
+    if not isinstance(metadata, Mapping) or output.exception is not None:
+        return None
+    if read_tool_result_fact(props, "withheld", bool) or metadata.get(TOOL_INTERRUPTED_METADATA_KEY):
+        return None
+    failed = tool_result_metadata_failure_state(metadata)
+    changed = metadata.get("file_bytes_changed")
+    stamp = execution_stamp_from_metadata(props)
+    if failed is True or changed is False or (stamp and stamp["outcome"] == "error"):
+        return None
+    # A reviewed result may have entirely different text. Prefer the actual
+    # mutation over hints in the rendered tool response.
+    if changed is not True:
+        text = str(output.result or "").strip()
+        # Older histories lack byte deltas. Generic success (including an
+        # "ok" hook replacement) alone says nothing about a file change.
+        if not re.match(r"(?:Written [0-9]+ chars \([0-9]+ lines\) to |Replaced [1-9][0-9]* occurrences? in )", text):
+            return None
+    path = metadata.get("file_changed_path")
+    if changed is True and isinstance(path, str) and path:
+        return path
+
+    if stamp:
+        # Older results only have the effective arguments. A truncated stamp
+        # may still parse as JSON but cannot prove the target.
+        raw = stamp["effective_args"]
+        if len(raw) >= EFFECTIVE_ARGS_MAX_CHARS:
+            return None
+        try:
+            arguments = json.loads(raw)
+        except ValueError, RecursionError:
+            return None
+    else:
+        arguments = call.parse_arguments()
+    path = arguments.get("path") if isinstance(arguments, Mapping) else None
+    return path if isinstance(path, str) and path else None
+
+
 def _changed_files(turn: list[Message]) -> list[str]:
     """Only a successful result in the same exchange can substantiate a write."""
     paths: dict[str, None] = {}
     for exchange in iter_exchanges(turn, _LIVE):
         pairing = pair_results(turn, exchange, _LIVE, _WRITE_PAIRING)
-        for assignments in pairing.truthy_assignments.values():
-            for call, result in assignments:
-                if result is None:
-                    continue
-                content = turn[call.message_index].contents[call.content_index]
-                if content.additional_properties.get(TOOL_CALL_KIND_METADATA_KEY) != KIND_FILESYSTEM_WRITE:
-                    continue
-                output = turn[result.message_index].contents[result.content_index]
-                metadata = output.additional_properties.get(TOOL_RESULT_METADATA_KEY, {})
-                if not isinstance(metadata, Mapping) or output.exception is not None:
-                    continue
-                text = str(output.result or "").strip()
-                failure = tool_result_metadata_failure_state(metadata)
-                if (
-                    failure is None
-                    and metadata.get("file_bytes_changed") is not True
-                    and not (text.startswith(("Written ", "Replaced ")) or text == "ok")
-                ):
-                    continue
-                if (
-                    failure is True
-                    or metadata.get(TOOL_INTERRUPTED_METADATA_KEY)
-                    or metadata.get("file_bytes_changed") is False
-                    or not text
-                    or text.startswith("Error:")
-                ):
-                    continue
-                arguments = content.parse_arguments()
-                path = arguments.get("path") if isinstance(arguments, Mapping) else None
-                if isinstance(path, str) and path:
-                    paths.setdefault(escape_system_reminder_tags(path))
+        # A provider can repeat an ID within one exchange. Pair by ID, then
+        # restore call order for the bounded list of distinct paths.
+        pairs = (pair for group in pairing.truthy_assignments.values() for pair in group)
+        for call, result in sorted(pairs, key=lambda pair: (pair[0].message_index, pair[0].content_index)):
+            if result is None:
+                continue
+            content = turn[call.message_index].contents[call.content_index]
+            if content.additional_properties.get(TOOL_CALL_KIND_METADATA_KEY) != KIND_FILESYSTEM_WRITE:
+                continue
+            output = turn[result.message_index].contents[result.content_index]
+            if path := _confirmed_write_path(content, output):
+                paths.setdefault(escape_system_reminder_tags(path))
     return list(paths)
 
 

@@ -536,7 +536,7 @@ until the invocation settles.
 | `profiles/agents/reset` | `name` | Reset a built-in profile while retaining Skills, MCP, Memory, and Extensions settings. System and compaction prompts remain package-owned and are excluded from reset comparisons. Returns `changed: false` when no shadow or resettable changes exist. |
 | `profiles/models/list` | — | Summaries of locally saved model profiles, with secrets omitted. Includes incomplete profiles for editing. Use `availableModels` for session selection. |
 | `profiles/models/read` | `id` | Full model profile. **`api_key` masked as `"***"`.** |
-| `profiles/models/write` | `profile` | A rename merges with the latest on-disk profile. Reload before retrying a conflicting edit or an edit to a deleted profile. `api_key` of `""`/`"***"` preserves the stored key. Omitting `stream` or sending `null` streams for a new profile and keeps the stored value on an update; `false` (or another false spelling such as `0` or `""`) turns streaming off. |
+| `profiles/models/write` | `profile` | A rename preserves changes to other fields on disk. If the profile was removed or another edit conflicts, read it again with `profiles/models/read` before retrying. Failed writes do not refresh the editing snapshot. `api_key` of `""`/`"***"` preserves the stored key. Omitting `stream` or sending `null` streams for a new profile and keeps the stored value on an update; `false` (or another false spelling such as `0` or `""`) turns streaming off. |
 | `profiles/models/delete` | `id` | Delete a model profile. |
 | `providers/models/list` | `connection`, optional `profileId` | Fetch model IDs from an unsaved provider connection. See [Model discovery](#model-discovery). |
 | `settings/reload` | `sessionId`, optional `scope` | Reload registries + soft-restart. Awaits the rebuild: a failed reload returns an error, success pushes `chrys/runtime_update`. Without `scope` (also what `session/set_config_option` runs) it returns `{}`, and an MCP server whose configuration is unchanged keeps its connection. `scope: "full"` is described below; any other `scope` is an invalid-params error. |
@@ -674,12 +674,11 @@ If the saved default names a model by display name, the session keeps its resolv
 
 Definitions in profile files are shared across sessions: a full reload updates them
 for every session's next use without rebuilding or reconnecting any other session.
-A definition found deleted is gone for the other sessions too: one still running that
-model keeps it until its next rebuild (a plain reload, `session/set_config_option`,
-`session/set_workspace` or an agent switch). That rebuild moves to the session's default
-model when only its agent named the removed one, and otherwise leaves it with no model
-(`chrys/runtime_update` carries an empty `modelProfileId`) until the client selects one
-or that session does a full reload.
+A session already using a deleted profile keeps its running client. If only its agent
+named the removed profile, a rebuild can use the session default. If the session
+pinned the removed ID, a regular reload rejects the change and keeps the current
+runtime. Select another model or use a full reload with a selectable default.
+A different profile with the same display name cannot replace a missing pin.
 Two sessions doing this at once can make one of them fail with a request to try again.
 New sessions start with the `--agent` and `--approval` the server was launched with,
 not `agent.default_profile` or `approval.default_mode`; the report says so when they

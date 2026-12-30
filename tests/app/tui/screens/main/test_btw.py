@@ -41,13 +41,11 @@ from tests.app.tui.screens.test_prompt_shortcut_send import (
     FAST_MODEL,
     MAIN_MODEL,
     make_agent,
-    mock_models,
     notices,
     running_session,
     turn_finished,
 )
 from tests.support.pilot_barrier import screen_is_settled
-from tests.support.secure_files import plant_owner_only_bytes
 from tests.support.side_question_card import CLOSE_GLYPH, shown_answer, shown_question
 from tests.support.toasts import shown_toasts
 from tests.support.tui_app_harness import make_chrys_app
@@ -78,7 +76,6 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
 
 _SAVE_WARNING = ("warning", "This side answer could not be saved. It stays available until you leave this session.")
-_READ_WARNING = ("warning", "Side question history could not be read. Your saved file was kept.")
 
 
 @dataclass
@@ -999,156 +996,6 @@ async def test_cleanup_timeout_does_not_block_session_operations_or_new_question
                 *tuple(session.engine._side_questions._run_tasks | session.engine._side_questions._commit_tasks.keys()),
                 return_exceptions=True,
             )
-
-
-@pytest.mark.parametrize("rebuild", ["none", "model", "agent", "restore"])
-async def test_save_failure_warns_and_keeps_answer_available_in_current_session(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rebuild: str
-) -> None:
-    async def fail_save(self, session_id, entry, seed, *, cancelled=None):
-        raise OSError("storage unavailable")
-
-    side = SideAnswer(answer="Still useful without disk.")
-    side.release.set()
-    monkeypatch.setattr(side_questions, "answer_side_question", side)
-    monkeypatch.setattr(JsonFileStateStore, "save_side_question", fail_save)
-    async with running_session(agent_engine, tmp_path, monkeypatch, models=mock_models()) as session:
-        panel = session.main.query_one(BtwPanel)
-        if rebuild == "restore":
-            session.chat.load_text("Main task")
-            session.bar.submit_input()
-            await wait_for(lambda: session.model.call_count == 1, pilot=session.pilot, timeout=ENGINE_TURN_TIMEOUT)
-            await turn_finished(session)
-        session.chat.load_text("/btw Keep this answer")
-        session.bar.submit_input()
-        await wait_for(
-            lambda: _SAVE_WARNING in notices(session.app),
-            pilot=session.pilot,
-        )
-        await wait_for(lambda: not panel.running, pilot=session.pilot)
-        assert shown_answer(panel) == side.answer
-        await click_when_settled(session.pilot, "#btw-close")
-        original = session.session_id()
-        if rebuild == "restore":
-            await session.bus.publish(ev.SessionRestore(session_id=original))
-            assert len(session.builds.profiles) == 2
-            assert not panel.display
-        elif rebuild != "none":
-            event = (
-                ev.SetModelProfile(profile_id=FAST_MODEL)
-                if rebuild == "model"
-                else ev.AgentProfileSwitch(profile_name=BETA)
-            )
-            await session.bus.publish(event)
-            await wait_for(
-                lambda: not session.engine._permits.agent_loading, pilot=session.pilot, timeout=ENGINE_TURN_TIMEOUT
-            )
-            assert session.session_id() == original
-        session.chat.load_text("/btw")
-        session.bar.submit_input()
-        await wait_for(lambda: panel.display and shown_answer(panel) == side.answer, pilot=session.pilot)
-        assert shown_question(panel) == "Keep this answer"
-        assert session.engine.side_questions_block_takeover
-        if rebuild == "none":
-            await session.bus.publish(ev.SessionNew())
-            assert session.session_id() != original
-            assert not session.engine.side_questions_block_takeover
-
-
-@pytest.mark.parametrize("card_action", ["close", "navigate"])
-async def test_save_failure_warns_after_card_moves_on(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, card_action: str
-) -> None:
-    entered, release = asyncio.Event(), asyncio.Event()
-    original_save = JsonFileStateStore.save_side_question
-
-    async def held_save(self, session_id, entry, seed, *, cancelled=None):
-        if entry.question == "First?":
-            entered.set()
-            await release.wait()
-            raise OSError("storage unavailable")
-        return await original_save(self, session_id, entry, seed, cancelled=cancelled)
-
-    side = SideAnswer(answer="First answer")
-    side.release.set()
-    monkeypatch.setattr(side_questions, "answer_side_question", side)
-    monkeypatch.setattr(JsonFileStateStore, "save_side_question", held_save)
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        panel = session.main.query_one(BtwPanel)
-        try:
-            session.chat.load_text("/btw First?")
-            session.bar.submit_input()
-            await wait_for(entered.is_set, pilot=session.pilot)
-            commit = next(iter(session.engine._side_questions._commit_tasks))
-            await asyncio.gather(*tuple(session.engine._side_questions._run_tasks))
-            assert not commit.done()
-            first_request = panel.request_id
-            await click_when_settled(session.pilot, "#btw-close")
-            if card_action == "navigate":
-                side.answer = "Second answer"
-                session.chat.load_text("/btw Second?")
-                session.bar.submit_input()
-                await wait_for(
-                    lambda: str(panel.query_one("#btw-position", Static).content) == "2/2", pilot=session.pilot
-                )
-                await click_when_settled(session.pilot, "#btw-previous")
-                await wait_for(
-                    lambda: str(panel.query_one("#btw-position", Static).content) == "1/2", pilot=session.pilot
-                )
-                assert shown_answer(panel) == "First answer"
-            assert panel.request_id != first_request
-            assert _SAVE_WARNING not in notices(session.app)
-            release.set()
-            await commit
-            await wait_for(lambda: _SAVE_WARNING in notices(session.app), pilot=session.pilot)
-            assert panel.display is (card_action == "navigate")
-            assert not panel.running
-        finally:
-            release.set()
-            await asyncio.gather(*tuple(session.engine._side_questions._run_tasks))
-            await asyncio.gather(*tuple(session.engine._side_questions._commit_tasks))
-
-
-async def test_unreadable_history_still_reopens_memory_answer(
-    agent_engine: AgentEngineFactory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    side = SideAnswer(answer="Only copy of the answer")
-    side.release.set()
-    monkeypatch.setattr(side_questions, "answer_side_question", side)
-    async with running_session(agent_engine, tmp_path, monkeypatch) as session:
-        directory = session.engine.session.session_dir
-        assert directory is not None
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / BTW_FILE_NAME
-        await asyncio.to_thread(plant_owner_only_bytes, path, b"{broken json")
-        panel = session.main.query_one(BtwPanel)
-        session.chat.load_text("/btw Keep this")
-        session.bar.submit_input()
-        await wait_for(lambda: _SAVE_WARNING in notices(session.app), pilot=session.pilot)
-        await asyncio.gather(*tuple(session.engine._side_questions._run_tasks))
-        await wait_for(
-            lambda: (
-                shown_answer(panel) == side.answer and str(panel.query_one("#btw-position", Static).content) == "1/1"
-            ),
-            pilot=session.pilot,
-        )
-        assert _READ_WARNING not in notices(session.app)
-        await click_when_settled(session.pilot, "#btw-close")
-        session.chat.load_text("/btw")
-        session.bar.submit_input()
-        await wait_for(lambda: _READ_WARNING in notices(session.app), pilot=session.pilot)
-        await wait_for(
-            lambda: (
-                panel.display
-                and shown_answer(panel) == side.answer
-                and str(panel.query_one("#btw-position", Static).content) == "1/1"
-            ),
-            pilot=session.pilot,
-        )
-        assert shown_question(panel) == "Keep this"
-        assert shown_answer(panel) == side.answer
-        assert str(panel.query_one("#btw-position", Static).content) == "1/1"
-        assert path.read_bytes() == b"{broken json"
 
 
 @pytest.mark.parametrize("rebuild", ["model", "agent", "restore"])

@@ -57,11 +57,11 @@ While the agent is running, type a message and press **Enter** (or click **Send*
 
 The input clears once the message reaches the model, after which it cannot be retracted.
 
-If you retry while a stopped turn is finishing, the retry waits for cleanup. Stop again to withdraw the queued retry. A file operation already writing to disk can finish before cancellation is confirmed.
+If you retry while a stopped turn is finishing, the retry waits for cleanup. Stop again to withdraw the queued retry. A file operation already writing to disk can finish before cancellation is confirmed. If an edit reports that the file changed, read the latest version before retrying.
 
 ## Ask a side question
 
-When switching sessions, iCode keeps completed side answers with their original session. A switch can wait while a save is queued for the session lock. If a session contains only side questions, the latest completed answer updates the model and working directory used when you resume it.
+When switching sessions, iCode keeps completed side answers with their original session. A switch can wait while a save is queued for the session lock. If a save fails after you switch, reopen the original session if available and copy the answer before quitting. If a session contains only side questions, resuming it uses the model and working directory that produced the most recently saved answer.
 
 Run `/btw <question>` to ask about the current conversation while the main task keeps running. Side questions use the current model along with existing conversation text and tool results; they cannot read new files, run commands, or call tools. Prompt-submission hooks still apply.
 

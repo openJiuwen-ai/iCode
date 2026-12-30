@@ -27,8 +27,9 @@ _MAX_HISTORY_BYTES = 32 * 1024 * 1024
 class SideQuestionWriteGuard(threading.Event):
     """A queued save can be cancelled until the session write lock protects it."""
 
-    def __init__(self) -> None:
+    def __init__(self, session_id: str) -> None:
         super().__init__()
+        self.session_id = session_id
         self._loop = asyncio.get_running_loop()
         self.protected = asyncio.Event()
 

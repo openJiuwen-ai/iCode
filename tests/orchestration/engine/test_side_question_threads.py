@@ -876,3 +876,22 @@ async def test_completed_answer_is_saved_before_session_identity_changes(monkeyp
     await h.side.quiesce()
     await h.side.close()
     assert [item.question for item in load_side_questions(store.session_dir("s1"), "s1")] == ["root"]
+
+
+async def test_queued_answer_archives_the_model_at_dequeue(monkeypatch, tmp_path):
+    from chrys.service.state.store import JsonFileStateStore
+
+    h = _Harness(monkeypatch)
+    store = JsonFileStateStore(tmp_path)
+    h.side._store = store
+    h.session.guard = SimpleNamespace(owns=lambda sid: sid == "s1")
+    h.hold_first = True
+    assert (await h.submit("first", "root")).accepted
+    await h.wait_running()
+    assert (await h.submit("second", "more", thread_id="first")).queued
+    h.side._current.manifest.active_profile.id = "new"
+    h.release.set()
+    await h.settle()
+    await h.side.close()
+    meta = await store.load_session_meta("s1")
+    assert meta is not None and meta.model_profile_id == "new"

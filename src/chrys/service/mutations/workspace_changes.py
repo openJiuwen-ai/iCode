@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, cast
@@ -34,11 +34,18 @@ from chrys.service.mutations.git_state import (
 )
 from chrys.service.mutations.scanner import DEFAULT_EXCLUDES, WorkspaceScanner
 from chrys.service.mutations.store import SnapshotStore
-from chrys.service.mutations.types import FileHashDiff, MutationOp, MutationProvenance, SnapshotSkipReason
+from chrys.service.mutations.types import (
+    FileHashDiff,
+    MutationOp,
+    MutationProvenance,
+    RollbackFileWarning,
+    SnapshotSkipReason,
+)
 
 if TYPE_CHECKING:
     from chrys.foundation.models.workspace import Workspace
     from chrys.service.mutations.tracker import MutationTracker
+    from chrys.service.mutations.types import RollbackPlan, TurnMutations
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +218,59 @@ class WorkspaceRetarget:
     source_generation: int | None = None
 
 
+@dataclass(slots=True)
+class RollbackReminders:
+    """Undelivered paths and their target bytes, never authority to restore a file.
+
+    A missing key means unknown, a None digest means confirmed absence.
+    A rollback takes its own copy before replacing the session checkpoint.
+    """
+
+    paths: tuple[str, ...] = ()
+    targets: dict[str, str | None] = field(default_factory=dict)
+    matched: set[str] = field(default_factory=set)
+    warnings: set[RollbackFileWarning] = field(default_factory=set)
+
+    def capture(self, tracker: MutationTracker, plan: RollbackPlan, turns: Sequence[TurnMutations]) -> None:
+        """The older rollback window supersedes any later pre-image at the same path."""
+        snapshots = dict(plan.entries)
+        if self.paths:
+            # An earlier edit may be protected from writing after the first
+            # rollback retained a later version. Its pre-image still tells
+            # us what the model saw at the new target.
+            prior = set(self.paths)
+            seen: set[str] = set()
+            for turn in sorted(turns, key=lambda turn: turn.turn_id):
+                for mutation in turn.mutations:
+                    for path in (mutation.path, mutation.old_path):
+                        if path and path in prior and path not in seen:
+                            seen.add(path)
+                            self.targets.pop(path, None)
+                            if path not in snapshots and (saved := tracker.get_snapshot(path, turn.turn_id)):
+                                snapshots[path] = saved
+        for path, saved in snapshots.items():
+            if saved.restorable and not saved.is_symlink:
+                self.targets[path] = saved.content_hash
+
+    def check_prior(self, tracker: MutationTracker, cwd: str) -> None:
+        """Suppress only verified matches. A read error or skipped backup proves nothing."""
+        if not self.paths:
+            return
+        root = canonical_path(cwd)
+        for path in self.paths:
+            if path not in self.targets or not os.path.isabs(path) or not _contains(root, entry_path(path)):
+                continue
+            actual = tracker.store.probe(path)
+            digest = self.targets[path]
+            if (
+                not actual.is_symlink
+                and actual.skip_reason is None
+                and actual.existed == (digest is not None)
+                and actual.content_hash == digest
+            ):
+                self.matched.add(path)
+
+
 @dataclass(frozen=True, slots=True)
 class _SafetyNotice:
     """A queued safety notice plus the cwd its relative paths were rendered
@@ -220,6 +280,14 @@ class _SafetyNotice:
     cwd: str | None = None
     canonical_cwd: str | None = None
     retained_paths: tuple[str, ...] = ()
+    # Parallel to retained_paths to avoid repeating each absolute path in
+    # the checkpoint. Empty string means unknown, None means absent.
+    retained_targets: tuple[str | None, ...] = ()
+    rollback_warnings: tuple[RollbackFileWarning, ...] = ()
+
+    @property
+    def is_rollback(self) -> bool:
+        return bool(self.retained_paths or self.rollback_warnings)
 
 
 class WorkspaceChangeTracker:
@@ -500,23 +568,37 @@ class WorkspaceChangeTracker:
         with self._lock:
             self._pending_boundary_notice = None
 
-    def pending_rollback_paths(self, cwd: str) -> tuple[str, ...]:
+    def pending_rollback(self, cwd: str) -> RollbackReminders:
         """Keep the full set, including paths omitted by the display budget."""
         identity = canonical_path(cwd)
         with self._lock:
-            return tuple(
-                path
-                for chunk in self._pending_safety
-                if chunk.canonical_cwd == identity
-                for path in chunk.retained_paths
+            chunks = [chunk for chunk in self._pending_safety if chunk.canonical_cwd == identity]
+            return RollbackReminders(
+                paths=tuple(path for chunk in chunks for path in chunk.retained_paths),
+                targets={
+                    path: digest
+                    for chunk in chunks
+                    if chunk.retained_targets
+                    for path, digest in zip(chunk.retained_paths, chunk.retained_targets, strict=True)
+                    if digest != ""
+                },
+                warnings={warning for chunk in chunks for warning in chunk.rollback_warnings},
             )
 
-    def discard_rollback_paths(self) -> None:
+    def discard_rollback_notices(self) -> None:
         """A restored snapshot cannot decide which rollback notices are still owed."""
         with self._lock:
-            self._pending_safety = [chunk for chunk in self._pending_safety if not chunk.retained_paths]
+            self._pending_safety = [chunk for chunk in self._pending_safety if not chunk.is_rollback]
 
-    def queue_safety_notice(self, notice: str, *, cwd: str | None = None, retained_paths: Sequence[str] = ()) -> None:
+    def queue_safety_notice(
+        self,
+        notice: str,
+        *,
+        cwd: str | None = None,
+        retained_paths: Sequence[str] = (),
+        retained_targets: Mapping[str, str | None] | None = None,
+        rollback_warnings: Sequence[RollbackFileWarning] = (),
+    ) -> None:
         """Queue an explicit safety warning independently of boundary compute.
 
         ``cwd`` records the base its relative paths were rendered against,
@@ -526,7 +608,16 @@ class WorkspaceChangeTracker:
         if not notice:
             return
         base = str(Path(cwd).absolute()) if cwd else None
-        chunk = _resolve_safety_notice(_SafetyNotice(notice, base, retained_paths=tuple(retained_paths)))
+        versions = tuple(retained_targets.get(path, "") for path in retained_paths) if retained_targets else ()
+        chunk = _resolve_safety_notice(
+            _SafetyNotice(
+                notice,
+                base,
+                retained_paths=tuple(retained_paths),
+                retained_targets=versions,
+                rollback_warnings=tuple(rollback_warnings),
+            )
+        )
         with self._lock:
             self._pending_safety.append(chunk)
 
@@ -554,7 +645,7 @@ class WorkspaceChangeTracker:
             notice = _join_notices(safety, boundary)
             self._drained = (
                 (notice, safety_chunks, boundary)
-                if notice and any(chunk.retained_paths for chunk in safety_chunks)
+                if notice and any(chunk.is_rollback for chunk in safety_chunks)
                 else None
             )
             return notice
@@ -580,6 +671,12 @@ class WorkspaceChangeTracker:
                     "text": chunk.text,
                     "cwd": chunk.cwd,
                     **({"retained_paths": list(chunk.retained_paths)} if chunk.retained_paths else {}),
+                    **({"retained_targets": list(chunk.retained_targets)} if chunk.retained_targets else {}),
+                    **(
+                        {"rollback_warnings": [w.name for w in chunk.rollback_warnings]}
+                        if chunk.rollback_warnings
+                        else {}
+                    ),
                 }
                 for chunk in pending_safety
             ]
@@ -1555,7 +1652,21 @@ def _deserialize_pending_safety(value: object) -> list[_SafetyNotice]:
         cwd = entry.get("cwd")
         paths = entry.get("retained_paths")
         retained = tuple(p for p in paths if isinstance(p, str) and p) if isinstance(paths, list) else ()
-        result.append(_SafetyNotice(text, cwd if isinstance(cwd, str) else None, retained_paths=retained))
+        targets = entry.get("retained_targets")
+        versions: tuple[str | None, ...] = ()
+        if isinstance(targets, list) and isinstance(paths, list) and len(paths) == len(retained) == len(targets):
+            versions = tuple(value if value is None or isinstance(value, str) else "" for value in targets)
+        warnings = entry.get("rollback_warnings")
+        known = tuple(w for w in RollbackFileWarning if isinstance(warnings, list) and w.name in warnings)
+        result.append(
+            _SafetyNotice(
+                text,
+                cwd if isinstance(cwd, str) else None,
+                retained_paths=retained,
+                retained_targets=versions,
+                rollback_warnings=known,
+            )
+        )
     return result
 
 

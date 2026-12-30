@@ -662,6 +662,53 @@ async def test_a_model_the_user_chose_whose_file_is_gone_gives_way_on_a_full_rel
     assert model_in_use(session) == B
 
 
+@pytest.mark.parametrize("alias", [None, C.upper()])
+async def test_removed_pin_without_a_default_keeps_the_previous_runtime(acp: Acp, alias: str | None) -> None:
+    session = await acp.open("one")
+    await acp.server.set_session_model(model_id=C, session_id=session.session_id)
+    assert persist({}, remove=(MODEL_POINTER_KEY,)).ok
+    (acp.settings.parent / "models" / f"{C}.yaml").unlink()
+    if alias is not None:
+        save_model(mock_model(B, alias))
+    with pytest.raises(RequestError):
+        await acp.full(session)
+    assert model_in_use(session) == C
+    assert session.host.engine.session.model_profile_pinned
+
+
+@pytest.mark.parametrize("pause_at_model", [False, True])
+async def test_model_removed_by_peer_during_rebuild_cannot_transfer_its_pin_to_a_display_name(
+    acp: Acp, pause_at_model: bool
+) -> None:
+    session = await acp.open("one")
+    peer = await acp.open("peer")
+    await acp.server.set_session_model(model_id=C, session_id=session.session_id)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(event: ev.AgentLoadStarted | ev.AgentLoadProgress) -> None:
+        if isinstance(event, ev.AgentLoadProgress) and event.phase != ev.AGENT_LOAD_PHASE_MODEL:
+            return
+        entered.set()
+        await release.wait()
+
+    await session.host.event_bus.subscribe(ev.AgentLoadProgress if pause_at_model else ev.AgentLoadStarted, pause)
+    reload_task = asyncio.create_task(acp.reload(session))
+    try:
+        await wait_for(lambda: entered.is_set() or reload_task.done(), description="rebuilding the pinned session")
+        assert entered.is_set()
+        (acp.settings.parent / "models" / f"{C}.yaml").unlink()
+        save_model(mock_model(B, C.upper()))
+        assert (await acp.full(peer))["complete"]
+    finally:
+        release.set()
+    with pytest.raises(RequestError):
+        await reload_task
+    assert model_in_use(session) == C
+    assert B not in acp.builds.profiles
+    assert (await acp.full(session))["complete"]
+    assert model_in_use(session) == A
+
+
 async def test_a_removed_model_gives_way_after_another_session_already_reloaded(acp: Acp) -> None:
     edit_key(acp.settings, MODEL_POINTER_KEY, C)
     one = await acp.open("one")

@@ -969,6 +969,25 @@ msgstr "Hosted Tool Discovery"
 msgid "i18n.catalog_load_failed"
 msgstr "无法加载语言设置 {locale} 的翻译资源，改用英文。"
 
+#. English: The default model name is ambiguous. Select a model by ID before
+#. editing.
+#. chrys-meta={"fingerprint":"71f1776c055291bd4ef4f60424aa9111d7ad35babc30c273c404ee119c07d249","multiline":false,"placeholders":[]}
+#: src/chrys/service/profiles/models/edits.py
+msgid "profiles.model_default_ambiguous"
+msgstr "默认模型名称不唯一。请先按 ID 选择模型，再编辑配置。"
+
+#. English: Model profile changed on disk. Run /reload and reopen the editor.
+#. chrys-meta={"fingerprint":"364b8de6b2c19a460ebeb9f4cfc0c6520979a50d31df66d05a55ccdeebbb5c28","multiline":false,"placeholders":[]}
+#: src/chrys/service/profiles/models/edits.py
+msgid "profiles.model_edit_changed"
+msgstr "磁盘上的模型配置已更改。请运行 /reload 后重新打开编辑器。"
+
+#. English: A model profile with this name already exists.
+#. chrys-meta={"fingerprint":"cf3e78325cf42181563043523523d4f0fb821032ac4a52a2dd1937c11dedc5c0","multiline":false,"placeholders":[]}
+#: src/chrys/service/profiles/models/edits.py
+msgid "profiles.model_name_conflict"
+msgstr "已有同名的模型配置。"
+
 #. English: Reloaded agent and model profile definitions.
 #. chrys-meta={"fingerprint":"e4cbc2b8a17979fc36c60f27fa9f453e43f5437624a290c4cf75a334eabc4462","multiline":false,"placeholders":[]}
 #: src/chrys/service/profiles/reload.py
@@ -6082,6 +6101,13 @@ msgstr "打开顺便问记录"
 msgid "tui.btw.previous"
 msgstr "上一个顺便问"
 
+#. English: A side answer from an earlier session could not be saved. If you
+#. can reopen it, copy the answer before quitting.
+#. chrys-meta={"fingerprint":"56dd0bedc5cff8375e52e6e86f1965deab095c24ba2962f5134b18cbe11470f9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.previous_save_failed"
+msgstr "先前会话中的一条“顺便问”回答未能保存。如能重新打开该会话，请在退出前复制回答。"
+
 #. English: Question
 #. chrys-meta={"fingerprint":"868d8746d7e4b42628701a19d6e690b87aba5774ee5f5dc5774b509ada6d57dd","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/btw.py
@@ -10986,6 +11012,12 @@ msgstr "Responses"
 #: src/chrys/app/tui/screens/models/screen.py
 msgid "tui.model_config.base_url"
 msgstr "服务地址"
+
+#. English: Model profiles are being updated. Try again shortly.
+#. chrys-meta={"fingerprint":"e555db2e1b040a43571e188068c58e7916bbb06aa73a89ca51454032d7cda843","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/models/screen.py
+msgid "tui.model_config.busy"
+msgstr "正在更新模型配置，请稍后重试。"
 
 #. English: + Add
 #. chrys-meta={"fingerprint":"6ef2165c13c7ddb9d75eea643ddc7fb9c83bc3db81aaa0b56f4f9ef5dbac73bd","multiline":false,"placeholders":[]}

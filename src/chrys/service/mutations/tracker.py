@@ -140,6 +140,8 @@ def _latest_entry_write(path: str, newest_first: Iterable[FileMutation]) -> File
     """An intervening write may have used another spelling of this directory entry."""
     key = spelling_key(path)
     for row in newest_first:
+        if _observed_absence_only(row):
+            continue
         if row.path == path or (spelling_key(row.path) == key and same_directory_entry(row.path, path)):
             return row
     return None
@@ -616,14 +618,14 @@ class MutationTracker:
             snapshot = self._log.snapshots.get(key)
             if snapshot is not None and not snapshot.existed and not snapshot.from_before_unbacked_move:
                 if fallback is None:
-                    self._drop_missing_snapshot(path, key)
+                    self._drop_unused_snapshot(path, key)
                 else:
                     self._register_snapshot(fallback, key=key)
                     if self._last_known_hash.get(path) is None and self._last_known_skip.get(path) is None:
                         self._last_known_hash[path] = fallback.content_hash
                         self._last_known_skip[path] = fallback.skip_reason
 
-    def _drop_missing_snapshot(self, path: str, key: str) -> None:
+    def _drop_unused_snapshot(self, path: str, key: str) -> None:
         del self._log.snapshots[key]
         self._snapshotted.discard(key)
         self._last_known_hash.pop(path, None)
@@ -1112,6 +1114,7 @@ class MutationTracker:
                 timestamp=time.time(),
                 old_path=old_norm,
                 before_symlink=before_symlink,
+                provisional_snapshot=snap if file_tool and not already_snapshotted else None,
                 before_hash=before_hash,
                 before_skip=before_skip,
                 provenance=provenance,
@@ -1129,17 +1132,34 @@ class MutationTracker:
 
             return mutation
 
+    def record_unpublished_file(self, row: FileMutation) -> None:
+        """Retain the tool occurrence without registering a rollback snapshot or changing a shell observation."""
+        with self._state_lock:
+            period = self.current_period
+            if period is None:
+                return
+            row.t_end = time.time()
+            period.mutations.append(row)
+            self._index_parents(row)
+
     def settle_unexecuted(self, mutation: FileMutation) -> None:
         """Keep a replay slot for a file tool that never ran."""
-        self._settle_unwritten_file(mutation, discard_failed_create=False)
+        self._settle_unwritten_file(mutation, failed_publication=False)
 
     def settle_failed_publication(self, mutation: FileMutation) -> None:
-        """Discard a failed exclusive create when it owns the missing baseline."""
-        self._settle_unwritten_file(mutation, discard_failed_create=True)
+        """Release the attempted publication's own baseline, retaining earlier writes."""
+        self._settle_unwritten_file(mutation, failed_publication=True)
 
-    def _settle_unwritten_file(self, mutation: FileMutation, *, discard_failed_create: bool) -> None:
+    def _settle_unwritten_file(self, mutation: FileMutation, *, failed_publication: bool) -> None:
         with self._state_lock:
             self._adopt_shell_captures()
+            if failed_publication and mutation.before_skip is not None:
+                # An atomic replace that never happened proves no change
+                # even when we could not back up the source. Keep only the
+                # replay slot, as for a write withdrawn before publication.
+                mutation.before_hash = None
+                mutation.before_skip = None
+                mutation.before_symlink = False
             mutation.after_hash = mutation.before_hash
             mutation.after_symlink = mutation.before_symlink
             mutation.after_skip = mutation.before_skip
@@ -1148,16 +1168,32 @@ class MutationTracker:
             # A skipped write or edit cannot establish absence for a later
             # edit. A peer may create the file before that edit starts.
             period = self.current_period
-            if period is None or mutation.before_hash is not None or mutation.before_skip is not None:
+            provisional, mutation.provisional_snapshot = mutation.provisional_snapshot, None
+            if period is None or mutation.before_skip is not None:
                 return
             path = mutation.path
             key = MutationLog.snapshot_key(path, period.period_index)
             snapshot = self._log.snapshots.get(key)
-            if snapshot is None or snapshot.existed or snapshot.from_before_unbacked_move:
+            if snapshot is None or snapshot.from_before_unbacked_move:
+                return
+            if snapshot.existed:
+                # Keep the no-op replay row, but let a retry after a conflict
+                # back up the peer's version rather than the rejected one.
+                if (
+                    failed_publication
+                    and snapshot is provisional
+                    and not any(path in capture.before for capture in self._pending_shell_captures)
+                    and not any(
+                        path in (row.path, row.old_path) and not row.proves_no_change for row in period.mutations
+                    )
+                ):
+                    self._drop_unused_snapshot(path, key)
+                return
+            if mutation.before_hash is not None:
                 return
 
             slot = None
-            failed_create = discard_failed_create and mutation.operation is MutationOp.CREATE
+            failed_create = failed_publication and mutation.operation is MutationOp.CREATE
             sole_row = True
             for index, row in enumerate(period.mutations):
                 if row is mutation:
@@ -1168,7 +1204,7 @@ class MutationTracker:
                     sole_row = False
             if slot is None:
                 return
-            self._drop_missing_snapshot(path, key)
+            self._drop_unused_snapshot(path, key)
             if failed_create and sole_row:
                 del period.mutations[slot]
             for capture in self._pending_shell_captures:
@@ -1213,6 +1249,7 @@ class MutationTracker:
         mutation.after_revision = after.revision
         mutation.after_skip = after.skip_reason
         mutation.settled = settled
+        mutation.provisional_snapshot = None
         # A detector's DELETE is a candidate, not proof of absence:
         # refs can move without touching the worktree, and filesystem
         # probes can fail. Only an observed missing endpoint is deleted.
@@ -1700,7 +1737,12 @@ class MutationTracker:
                             before=old_before, after=None, before_skip=old_before_skip
                         )
                         continue
-                    if _observed_absence_only(m):
+                    # A rejected publication can keep its before/after hashes
+                    # for replay while releasing its provisional baseline.
+                    if _observed_absence_only(m) or (
+                        m.proves_no_change
+                        and MutationLog.snapshot_key(m.path, turn.period_index) not in self._log.snapshots
+                    ):
                         continue
                     # A denied or interrupted edit can observe a temporary
                     # version without changing it. Keep the last real change

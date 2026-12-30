@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 from weakref import WeakSet
 
-from chrys.foundation.events.types import Error, ExecutionChanged, UserRetry
+from chrys.foundation.events.types import Error, ExecutionChanged, UserMessage, UserRetry
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.models.plugins import ManagedComponentPin, same_pin_data
 from chrys.service.trajectory.preparation import PreparationOutcome, PreparationTrace
@@ -40,6 +40,14 @@ class WorkflowExecution:
 
     run_id: str
     request_id: str
+    task: asyncio.Task[None] | None = None
+
+
+@dataclass
+class RunSubmission:
+    """A host request and its exact admitted task, updated only by a queued retry."""
+
+    request: UserMessage | UserRetry
     task: asyncio.Task[None] | None = None
 
 
@@ -247,6 +255,7 @@ class ExecutionLease:
 
     pending_retry_dispatch_disabled_for_session_generation: int | None = None
 
+    _host_submission: RunSubmission | None = field(default=None, init=False, repr=False, compare=False)
     interrupted_tasks: WeakSet[asyncio.Task[Any]] = field(default_factory=WeakSet, repr=False, compare=False)
 
     _successfully_saved_run_tasks: WeakSet[asyncio.Task[Any]] = field(
@@ -316,6 +325,28 @@ class ExecutionLease:
             await asyncio.shield(task)
             if self._notification_task is task:
                 self._notification_task = None
+
+    @contextlib.contextmanager
+    def observe_submission(self, request: UserMessage | UserRetry) -> Generator[RunSubmission]:
+        """Track the host's one serialized request through admission and finalization."""
+        submission = RunSubmission(request)
+        self._host_submission = submission
+        try:
+            yield submission
+        finally:
+            self._host_submission = None
+
+    def record_admitted_task(self, request: UserMessage | UserRetry) -> None:
+        """Capture at promotion, before a later listener can start an unrelated turn."""
+        if self._host_submission is not None and self._host_submission.request is request:
+            self._host_submission.task = self.run_task
+
+    def install_pending_retry(self, task: asyncio.Task[None]) -> None:
+        """A queued retry continues the waiting caller's turn, unlike an independent submission."""
+        submission = self._host_submission
+        if submission is not None and self.run_task is not None and submission.task is self.run_task:
+            submission.task = task
+        self.run_task = task
 
     def record_current_run_final_save(self) -> None:
         """Record that the current lifecycle task completed its final save."""
@@ -770,12 +801,14 @@ class ExecutionLease:
             reminder_scope=make_reminder_scope(),
         )
 
-    async def observe_run_task_chain(self, *, propagate_inner_cancel: bool) -> RunTaskDrainOutcome:
+    async def observe_run_task_chain(
+        self, *, propagate_inner_cancel: bool, submission: RunSubmission | None = None
+    ) -> RunTaskDrainOutcome:
         """Observe each installed run task, including tasks installed during finalization."""
         outcome = RunTaskDrainOutcome()
         observed: set[asyncio.Task[None]] = set()
         while True:
-            task = self.run_task
+            task = submission.task if submission is not None else self.run_task
             if task is None or task in observed:
                 return outcome
             try:

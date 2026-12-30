@@ -197,14 +197,26 @@ class RetryCoordinator:
             return False
         lease = self._turn_state.lease
         current = (self._permits.session_generation, lease.next_run_generation, lease.conversation_revision)
-        if event.session_id == self._session.session_id and event.retry_owner == current and self.can_retry():
+        # A streaming retry may target a pass started through TurnInputs
+        # that is still unwinding. It queues on that exact pass.
+        can_queue = (
+            self._pending_retry_request_still_accepted()
+            and self._current.loaded is not None
+            and self._current.loaded.bindings.state.running
+            and lease.turn_busy()
+        )
+        if (
+            event.session_id == self._session.session_id
+            and event.retry_owner == current
+            and (self.can_retry() or can_queue)
+        ):
             return False
         await self._bus.publish(
             Error(
                 code="retry_owner_changed",
                 message="The retry target changed. Retry in the original session.",
                 refused_input="retry_note",
-                session_id=self._session.session_id,
+                session_id=event.session_id,
             )
         )
         return True
@@ -216,9 +228,9 @@ class RetryCoordinator:
         if event.cancel_requested:
             return
         interrupt_revision = self._turn_state.interrupt_revision
-        if await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id):
-            return
         if await self._refuse_changed_retry_owner(event):
+            return
+        if await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id):
             return
         preparation_tracker = PreAdmissionPreparationTracker()
         try:
@@ -275,6 +287,9 @@ class RetryCoordinator:
         while True:
             await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)
             preparation = preparation_tracker.preparation
+            if await self._refuse_changed_retry_owner(event):
+                await self._finish_preparation(preparation, PreparationOutcome.OWNER_CHANGED)
+                return
             if self._current.loaded is None or (
                 self._session.session_id is None and self._permits.active_session_deleted
             ):
@@ -304,9 +319,6 @@ class RetryCoordinator:
             # A workflow run may have taken the lease while this retry was preparing.
             if await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id):
                 await self._finish_preparation(preparation, PreparationOutcome.REJECTED)
-                return
-            if await self._refuse_changed_retry_owner(event):
-                await self._finish_preparation(preparation, PreparationOutcome.OWNER_CHANGED)
                 return
             if not self._has_real_user_anchor():
                 await self._bus.publish(
@@ -400,6 +412,7 @@ class RetryCoordinator:
                 """Transfer admission before publishing any refresh that might yield to finalization."""
                 nonlocal admission_released
                 self._turn_state.lease.upsert_pending_retry_from_admission(admission, retry)
+                self._turn_state.lease.record_admitted_task(event)
                 preparation_tracker.preparation_handed_off = True
                 self._turn_state.lease.release_prompt_admission(admission)
                 admission_released = True
@@ -519,6 +532,7 @@ class RetryCoordinator:
                 ),
             )
             if promotion.outcome == "task":
+                self._turn_state.lease.record_admitted_task(event)
                 admission_released = True
                 preparation_tracker.preparation_handed_off = True
                 # A guided retry can still be refused until its note commits.
@@ -590,8 +604,8 @@ class RetryCoordinator:
             return missing
         self._history.remove_trailing_markers()
         dispatched = self._turn_state.lease.clear_pending_retry(outcome=PreparationOutcome.RETRY_TURN)
-        self._turn_state.lease.run_task = self._create_retry_run_task(
-            dispatched.retry, admission_preparation=dispatched.preparation_trace
+        self._turn_state.lease.install_pending_retry(
+            self._create_retry_run_task(dispatched.retry, admission_preparation=dispatched.preparation_trace)
         )
         return None
 

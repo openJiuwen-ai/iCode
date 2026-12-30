@@ -282,6 +282,7 @@ _SUBMIT_BLOCKING_ERROR_CODES = {
     "plugin_build_stale",
     "plugin_route_unavailable",
     "retry_missing_user_anchor",
+    "retry_owner_changed",
     "working_dir_missing",
     "workflow_active",
     # A prompt shortcut's message: its commands failed, its shortcut is gone from this

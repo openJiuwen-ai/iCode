@@ -937,6 +937,25 @@ msgstr ""
 msgid "i18n.catalog_load_failed"
 msgstr ""
 
+#. English: The default model name is ambiguous. Select a model by ID before
+#. editing.
+#. chrys-meta={"fingerprint":"71f1776c055291bd4ef4f60424aa9111d7ad35babc30c273c404ee119c07d249","multiline":false,"placeholders":[]}
+#: src/chrys/service/profiles/models/edits.py
+msgid "profiles.model_default_ambiguous"
+msgstr ""
+
+#. English: Model profile changed on disk. Run /reload and reopen the editor.
+#. chrys-meta={"fingerprint":"364b8de6b2c19a460ebeb9f4cfc0c6520979a50d31df66d05a55ccdeebbb5c28","multiline":false,"placeholders":[]}
+#: src/chrys/service/profiles/models/edits.py
+msgid "profiles.model_edit_changed"
+msgstr ""
+
+#. English: A model profile with this name already exists.
+#. chrys-meta={"fingerprint":"cf3e78325cf42181563043523523d4f0fb821032ac4a52a2dd1937c11dedc5c0","multiline":false,"placeholders":[]}
+#: src/chrys/service/profiles/models/edits.py
+msgid "profiles.model_name_conflict"
+msgstr ""
+
 #. English: Reloaded agent and model profile definitions.
 #. chrys-meta={"fingerprint":"e4cbc2b8a17979fc36c60f27fa9f453e43f5437624a290c4cf75a334eabc4462","multiline":false,"placeholders":[]}
 #: src/chrys/service/profiles/reload.py
@@ -6042,6 +6061,13 @@ msgstr ""
 msgid "tui.btw.previous"
 msgstr ""
 
+#. English: A side answer from an earlier session could not be saved. If you
+#. can reopen it, copy the answer before quitting.
+#. chrys-meta={"fingerprint":"56dd0bedc5cff8375e52e6e86f1965deab095c24ba2962f5134b18cbe11470f9","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/widgets/btw.py
+msgid "tui.btw.previous_save_failed"
+msgstr ""
+
 #. English: Question
 #. chrys-meta={"fingerprint":"868d8746d7e4b42628701a19d6e690b87aba5774ee5f5dc5774b509ada6d57dd","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/btw.py
@@ -10767,6 +10793,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"889e953fcab67a764075e6866205179c44ddf6e5315f047fcaabb6d4aa7c26bc","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/models/screen.py
 msgid "tui.model_config.base_url"
+msgstr ""
+
+#. English: Model profiles are being updated. Try again shortly.
+#. chrys-meta={"fingerprint":"e555db2e1b040a43571e188068c58e7916bbb06aa73a89ca51454032d7cda843","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/models/screen.py
+msgid "tui.model_config.busy"
 msgstr ""
 
 #. English: + Add

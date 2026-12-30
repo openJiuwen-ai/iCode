@@ -102,6 +102,7 @@ _READ_ONLY_NOTICE = msg(
 
 _MODEL_SETTINGS_TITLE = msg("tui.model_config.title.settings", fallback="Model Settings")
 _VALIDATION_ERROR_TITLE = msg("tui.model_config.title.validation_error", fallback="Validation Error")
+_MODEL_BUSY = msg("tui.model_config.busy", fallback="Model profiles are being updated. Try again shortly.")
 _SAVE_ERROR_TITLE = msg("tui.model_config.title.save_error", fallback="Save Error")
 _MODEL_PROFILE_SAVED = msg("tui.model_config.saved", fallback="Model profile saved")
 _MODEL_PROFILE_FILE_MISSING = msg(
@@ -1938,14 +1939,26 @@ class ModelConfigScreen(BaseDialog[str]):
 
         profile_id = self._next_profile_id()
         profile = ModelProfile(id=profile_id, name=name)
-        await asyncio.to_thread(self._edits.save, profile)
+        await self._save_new_profile(profile)
 
-        self._populate_sidebar()
-        ol = self.query_one("#mc-list", OptionList)
-        with contextlib.suppress(OptionDoesNotExist):
-            ol.highlighted = ol.get_option_index(profile_id)
-        self._load_profile(profile_id)
-        self._update_delete_button()
+    async def _save_new_profile(self, profile: ModelProfile) -> bool:
+        if self._editing:
+            return False
+        with self._edit_in_progress():
+            try:
+                await asyncio.to_thread(self._edits.create, profile)
+            except Exception as exc:
+                if not self._selected_profile_id:
+                    self._set_form_enabled(False)
+                self._notify_save_error(exc)
+                return False
+            self._populate_sidebar()
+            ol = self.query_one("#mc-list", OptionList)
+            with contextlib.suppress(OptionDoesNotExist):
+                ol.highlighted = ol.get_option_index(profile.id)
+            self._load_profile(profile.id)
+            self._update_delete_button()
+            return True
 
     def _next_profile_id(self) -> str:
         """Generate a fresh model profile id."""
@@ -2008,15 +2021,8 @@ class ModelConfigScreen(BaseDialog[str]):
         duplicate = copy.deepcopy(source)
         duplicate.id = self._next_profile_id()
         duplicate.name = self._next_clone_name(source.name)
-        await asyncio.to_thread(self._edits.save, duplicate)
-
-        self._populate_sidebar()
-        ol = self.query_one("#mc-list", OptionList)
-        with contextlib.suppress(OptionDoesNotExist):
-            ol.highlighted = ol.get_option_index(duplicate.id)
-        self._load_profile(duplicate.id)
-        self._update_delete_button()
-        self._notify_unsupported_options(duplicate)
+        if await self._save_new_profile(duplicate):
+            self._notify_unsupported_options(duplicate)
 
     @on(Button.Pressed, "#mc-delete")
     def _on_delete(self, _event: Button.Pressed) -> None:
@@ -2112,17 +2118,26 @@ class ModelConfigScreen(BaseDialog[str]):
             return
         await self._save_and_report()
 
+    def _notify_save_error(self, exc: Exception) -> None:
+        if isinstance(exc, TimeoutError):
+            message = self._render_toast(_MODEL_BUSY.bind())
+        else:
+            message = self._render_toast(exc.display) if isinstance(exc, ConfigError) else str(exc)
+        self.notify(
+            message,
+            title=self._render_toast(_SAVE_ERROR_TITLE.bind()),
+            severity="error",
+            timeout=5,
+            markup=False,
+        )
+
     async def _save_and_report(self) -> None:
         try:
             profile = await self._save_only()
         except Exception as exc:
-            self.notify(
-                self._render_toast(exc.display) if isinstance(exc, ConfigError) else str(exc),
-                title=self._render_toast(_SAVE_ERROR_TITLE.bind()),
-                severity="error",
-                timeout=5,
-                markup=False,
-            )
+            self._notify_save_error(exc)
+            return
+        if profile is None:
             return
         self.notify(
             self._render_toast(_MODEL_PROFILE_SAVED.bind()),

@@ -271,3 +271,104 @@ def test_rename_does_not_retarget_active_name_to_a_case_variant(monkeypatch: pyt
     edits.save(ModelProfile(id="b", name="alpha", model_id="two"))
     edits.save_edit(ModelProfile(id="a", name="New", model_id="one"), "b")
     assert env_bridge.get_active_profile_id() == "a"
+
+
+def test_save_again_after_an_external_default_change_keeps_a_model_added_by_the_other_window() -> None:
+    left = ModelProfileEdits(ModelProfileRegistry())
+    left.save(ModelProfile(id="a", name="Alpha", model_id="one"))
+    env_bridge.set_global_default_profile_id("a")
+    right = ModelProfileEdits(ModelProfileRegistry())
+    right.save(ModelProfile(id="b", name="Beta", model_id="two"))
+    env_bridge.set_global_default_profile_id("b")
+    selector = "a"
+    for timeout in (90, 91):
+        draft = ModelProfile(id="a", name="Alpha", model_id="one", http_read_timeout=timeout)
+        selector = left.save_edit(draft, selector).default_id
+        assert selector == env_bridge.get_global_default_profile_id() == "b"
+
+
+@pytest.mark.parametrize("operation", ["save", "delete"])
+def test_edit_respects_a_default_cleared_in_another_window(operation: str) -> None:
+    edits = ModelProfileEdits(ModelProfileRegistry())
+    a = ModelProfile(id="a", name="Alpha", model_id="one")
+    edits.save(a)
+    edits.save(ModelProfile(id="b", name="Beta", model_id="two"))
+    env_bridge.set_global_default_profile_id("a")
+    selector = env_bridge.get_global_default_profile_id()
+    env_bridge.set_global_default_profile_id("")
+    result = edits.save_edit(a, selector) if operation == "save" else edits.delete_edit(a.id, selector)
+    assert result.default_id == env_bridge.get_global_default_profile_id() == ""
+
+
+@pytest.mark.parametrize("operation", ["save", "delete"])
+def test_nondefault_edit_retains_spelling_for_later_rename(operation: str) -> None:
+    edits = ModelProfileEdits(ModelProfileRegistry())
+    edits.save(ModelProfile(id="a", name="Alpha", model_id="one"))
+    b = ModelProfile(id="b", name="Beta", model_id="two")
+    edits.save(b)
+    env_bridge.set_global_default_profile_id("AlPhA")
+    result = edits.save_edit(b, "AlPhA") if operation == "save" else edits.delete_edit(b.id, "AlPhA")
+    assert result.default_id == env_bridge.get_global_default_profile_id() == "AlPhA"
+    edits.save_edit(ModelProfile(id="a", name="New", model_id="one"), result.default_id)
+    assert env_bridge.get_global_default_profile_id() == "a"
+
+
+@pytest.mark.parametrize("operation", ["save", "delete"])
+def test_stale_editor_draft_cannot_overwrite_or_restore_an_external_change(operation: str) -> None:
+    left = ModelProfileEdits(ModelProfileRegistry())
+    a = ModelProfile(id="a", name="Alpha", model_id="one")
+    path = left.save(a)
+    right = ModelProfileEdits(ModelProfileRegistry())
+    if operation == "save":
+        right.save(ModelProfile(id="a", name="Alpha", model_id="two"))
+    else:
+        right.delete("a")
+    before = path.read_bytes() if path.exists() else None
+    with pytest.raises(ValueError, match="changed on disk"):
+        left.save_edit(a, "")
+    assert (path.read_bytes() if path.exists() else None) == before
+    assert not env_bridge.get_global_default_profile_id()
+
+
+@pytest.mark.parametrize("operation", ["save", "delete"])
+def test_new_default_id_matching_old_display_name_is_not_owned_by_the_editor(operation: str) -> None:
+    left = ModelProfileEdits(ModelProfileRegistry())
+    a = ModelProfile(id="a", name="Alpha", model_id="one")
+    left.save(a)
+    env_bridge.set_global_default_profile_id("a")
+    right = ModelProfileEdits(ModelProfileRegistry())
+    right.save(ModelProfile(id="Alpha", name="Beta", model_id="two"))
+    env_bridge.set_global_default_profile_id("Alpha")
+    result = left.save_edit(a, "a") if operation == "save" else left.delete_edit(a.id, "a")
+    assert result.default_id == env_bridge.get_global_default_profile_id() == "Alpha"
+
+
+def test_failed_default_write_keeps_name_bound_to_original_profile_until_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(MODEL_POINTER_ENV, "Claude")
+    registry = ModelProfileRegistry()
+    edits = ModelProfileEdits(registry)
+    upper = ModelProfile(id="upper", name="Claude", model_id="one")
+    path = edits.save(upper)
+    edits.save(ModelProfile(id="lower", name="claude", model_id="two"))
+    env_bridge.set_global_default_profile_id("Claude")
+    before = path.read_bytes()
+    renamed = ModelProfile(id="upper", name="Claude-v2", model_id="one")
+
+    def locked(_profile_id: str, *, expected_models: frozenset[str]) -> None:
+        raise TimeoutError("settings busy")
+
+    with monkeypatch.context() as changes:
+        changes.setattr(env_bridge, "set_global_default_profile_id", locked)
+        with pytest.raises(TimeoutError, match="settings busy"):
+            edits.save_edit(renamed, "Claude")
+    assert path.read_bytes() == before
+    assert registry.get("upper") == upper
+    assert env_bridge.get_global_default_profile_id() == env_bridge.get_active_profile_id() == "Claude"
+
+    result = edits.save_edit(renamed, "Claude")
+    assert (
+        result.default_id == env_bridge.get_global_default_profile_id() == env_bridge.get_active_profile_id() == "upper"
+    )
+    reopened = ModelProfileRegistry()
+    reopened.load_all()
+    assert reopened.get(result.default_id) == renamed

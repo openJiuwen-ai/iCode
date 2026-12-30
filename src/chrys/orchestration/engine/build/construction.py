@@ -296,7 +296,11 @@ async def build_agent(
     from chrys.service.approval.judge import ApprovalJudge
     from chrys.service.llm.route_sessions import derive_llm_route_session_id
     from chrys.service.profiles.agents.registry import is_managed_agent_name
-    from chrys.service.profiles.models.resolver import resolve_for_agent, resolve_judge_profile
+    from chrys.service.profiles.models.resolver import (
+        resolve_for_agent,
+        resolve_judge_profile,
+        selectable_profile_by_id,
+    )
 
     old_coordinator = target.mutation_coordinator
     runtime_workspace = staged.workspace_plan.workspace
@@ -350,7 +354,15 @@ async def build_agent(
             )
             if manager is not staged.hook_manager:
                 staged = replace(staged, hook_manager=manager)
-        judge_fallback = resolve_for_agent(model_registry, staged.loaded.settings, profile)
+        # A peer can refresh the shared registry after the caller checked the
+        # pin. Bind the judge and main client to the same exact profile here.
+        pinned_model = None
+        pinned_id = staged.loaded.settings.model_profile_override
+        if pinned_id and session.model_profile_pinned and model_registry is not None:
+            pinned_model = selectable_profile_by_id(model_registry, pinned_id)
+            if pinned_model is None:
+                raise ValueError(f"Model profile is unavailable: {pinned_id}")
+        judge_fallback = pinned_model or resolve_for_agent(model_registry, staged.loaded.settings, profile)
         judge_profile = resolve_judge_profile(model_registry, staged.loaded.settings, judge_fallback)
         judge_session_id = derive_llm_route_session_id(
             target.session_id,
@@ -369,6 +381,7 @@ async def build_agent(
             profile=profile,
             settings=staged.loaded.settings,
             model_registry=model_registry,
+            pinned_model=pinned_model,
             workspace=runtime_workspace,
             missing_working_dirs=staged.workspace_plan.missing_working_dirs,
             workspace_folders=staged.workspace_plan.workspace_folders,

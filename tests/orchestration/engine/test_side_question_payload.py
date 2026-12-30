@@ -35,7 +35,7 @@ from chrys.service.llm.side_question import (
     side_question_instructions,
 )
 from chrys.service.session.runtime_metadata import SessionRuntimeMetadata
-from chrys.service.session.side_questions import load_side_questions
+from chrys.service.session.side_questions import SideQuestionSessionSeed, load_side_questions
 from chrys.service.state.store import JsonFileStateStore
 from tests.support.loaded_agents import install_loaded_agent
 from tests.support.rollback_spec import ask
@@ -105,7 +105,6 @@ async def _run_side_question(monkeypatch: pytest.MonkeyPatch, runtime_meta: Any)
     origin = InvocationOrigin(kind="side_question", session_id="s1", invocation_id="q1", parent=None)
     active = SimpleNamespace(
         emitter=SimpleNamespace(origin=origin, publish=fake_publish),
-        seed=SimpleNamespace(agent_profile="Code", primary_cwd="/work"),
         operation=SimpleNamespace(invalidate=lambda _reason: None),
         cancelled=False,
         writes_cancelled=threading.Event(),
@@ -117,6 +116,7 @@ async def _run_side_question(monkeypatch: pytest.MonkeyPatch, runtime_meta: Any)
     await side._run(
         active,
         profile=SimpleNamespace(),
+        seed=SideQuestionSessionSeed(agent_profile="Code", primary_cwd="/work"),
         question="what does this do?",
         context="",
         session_dir=None,
@@ -132,6 +132,7 @@ async def test_a_side_question_payload_carries_usage_and_system_prompt(monkeypat
 
     for key in _SIDE_QUESTION_KEYS:
         assert key in payload, f"user_prompt_submit payload is missing {key!r}"
+    assert (payload["profile"], payload["cwd"]) == ("Code", "/work")
     assert payload["side_question"] is True
     assert payload["injected"] is False
     assert payload["usage"]["input_tokens"] == 100

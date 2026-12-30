@@ -562,3 +562,24 @@ async def test_event_middlewares_never_fail_tool_when_stamp_serialization_fails(
 
     assert context.result == "done"
     assert EXECUTION_STAMP_KEY not in context.metadata
+
+
+@pytest.mark.parametrize("kind", ["main", "sub_agent"])
+async def test_completed_write_records_the_path_after_before_tool_hooks(tmp_path: Path, kind: str) -> None:
+    from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE
+
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    hooks = RewriteArgsHookManager({HookEvent.BEFORE_TOOL_CALL: HookDecision(args_override={"path": "actual.txt"})})
+    middleware = _execution_stamp_middleware(
+        kind, mutation_tracker=tracker, workspace_cwd=str(tmp_path), hook_manager=hooks
+    )
+    context = _ctx("write_file", KIND_FILESYSTEM_WRITE, args={"path": "requested.txt", "content": "z" * 4096})
+
+    async def write() -> None:
+        await asyncio.to_thread((tmp_path / context.arguments["path"]).write_text, context.arguments["content"])
+        context.result = "Written 4096 chars"
+
+    await middleware.process(context, lambda: HookCommitMiddleware().process(context, write))
+    assert context.metadata[TOOL_RESULT_METADATA_KEY]["file_changed_path"] == "actual.txt"
+    assert "…" in context.metadata[EXECUTION_STAMP_KEY]["effective_args"]

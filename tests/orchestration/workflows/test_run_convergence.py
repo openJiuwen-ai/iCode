@@ -178,6 +178,46 @@ async def test_first_cancel_wins_while_the_scheduler_lock_is_held(
         await host.shutdown()
 
 
+@pytest.mark.parametrize("requested", [True, False], ids=["stop-before-send", "unexpected-cancellation"])
+async def test_cancelled_worker_dispatch_keeps_the_run_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requested: bool
+) -> None:
+    from chrys.orchestration.workflows.worker_client import WorkflowWorkerClient, _Pending
+    from chrys.service.workflows.protocol import Method
+
+    patch_runtime(monkeypatch, [MockChatClient(responses=[])])
+    project = make_workdir(tmp_path)
+    write_workflow(project, "wf", SIMPLE)
+    host = make_host(tmp_path, project=project)
+    attempts: list[tuple[WorkflowWorkerClient, _Pending]] = []
+    original = WorkflowWorkerClient._transmit
+
+    async def transmit(self: WorkflowWorkerClient, data: bytes, *, pending: _Pending | None = None) -> None:
+        if pending is not None and pending.method == Method.RUN_PYTHON:
+            # The request already owns capacity. Stop before publishing to the worker.
+            attempts.append((self, pending))
+            if not requested:
+                raise asyncio.CancelledError
+            assert await host.cancel_workflow()
+        await original(self, data, pending=pending)
+
+    monkeypatch.setattr(WorkflowWorkerClient, "_transmit", create_autospec(original, side_effect=transmit))
+    try:
+        await confirm(host, "wf")
+        result, events = await asyncio.wait_for(run(host, "wf"), timeout=ENGINE_TURN_TIMEOUT)
+        ((worker, attempt),) = attempts
+        assert not attempt.sent
+        assert worker._in_flight == {"body": 0, "eval": 0, "sync": 0}
+        assert host.engine.execution() == ExecutionSnapshot("idle")
+        assert result.outcome.value == "cancelled"
+        assert result.reason == ("" if requested else "internal_error")
+        assert result.error == ("" if requested else "run task was unexpectedly cancelled")
+        (terminal,) = (event for event in events if isinstance(event, WorkflowRunFinished))
+        assert (terminal.reason, terminal.error) == (result.reason, result.error)
+    finally:
+        await host.shutdown()
+
+
 @pytest.mark.parametrize(
     "source,node,expected",
     [

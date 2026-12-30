@@ -346,3 +346,28 @@ def test_manual_reads_reject_concurrent_model_selection(monkeypatch: pytest.Monk
         load_settings(manual_reload=True, session_scoped_model=True)
     with pytest.raises(StaleModelFileChange):
         load_settings(manual_reload=True)
+
+
+def test_session_scoped_read_binds_the_revision_even_without_a_manual_reload() -> None:
+    handle = SettingsHandle(LoadedSettings(settings=Settings(), provenance={}))
+    prepared = handle.prepare(load_settings(session_scoped_model=True))
+    handle.check_prepared(prepared)
+    handle.install_prepared(prepared)
+    assert handle.base.session_default_model is not None
+    assert handle.base.session_default_model.revision == model_selection_revision()
+    remember_file_model("a-new-selection")
+    with pytest.raises(StaleModelFileChange):
+        handle.install_prepared(prepared)
+
+
+def test_missing_model_revision_is_rejected_at_preflight_unless_pinned() -> None:
+    handle = SettingsHandle(LoadedSettings(settings=Settings(), provenance={}))
+    raw = replace(_session_scoped("unbound", SettingOrigin(layer=Source.DEFAULT)), manual_model_revision=None)
+    prepared = handle.prepare(raw)
+    for action in (handle.check_prepared, handle.install_prepared):
+        with pytest.raises(ValueError, match="selection revision"):
+            action(prepared)
+    pinned = handle.prepare(replace(raw, provenance={MODEL_POINTER_KEY: SettingOrigin(layer=Source.SESSION)}))
+    handle.check_prepared(pinned)
+    handle.install_prepared(pinned)
+    assert handle.base.session_default_model is None

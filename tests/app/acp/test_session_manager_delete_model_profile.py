@@ -187,6 +187,12 @@ def test_stale_rename_merges_latest_model_and_cannot_recreate_deleted_profile() 
     assert current is not None and current.name == "After"
     assert current.model_id == "two" and current.base_url == "https://second.invalid"
     peer.delete_model_profile("model")
+    for _ in range(2):
+        with pytest.raises(AcpSessionError, match="changed on disk"):
+            manager.write_model_profile({"id": "model", "name": "Orphan"})
+        assert not path.exists()
+    with pytest.raises(AcpSessionError, match="not found"):
+        manager.read_model_profile("model")
     with pytest.raises(AcpSessionError, match="changed on disk"):
         manager.write_model_profile({"id": "model", "name": "Orphan"})
     assert not path.exists()
@@ -200,9 +206,36 @@ def test_stale_full_draft_is_rejected_and_duplicate_names_are_checked_on_disk() 
     peer.write_model_profile({"id": "model", "name": "Before", "model_id": "two"})
     peer.write_model_profile({"id": "other", "name": "Reserved", "model_id": "three"})
     before = path.read_bytes()
-    with pytest.raises(AcpSessionError, match="changed on disk"):
-        manager.write_model_profile({"id": "model", "name": "Changed", "model_id": "one"})
+    for _ in range(2):
+        with pytest.raises(AcpSessionError, match="changed on disk"):
+            manager.write_model_profile({"id": "model", "name": "Changed", "model_id": "one"})
+        assert path.read_bytes() == before
+        manager.list_model_profiles()
+        assert registry.get("model").model_id == "one"
+    assert manager.read_model_profile("model")["model_id"] == "two"
     assert registry.get("model").model_id == "two"
     with pytest.raises(AcpSessionError, match="already exists"):
         manager.write_model_profile({"id": "model", "name": "reserved"})
     assert path.read_bytes() == before
+
+
+def test_concurrent_renames_require_an_explicit_read_before_overwriting_the_other_name() -> None:
+    manager, _ = _manager_with_model()
+    manager.write_model_profile({"id": "model", "name": "Original", "model_id": "one"})
+    peer, registry = _manager_with_model()
+    registry.load_all()
+    peer.write_model_profile({"id": "model", "name": "Independent"})
+    with pytest.raises(AcpSessionError, match="changed on disk"):
+        manager.write_model_profile({"id": "model", "name": "Stale"})
+    assert manager.read_model_profile("model")["name"] == "Independent"
+    manager.write_model_profile({"id": "model", "name": "Intentional"})
+    assert peer.read_model_profile("model")["name"] == "Intentional"
+
+
+def test_explicit_model_read_loads_an_empty_embedded_registry_from_its_own_directory(tmp_path: Path) -> None:
+    registry = ModelProfileRegistry()
+    registry.load_all(tmp_path)
+    manager = _profile_manager("Code", AgentProfileRegistry(), registry)
+    (tmp_path / "custom.yaml").write_text("name: Local\nmodel_id: inside\n", encoding="utf-8")
+    assert manager.read_model_profile("custom")["model_id"] == "inside"
+    assert registry.user_directory == tmp_path

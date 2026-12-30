@@ -64,6 +64,10 @@ _SAVE_FAILED = msg(
     "tui.btw.save_failed",
     fallback="This side answer could not be saved. It stays available until you leave this session.",
 )
+_PREVIOUS_SAVE_FAILED = msg(
+    "tui.btw.previous_save_failed",
+    fallback="A side answer from an earlier session could not be saved. If you can reopen it, copy the answer before quitting.",
+)
 _TITLE = msg("tui.btw.title", fallback="Side Questions")
 _THINKING = msg("tui.btw.thinking", fallback="Thinking...")
 _FAILED = msg("tui.btw.failed", fallback="The side question could not finish. Ask again to retry.")
@@ -1457,8 +1461,9 @@ class BtwPanel(Vertical):
         )
         self._sync_pager_buttons()
 
-    def warn_unsaved(self) -> None:
-        self.notify(render_str(widget_localizer(self), _SAVE_FAILED.bind()), severity="warning")
+    def warn_unsaved(self, *, previous: bool = False) -> None:
+        message = _PREVIOUS_SAVE_FAILED if previous else _SAVE_FAILED
+        self.notify(render_str(widget_localizer(self), message.bind()), severity="warning")
 
     def notify_follow_up_pending(self) -> None:
         self.notify(render_str(widget_localizer(self), _FOLLOW_UP_PENDING.bind()), severity="warning")

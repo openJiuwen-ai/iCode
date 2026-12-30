@@ -69,6 +69,7 @@ from chrys.service.mutations.pipeline import (
     prepare_mutation_tracking,
     settle_cancelled_tool,
 )
+from chrys.service.tools.builtins.filesystem import uses_file_publication
 from chrys.service.tools.builtins.web.progress import web_progress_callback
 from chrys.service.tools.result_metadata import process_effects_completed, tool_result_metadata
 from chrys.service.tools.spill import close_deferred_spills, open_deferred_spills
@@ -371,6 +372,7 @@ class ToolEventMiddleware(FunctionMiddleware):
                 tool_operation_id=tool_operation_id(_meta),
                 defer_shell_scan=True,
                 tool_kind=tool_kind,
+                capture_at_publication=uses_file_publication(context.function),
             )
             if mut_ctx.shell_capture is not None:
                 _meta[_SHELL_CAPTURE_KEY] = mut_ctx.shell_capture

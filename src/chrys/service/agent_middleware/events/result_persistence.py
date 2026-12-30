@@ -72,6 +72,7 @@ _RESULT_STATUS_KEYS = frozenset(
 PERSISTED_RESULT_METADATA_KEYS = _RESULT_STATUS_KEYS | frozenset(
     {
         "file_bytes_changed",
+        "file_changed_path",
         SHELL_BACKGROUND_TASK_METADATA_KEY,
         TOOL_ERROR_KIND_METADATA_KEY,
         TOOL_ERROR_MESSAGE_METADATA_KEY,
