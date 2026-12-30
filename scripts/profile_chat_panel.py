@@ -440,6 +440,7 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--workload",
+        type=lambda value: "subagent-markdown" if value == "sub-agent-markdown" else value,
         choices=(
             "file-diff",
             "realistic-session",
