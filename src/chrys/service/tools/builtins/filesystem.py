@@ -20,7 +20,7 @@ import stat
 import sys
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any
 
@@ -121,7 +121,9 @@ class WriteFilePlan:
     display_content: str
     before_display_content: str = ""
     overwrites_existing: bool = False
+    create_only: bool = False
     content_only_reason: str = ""
+    source_bytes: bytes | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)
@@ -136,6 +138,7 @@ class EditFilePlan:
     write_content: str
     replacements: int
     snippet: str
+    source_bytes: bytes = field(repr=False)
 
 
 def _new_posix_file_mode(path: str, content: str) -> int:
@@ -187,7 +190,15 @@ def _cleanup_write_temp(path: str) -> None:
                 logger.warning("Could not remove temporary file after write (%s)", format_exception_log_summary(exc))
 
 
-def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str = "strict") -> None:
+def _atomic_write(
+    path: str,
+    content: str,
+    encoding: str = "utf-8",
+    errors: str = "strict",
+    *,
+    expected: bytes | None = None,
+    create_only: bool = False,
+) -> None:
     """Flush a same-directory temporary file, then publish it under the approved write policy."""
     path = approved_write_path(path)
     parent = os.path.dirname(path) or "."
@@ -196,7 +207,20 @@ def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str 
     preserve_existing_mode = False
     if not platform.is_windows:
         target_mode, preserve_existing_mode = _posix_write_mode(path, content)
+
+    def check_source(destination: str) -> None:
+        if expected is None:
+            return
+        if tmp := approved_tmp_file():
+            with tmp.open() as source:
+                current = source.read()
+        else:
+            current = Path(destination).read_bytes()
+        if current != expected:
+            raise OSError("File changed during editing. Read it again before retrying.")
+
     if tmp := approved_tmp_file():
+        check_source(path)
         tmp.write(content.encode(encoding, errors), executable=bool(target_mode and target_mode & stat.S_IXUSR))
         return
     fd = None
@@ -221,11 +245,11 @@ def _atomic_write(path: str, content: str, encoding: str = "utf-8", errors: str 
             os.fsync(f.fileno())
         destination = approved_write_path(path)
         with observe_publication(destination):
-            if approved_create_only():
+            if create_only or approved_create_only():
                 # A concurrent creator must never turn a create approval into an overwrite.
                 publish_file_no_replace(Path(tmp_path), Path(destination))
             else:
-                replace_with_retry(tmp_path, destination)
+                replace_with_retry(tmp_path, destination, before_write=lambda: check_source(destination))
                 tmp_path = ""
     finally:
         if fd is not None:
@@ -418,6 +442,9 @@ def plan_write_file(
         resolved = resolve_workspace_path(path, base_cwd=base_cwd)
         # The entry is still what the write replaces. A pinned referent supplies
         # the source data independently of what the final symlink points to now.
+        # A new target must still be absent at publication. A dangling
+        # symlink counts as an existing entry for explicit overwrites.
+        create_only = not overwrite or not os.path.lexists(resolved)
         source = read_referent if read_referent is not None else resolved
         if os.path.isdir(source):
             return FileToolPreviewError(
@@ -442,6 +469,7 @@ def plan_write_file(
 
         before_display_content = ""
         content_only_reason = ""
+        raw = None
         overwrites_existing = overwrite and os.path.isfile(source)
         # Determine line ending: preserve existing file's style, or pick a smart default.
         if overwrites_existing:
@@ -467,6 +495,8 @@ def plan_write_file(
             display_content=_replace_surrogate_escapes(write_content),
             before_display_content=before_display_content,
             overwrites_existing=overwrites_existing,
+            create_only=create_only,
+            source_bytes=raw,
             content_only_reason=content_only_reason,
         )
     except Exception as e:
@@ -819,7 +849,7 @@ def _write_file_impl(
             if parent and approved_tmp_file() is None:
                 os.makedirs(parent, exist_ok=True)
 
-            _atomic_write(destination, plan.write_content)
+            _atomic_write(destination, plan.write_content, expected=plan.source_bytes, create_only=plan.create_only)
         line_count = len(split_lines(normalize_line_endings(content)))
         return f"Written {len(content)} chars ({line_count} lines) to {surrogate_safe_text(plan.resolved_path)}."
     except Exception as e:
@@ -1040,6 +1070,7 @@ def plan_edit_file(
             write_content=write_content,
             replacements=replacements,
             snippet=snippet,
+            source_bytes=raw,
         )
     except Exception as e:
         return FileToolPreviewError(
@@ -1069,7 +1100,13 @@ def _edit_file_impl(
             if dry_run:
                 return ""
 
-            _atomic_write(plan.resolved_path, plan.write_content, encoding=plan.encoding, errors=plan.decode_errors)
+            _atomic_write(
+                plan.resolved_path,
+                plan.write_content,
+                encoding=plan.encoding,
+                errors=plan.decode_errors,
+                expected=plan.source_bytes,
+            )
 
         plural = "s" if plan.replacements != 1 else ""
         return (

@@ -27,6 +27,7 @@ import logging
 import types
 import typing
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import suppress
 from functools import reduce, wraps
 from operator import or_
@@ -52,6 +53,7 @@ from pydantic import (
 )
 
 from chrys.foundation.text.model_json import model_json
+from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE, get_tool_kind
 
 from ._content import Content
 from ._null_overlay import (
@@ -565,15 +567,27 @@ class FunctionTool(SerializationMixin):
         # arriving in that window would otherwise drop the completed result.
         var_context = contextvars.copy_context()
         completed: list[Any] = []
+        # A queued writer can be withdrawn. Once claimed, its publication
+        # and mutation snapshots must finish before cancellation settles.
+        claim: Future[None] | None = Future() if get_tool_kind(self) == KIND_FILESYSTEM_WRITE else None
 
         def _call_and_record() -> Any:
+            if claim is not None and not claim.set_running_or_notify_cancel():
+                return None
             value = var_context.run(self.__call__, **call_kwargs)
             completed.append(value)
             return value
 
+        worker = asyncio.get_running_loop().run_in_executor(None, _call_and_record)
         try:
-            res = await asyncio.get_running_loop().run_in_executor(None, _call_and_record)
+            res = await asyncio.shield(worker) if claim is not None else await worker
         except asyncio.CancelledError:
+            if claim is not None and not claim.cancel():
+                while not worker.done():
+                    with suppress(asyncio.CancelledError, Exception):
+                        await asyncio.shield(worker)
+                if not worker.cancelled() and worker.exception() is not None:
+                    logger.debug("File tool failed while stopping", exc_info=worker.exception())
             if completed and not inspect.isawaitable(completed[0]):
                 raise SyncToolCancelledAfterCompletion(completed[0]) from None
             raise

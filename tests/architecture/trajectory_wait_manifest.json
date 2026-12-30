@@ -678,7 +678,9 @@
       ],
       "FunctionTool._invoke_function": [
         ["awaitable", "await res", "unresolved"],
-        ["thread_pool", "await asyncio.get_running_loop().run_in_executor(None, _call_and_record)", "unresolved"],
+        ["shield", "await asyncio.shield(worker)", "unresolved"],
+        ["awaitable", "await worker", "unresolved"],
+        ["shield", "await asyncio.shield(worker)", "unresolved"],
         ["awaitable", "await res", "unresolved"]
       ],
       "FunctionTool.invoke": [
