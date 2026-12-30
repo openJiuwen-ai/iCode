@@ -499,6 +499,42 @@ async def test_escape_during_save_waits_for_settings_and_reloads_once(agent_engi
         assert len(session.seen.of(ev.SettingsReloaded)) == 1
 
 
+async def test_escape_during_conflicting_save_keeps_the_model_draft(agent_engine, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from textual.widgets import Button
+
+    from chrys.foundation.util.lock import FileLock
+    from chrys.service.profiles.models import serializer
+    from chrys.service.profiles.models.loader import stored_profile
+    from tests.app.tui.screens._model_config_support import _capture_notifications
+
+    models = _models_on_disk()
+    activate_model_profile(MAIN_MODEL)
+    async with running_session(agent_engine, tmp_path, monkeypatch, models=models) as session:
+        await session.pilot.press("f4")
+        dialog = await models_page(session)
+        captured = _capture_notifications(dialog)
+        dialog.query_one("#mc-read-timeout", Input).value = "177"
+        with FileLock(models.directory / ".profiles.lock", timeout=2):
+            peer = replace(models.get(MAIN_MODEL), name="Peer change")
+            path = serializer.save_profile(peer)
+            dialog.query_one("#mc-save", Button).press()
+            await wait_for(lambda: dialog._editing, description="save started")
+            escape = asyncio.create_task(session.pilot.press("escape"))
+            await wait_for(lambda: dialog._close_after_edit, description="pending dialog close")
+        await escape
+        await wait_for(lambda: bool(captured), pilot=session.pilot, description="save conflict")
+        await session.pilot.pause()
+        assert "changed on disk" in captured[0][1]
+        assert stored_profile(path) == peer
+        assert session.app.screen is dialog
+        assert dialog.query_one("#mc-read-timeout", Input).value == "177"
+        await session.pilot.press("escape")
+        await wait_for(lambda: session.app.screen is session.main, description="explicit close")
+        assert not session.seen.of(ev.SettingsReloaded)
+
+
 async def test_editor_pins_legacy_case_insensitive_file_default_on_rename(agent_engine, tmp_path, monkeypatch):
     from chrys.foundation.config.settings import Settings
     from chrys.service.profiles.models.env_bridge import get_global_default_profile_id

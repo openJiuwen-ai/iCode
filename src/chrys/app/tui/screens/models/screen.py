@@ -2220,11 +2220,12 @@ class ModelConfigScreen(BaseDialog[str]):
         self._editing = True
         try:
             yield
+            # A failed save must leave the draft available for recovery.
+            if self._close_after_edit:
+                self.call_later(self.action_cancel)
         finally:
             self._editing = False
-            if self._close_after_edit:
-                self._close_after_edit = False
-                self.call_later(self.action_cancel)
+            self._close_after_edit = False
 
     def _cancel_result(self) -> str:
         """Return the dismiss result from explicit reload requirements.
