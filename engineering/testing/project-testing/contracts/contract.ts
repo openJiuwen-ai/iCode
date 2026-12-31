@@ -72,6 +72,10 @@ export interface DfxBudgetDeclaration {
   tags?: string[]
   relatedUseCases?: string[]
 }
+export interface QualityUseCaseFlowRef {
+  flowKey: string
+  stepKey: string
+}
 export interface QualityUseCase {
   id: string
   group: string
@@ -79,6 +83,9 @@ export interface QualityUseCase {
   actors: string[]
   steps: QualityScenario[] | string[]
   source: QualityReference
+  domainKey?: string
+  relatedDomainKeys?: string[]
+  flowRefs?: QualityUseCaseFlowRef[]
   presentation?: QualityPresentation
 }
 export interface QualityCapability {
@@ -89,8 +96,19 @@ export interface QualityCapability {
   useCases?: QualityUseCase[]; architectureRules?: QualityReference[]
   presentation?: QualityPresentation
 }
+export interface CatalogSourceRevision {
+  repository: string
+  revision: string
+  role?: string
+}
+export interface CatalogProvenance {
+  sources: CatalogSourceRevision[]
+  blueprintRevision?: string
+  inputDigest?: string
+}
 export interface CatalogInput {
   schemaVersion: 2; sourceId: string; repository: string; revision: string; capabilities: QualityCapability[]
+  provenance?: CatalogProvenance
 }
 export interface CatalogSnapshot extends CatalogInput, Imported { catalogId: string }
 export interface TestSourceDefinition {
@@ -362,6 +380,51 @@ export interface DeliveryReleaseInput {
 }
 export interface DeliveryRelease extends DeliveryReleaseInput, Imported { releaseId: string }
 export interface TestingPage<T> { items: T[]; hasMore: boolean; nextOffset: number | null }
+export interface CaseExecutionSummary {
+  runId: string
+  sourceId: string
+  caseId: string
+  status: RunCaseStatus
+  title?: string
+  durationMs?: number
+  reportAnchor?: string
+  external: RunInput['external']
+  target: QualityTarget
+  testRevision?: string
+  profile: string
+  environment: { name: string; envId?: string }
+  runOutcome: QualityOutcome
+  report: QualityLink
+  startedAt?: string
+  finishedAt?: string
+  importedAt: string
+}
+export interface QualityFlowStep {
+  key: string
+  title: string
+  summary?: string
+  domainKeys: string[]
+}
+export interface QualityFlow {
+  key: string
+  title: string
+  summary?: string
+  steps: QualityFlowStep[]
+}
+export type CatalogBlueprintIssueKind =
+  | 'unknown-domain'
+  | 'unknown-related-domain'
+  | 'unknown-flow'
+  | 'unknown-flow-step'
+  | 'flow-step-domain-mismatch'
+  | 'missing-blueprint'
+export interface CatalogBlueprintIssue {
+  sourceId: string
+  caseId: string
+  kind: CatalogBlueprintIssueKind
+  ref: string
+  message: string
+}
 export interface BlueprintQualityProjection {
   schemaVersion: 2
   projectId: string
@@ -372,9 +435,10 @@ export interface BlueprintQualityProjection {
   importedBy: string
   dimensions: QualityDimension[]
   concerns: QualityConcern[]
+  flows?: QualityFlow[]
 }
 export interface TestingOverview {
-  map: QualityMap | null; blueprintProjection?: BlueprintQualityProjection | null; catalogs: CatalogSnapshot[]; sources: ProjectTestSource[]; recent: RunBrief[]
+  map: QualityMap | null; blueprintProjection?: BlueprintQualityProjection | null; blueprintIssues?: CatalogBlueprintIssue[]; catalogs: CatalogSnapshot[]; sources: ProjectTestSource[]; recent: RunBrief[]
 }
 export type TestingCommand = { projectId: string } & (
   | { action: 'quality.source.list' }
@@ -385,6 +449,8 @@ export type TestingCommand = { projectId: string } & (
   | { action: 'quality.map.get'; mapId?: string }
   | { action: 'quality.run.import'; run: RunInput; operationId: string }
   | { action: 'quality.dfx.latest'; offset?: number; limit?: number }
+  | { action: 'quality.case.latest'; sourceId?: string; targetIdentity?: string; targetQuery?: string; caseIds?: string[]; offset?: number; limit?: number }
+  | { action: 'quality.case.history'; sourceId: string; caseId: string; targetIdentity?: string; targetQuery?: string; offset?: number; limit?: number }
   | { action: 'quality.run.list'; dfxOnly?: boolean; telemetryOnly?: boolean; targetIdentity?: string; targetQuery?: string; sourceId?: string; includeOutcomes?: boolean; hasCaseOutcomes?: boolean; offset?: number; limit?: number }
   | { action: 'quality.run.get'; runId: string }
   | { action: 'quality.overview.get' }

@@ -1,7 +1,8 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import type { DraftTrialSnapshot, FieldSpec, NodeStandard, PublishedTemplate, WorkflowDefinition, WorkflowManifest } from '../../../contracts/contract.js'
-import type { ExperienceWorkflow, TaskTrialBasis } from '@icode-teams/plugin-sdk/ui/workspace'
+import type { ExperienceWorkflow } from '@icode-teams/plugin-sdk/ui/workspace'
+import type { TaskTrialBasis } from '@icode-teams/internal-collab-ui/experience-trial-contract'
 import { builtinTemplateDisplayTitle } from '../template-names.js'
 
 export { builtinTemplateDisplayTitle }

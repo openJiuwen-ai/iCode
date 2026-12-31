@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import { registerHooks } from 'node:module'
 import { readFile, rm } from 'node:fs/promises'
 import type { IncrementalPlan } from '../incremental-plan.js'
 import { generatePluginCatalog } from '../plugin-catalog.js'
@@ -22,6 +23,16 @@ import { buildDevSamples } from './targets/dev-samples.js'
 import { buildBuiltinPlugins } from './targets/plugins.js'
 import { buildServerDeployment } from './targets/server-deployment.js'
 import { buildServerInstall } from './targets/server-install.js'
+
+const businessRoot = new URL('../../../business/', import.meta.url).href
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === 'esbuild' && context.parentURL?.startsWith(businessRoot)) {
+      return { shortCircuit: true, url: new URL('./plugin-esbuild.ts', import.meta.url).href }
+    }
+    return nextResolve(specifier, context)
+  },
+})
 
 if (process.argv.includes('--plugin')) {
   await runPluginBuild(process.argv.slice(2))

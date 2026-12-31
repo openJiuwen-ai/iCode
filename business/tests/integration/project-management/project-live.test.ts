@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import assert from 'node:assert/strict'
+import type { ProjectDefinition, ProjectRepository } from '@icode-teams/plugin-sdk/foundation/workspace'
 import { UiOperations } from '../../../domain/session-management/src/client/ui-operations.js'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -77,7 +78,7 @@ caseTest('project route changes retain loaded reads and choose only an authorize
   assert.ok(cold.every(frame => !frame.stripes && !frame.invalid && frame.height >= 800), 'no full-page skeleton, false empty state or collapsed canvas during entry');
   assert.deepEqual(
     await page.locator('[aria-label="项目页头"] [role="tab"]').evaluateAll(elements => elements.map(element => element.getAttribute('aria-label') || element.textContent?.trim() || '')),
-    ['项目概览', '任务管理', '任务协作', 'Agent 会话', 'AI 指南', '业务蓝图', '架构蓝图', '质量交付', '项目环境', '项目设置'],
+    ['项目概览', '任务管理', '任务协作', 'Agent 会话', 'AI 指南', '业务蓝图', '架构蓝图', '质量看护', 'CI/CD', '项目环境', '项目设置'],
   );
   const countReads = () => Object.fromEntries(['members', 'binding.list', 'binding.resolve', 'project.list', 'task.list', 'task.view.get'].map(action => [action, f.state.calls.filter(item => item.action === action).length]));
   const entryReads = countReads();
@@ -625,10 +626,11 @@ function textContrast(foreground: string, background: string) {
 
 async function browserFixture(options: { domainSessions?: Record<string, unknown>[]; hostContribution?: boolean; configurationCenter?: boolean; overviewRegions?: boolean } = {}) {
   const bundle = await build({ stdin: { contents: `import { mountLiveProjectFixture } from "./business/tests/integration/project-management/project-live.fixture.tsx"; mountLiveProjectFixture(${JSON.stringify(options)});`, resolveDir: process.cwd(), loader: 'tsx' }, bundle: true, write: false, platform: 'browser', format: 'esm', define: { 'process.env.NODE_ENV': '"production"', BUNDLE_VERSION: '"1.0.0-test"' } })
-  const state = { extraMembers: [] as Array<Record<string, unknown>>, newerRuntime:undefined as Record<string,unknown>|undefined,architectureRuntime:undefined as Record<string,unknown>|undefined,architectureVersion:1,architectureError:false, personalWork: {} as Record<string,TaskPersonalWork>, recentSessions: [] as ICodeRecentSession[], recentFailed: false, shared:false, importSupported:true,invalidImport:false,pendingEntry:undefined as Record<string,unknown>|undefined,projectOwner: 'business-owner', projectRevision: 1, projectVisibility: 'public' as 'team' | 'public', projectRepositories: undefined as Array<{ repositoryId: string; identity: string; remoteUrl: string }> | undefined, projectResources: [] as Array<Record<string, unknown>>, projectOverviewConfig: undefined as Record<string, unknown> | undefined, projectBlueprint: null as Record<string, unknown> | null, domainOverview: null as Record<string, unknown> | null, qualityOverview: null as Record<string, unknown> | null, qualityReadiness: [] as Array<Record<string, unknown>>, environments: [] as Array<Record<string, unknown>>, memberCapabilities: undefined as string[] | undefined, failProjectUpdate: false, service: 'a', otherProject: false, live: false, taskViews: [] as TaskView[], delay: 0, taskDenied: false, listFailed: false, subject: 'business-owner', public: false, denied: false, switchAt: '', hasBinding: true, selectedBinding: 'local-checkout' as string | null, bindingId: 'local-checkout', bindingRoot: '', bindingResolveDiagnostic: '', selectionRevision: 1, rejectBinding: false, calls: [] as Array<Record<string, unknown>>, bundleCalls: [] as Array<{ bundle: string; action: string }>, errors: [] as string[], template: undefined as undefined | Record<string, unknown>, templateHistory: [] as Array<Record<string, unknown>>, sharedTemplates: [] as Array<Record<string, any>>, teams: [{ id: 'team-one', name: '协作团队', ownerUserId: 'team-owner', ownerUsername: '团队创建者', createdAt: '2026-11-04T00:00:00.000Z', memberCount: 2, myRole: 'member' }] as GroupListEntry[] }
+  const state = { extraMembers: [] as Array<Record<string, unknown>>, newerRuntime:undefined as Record<string,unknown>|undefined,architectureRuntime:undefined as Record<string,unknown>|undefined,architectureVersion:1,architectureError:false, personalWork: {} as Record<string,TaskPersonalWork>, recentSessions: [] as ICodeRecentSession[], recentFailed: false, shared:false, importSupported:true,invalidImport:false,pendingEntry:undefined as Record<string,unknown>|undefined,projectOwner: 'business-owner', projectRevision: 1, projectVisibility: 'public' as 'team' | 'public', projectRepositories: undefined as ProjectRepository[] | undefined, projectResources: [] as Array<Record<string, unknown>>, projectOverviewConfig: undefined as ProjectDefinition['overviewConfig'], projectBlueprint: null as Record<string, unknown> | null, domainOverview: null as Record<string, unknown> | null, qualityOverview: null as Record<string, unknown> | null, qualityReadiness: [] as Array<Record<string, unknown>>, environments: [] as Array<Record<string, unknown>>, memberCapabilities: undefined as string[] | undefined, failProjectUpdate: false, service: 'a', otherProject: false, live: false, taskViews: [] as TaskView[], delay: 0, taskDenied: false, listFailed: false, subject: 'business-owner', public: false, denied: false, switchAt: '', hasBinding: true, selectedBinding: 'local-checkout' as string | null, bindingId: 'local-checkout', bindingRoot: '', bindingResolveDiagnostic: '', selectionRevision: 1, rejectBinding: false, calls: [] as Array<Record<string, unknown>>, bundleCalls: [] as Array<{ bundle: string; action: string }>, errors: [] as string[], template: undefined as undefined | Record<string, unknown>, templateHistory: [] as Array<Record<string, unknown>>, sharedTemplates: [] as Array<Record<string, any>>, teams: [{ id: 'team-one', name: '协作团队', ownerUserId: 'team-owner', ownerUsername: '团队创建者', createdAt: '2026-11-04T00:00:00.000Z', memberCount: 2, myRole: 'member' }] as GroupListEntry[] }
   const identity = () => ({ contractVersion: 1, subject: state.subject, serviceBindingId: `sha256:${state.service.repeat(64)}` })
   const project = { projectId: 'project-one', teamId: 'team-one', name: '正式协作项目', description: '真实合同浏览器 fixture', revision: 1, updatedAt: '2026-11-12T02:00:00.000Z', businessOwnerId: 'business-owner', visibility: 'public', repositories: [{ repositoryId: 'primary', identity: 'example.invalid/owner/repo', remoteUrl: 'https://example.invalid/owner/repo.git' }], resources: [] }
-  const view = (projectId = project.projectId) => ({ contractVersion: 1, subject: state.subject, project: { ...project, projectId, businessOwnerId: state.projectOwner, revision: state.projectRevision, visibility: state.projectVisibility, repositories: state.projectRepositories ?? project.repositories, resources: state.projectResources, ...(state.projectOverviewConfig ? { overviewConfig: state.projectOverviewConfig } : {}), name: projectId === project.projectId ? project.name : '另一个隔离项目' }, permissions: { read: true, write: !state.public && state.subject === state.projectOwner } })
+  const canManageProject = () => !state.public && (state.subject === state.projectOwner || state.memberCapabilities?.includes('project.manage') === true)
+  const view = (projectId = project.projectId) => ({ contractVersion: 1, subject: state.subject, project: { ...project, projectId, businessOwnerId: state.projectOwner, revision: state.projectRevision, visibility: state.projectVisibility, repositories: state.projectRepositories ?? project.repositories, resources: state.projectResources, ...(state.projectOverviewConfig ? { overviewConfig: state.projectOverviewConfig } : {}), name: projectId === project.projectId ? project.name : '另一个隔离项目' }, permissions: { read: true, write: canManageProject() } })
   const templates = builtinTemplates('team-one','project-one').map(item=>({...item,ownerId:'builtin',seriesRevision:item.revision}))
   const projectTemplates=['default','feature','bug'].map((id,index)=>{const definition=newWorkflow(id);definition.title=['普通任务','功能开发','问题修复'][index];const source=JSON.stringify(definition),result=validateSource(source);if(!result.valid)throw Error('invalid project fixture');return {contractVersion:1,projectId:'project-one',id,title:definition.title,isDefault:index===0,latestRevision:1,revision:1,deletedAt:null,manifestSha256:result.manifest.manifestSha256,manifest:result.manifest,source,updatedBy:'business-owner',updatedAt:'2026-11-30',publishedBy:'business-owner',publishedAt:'2026-11-30'}})
   const uiTasks = new UiOperations()
@@ -687,10 +689,12 @@ async function browserFixture(options: { domainSessions?: Record<string, unknown
         }]:[]}
       }
       case 'project.update': {
-        if (!manage) throw Object.assign(new Error('project manage denied'), { status: 403 })
+        if (!canManageProject()) throw Object.assign(new Error('project manage denied'), { status: 403 })
         if (state.failProjectUpdate) throw Object.assign(new Error('项目修订已过期，请刷新后重试'), { status: 409 })
         if (input.expectedRevision !== state.projectRevision) throw Object.assign(new Error('revision conflict'), { status: 409 })
-        const definition = input.definition as { visibility?: 'team' | 'public'; businessOwnerId?: string; description?: string; overviewConfig?: Record<string, unknown> }
+        const definition = input.definition as ProjectDefinition
+        state.projectRepositories = definition.repositories
+        project.name = definition.name
         if (definition.visibility === 'team' || definition.visibility === 'public') state.projectVisibility = definition.visibility
         if (typeof definition.businessOwnerId === 'string') state.projectOwner = definition.businessOwnerId
         if (typeof definition.description === 'string') project.description = definition.description
@@ -698,7 +702,7 @@ async function browserFixture(options: { domainSessions?: Record<string, unknown
         state.projectRevision++
         return view(String(input.projectId))
       }
-      case 'project.access.resolve': if (state.denied) throw Object.assign(new Error('project access denied'), { status: 403 }); return { contractVersion: 1, subject: state.subject, projectId: input.projectId, teamId: project.teamId, projectRevision: state.projectRevision, businessOwnerId: state.projectOwner, visibility: state.projectVisibility, access: state.public ? 'public' : 'member', rolesRevision: 0, roleIds: state.public ? [] : manage ? ['owner'] : ['member'], capabilities: state.public ? [] : manage ? ['project.manage', 'workflow.manage', 'env.use', 'env.manage', 'env.prod', 'testcase.use', 'testcase.manage', 'task.use', 'task.manage'] : (state.memberCapabilities ?? ['env.use', 'testcase.use', 'task.use']), permissions: { read: true, manage, contribute: !state.public, loadContext: !state.public } }
+      case 'project.access.resolve': if (state.denied) throw Object.assign(new Error('project access denied'), { status: 403 }); return { contractVersion: 1, subject: state.subject, projectId: input.projectId, teamId: project.teamId, projectRevision: state.projectRevision, businessOwnerId: state.projectOwner, visibility: state.projectVisibility, access: state.public ? 'public' : 'member', rolesRevision: 0, roleIds: state.public ? [] : manage ? ['owner'] : ['member'], capabilities: state.public ? [] : manage ? ['project.manage', 'workflow.manage', 'env.use', 'env.manage', 'env.prod', 'testcase.use', 'testcase.manage', 'task.use', 'task.manage'] : (state.memberCapabilities ?? ['env.use', 'testcase.use', 'task.use']), permissions: { read: true, manage: canManageProject(), contribute: !state.public, loadContext: !state.public } }
       case 'icode.entry.recent': if (state.recentFailed) throw Object.assign(new Error('recent sessions failed'), {status:503}); return {contractVersion:1,subject:state.subject,projectId:input.projectId,sessions:state.recentSessions.filter(item=>item.scope.projectId===input.projectId)}
       case 'icode.entry.sessions': { const scope=input.scope as {projectId:string;taskId?:string;nodeId?:string}; return {sessions:state.recentSessions.filter(item=>item.scope.projectId===scope.projectId&&item.scope.taskId===scope.taskId&&(!scope.nodeId||item.scope.nodeId===scope.nodeId)),hasMore:false} }
       case 'icode.entry.preview': {
@@ -1209,14 +1213,90 @@ caseTest('project authority rejection and request identity switch do not mount a
   fixture.state.denied = false; fixture.state.switchAt = 'project.list'; fixture.state.calls.length = 0
   await fixture.page.reload(); await fixture.page.getByRole('alert').filter({ hasText: 'account-request-identity-changed' }).waitFor(); assert.equal(await fixture.page.locator(`[data-region="${liveFixtureRegion}"]`).count(), 0); assert.equal(fixture.state.calls.some(call => call.action === 'binding.list'), false); assert.deepEqual(fixture.state.errors, [])
 })
+caseTest('project settings preserve independent branch values and omissions across administrator and owner saves', {
+  category: 'unit',
+  reason: 'Chromium submits the real project form against controlled project reads and inspects the serialized replacement for each revision.',
+  timeout: 30000,
+}, async t => {
+  const f = await browserFixture()
+  t.after(() => f.close())
+  const { page, state } = f
+  const repo = (repositoryId: string) => ({
+    repositoryId, identity: `example.invalid/team/${repositoryId}`, remoteUrl: `https://example.invalid/team/${repositoryId}.git`,
+  })
+  const primary = { ...repo('primary'), mainBranch: 'release', defaultBranch: 'develop' }
+  const others = [{ ...repo('api'), mainBranch: 'stable' }, { ...repo('ui'), defaultBranch: 'preview' }, repo('docs')]
+  state.projectRepositories = [primary, ...others]
+  state.projectOverviewConfig = { checklistDismissed: true }
+  state.subject = 'member-two'
+  state.memberCapabilities = ['project.manage']
+  const saveButton = page.getByRole('button', { name: '保存项目信息', exact: true })
+  const description = page.getByRole('textbox', { name: '说明', exact: true })
+  const mainBranch = page.getByRole('textbox', { name: /primary 主干分支/ })
+  const defaultBranch = page.getByRole('textbox', { name: /primary 默认分支/ })
+  const save = async (expected: ProjectRepository) => {
+    const revision = state.projectRevision
+    await saveButton.click()
+    await page.getByText('项目信息已保存。', { exact: true }).waitFor()
+    assert.equal(state.projectRevision, revision + 1)
+    assert.equal(state.projectOwner, 'business-owner')
+    assert.deepEqual(state.projectRepositories, [expected, ...others])
+    assert.deepEqual(state.projectOverviewConfig, { checklistDismissed: true })
+    await page.reload()
+    await saveButton.waitFor()
+  }
+
+  await page.goto(`${f.url}/#projects?project=project-one&tab=settings`)
+  await description.fill('管理员仅修改说明')
+  await save(primary)
+  assert.equal(await page.getByRole('combobox', { name: '项目业务 Owner' }).isDisabled(), true)
+  assert.equal(await mainBranch.isDisabled(), true)
+  await assertLocatorValue(mainBranch, 'release')
+  await assertLocatorValue(defaultBranch, 'develop')
+  await defaultBranch.fill('')
+  await save({ ...repo('primary'), mainBranch: 'release' })
+  await assertLocatorValue(defaultBranch, '')
+  await defaultBranch.fill('dev')
+  const changed = { ...primary, defaultBranch: 'dev' }
+  await save(changed)
+  state.subject = 'business-owner'
+  state.memberCapabilities = undefined
+  await page.reload()
+  await assertLocatorValue(description, '管理员仅修改说明')
+  await description.fill('负责人仅修改说明')
+  await save(changed)
+  await assertLocatorValue(mainBranch, 'release')
+  await assertLocatorValue(defaultBranch, 'dev')
+  await mainBranch.fill('release/next')
+  await save({ ...changed, mainBranch: 'release/next' })
+  await defaultBranch.fill('preview')
+  await save({ ...primary, mainBranch: 'release/next', defaultBranch: 'preview' })
+  await mainBranch.fill('   ')
+  await save({ ...repo('primary'), defaultBranch: 'preview' })
+  await assertLocatorValue(mainBranch, '')
+  await defaultBranch.fill('')
+  await save(repo('primary'))
+  await assertLocatorValue(defaultBranch, '')
+  state.subject = 'member-two'
+  await page.reload()
+  await page.getByText('负责人仅修改说明', { exact: true }).first().waitFor()
+  await assertLocatorCount(saveButton, 0)
+  await assertLocatorCount(mainBranch, 0)
+  await assertLocatorCount(defaultBranch, 0)
+  assert.deepEqual(state.errors, [])
+})
+
 caseTest('project information save feedback survives revision refresh while unknown writes keep their original scope', { category: 'unit', reason: 'The real settings route must acknowledge a committed save after its form remounts; a later uncertain write retains the revision-bound original receipt without claiming success.', timeout: 30000 }, async t => {
   const f=await browserFixture();t.after(()=>f.close());const {page,state}=f;page.setDefaultTimeout(6000);
+  const repositories = [{ repositoryId: 'primary', identity: 'example.invalid/owner/repo', remoteUrl: 'https://example.invalid/owner/repo.git', mainBranch: 'release', defaultBranch: 'dev' }]
+  state.projectRepositories = repositories
   await page.goto(`${f.url}/#projects?project=project-one&tab=settings`);
   await page.getByRole('textbox',{name:'说明',exact:true}).fill('保存后的项目说明');
   await page.getByRole('button',{name:'保存项目信息',exact:true}).click();
   await page.getByText('项目信息已保存。',{exact:true}).waitFor();
   await page.getByRole('button',{name:'保存项目信息',exact:true}).waitFor();
   assert.equal(state.projectRevision,2);
+  assert.deepEqual(state.projectRepositories, repositories)
   assert.equal(await page.getByRole('textbox',{name:'说明',exact:true}).inputValue(),'保存后的项目说明');
   await page.getByText('项目信息已保存。',{exact:true}).waitFor({state:'detached'});
   await page.route('**/api/bundles/project-management/call-bound',async route=>{
@@ -1842,6 +1922,8 @@ caseTest('public project return-to-list stays authorized and settings isolate pu
   assert.deepEqual(state.errors, [])
 
   state.subject = 'business-owner'; state.public = false; state.projectVisibility = 'team'
+  const repositories = [{ repositoryId: 'primary', identity: 'example.invalid/owner/repo', remoteUrl: 'https://example.invalid/owner/repo.git', mainBranch: 'release', defaultBranch: 'dev' }]
+  state.projectRepositories = repositories
   state.teams = [{ id: 'team-one', name: '协作团队', ownerUserId: 'team-owner', ownerUsername: '团队创建者', createdAt: '2026-11-04T00:00:00.000Z', memberCount: 2, myRole: 'member' }]
   await page.goto(`${fixture.url}/#projects?project=project-one&tab=settings`)
   await page.getByRole('button', { name: '保存项目信息', exact: true }).waitFor()
@@ -1889,6 +1971,7 @@ caseTest('public project return-to-list stays authorized and settings isolate pu
   const updatesAfterPrivate = state.calls.filter(c => c.action === 'project.update')
   assert.equal(updatesAfterPrivate.length, 2)
   assert.equal((updatesAfterPrivate[1].definition as { visibility: string }).visibility, 'team')
+  assert.deepEqual(state.projectRepositories, repositories)
 
   state.projectOwner = 'member-two'
   await page.reload()
@@ -2530,6 +2613,7 @@ caseTest('redesigned project overview supports multi-repo search popover, task d
 
   const repos = Array.from({ length: 12 }, (_, idx) => ({
     repositoryId: `repo-${idx + 1}`,
+    ...(idx === 0 ? { mainBranch: 'release', defaultBranch: 'dev' } : {}),
     identity: `code.example/team/service-${String(idx + 1).padStart(2, '0')}`,
     remoteUrl: `https://code.example/team/service-${String(idx + 1).padStart(2, '0')}.git`,
   }))
@@ -2713,6 +2797,7 @@ caseTest('redesigned project overview supports multi-repo search popover, task d
   await drawer.getByRole('button', { name: /^保\s*存$/ }).click()
   await drawer.waitFor({ state: 'hidden' })
   assert.ok(state.projectOverviewConfig, 'project.update must persist overviewConfig')
+  assert.deepEqual(state.projectRepositories, repos)
   const guideCard = page.getByRole('region', { name: 'AI 指南', exact: true })
   await guideCard.getByText('项目根目录暂无 AGENTS.md 或 Skill', { exact: true }).waitFor()
   await assertLocatorCount(page.getByRole('region', { name: '项目环境', exact: true }), 0)
@@ -3057,12 +3142,13 @@ caseTest('trimmed project shell hides undeployed extension tabs, falls back miss
   page.on('request', req => {
     if (req.url().includes('/api/bundles/project-blueprint/')) blueprintRequests.push(req.url())
   })
-  await page.goto(`${f.url}/?experience=live&disabledRegions=project.blueprint,project.architecture,project.testing,project.environments#projects?project=project-one&tab=blueprint`)
+  await page.goto(`${f.url}/?experience=live&disabledRegions=project.blueprint,project.architecture,project.testing,project.cicd,project.environments#projects?project=project-one&tab=blueprint`)
   await page.waitForFunction(() => new URLSearchParams(location.hash.split('?')[1]).get('tab') === 'overview')
   await page.getByRole('heading', { name: '任务分布', exact: true }).waitFor()
   await assertLocatorCount(page.getByRole('tab', { name: '业务蓝图', exact: true }), 0)
   await assertLocatorCount(page.getByRole('tab', { name: '架构蓝图', exact: true }), 0)
-  await assertLocatorCount(page.getByRole('tab', { name: '质量交付', exact: true }), 0)
+  await assertLocatorCount(page.getByRole('tab', { name: '质量看护', exact: true }), 0)
+  await assertLocatorCount(page.getByRole('tab', { name: 'CI/CD', exact: true }), 0)
   await assertLocatorCount(page.getByRole('tab', { name: '项目环境', exact: true }), 0)
   await assertLocatorCount(page.getByRole('tab', { name: 'AI 指南', exact: true }), 1)
   assert.deepEqual(blueprintRequests, [])
@@ -3140,7 +3226,7 @@ caseTest('project.testing region receives generic project workspace metadata for
   t.after(f.close)
   const { page, state } = f
   await page.goto(`${f.url}/?experience=live#projects?project=project-one&tab=testing&view=checks`)
-  const testingRegion = page.getByRole('region', { name: '质量交付', exact: true })
+  const testingRegion = page.getByRole('region', { name: '质量看护', exact: true })
   await testingRegion.waitFor()
   const raw = await testingRegion.getAttribute('data-region-input')
   assert.ok(raw)
@@ -3150,6 +3236,14 @@ caseTest('project.testing region receives generic project workspace metadata for
   assert.equal(typeof input.revision, 'number')
   assert.ok(Array.isArray(input.repositories))
   assert.ok(Array.isArray(input.members))
+  await page.getByRole('tab', { name: 'CI/CD', exact: true }).click()
+  const cicdRegion = page.getByRole('region', { name: 'CI/CD', exact: true })
+  await cicdRegion.waitFor()
+  const cicdRaw = await cicdRegion.getAttribute('data-region-input')
+  assert.ok(cicdRaw)
+  const cicdInput = JSON.parse(cicdRaw) as { projectId?: string; teamId?: string }
+  assert.equal(cicdInput.projectId, 'project-one')
+  assert.equal(cicdInput.teamId, 'team-one')
   assert.deepEqual(state.errors, [])
 })
 

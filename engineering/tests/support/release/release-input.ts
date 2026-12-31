@@ -8,10 +8,10 @@ import { createHash } from 'node:crypto'
 import type { EnvironmentPlugins } from '../../../../operations/applications/deployment/contracts/environment-plugins.js'
 
 export const acceptanceRegistry = 'http://127.0.0.1:18749/'
+export const acceptanceIntakeRequest = { values: { 'features.feishuCollection': false, 'features.refinement': false } } as const
+
 export function acceptancePlugins(): EnvironmentPlugins {
   return {
-    defaults: ['account-access', 'auth-management', 'team-groups', 'agent-adapter-icode',
-      'agent-management', 'agent-resources', 'workflow-designer', 'data-access'],
     disabled: [],
     config: {},
   }
@@ -20,6 +20,29 @@ export function pinnedCommit(value: string): string {
   if (!/^[a-f0-9]{40}$/.test(value)) throw new Error('acceptance requires a complete immutable commit SHA')
   return value
 }
+export async function acceptanceHarnessCommit(): Promise<string> {
+  const { stdout } = await promisify(execFile)('git', ['rev-parse', '--verify', 'HEAD^{commit}'], {
+    cwd: import.meta.dirname, encoding: 'utf8', timeout: 10_000,
+  })
+  return pinnedCommit(stdout.trim())
+}
+
+export function verifyOwnerGraphPublication(transport: {
+  schema: number; sourceCommit: string; productCommit: string
+  producer: { run: string; attempt: string; harness: string }
+  scenario: { id: string; ref: string; components: unknown[] }
+}, sourceCommit: string, env: NodeJS.ProcessEnv = process.env) {
+  if (transport?.schema !== 1 || transport.sourceCommit !== pinnedCommit(sourceCommit)
+    || transport.productCommit !== pinnedCommit(env.TARGET_COMMIT!)
+    || transport.producer?.harness !== pinnedCommit(env.GITHUB_SHA!)
+    || !env.GITHUB_RUN_ID || transport.producer.run !== env.GITHUB_RUN_ID
+    || !env.GITHUB_RUN_ATTEMPT || transport.producer.attempt !== env.GITHUB_RUN_ATTEMPT
+    || transport.scenario?.id !== 'ee04-ee05' || transport.scenario.ref !== 'acceptance/owner-graph'
+    || !Array.isArray(transport.scenario.components) || !transport.scenario.components.length) {
+    throw new Error('Owner graph publication is not bound to this checkout, workflow and product target')
+  }
+}
+
 export function consecutiveSources(baseline: string, target: string): void {
   pinnedCommit(baseline); pinnedCommit(target)
   if (baseline === target) throw new Error('consecutive acceptance requires two different source commits')

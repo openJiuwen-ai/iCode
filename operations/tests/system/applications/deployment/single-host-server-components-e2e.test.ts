@@ -35,7 +35,25 @@ type HostId = 'control-host' | 'business-host'
 type PublishedMember = { componentId: string; version: string; sha256: string; source: { commit: string } }
 
 flowTest('single-host B1-S independently upgrades and rolls back real Control and Business processes', {
-  category: 'business', timeout: 900_000,
+  category: 'business',
+  caseId: 'dlv-deploy-single-host-release-acceptance',
+  quality: {
+    title: '单机服务端 Control 与 Business 独立升级回退真环境验收',
+    summary: '在真实 Docker Compose 单机环境验证经 control-cli 独立升级与回退 Control 和 Business 宿主进程，另一进程零重启且真实账号数据完整保留。',
+    domainKey: 'ops-deployment-devices',
+    relatedDomainKeys: ['mod-ops-deployment', 'plat-service', 'plat-control'],
+    flowRefs: [
+      { flowKey: 'product-release-delivery', stepKey: 'server-upgrade' },
+      { flowKey: 'product-release-delivery', stepKey: 'recovery-rollback' },
+    ],
+    actors: ['admin', 'system'],
+    steps: [
+      '使用真实冻结制品安装基线单机服务端并注册真实账号与启动 server-updater',
+      '分别独立升级并回退 control-host 与 business-host，核验目标 PID/指针切换且对端进程 PID 未变',
+      '验证每次宿主切换后真实业务账号登录持续有效并落盘操作追踪证据',
+    ],
+  },
+  timeout: 900_000,
   skip: process.env.ICODE_RUN_SINGLE_HOST_SERVER_E2E !== 'true' && 'manual Linux process acceptance requires immutable published server artifacts and Docker',
 }, async flow => {
   let records: TelemetryRecord[] = []

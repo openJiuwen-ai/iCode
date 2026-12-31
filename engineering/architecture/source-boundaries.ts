@@ -211,16 +211,13 @@ export function sourceOwnershipViolations(file: string, source: string): string[
     if (specifier === 'pg' && !file.startsWith('engineering/testing/')
       && !['framework/service/business-host/src/database/pg.ts', 'operations/applications/deployment/install/business/database.ts']
         .includes(file)) violations.push(`${file}: database infrastructure belongs to the Service Host`)
-    if ((specifier === 'tar' || specifier.startsWith('tar/')) && !file.startsWith('engineering/testing/')
-      && ![
-        'framework/shared/archive/safe-tar.ts',
-        'engineering/release/src/npm-artifacts.ts',
-        'engineering/release/src/docker-image-archive.ts',
-        'engineering/release/src/registry-mirror-sync.ts',
-        'engineering/release/assemble-bootstrap-cli.ts',
-        'engineering/release/build/client-process-runners.ts',
-        'engineering/release/registry/plugins/verdaccio-teams-publish-guard/index.cjs',
-      ].includes(file)) violations.push(`${file}: archive operations must use framework/shared/archive/safe-tar.ts`)
+    if (/^tar(?:\/|$)/.test(specifier) || /^tar-stream(?:\/|$)/.test(specifier) && ![
+      'framework/shared/archive/safe-tar.ts',
+      'framework/shared/archive/tar-reader.ts',
+      'framework/shared/archive/tar-stream.d.ts',
+      'engineering/testing/tar-fixtures.ts',
+      'engineering/release/registry/plugins/verdaccio-teams-publish-guard/catalog-tar.cjs',
+    ].includes(file)) violations.push(`${file}: archive operations must use framework/shared/archive/safe-tar.ts`)
     if ((specifier === 'ws' || specifier.startsWith('ws/')) && !file.startsWith('engineering/testing/')
       && ![
         'framework/client/gateway/src/client-event-hub.ts',

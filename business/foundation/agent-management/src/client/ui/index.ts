@@ -1,17 +1,17 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { textCopy, writeClipboardText } from '@icode-teams/plugin-sdk/ui'
-import { createFeedback } from '@icode-teams/plugin-sdk/ui/agent'
+import { createFeedback } from '../../../contracts/feedback.js'
 import { confirmConfigurationClose } from './configuration-close-confirm.js'
-import { pathTooltip } from '@icode-teams/plugin-sdk/ui/agent'
-import { configurationTransport } from '@icode-teams/plugin-sdk/ui/agent'
+import { pathTooltip } from './path-tooltip.js'
+import { configurationTransport } from '../../../contracts/configuration-transport.js'
 import { instanceName, instanceState, instanceTone } from './instance-presentation.js'
 import { mountConfigurationEditor } from './configuration-editor.js'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SlotContribution } from '@icode-teams/plugin-sdk/ui'
 import { failureMessage, withDiagnosticId } from '@icode-teams/plugin-sdk/ui/observation'
 import { UI_STATE_API_VERSION, ui, uiIconSvg, uiMonogramFor, uiToneForKey, type ObservedUiMountContext, type UiIconName } from '@icode-teams/plugin-sdk/ui'
-import { AGENT_UI_API, agentCategories, type AgentCategory, type AgentConfigurationController, type AgentUiAdapter, type AgentUiInstance, type AgentUiModule, type AgentUiRegistration, type AgentMaintenanceSummary, type RemoteProbeInfo } from '@icode-teams/plugin-sdk/ui/agent'
+import { AGENT_UI_API, agentCategories, type AgentCategory, type AgentConfigurationController, type AgentUiAdapter, type AgentUiInstance, type AgentUiModule, type AgentUiRegistration, type AgentMaintenanceSummary, type RemoteProbeInfo } from '../../../contracts/ui-contract.js'
 
 declare const BUNDLE_VERSION: string
 export const version = BUNDLE_VERSION

@@ -5,7 +5,13 @@ import { constants } from 'node:fs'
 import { lstat, open, realpath, type FileHandle } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { createHash, randomUUID, type Hash } from 'node:crypto'
-import { codexSessionExportCapabilities as limits, type SessionExportMetadata, type SessionExportPage } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-export'
+import { SESSION_EXPORT_LIMITS, type SessionExportMetadata, type SessionExportPage } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-export'
+
+const limits = {
+  ...SESSION_EXPORT_LIMITS,
+  nativeImport: true,
+  format: 'codex-rollout-jsonl',
+} as const
 import { isCodexUuid, locateCodexRollout, verifyRolloutPermissions } from './rollout-locator.js'
 
 interface JsonlExportValidator {

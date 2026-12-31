@@ -33,7 +33,8 @@
         "business/domain/session-management"
       ],
       "contractSubpaths": [
-        "workflow-layout"
+        "workflow-layout",
+        "assistant-pages"
       ]
     },
     "@icode-teams/internal-agent-domain": {
@@ -42,9 +43,7 @@
         "business/domain/agent-adapter-icode",
         "business/domain/agent-resources",
         "business/domain/skill-market",
-        "business/domain/mcp-market",
-        "business/foundation/agent-management",
-        "business/foundation/hook-management"
+        "business/domain/mcp-market"
       ],
       "contractSubpaths": [
         "agent-resources",
@@ -56,6 +55,21 @@
         "chrys-yaml",
         "icode-hooks"
       ]
+    },
+    "@icode-teams/internal-agent-adapter-ui": {
+      "dir": "packages/internal-agent-adapter-ui",
+      "allowedConsumers": [
+        "business/domain/agent-adapter-agy",
+        "business/domain/agent-adapter-claude-code",
+        "business/domain/agent-adapter-codex",
+        "business/domain/agent-adapter-dsh",
+        "business/domain/agent-adapter-icode",
+        "business/domain/agent-adapter-opencode",
+        "business/domain/agent-adapter-pi",
+        "business/domain/agent-resources",
+        "packages/internal-agent-domain"
+      ],
+      "contractSubpaths": []
     }
   }
 }

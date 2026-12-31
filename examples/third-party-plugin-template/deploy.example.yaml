@@ -34,10 +34,6 @@ artifacts:
       tokenFile: /private/tokens/acme.tok
 
 plugins:
-  defaults:
-    - project-management
-    - team-collaboration
-    - acme-connector
   disabled:
     - project-testing
     - environment-management

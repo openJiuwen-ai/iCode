@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { checkedDirectory } from '@icode-teams/plugin-sdk/node/configuration-files'
-import { parseChrysApplicationNativeId } from '@icode-teams/internal-agent-domain/chrys-configuration'
+import { parseRoleApplicationNativeId } from './role-target.js'
 import { withMcpOperation } from './mcp-ownership.js'
 import { mcpContentStore } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { checkMcpHandover, pendingMcpHandover, mcpAbsentAtSavedAddress, inspectMcpOwnership, planMcpOwnership, issueMcpPermit, releaseMcpOwnership, settleUnusedMcpWrite, verifyMcpRemovalReceipt, type McpObservation } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
@@ -18,7 +18,9 @@ import type { SessionInstance } from '@icode-teams/plugin-sdk/foundation/agent-r
 import { checkedConfigurationTarget, type ConfigurationApplication, type ConfigurationCatalog, type ConfigurationPort, type ConfigurationResource, type ManagedCategory, type SharedConfigurationResource } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 import { mcpRemovalRevision, ConfigurationCommitError, ConfigurationRevisionConflict, type configurationResourceStore } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { forgetApplicationVersions } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
-import { ApplicationTargetUnavailable, mcpUnapplyUpgradeMessage, supportsMcpUnapply, type UnapplyAddress, type UnapplyEffect, type UnapplyPlan, type UnapplyPolicy, type UnapplyRequest, type UnapplyResult } from '@icode-teams/plugin-sdk/foundation/agent-runtime/application-outcome-contract'
+import { ApplicationTargetUnavailable, supportsMcpUnapply, type UnapplyAddress, type UnapplyEffect, type UnapplyPlan, type UnapplyPolicy, type UnapplyRequest, type UnapplyResult } from '@icode-teams/plugin-sdk/foundation/agent-runtime/application-outcome-contract'
+
+const mcpUnapplyUpgradeMessage = '请配套升级「我的资源」和「Agent 管理」后，再取消 MCP 应用。'
 import { findMcpCancellationTarget } from './mcp-reference-inventory.js'
 
 interface Dependencies {
@@ -100,7 +102,7 @@ export function applicationUnapply(deps: Dependencies) {
       installation: policy.kind === 'record-only' ? undefined : installationIdentity(item), native: nativeIdentity(context.native), nativeRevision: context.nativeRevision,
     })).digest('hex')
     const instanceName = item?.name ?? `${context.adapterId === 'chrys' ? 'iCode' : context.adapterId} · ${context.instanceId}`
-    const role = context.adapterId === 'chrys' && link.category === 'mcp' ? parseChrysApplicationNativeId(link.nativeId)?.role : undefined
+    const role = context.adapterId === 'chrys' && link.category === 'mcp' ? parseRoleApplicationNativeId(link.nativeId)?.role : undefined
     const source = context.adapterId === 'opencode' && link.category === 'mcp' ? context.native?.source : undefined
     const targetName = link.target === USER_SHARED_SKILLS_TARGET
       ? context.sharedRoot ? `共享 Skill 目录（${context.sharedRoot}）` : '共享 Skill 旧应用记录'

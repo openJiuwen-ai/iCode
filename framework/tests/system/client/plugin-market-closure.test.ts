@@ -52,7 +52,7 @@ flowTest('real Service, Registry, Core and browser complete an independent npm p
     authorizerComponentId: 'account-access-server', controlUrl: `http://127.0.0.1:${controlPort}`, pg: testPgOptions() })
   const businessCleanupIndex = cleanup.push(() => business.close()) - 1
   await controlReservation.release()
-  const control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, port: controlPort, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'),
+  const control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, port: controlPort, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'),
     businessUrl: business.url, businessToken: managementToken,
     npmRegistry: { registry: registryUrl, cache: join(root, 'npm-cache'), noProxy: '127.0.0.1' } })
   cleanup.splice(businessCleanupIndex, 0, () => control.close())

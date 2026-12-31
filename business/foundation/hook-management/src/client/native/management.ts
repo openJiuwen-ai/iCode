@@ -4,7 +4,7 @@ import type { CallClientPlugin } from '@icode-teams/plugin-sdk/host'
 import type { ClientPluginCaller } from '@icode-teams/plugin-sdk/host'
 import type { HookBindingReasonCode, HookBindingView, HookManagementRequest, NativeHookRegistration, NativeHookTarget, OrphanHookEntry } from '../../contract.js'
 import type { HookWriterRepositoryInspection } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-contract'
-import type { HookWriter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-registry'
+import type { HookWriter } from './hook-writer-registry.js'
 import { bindingRevision, discardOwnedEntries, hookDigest, hookEntryEnabled, ownedHooks, readOwnedScopes, type DiscardedEntry } from './owned-hooks.js'
 import { declaredIcodeAvailability, declaredIcodeTarget, readDeclaredIcode, retireDeclaredIcodeBlocks } from './declared-icode.js'
 import { sameConfigRoot } from './targets.js'
@@ -143,9 +143,10 @@ export async function discardBinding(request: HookManagementRequest, dataDir: st
     if (tool !== 'chrys' || request.configRoot === undefined) throw new Error('Only a git repository binding or a declared iCode configuration root is discarded through hooks.discard')
     const judged = await icodeBindingState(request.configRoot, dataDir, resolve)
     if (judged.state !== 'vanished') throw new Error(`The iCode Hook binding is not unusable (${judged.state}): ${judged.reason ?? 'resolve it through its provider'}`)
+    const writer = await resolve('chrys')
     return await discardOwnedEntries(dataDir, declaredIcodeTarget({ configRoot: request.configRoot, declaredAt: '' }), caller,
       { expectedRevision: request.expectedRevision!, registrationIds: request.registrationIds }, clientDataDir,
-      entries => retireDeclaredIcodeBlocks(request.configRoot!, entries))
+      entries => retireDeclaredIcodeBlocks(request.configRoot!, entries, writer))
   }
   const repo = request.repo!, kind = request.kind!
   const writer = await resolve(tool)

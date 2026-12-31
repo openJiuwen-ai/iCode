@@ -70,7 +70,7 @@ caseTest('MAIN public CLI reconciles an orphaned installation hold and upgrades 
       const state = { current, withStore: async <T>(work: () => Promise<T>) => work(), readStore: async <T>(work: () => Promise<T>) => work(),
         save: async () => { await writeFile(join(installationState, 'control', 'server.json'), JSON.stringify(current)) } }
       const business = remote
-      const make = () => createDeploymentController({ state, dataDir: join(root, 'control'), environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }),
+      const make = () => createDeploymentController({ state, dataDir: join(root, 'control'), environmentPlugins: () => ({ disabled: [], config: {} }),
         prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now, observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false, mainInstance: true,
         mainClientAdmission: async () => ({ candidate: selected, accepted: false, validationNodeIds: ['validation'] }), executionCandidates: async () => [previous, selected], executionReleases: async () => history,
         catalog: async () => ({ candidate: selected, revision: 'f'.repeat(64), releases: selected.components.map(item => item.release), baselineReleases: history }),

@@ -12,7 +12,7 @@ A team workspace for AI agents with a local client, a management console and an 
 
 ## Documentation
 
-[Documentation index](docs/README.md) · [First run](docs/en/tutorial/01-quick-start.md) · [Plugin template](examples/third-party-plugin-template/README.md)
+[Documentation index](docs/README.md) · [First run](docs/en/tutorial/01-quick-start.md) · [Quality onboarding](docs/en/how-to/quality-onboarding.md) · [Plugin template](examples/third-party-plugin-template/README.md)
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## Requirements

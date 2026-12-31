@@ -172,7 +172,7 @@
         {
           "id": "project-management.project-reading",
           "point": {
-            "id": "teams-assistant.capabilities",
+            "id": "host.assistant.capabilities",
             "version": 1
           },
           "state": {

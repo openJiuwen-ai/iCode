@@ -5,9 +5,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { lstat, mkdir, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, sep } from 'node:path'
-import { checkSkillPathsV2, compareSkillPaths, extendedSkillPaths, portableSkillPath, skillDirectoryPartV2, skillFilePartV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
+import { compareSkillPaths, extendedSkillPaths, portableSkillPath, skillDirectoryPartV2, skillFilePartV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
 import { physicalSharedSkillRoot } from './shared-skill-address.js'
-import { skillFrontmatter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document'
+import { checkSkillPathsV2, skillFrontmatter } from './skill-frontmatter.js'
 import type { ConfigurationDefinition, StoredConfigurationDefinition, ManagedSkillConflict, ResourceApplyEligibility, SharedConfigurationResource } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 
 export function managedLibraryRoots(dataDir: string): string[] {

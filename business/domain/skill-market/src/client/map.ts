@@ -2,7 +2,7 @@
 
 import { createHash } from 'node:crypto'
 import type { ResourcePackage } from '@icode-teams/internal-agent-domain/agent-resources'
-import { skillFrontmatter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document'
+import { skillFrontmatter } from '@icode-teams/plugin-sdk/node/skill-source'
 import type { SkillMarketPackage } from '../contract.js'
 import { unzipEntries } from './zip.js'
 

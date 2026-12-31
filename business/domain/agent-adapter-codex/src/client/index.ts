@@ -15,7 +15,7 @@ import type { ClientPluginCaller, ClientPluginConfig } from '@icode-teams/plugin
 import type { CallClientPlugin } from '@icode-teams/plugin-sdk/host'
 import { withMcpNativeWrite } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { acquireFileLock } from '@icode-teams/plugin-sdk/node/file-lock'
-import { checkedCommand, type CodexInstallation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import { checkedCodexCommand, type CodexInstallation } from '../shared/protocol-contract.js'
 import { configRoot, discoverCodex, inspectCodex, inspectCodexConfiguration, relocateCodex, type CodexCandidate } from './installation.js'
 import { readManagedCodexInstances, selectExportCodexInstance } from './managed-instances.js'
 import { codexEngine, codexCanConfigure } from '../shared/codex-capabilities.js'
@@ -33,7 +33,7 @@ import { sessionImportBaselineActions } from '@icode-teams/plugin-sdk/foundation
 import type { SessionImportReceipt } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import'
 import { codexSources, validateCodexSaved } from './agent-files.js'
 import { codexAgentLayers } from './agent-discovery.js'
-import { agentFiles } from '@icode-teams/plugin-sdk/node/configuration-files'
+import { agentFiles } from '@icode-teams/internal-agent-adapter-ui/agent-files-node'
 import { answerConfigurationApplication } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { semverAtLeast } from '@icode-teams/plugin-sdk/foundation/agent-runtime/verified-versions'
 import { isVerifiedCodexVersion } from '../shared/verified-version.js'
@@ -606,11 +606,11 @@ export default function codexAdapter(ctx: Context, config?: ClientPluginConfig) 
           }
           const configRoot = item!.configRoot, itemVersion = codexEngine(item!)!.version, commandId = command.id
           return await withConfigLock(configRoot, command.action === 'config.native.save', () =>
-            agentFiles({ ...command, action: command.action.replace('config.native.', 'agent.files.'), target: { tool: 'codex', id: commandId } } as import('@icode-teams/plugin-sdk/foundation/agent-runtime/agent-file-contract').AgentFileCommand, { target: { tool: 'codex', id: commandId }, root: configRoot, version: itemVersion }, codexConfigurationSources, undefined, (_document, content) => validateCodexConfiguration(content)),
+            agentFiles({ ...command, action: command.action.replace('config.native.', 'agent.files.'), target: { tool: 'codex', id: commandId } } as import('@icode-teams/internal-agent-adapter-ui/agent-file-contract').AgentFileCommand, { target: { tool: 'codex', id: commandId }, root: configRoot, version: itemVersion }, codexConfigurationSources, undefined, (_document, content) => validateCodexConfiguration(content)),
           )
         }
 
-        const command = checkedCommand(raw)
+        const command = checkedCodexCommand(raw)
         if (command.action === 'codex.discover') return { candidates: await discoverCodex() }
         if (command.action === 'codex.inspect') return { inspection: await inspectCodex(command.kind, command.entry, readDeadline) }
         if (command.action === 'codex.config' || command.action === 'codex.config.category') {

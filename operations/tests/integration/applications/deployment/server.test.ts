@@ -22,7 +22,7 @@ before(async () => {
   const built = await buildControlBrowserAssets()
   appDataDir = await mkdtemp(join(tmpdir(), 'icode-server-test-'))
   app = await createTeamsServer({
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     dataFile: join(appDataDir, 'state.json'),
     controlAssets: createControlAssets(built.manifest, built.files),
   })
@@ -144,7 +144,7 @@ flowTest('configured initial administrator is created once and never overwrites 
   const dataFile = join(root, 'server.json')
   let server: TeamsServer | undefined
   const start = async (username: string, password: string, event: string) => controlStartup(flow, dataFile, { terminal: 'ok', event, attributes: { users: 1 } }, async (assert: Assertions) => {
-    server = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, initialAdmin: { username, password } })
+    server = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, initialAdmin: { username, password } })
     assert.ok(server.url); return server
   })
   const login = (username: string, password: string, success: boolean) => controlInvocation(flow, server!, '/api/auth/login', 'POST', {
@@ -167,7 +167,7 @@ flowTest('configured initial administrator is created once and never overwrites 
     await login('replacement', 'replacement-password', false)
     await server!.close(); server = undefined
     await controlStartup(flow, join(root, 'invalid.json'), { terminal: 'error', event: 'operation.failed', attributes: { name: 'control.start' } }, async (assert: Assertions) => {
-      await assert.rejects(createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'invalid.json'), initialAdmin: { username: 'x', password: 'short' } }), /invalid initial administrator/)
+      await assert.rejects(createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'invalid.json'), initialAdmin: { username: 'x', password: 'short' } }), /invalid initial administrator/)
     })
   } finally { await server?.close(); await rm(root, { recursive: true, force: true }) }
 })
@@ -188,7 +188,7 @@ flowTest('rejects malformed bodies and unauthenticated access', { category: 'bus
 flowTest('reloads the JSON store after restart', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-server-restart-'))
   const dataFile = join(root, 'state.json')
-  let restarted = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+  let restarted = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
   const http = controlFlow(flow, () => restarted)
   try {
     const registered = await http.request('/api/admin/bootstrap', {
@@ -197,7 +197,7 @@ flowTest('reloads the JSON store after restart', { category: 'business' }, async
       const value = await response.json() as Session; assert.ok(value.accessToken); return value
     })
     await restarted.close()
-    restarted = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+    restarted = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
     await http.request('/api/nodes', { headers: { authorization: `Bearer ${registered.accessToken}` } }, { status: 200, event: 'control.nodes.read', attributes: { nodes: 0 } }, async (assert: Assertions, response) => {
       assert.deepEqual(await response.json(), [])
     })
@@ -206,7 +206,7 @@ flowTest('reloads the JSON store after restart', { category: 'business' }, async
 
 flowTest('marks a silent client offline without mutating its last reported components', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-server-offline-'))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'server.json'), offlineAfterMs: 10 })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'server.json'), offlineAfterMs: 10 })
   const http = controlFlow(flow, () => app)
   const send = <T>(path: string, body: unknown, token: string | undefined, event: string, attributes: Record<string, string | number | boolean>, status = 201) => http.request(path, {
     method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body),
@@ -227,7 +227,7 @@ flowTest('does not read the release catalog when the client already has its base
   const root = await mkdtemp(join(tmpdir(), 'icode-server-heartbeat-'))
   const releaseDir = join(root, 'not-a-directory')
   await writeFile(releaseDir, 'catalog must stay unread')
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir, baselineComponents: ['client-core'] })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir, baselineComponents: ['client-core'] })
   try {
     const post = <T>(path: string, body: unknown, token?: string) => controlInvocation(flow, app, path, 'POST', {
       status: path === '/api/node/heartbeat' ? 200 : 201,
@@ -254,7 +254,7 @@ flowTest('does not read the release catalog when the client already has its base
 flowTest('reconciles only feature rollouts affected by the reporting client', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-server-reconcile-'))
   const dataFile = join(root, 'server.json')
-  let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, baselineComponents: [] })
+  let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, baselineComponents: [] })
   const post = <T>(path: string, body: unknown, token?: string) => controlInvocation(flow, app, path, 'POST', {
       status: path === '/api/node/heartbeat' ? 200 : 201,
       event: path === '/api/node/heartbeat' ? 'control.heartbeat.selection' : path === '/api/admin/bootstrap' ? 'control.identity.committed' : 'control.node.registered',
@@ -284,7 +284,7 @@ flowTest('reconciles only feature rollouts affected by the reporting client', { 
       traceGate: { required: 1, passed: 0, failed: 0 }, validationGate: { startedAt: createdAt, operations: 1, passed: 0, reviews: 0, failed: 1 },
     })
     await writeFile(dataFile, JSON.stringify(stored))
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, baselineComponents: [] })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, baselineComponents: [] })
 
     const heartbeat = await post<HeartbeatResponse>('/api/node/heartbeat', {
       nodeId: reporting.nodeId, hostname: 'reporting-node', platform: process.platform,

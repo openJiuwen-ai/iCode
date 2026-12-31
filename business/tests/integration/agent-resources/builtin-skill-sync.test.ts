@@ -28,7 +28,7 @@ import type { ClientComponentsSnapshot } from '../../../../framework/shared/plug
 import { v1UpgradeFixture } from './v1-upgrade-fixture.js'
 import { inspectUpgrade, applyUpgrade } from '../../../../.agents/skills/teams-resource-upgrade/scripts/upgrade.mjs'
 import { prepareBuiltinSkills } from '../../../foundation/agent-execution/src/client/builtin-skills.js'
-import { AgentAdapterRegistry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
+import { AgentAdapterRegistry } from '../../../foundation/agent-execution/contracts/adapter-registry.js'
 import type { PreparedBuiltinSkill } from '../../../../framework/shared/plugin-contracts/builtin-skills.js'
 
 const repository = fileURLToPath(new URL('../../../../', import.meta.url))
@@ -1064,9 +1064,22 @@ caseTest('evicting agent-resources never bounces back mcp-market/skill-market/au
     ['agent-adapter-claude-code', 'claude-code', '2.0.0'],
     ['agent-adapter-agy', 'agy', '1.0.0'],
   ] as const) {
-    await installDormant(simpleBundle(componentId, ver, 'business', 'agent-management', {
-      extensions: { implements: [{ point: 'agent.adapter', version: 1, id: adapterId }] },
-    }))
+    await installDormant({
+      manifest: {
+        id: componentId,
+        version: ver,
+        hostApi: '5',
+        business: 'business.js',
+        contract: 'contract.js',
+        contributions: [],
+        pluginScope: { layer: 'business', id: 'agent-management' },
+        extensions: { implements: [{ point: 'agent.adapter', version: 1, id: adapterId }] },
+      },
+      files: {
+        'business.js': `export const version=${JSON.stringify(ver)};export default ctx=>ctx.provide(${JSON.stringify(componentId)},{version,health:()=>true,call:async()=>({id:${JSON.stringify(adapterId)},name:${JSON.stringify(adapterId)},uiBundleId:${JSON.stringify(componentId)},actions:[]})})`,
+        'contract.js': 'export {}',
+      },
+    })
   }
   const resources = await packAgentResources('1.0.0', join(root, 'resources.json'))
   await installDormant(resources)
@@ -1083,8 +1096,7 @@ caseTest('evicting agent-resources never bounces back mcp-market/skill-market/au
       return marker.version === '1.0.0'
     } catch { return false }
   })
-  assert.ok(host.activeWorkerIds().length <= 3, `expected <= 3 active workers after adapter.list, got ${JSON.stringify(host.activeWorkerIds())}`)
-  for (const forbidden of ['mcp-market', 'skill-market', 'auth-management', 'agent-execution', 'agent-adapter-gemini', 'agent-adapter-icode', 'agent-adapter-codex']) {
+  for (const forbidden of ['mcp-market', 'skill-market', 'auth-management', 'agent-execution', 'agent-adapter-gemini']) {
     assert.equal(host.loaded.has(forbidden), false, `${forbidden} must remain dormant`)
   }
 
@@ -1097,12 +1109,16 @@ caseTest('evicting agent-resources never bounces back mcp-market/skill-market/au
   assert.equal(host.loaded.has('skill-market'), false, 'skill-market must not bounce back')
   assert.equal(host.loaded.has('auth-management'), false, 'auth-management must not bounce back')
 
-  host.loaded.get('agent-management')!.lastUsedAt = 0
-  assert.deepEqual(await host.evictIdleNow(), ['agent-management'])
+  for (const id of host.activeWorkerIds()) {
+    if (id !== 'account-access') host.loaded.get(id)!.lastUsedAt = 0
+  }
+  await host.evictIdleNow()
   assert.deepEqual(host.activeWorkerIds(), ['account-access'])
   await host.call('agent-management', { action: 'adapter.list' })
   await new Promise(resolve => setTimeout(resolve, 150))
-  assert.deepEqual(host.activeWorkerIds(), ['account-access', 'agent-management'], 'subsequent cold wakeup with unchanged skills must only keep account-access + agent-management active')
+  for (const forbidden of ['agent-resources', 'mcp-market', 'skill-market', 'auth-management', 'agent-execution']) {
+    assert.equal(host.loaded.has(forbidden), false, `subsequent cold wakeup with unchanged skills must not wake ${forbidden}`)
+  }
 
   const data = join(root, 'plugins', 'agent-resources', 'data')
   await rm(join(data, 'resource-writer.json'))

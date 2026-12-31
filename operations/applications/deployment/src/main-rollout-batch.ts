@@ -21,7 +21,7 @@ interface RolloutSelection { candidateId: string; origin?: string; nodeIds: stri
 
 function assertMainRolloutSelection(candidate: MainCandidate, preview: StoredDeploymentPreview, selected: RolloutSelection) {
   if (selected.candidateId !== candidate.id || !/^[a-f0-9]{64}$/.test(preview.id) || preview.candidateId !== candidate.id || preview.selection.scope !== 'client' || !preview.selection.mainRollout
-    || preview.selection.autoConfirmCore || !preview.selection.allLatest || !preview.selection.installedOnly || preview.selection.targets.length
+    || preview.selection.autoConfirmCore || !preview.selection.allLatest || preview.selection.targets.length
     || !isDeepStrictEqual(preview.selection.mainValidationNodeIds, selected.validationNodeIds)
     || !isDeepStrictEqual([...preview.selection.nodeIds].sort(), [...selected.nodeIds].sort())) throw new Error('MAIN rollout frozen authorization differs')
 }
@@ -82,7 +82,7 @@ export function createMainClientUpdateBatch(c: {
       const next: MainRollout = { candidateId, nodeIds, validationNodeIds: [...c.validationNodeIds], previewId: requestKey,
         status: nodeIds.length ? 'previewed' : 'no-targets', clientUpdate: { actor: structuredClone(actor), input: { requestKey,
           requestExpiresAt: new Date(Date.now() + 86_400_000).toISOString(), nodeIds,
-          targets: candidate.components.map(item => item.release).filter(release => ['core', 'resource'].includes(releaseHost(release.hostApi) ?? '')).map(({ componentId, version }) => ({ componentId, version })), installedOnly: true } } }
+          targets: candidate.components.map(item => item.release).filter(release => ['core', 'resource'].includes(releaseHost(release.hostApi) ?? '')).map(({ componentId, version }) => ({ componentId, version })) } } }
       row = await c.state.withStore(async () => {
         if ((await c.candidateBinding()).id !== candidateId) throw new HttpError(409, 'MAIN candidate changed during client selection')
         const saved = c.state.current.mainRollouts?.find(item => item.candidateId === candidateId)
@@ -145,7 +145,7 @@ export function createMainRolloutBatch(c: MainRolloutBatchCapabilities) {
     let rollout = await c.state.readStore(async () => structuredClone(c.state.current.mainRollouts?.find(x => x.candidateId === candidate.id)))
     const original = rollout?.batch ? undefined : await c.original(candidate.id)
     if (original && (original.candidateId !== candidate.id || original.createdBy !== actor.userId
-      || !original.selection.mainRollout || !original.selection.allLatest || !original.selection.installedOnly || original.selection.targets.length || original.selection.enableTargets?.length || original.selection.scope !== 'client' || original.selection.autoConfirmCore
+      || !original.selection.mainRollout || !original.selection.allLatest || original.selection.targets.length || original.selection.enableTargets?.length || original.selection.scope !== 'client' || original.selection.autoConfirmCore
       || original.withdrawnAt || original.supersededBy || original.error)) throw new HttpError(409, 'original MAIN rollout authorization cannot be repartitioned')
     if (original && (!isDeepStrictEqual(original.selection.mainValidationNodeIds, c.validationNodeIds)
       || !isDeepStrictEqual([...original.selection.nodeIds].sort(), [...(rollout?.nodeIds ?? original.selection.nodeIds)].sort())
@@ -187,7 +187,7 @@ export function createMainRolloutBatch(c: MainRolloutBatchCapabilities) {
     const result = await advanceClientRollout({ preview: c.preview, start: c.start, record: c.record, findDevice: c.findDevice,
       beforeStart: () => c.retireUnconfirmed?.(candidateId, selected.nodeIds, actor) ?? Promise.resolve(),
       selection: device => ({ scope: 'client', nodeIds: [device.nodeId], targets: [], allLatest: true,
-        installedOnly: true, mainRollout: true, mainRolloutParentId: selected.previewId,
+        mainRollout: true, mainRolloutParentId: selected.previewId,
         mainValidationNodeIds: selected.validationNodeIds, mainRolloutComponentIds: device.componentIds! }),
       saveRequest: (nodeId, requestId) => c.state.withStore(async () => {
         const saved = c.state.current.mainRollouts!.find(x => x.candidateId === candidate.id)!.batch!.devices.find(x => x.nodeId === nodeId)!
@@ -199,7 +199,7 @@ export function createMainRolloutBatch(c: MainRolloutBatchCapabilities) {
         if (!legacy && (preview.selection.mainRolloutParentId !== selected.previewId
           || !isDeepStrictEqual(preview.selection.nodeIds, [device.nodeId]) || !isDeepStrictEqual(preview.selection.mainRolloutComponentIds, device.componentIds))) throw new Error('MAIN device request differs from frozen batch membership')
         if (preview.candidateId !== candidate.id || preview.createdBy !== actor.userId
-          || preview.selection.autoConfirmCore || preview.selection.scope !== 'client' || !preview.selection.installedOnly || !preview.selection.mainRollout || !preview.selection.allLatest || preview.selection.targets.length || preview.selection.enableTargets?.length || preview.selection.latestTargets !== undefined
+          || preview.selection.autoConfirmCore || preview.selection.scope !== 'client' || !preview.selection.mainRollout || !preview.selection.allLatest || preview.selection.targets.length || preview.selection.enableTargets?.length || preview.selection.latestTargets !== undefined
           || !isDeepStrictEqual(preview.selection.mainValidationNodeIds, selected.validationNodeIds)
           || preview.selection.nodeIds.some(id => !selected.nodeIds.includes(id))) throw new Error('MAIN device request authorization differs')
       },

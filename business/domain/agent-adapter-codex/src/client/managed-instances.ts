@@ -2,7 +2,7 @@
 
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import type { CodexInstallation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import type { CodexInstallation } from '../shared/protocol-contract.js'
 
 export async function readManagedCodexInstances(agentManagementDataDir: string): Promise<CodexInstallation[]> {
   try {

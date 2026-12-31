@@ -2,19 +2,22 @@
 
 import { diagnosticIdForFailure, failureMessage, withDiagnosticId } from '@icode-teams/plugin-sdk/ui/observation'
 import { requireUiState } from '@icode-teams/plugin-sdk/ui/state'
-import { accountIdentityState, accountServerUpgradeRequired, accountSessionRefreshRequested, isValidProfileText, sanitizeProfileSeed, type AccountProfile as RemoteAccountProfile } from '../../contract.js'
+import { AccountBoundUiError, accountIdentityState, accountSessionRefreshRequested, isValidProfileText, sanitizeProfileSeed, type AccountProfile as RemoteAccountProfile } from '../../contract.js'
+import { accountServerUpgradeRequired } from '../messages.js'
 import { createVisibilityAwarePoller, ui, uiIconSvg, type UiStartupContext, type VisibilityAwarePoller } from '@icode-teams/plugin-sdk/ui'
+import { bindProfile, ProfileIdentityError, sameIdentity, type ProfileOwner, type ProfileSession } from './profile-session.js'
 import { OAuthBrowserTab } from './oauth-browser-tab.js'
 
 export interface AccountProfile {
   username: string
+  identity?: ProfileOwner['identity']
   nickname: string
   color: string
   employeeId: string
   department: string
   avatarDataUrl?: string
 }
-interface AccountStatus { account: { username: string } | null; oauth?: 'authorizing' | 'awaiting-completion'; deviceBindingPending?: true; deviceActivationPending?: true; deviceBindError?: string }
+interface AccountStatus { account: { userId: string; username: string } | null; oauth?: 'authorizing' | 'awaiting-completion'; deviceBindingPending?: true; deviceActivationPending?: true; deviceBindError?: string }
 interface LoginMethodEntry { id: string; kind: string; name: string; browserMode?: 'manual' }
 
 export const RETURN_ROUTE_KEY = 'teams.account.return-route'
@@ -41,27 +44,31 @@ const parseProfile = (raw: string | null): AccountProfile | null => {
 const validProfile = (profile: AccountProfile | null): profile is AccountProfile =>
   !!profile && typeof profile.username === 'string' && typeof profile.nickname === 'string' && !!profile.nickname.trim() && profile.nickname.length <= 128
 
-export function readProfile(username: string): AccountProfile | null {
+function cachedProfile(username: string): AccountProfile | null {
   const profile = parseProfile(localStorage.getItem(PROFILE_KEY))
   if (!validProfile(profile) || profile.username !== username) return null
   return profile
+}
+
+export function readProfile(owner: ProfileOwner): AccountProfile | null {
+  const profile = cachedProfile(owner.username)
+  return profile && sameIdentity(profile.identity, owner.identity) ? profile : null
 }
 
 export function writeProfile(profile: AccountProfile): void {
   localStorage.setItem(PROFILE_KEY, JSON.stringify(profile))
 }
 
-export function saveProfileAvatar(username: string, dataUrl: string | null): void {
-  const profile = readProfile(username) ?? displayProfile(username)
-  if (profile.username !== username) return
+export function saveProfileAvatar(owner: ProfileOwner, dataUrl: string | null): void {
+  const profile = readProfile(owner) ?? displayProfile(owner)
   if (dataUrl === null) delete profile.avatarDataUrl
   else profile.avatarDataUrl = dataUrl
   writeProfile(profile)
   window.dispatchEvent(new Event('teams-account-profile-changed'))
 }
 
-export function saveProfileDetails(username: string, details: { nickname: string; department: string; employeeId?: string }): AccountProfile {
-  const profile = readProfile(username) ?? displayProfile(username)
+export function saveProfileDetails(owner: ProfileOwner, details: { nickname: string; department: string; employeeId?: string }): AccountProfile {
+  const profile = readProfile(owner) ?? displayProfile(owner)
   profile.nickname = details.nickname
   profile.department = details.department
   if (details.employeeId !== undefined) profile.employeeId = details.employeeId
@@ -74,8 +81,8 @@ export function clearProfile(): void {
   localStorage.removeItem(PROFILE_KEY)
 }
 
-export function displayProfile(username: string, options?: { employeeId?: string }): AccountProfile {
-  return { username, nickname: username, color: 'var(--ui-color-avatar-1)', employeeId: options?.employeeId ?? '', department: '' }
+export function displayProfile(owner: ProfileOwner): AccountProfile {
+  return { ...owner, nickname: owner.username, color: 'var(--ui-color-avatar-1)', employeeId: '', department: '' }
 }
 
 const upgradeRequired = (cause: unknown): boolean => cause instanceof Error
@@ -88,20 +95,20 @@ const checkedRemoteProfile = (remote: unknown): RemoteAccountProfile => {
   return row as RemoteAccountProfile
 }
 
-const profileFromRemote = (username: string, remote: RemoteAccountProfile): AccountProfile => {
-  const existing = readProfile(username)
-  const employeeId = remote.employeeNumber || existing?.employeeId || ''
-  const base = existing ? { ...existing, employeeId } : displayProfile(username, { employeeId })
-  base.nickname = sanitizeProfileSeed(remote.displayName, 1, 64) ?? username
-  base.department = remote.department !== undefined ? (sanitizeProfileSeed(remote.department, 0, 128) ?? '') : (existing ? existing.department : '')
+const profileFromRemote = (owner: ProfileOwner, remote: RemoteAccountProfile): AccountProfile => {
+  const existing = readProfile(owner)
+  const base = existing ?? displayProfile(owner)
+  base.nickname = sanitizeProfileSeed(remote.displayName, 1, 64) ?? owner.username
+  base.department = sanitizeProfileSeed(remote.department, 0, 128) ?? ''
+  base.employeeId = remote.employeeNumber ?? ''
   return base
 }
 
-function migrateLegacyProfile(username: string): void {
+function migrateLegacyProfile(owner: ProfileOwner): void {
   if (localStorage.getItem(PROFILE_KEY) !== null) return
   const legacy = parseProfile(localStorage.getItem(LEGACY_PROFILE_KEY))
-  if (!validProfile(legacy) || legacy.username !== username) return
-  writeProfile(legacy)
+  if (!validProfile(legacy) || legacy.username !== owner.username) return
+  writeProfile({ ...displayProfile(owner), color: legacy.color })
   localStorage.removeItem(LEGACY_PROFILE_KEY)
 }
 
@@ -325,10 +332,12 @@ export function mountStartupGate(container: HTMLElement, context: UiStartupConte
 <p class="note">正在从企业人员目录更新你的姓名与部门，完成后自动进入工作台。</p>`, { role: 'status' })
   }
 
-  const renderOnboard = (username: string, remote: RemoteAccountProfile, releaseWorkbench: () => void) => {
+  const renderOnboard = (session: ProfileSession, remote: RemoteAccountProfile, releaseWorkbench: () => void) => {
     stopPolling()
     stopRetry()
-    const existing = readProfile(username)
+    const { owner } = session
+    const { username } = owner
+    const existing = readProfile(owner)
     let color = existing?.color && AVATAR_COLORS.includes(existing.color) ? existing.color : AVATAR_COLORS[0]
     const intranet = remote.directoryConfigured === true && remote.enterpriseIdentity === true
     let directoryReady = !intranet
@@ -402,7 +411,7 @@ export function mountStartupGate(container: HTMLElement, context: UiStartupConte
       lead.textContent = '正在从企业人员目录获取姓名与部门…'
       errorLine.textContent = ''
       try {
-        const synced = checkedRemoteProfile(await call({ action: 'profile-sync' }))
+        const synced = checkedRemoteProfile(await session.profile({ action: 'profile-sync' }))
         if (gone()) return
         if (typeof synced.displayName !== 'string' || !synced.displayName) throw new Error('企业人员目录响应无效')
         nickname.value = sanitizeProfileSeed(synced.displayName, 1, 64) ?? ''
@@ -448,11 +457,11 @@ export function mountStartupGate(container: HTMLElement, context: UiStartupConte
       errorLine.textContent = ''
       void (async () => {
         try {
-          const savedProfile = await call({ action: 'profile-confirm', displayName: name, department: dept }) as RemoteAccountProfile
+          const savedProfile = await session.profile({ action: 'profile-confirm', displayName: name, department: dept })
           if (gone()) return
           if (!savedProfile || typeof savedProfile !== 'object' || typeof savedProfile.displayName !== 'string' || !savedProfile.displayName) throw new Error('个人资料响应无效')
           writeProfile({
-            username,
+            ...owner,
             nickname: savedProfile.displayName,
             color,
             employeeId: savedProfile.employeeNumber || employeeIdValue,
@@ -704,38 +713,48 @@ export function mountStartupGate(container: HTMLElement, context: UiStartupConte
           }
           context.continue()
         }
-        const username = state.account.username
-        migrateLegacyProfile(username)
+        const signal = AbortSignal.any([context.signal, controller.signal])
+        const session = await bindProfile(context, state.account, call, signal)
+        if (stale()) return
+        const { owner } = session
         directorySyncFailure = ''
         let remote: RemoteAccountProfile
         try {
-          remote = checkedRemoteProfile(await call({ action: 'profile-get' }, controller.signal))
+          remote = checkedRemoteProfile(await session.profile({ action: 'profile-get' }))
         } catch (cause) {
           if (stale()) return
+          if (cause instanceof ProfileIdentityError) throw cause
+          if (cause instanceof AccountBoundUiError && cause.code === 'core-starting') { renderStarting(true, interactive); return }
           if (upgradeRequired(cause)) { renderServerUpgradeRequired(interactive); return }
-          if (cause instanceof CoreStartingError) throw cause
           if (sessionExpired(cause)) { renderSessionExpired(); return }
           const serviceAnswer = cause instanceof Error && /^business request failed \(\d{3}\)/.test(cause.message)
           if (interactive || serviceAnswer) { renderUnavailable(failureMessage(cause), { canLogout: true, interactive }); return }
-          writeProfile(readProfile(username) ?? displayProfile(username))
+          const cached = cachedProfile(owner.username)
+          if (!cached || cached.identity !== undefined && !sameIdentity(cached.identity, owner.identity)) writeProfile(displayProfile(owner))
           releaseWorkbench()
           return
         }
         if (stale()) return
-        if (remote.confirmationRequired === true) { renderOnboard(username, remote, releaseWorkbench); return }
+        migrateLegacyProfile(owner)
+        if (remote.confirmationRequired === true) {
+          loadAbort = undefined
+          renderOnboard(session, remote, releaseWorkbench)
+          return
+        }
         if (remote.directoryConfigured === true && remote.enterpriseIdentity === true) {
           renderSyncing()
           try {
-            const synced = checkedRemoteProfile(await call({ action: 'profile-sync' }, controller.signal))
-            if (!stale()) writeProfile(profileFromRemote(username, synced))
+            const synced = checkedRemoteProfile(await session.profile({ action: 'profile-sync' }))
+            if (!stale()) writeProfile(profileFromRemote(owner, synced))
           } catch (cause) {
             if (stale()) return
+            if (cause instanceof ProfileIdentityError) throw cause
             directorySyncFailure = failureMessage(cause)
-            writeProfile(profileFromRemote(username, remote))
+            writeProfile(profileFromRemote(owner, remote))
           }
           if (stale()) return
         } else {
-          writeProfile(profileFromRemote(username, remote))
+          writeProfile(profileFromRemote(owner, remote))
         }
         releaseWorkbench()
         return
@@ -746,7 +765,7 @@ export function mountStartupGate(container: HTMLElement, context: UiStartupConte
     } catch (cause) {
       if (stale()) return
       if (cause instanceof CoreStartingError) { renderStarting(true, interactive); return }
-      renderUnavailable(undefined, { interactive, diagnosticId: diagnosticIdForFailure(cause) })
+      renderUnavailable(cause instanceof ProfileIdentityError ? cause.message : undefined, { interactive, diagnosticId: diagnosticIdForFailure(cause) })
     }
   }
   void load()

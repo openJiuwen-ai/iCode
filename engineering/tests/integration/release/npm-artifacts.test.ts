@@ -1,22 +1,23 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { sha256 } from '../../../release/src/releases.js'
-import { materializeNpmRelease } from '../../../release/npm-publication.js'
-import { releaseSnapshotBytes } from '../../../release/src/release-combination.js'
+import { materializeNpmRelease, verifyHistoricalNpmEvidence } from '../../../release/npm-publication.js'
+import { checkedReleaseCombination, combinationId, releaseSnapshotBytes } from '../../../release/src/release-combination.js'
+import type { CombinationMember } from '../../../release/contracts/release-combination.js'
 import type { ReleaseManifest } from '../../../release/contracts/releases.js'
 import { npmRegistryFixture } from '../../support/release/npm-registry.js'
 import { randomBytes, createHash } from 'node:crypto'
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { create, extract, Header } from 'tar'
+import { createTarArchive as create, extractTarSafely } from '../../../../framework/shared/archive/safe-tar.js'
+import { tarHeader } from '../../../testing/tar-fixtures.js'
 import { gzipSync } from 'node:zlib'
 import { createServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
-import { publish } from 'libnpmpublish'
-import { parse as parseYaml, stringify as stringifyYaml } from 'yaml'
+import { publishNpmPackage } from '../../../../framework/shared/http/npm-publish.js'
 import { caseTest, checkpoint, flowTest, type Assertions } from '../../../testing/flow-test.js'
-import { downloadNpmTarball, readNpmArtifactReference, createFrozenNpmLock, verifyFrozenNpmLock, fetchNpmArtifact, readNpmInstallationArtifact, publishNpmArtifact, resumeNpmCandidate, type NpmArtifactRef, type NpmArtifactMetadata } from '../../../release/src/npm-artifacts.js'
+import { downloadNpmTarball, readNpmArtifactReference, fetchNpmArtifact, readNpmInstallationArtifact, publishNpmArtifact, resumeNpmCandidate, type NpmArtifactRef, type NpmArtifactMetadata } from '../../../release/src/npm-artifacts.js'
 
 
 async function freezeFixture<T extends NpmArtifactMetadata>(source: string, metadata: T, artifact: string) {
@@ -61,6 +62,35 @@ flowTest('independent official Skill uses the component registry and frozen expo
   } finally { await test.close() }
 })
 
+caseTest('frozen combinations validate same-host, cross-host and optional dependencies without a registry', {
+  category: 'unit', reason: 'Exercises dependency range, host and graph constraints independently of network resolution.',
+}, () => {
+  const source = { ref: 'test', commit: 'a'.repeat(40) }, createdAt = new Date().toISOString()
+  const member = (componentId: string, hostApi: string, dependencies: CombinationMember['dependencies'] = []): CombinationMember => ({
+    componentId, version: '1.0.0', hostApi, dependencies, source, builtAt: createdAt, sha256: 'b'.repeat(64), metadataSha256: 'c'.repeat(64),
+  })
+  const check = (...members: CombinationMember[]) => {
+    const content = { schemaVersion: 2 as const, source, scope: 'catalog', createdAt, operationKey: 'd'.repeat(64), projectDefault: false, members, runtimes: [] }
+    return checkedReleaseCombination({ ...content, id: combinationId(content) })
+  }
+  const range = '>=1.0.0 <2.0.0-0'
+  for (const [hostApi, other, host] of [['6', 'server-v2', 'service'], ['server-v2', '6', 'core']] as const) {
+    const local = { componentId: 'local', range }, remote = { componentId: 'remote', range, host }
+    const consumer = member('consumer', hostApi, [local, remote]), peer = member('local', hostApi), provider = member('remote', other)
+    checkpoint.equal(check(consumer, peer, provider).members.length, 3)
+    checkpoint.throws(() => check(consumer, provider), /missing or conflicting/)
+    checkpoint.throws(() => check(consumer, peer), /missing or conflicting/)
+    checkpoint.throws(() => check(consumer, member('local', other), provider), /host mismatch/)
+    checkpoint.throws(() => check(consumer, peer, member('remote', hostApi)), /host mismatch/)
+    checkpoint.throws(() => check(consumer, member('local', hostApi, [{ componentId: 'consumer', range }]), provider), /cycle/)
+    const optional = member('consumer', hostApi, [{ ...local, optional: true }, { ...remote, optional: true }])
+    checkpoint.equal(check(optional).members.length, 1)
+    checkpoint.equal(check(optional, peer, provider).members.length, 3)
+    checkpoint.throws(() => check(optional, { ...peer, version: '2.0.0' }), /missing or conflicting/)
+    checkpoint.throws(() => check(optional, { ...provider, version: '2.0.0' }), /missing or conflicting/)
+  }
+})
+
 flowTest('optional peer declarations survive publication and frozen Core and Service installation', { category: 'business' }, async flow => {
   const test = await npmRegistryFixture(flow)
   try {
@@ -85,13 +115,11 @@ flowTest('optional peer declarations survive publication and frozen Core and Ser
         assert.deepEqual(JSON.parse(await readFile(join(result.payload, 'release.json'), 'utf8')).dependencies, [dependency])
         assert.deepEqual(manifest.peerDependenciesMeta, { [`@icode-teams/component-${dependency.componentId}`]: { optional: true } })
       })
-      const lock = await createFrozenNpmLock(test.config, host, [reference], test.root)
-      await verifyFrozenNpmLock(test.config, lock, test.root)
     }
   } finally { await test.close() }
 })
 
-flowTest('fresh Core and Service releases install immediately with cold and warm caches while frozen locks reject version changes', { category: 'business' }, async flow => {
+flowTest('fresh Core and Service releases install immediately with cold and warm caches while frozen references reject version changes', { category: 'business' }, async flow => {
   const test = await npmRegistryFixture(flow)
   try {
     for (const [host, hostApi] of [['core', '4'], ['service', 'server-v2']] as const) {
@@ -104,31 +132,38 @@ flowTest('fresh Core and Service releases install immediately with cold and warm
         references.push(await publishNpmArtifact(test.config, { metadata, source }))
       }
       const [selected, unselected] = references as [NpmArtifactRef, NpmArtifactRef]
-      const lock = await test.operation('fetch', 'ok', async (assert: Assertions) => {
-        const metadata = await (await fetch(`${test.config.registry}${encodeURIComponent(selected.name)}`)).json() as { time: Record<string, string> }
-        assert.ok(Date.parse(metadata.time[selected.version]!) > Date.now() - 60_000, 'exercise a newly published package inside the 24-hour cooldown')
-        return createFrozenNpmLock(test.config, host, [selected], test.root)
-      })
-      const cold = { ...test.config, cache: join(test.root, `${host}-cold-cache`) }
-      for (const config of [cold, cold, { ...cold, cache: join(test.root, `${host}-another-cold-cache`) }]) {
+      const cold = { ...test.config, cache: join(test.root, host + '-cold-cache') }
+      for (const config of [cold, cold, { ...cold, cache: join(test.root, host + '-another-cold-cache') }]) {
         await test.operation('fetch', 'ok', async (assert: Assertions) => {
-          await verifyFrozenNpmLock(config, lock, test.root)
-          assert.deepEqual(lock.roots, [selected])
+          const prepared = await fetchNpmArtifact(config, selected, test.root)
+          assert.equal(prepared.metadata.version, selected.version)
+          assert.equal(prepared.metadata.componentId, componentId)
+          assert.deepEqual(await readFile(join(prepared.payload, 'artifact.json')), Buffer.from('{}'))
+          await rm(prepared.directory, { recursive: true })
         })
       }
-      const modified = parseYaml(lock.lockfile)
-      const key = `${unselected.name}@${unselected.version}`
-      modified.packages[key] = { resolution: { integrity: unselected.integrity } }
-      modified.snapshots[key] = {}
-      modified.importers['.'].dependencies[selected.name] = { specifier: unselected.version, version: unselected.version }
-      const lockfile = stringifyYaml(modified)
-      await test.operation('fetch', 'ok', async (assert: Assertions) => {
-        await assert.rejects(verifyFrozenNpmLock({ ...cold, cache: join(test.root, `${host}-unselected-cache`) },
-          { ...lock, lockfile, sha256: createHash('sha256').update(lockfile).digest('hex') }, test.root), error => {
-          assert.match(String(error), /ERR_PNPM_OUTDATED_LOCKFILE/)
-          assert.equal(String(error).includes(test.config.registry), false, 'diagnostics do not expose private registry URLs')
-          return true
-        })
+      await test.operation('fetch', 'error', async (assert: Assertions) => {
+        const staging = join(test.root, host + '-rejected')
+        await assert.rejects(fetchNpmArtifact(cold, { ...selected, version: unselected.version }, staging), /identity mismatch/)
+        assert.deepEqual(await readdir(staging), [])
+      })
+      await flow.precondition(host + ' retains immutable historical lock evidence offline', (assert: Assertions) => {
+        const source = { ref: 'fixture', commit: 'a'.repeat(40) }
+        const lockfile = JSON.stringify({ importers: { '.': { dependencies: { [selected.name]: { specifier: selected.version, version: selected.version } } } },
+          packages: { [selected.name + '@' + selected.version]: { resolution: { integrity: selected.integrity } } } })
+        const lock = { schemaVersion: 1, host, pnpmVersion: '11.19.0', roots: [selected], lockfile, sha256: sha256(Buffer.from(lockfile)) } as const
+        const content = { schemaVersion: 2 as const, scope: 'catalog', operationKey: 'b'.repeat(64), projectDefault: false, createdAt: new Date().toISOString(), source,
+          members: [{ componentId, version: selected.version, hostApi, dependencies: [], source, builtAt: new Date().toISOString(), npmArtifact: selected,
+            sha256: sha256(Buffer.from('{}')), metadataSha256: 'c'.repeat(64) }], runtimes: [], npmLocks: [{ ...lock, roots: [selected] }] }
+        const check = (value: typeof content) => checkedReleaseCombination({ ...value, id: combinationId(value) })
+        assert.deepEqual(check(content).npmLocks, content.npmLocks)
+        verifyHistoricalNpmEvidence(check(content))
+        for (const changed of [lockfile.replace(selected.version, unselected.version), lockfile.replace(selected.integrity, unselected.integrity)]) {
+          const forged = { ...lock, roots: [selected], lockfile: changed, sha256: sha256(Buffer.from(changed)) }
+          assert.throws(() => verifyHistoricalNpmEvidence(check({ ...content, npmLocks: [forged] })), /historical npm resolution/)
+        }
+        assert.throws(() => check({ ...content, npmLocks: [{ ...lock, roots: [unselected] }] }), /historical host roots/)
+        assert.throws(() => check({ ...content, npmLocks: [{ ...lock, roots: [selected], lockfile: lockfile + ' ' }] }), /historical host lock/)
       })
     }
   } finally { await test.close() }
@@ -253,8 +288,8 @@ flowTest('operator CLI component publication exposes the icode-teams-control npm
       const file = join(test.root, 'package-check.tgz')
       await downloadNpmTarball(test.config, reference, file)
       await mkdir(packageRoot)
-      await extract({ file, cwd: packageRoot, strip: 1, strict: true })
-      assert.deepEqual(JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8')).bin, { 'icode-teams-control': 'payload/icode-teams-control.js' })
+      await extractTarSafely({ file, cwd: packageRoot, label: 'operator CLI', allowedPrefixes: ['package'] })
+      assert.deepEqual(JSON.parse(await readFile(join(packageRoot, 'package/package.json'), 'utf8')).bin, { 'icode-teams-control': 'payload/icode-teams-control.js' })
     })
   } finally { await test.close() }
 })
@@ -291,8 +326,8 @@ for (const defect of ['identity', 'payload', 'inventory'] as const) flowTest(`np
     await writeFile(join(packageRoot, 'package.json'), JSON.stringify(manifest))
     const archive = join(test.root, 'invalid.tgz')
     await create({ cwd: test.root, file: archive, gzip: true, portable: true }, ['package'])
-    const packed = await readFile(archive), options = { registry: test.config.registry, cache: test.config.cache, noProxy: '127.0.0.1', fetchRetries: 0, fetchTimeout: 10_000 }
-    await publish(manifest, packed, options)
+    const packed = await readFile(archive), options = { registry: test.config.registry, noProxy: '127.0.0.1', timeout: 10_000 }
+    await publishNpmPackage(manifest, packed, options)
     const published = await readNpmArtifactReference(test.config, name, version)
     const reference: NpmArtifactRef = { registry: test.config.registry, name, version,
       integrity: `sha512-${createHash('sha512').update(packed).digest('base64')}`, tarball: published.tarball }
@@ -358,9 +393,8 @@ function installationTar(entries: Array<{ path: string; bytes?: Buffer; type?: '
   const blocks: Buffer[] = []
   for (const [index, entry] of entries.entries()) {
     const bytes = entry.bytes ?? Buffer.alloc(0)
-    const header = new Header({ path: entry.path, type: entry.type ?? 'File', mode: 0o644, size: entry.size ?? bytes.length, linkpath: entry.linkpath })
-    header.encode()
-    blocks.push(Buffer.from(header.block!), bytes)
+    const header = tarHeader({ path: entry.path, type: entry.type ?? 'File', mode: 0o644, size: entry.size ?? bytes.length, linkpath: entry.linkpath })
+    blocks.push(header, bytes)
     if (!truncated || index < entries.length - 1) blocks.push(Buffer.alloc((512 - bytes.length % 512) % 512))
   }
   if (!truncated) blocks.push(Buffer.alloc(1024))
@@ -430,9 +464,9 @@ for (const defect of installationDefects) flowTest(`bounded installation read re
     if (defect === 'gzip-tail') packed[packed.length - 8] ^= 1
     if (defect === 'tail-member') packed = installationTar(entries, false, installationTar([{ path: 'package/payload/hidden.json', bytes }], false, Buffer.alloc(0), false))
     if (defect === 'nested-gzip') packed = gzipSync(installationTar(entries, false, Buffer.alloc(128 * 1024)))
-    const opts = { registry: test.config.registry, cache: test.config.cache, noProxy: '127.0.0.1', fetchRetries: 0 }
+    const opts = { registry: test.config.registry, noProxy: '127.0.0.1' }
     const transportManifest = { ...manifest, name, teamsArtifact: { ...manifest.teamsArtifact, releaseFormat: 2 } }
-    await publish(transportManifest, packed, opts)
+    await publishNpmPackage(transportManifest, packed, opts)
     const published = await readNpmArtifactReference(test.config, name, version)
     const reference: NpmArtifactRef = { registry: test.config.registry, name, version, releaseFormat: 2,
       integrity: `sha512-${createHash('sha512').update(packed).digest('base64')}`, tarball: published.tarball }
@@ -714,8 +748,8 @@ flowTest('bounded installation reads retain the original eight MiB payload bound
     const manifest = { name: '@icode-teams/installation-read-tar', version: rawMetadata.version, teamsArtifact: { schemaVersion: 1, releaseFormat: 2, metadata: rawMetadata,
       files: [{ path: rawMetadata.filename, sha256: createHash('sha256').update(rawBytes).digest('hex'), mode: 0o751 }] } }
     const packed = installationTar([{ path: 'package/package.json', bytes: Buffer.from(JSON.stringify(manifest)) }, { path: 'package/payload/records.json', bytes: rawBytes }], false, Buffer.alloc(0), false)
-    const opts = { registry: test.config.registry, cache: test.config.cache, noProxy: '127.0.0.1', fetchRetries: 0 }
-    await publish(manifest, packed, opts)
+    const opts = { registry: test.config.registry, noProxy: '127.0.0.1' }
+    await publishNpmPackage(manifest, packed, opts)
     const published = await readNpmArtifactReference(test.config, manifest.name, manifest.version)
     await test.operation('fetch', 'ok', async (assert: Assertions) => {
       const actual = await readNpmInstallationArtifact(test.config, { registry: test.config.registry, name: manifest.name, version: manifest.version, releaseFormat: 2,
@@ -771,7 +805,7 @@ zj0EAwIDRwAwRAIgVro3Mm4q/6yVSArXJjbTQl2OoV33CnEN35RpswOPQnICIHVM
   }
 })
 
-for (const defect of ['source', 'dependencies', 'size', 'digest', 'extra-root', 'extra-payload'] as const) flowTest(`private artifact index rejects frozen component ${defect}`, { category: 'business' }, async flow => {
+for (const defect of ['source', 'dependencies', 'size', 'digest', 'extra-root', 'extra-payload', 'peers', 'peer-optionality', 'transitive'] as const) flowTest(`private artifact index rejects frozen component ${defect}`, { category: 'business' }, async flow => {
   const test = await npmRegistryFixture(flow)
   try {
     const name = '@icode-teams/component-private-index', version = '1.0.0'
@@ -780,7 +814,11 @@ for (const defect of ['source', 'dependencies', 'size', 'digest', 'extra-root', 
     const release = { componentId: 'private-index', version, hostApi: '4', dependencies: [], source,
       artifact: 'artifact.json', sha256: defect === 'digest' ? '0'.repeat(64) : sha256(bytes), size: bytes.length + (defect === 'size' ? 1 : 0) }
     const description = Buffer.from(JSON.stringify(release))
-    const manifest = { name, version, teamsArtifact: { schemaVersion: 1, releaseFormat: 2,
+    const manifest = { name, version,
+      ...(defect === 'peers' ? { peerDependencies: { provider: '*' } } : {}),
+      ...(defect === 'peer-optionality' ? { peerDependenciesMeta: { provider: { optional: true } } } : {}),
+      ...(defect === 'transitive' ? { dependencies: { provider: '*' } } : {}),
+      teamsArtifact: { schemaVersion: 1, releaseFormat: 2,
       metadata: { kind: 'component', componentId: release.componentId, version, hostApi: '4',
         dependencies: defect === 'dependencies' ? [{ componentId: 'provider', range: '>=1.0.0-0 <2.0.0-0' }] : [],
         publication: { source: defect === 'source' ? { ...source, commit: 'b'.repeat(40) } : source, metadataSha256: sha256(description) } },
@@ -792,8 +830,8 @@ for (const defect of ['source', 'dependencies', 'size', 'digest', 'extra-root', 
     if (defect === 'extra-root') entries.push({ path: 'package/extra.json', bytes })
     if (defect === 'extra-payload') entries.push({ path: 'package/payload/extra.json', bytes })
     const packed = installationTar(entries)
-    const options = { registry: test.config.registry, cache: test.config.cache, noProxy: '127.0.0.1', fetchRetries: 0 }
-    await publish(manifest, packed, options)
+    const options = { registry: test.config.registry, noProxy: '127.0.0.1' }
+    await publishNpmPackage(manifest, packed, options)
     const published = await readNpmArtifactReference(test.config, name, version)
     const reference: NpmArtifactRef = { registry: test.config.registry, name, version, releaseFormat: 2,
       description: { size: description.length, sha256: sha256(description) },
@@ -804,4 +842,127 @@ for (const defect of ['source', 'dependencies', 'size', 'digest', 'extra-root', 
       assert.deepEqual(await readdir(staging), [])
     })
   } finally { await test.close() }
+})
+
+caseTest('npm PUT preserves scoped metadata and streams a length-delimited attachment through the selected proxy', {
+  category: 'harness', reason: 'Checks the wire format, proxy routing and terminal errors without publishing to an external registry.',
+}, async () => {
+  const requests: Array<{ path?: string; auth?: string; oidc?: string | string[]; length?: string; bytes: Buffer }> = []
+  let status = 201
+  const proxy = createServer(async (request, response) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of request) chunks.push(chunk)
+    requests.push({ path: request.url, auth: request.headers.authorization, oidc: request.headers['x-teams-github-oidc'],
+      length: request.headers['content-length'], bytes: Buffer.concat(chunks) })
+    response.writeHead(status, { 'content-type': 'application/json', location: '/elsewhere' })
+    response.end(JSON.stringify({ error: 'private-token private-oidc' }))
+  })
+  await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve))
+  const address = proxy.address()
+  if (!address || typeof address === 'string') throw new Error('proxy did not bind')
+  const previous = process.env.https_proxy
+  const bytes = randomBytes(2 * 1024 * 1024 + 1)
+  const registry = 'http://registry.invalid/npm/'
+  const target = { registry, noProxy: 'localhost', token: 'private-token', githubOidcToken: async () => 'private-oidc', defaultTag: 'candidate' }
+  const name = '@icode-teams/component-transport', version = '1.0.1-test.2'
+  const manifest = { name, version, description: '示例', teamsArtifact: { schemaVersion: 1, releaseFormat: 2 } }
+  try {
+    process.env.https_proxy = 'http://127.0.0.1:' + address.port
+    const integrity = await publishNpmPackage(manifest, bytes, target)
+    const [request] = requests
+    checkpoint.equal(request.path, registry + '@icode-teams%2fcomponent-transport')
+    checkpoint.equal(request.auth, 'Bearer private-token')
+    checkpoint.equal(request.oidc, 'private-oidc')
+    checkpoint.equal(Number(request.length), request.bytes.length)
+    const document = JSON.parse(request.bytes.toString())
+    checkpoint.deepEqual(document['dist-tags'], { candidate: version })
+    checkpoint.equal(document.access, 'public')
+    const filename = name + '-' + version + '.tgz'
+    const entry = document.versions[version]
+    checkpoint.equal(entry._id, name + '@' + version)
+    checkpoint.deepEqual(entry.teamsArtifact, manifest.teamsArtifact)
+    checkpoint.equal(integrity, 'sha512-' + createHash('sha512').update(bytes).digest('base64'))
+    checkpoint.deepEqual(entry.dist, { integrity, shasum: createHash('sha1').update(bytes).digest('hex'), tarball: registry + name + '/-/' + filename })
+    checkpoint.deepEqual(Object.keys(document._attachments), [filename])
+    const attachment = document._attachments[filename]
+    checkpoint.equal(attachment.length, bytes.length)
+    checkpoint.equal(attachment.content_type, 'application/octet-stream')
+    checkpoint.deepEqual(Buffer.from(attachment.data, 'base64'), bytes)
+    for (const code of [401, 403, 409, 503]) {
+      status = code
+      await checkpoint.rejects(publishNpmPackage(manifest, bytes, target), { code: 'E' + code, statusCode: code, message: 'npm publish failed (' + code + ')' })
+    }
+    status = 307
+    await checkpoint.rejects(publishNpmPackage(manifest, bytes, target), /redirect/)
+    await checkpoint.rejects(publishNpmPackage(manifest, bytes, { ...target, githubOidcToken: async () => '' }), /empty/)
+    checkpoint.equal(requests.length, 6)
+  } finally {
+    if (previous === undefined) delete process.env.https_proxy
+    else process.env.https_proxy = previous
+    proxy.closeAllConnections()
+    await new Promise<void>(resolve => proxy.close(() => resolve()))
+  }
+})
+
+caseTest('frozen npm downloads revalidate per credential and reject damaged cache bytes without exposing a partial destination', {
+  category: 'harness', reason: 'Exercises HTTP 304, no-store, explicit archive origin and exclusive file creation.',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'artifact-transfer-'))
+  const bytes = randomBytes(256 * 1024)
+  const requests: Array<[string | undefined, string | undefined]> = []
+  let status = 200, cacheControl = 'public'
+  const server = createServer((request, response) => {
+    requests.push([request.headers.authorization, request.headers['if-none-match']])
+    response.writeHead(status, { etag: '"frozen"', 'cache-control': cacheControl })
+    response.end(bytes)
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('archive server did not bind')
+  const registry = 'http://127.0.0.1:' + address.port + '/registry/'
+  const config = { registry, cache: join(root, 'cache'), noProxy: '127.0.0.1', token: 'one' }
+  const ref = { registry, name: '@icode-teams/installation-example', version: '1.0.0', tarball: registry + 'file.tgz',
+    integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64') }
+  const file = join(root, 'destination')
+  const previous = process.env.https_proxy
+  try {
+    process.env.https_proxy = 'http://127.0.0.1:1/'
+    await downloadNpmTarball(config, ref, file)
+    status = 304
+    await checkpoint.rejects(downloadNpmTarball(config, ref, file), { code: 'EEXIST' })
+    checkpoint.deepEqual(await readFile(file), bytes)
+    await rm(file)
+    await downloadNpmTarball(config, ref, file)
+    checkpoint.deepEqual(await readFile(file), bytes)
+    await rm(file)
+    await checkpoint.rejects(downloadNpmTarball({ ...config, token: 'two' }, ref, file), { code: 'E304' })
+    checkpoint.deepEqual(requests, [['Bearer one', undefined], ['Bearer one', '"frozen"'], ['Bearer one', '"frozen"'], ['Bearer two', undefined]])
+    const cache = join(config.cache, 'registry-http')
+    const entry = (await readdir(cache)).find(name => name.endsWith('.tgz'))!
+    const index = join(cache, entry.slice(0, -4))
+    const validators = await readFile(index)
+    await writeFile(index, Buffer.alloc(64 * 1024 + 1))
+    await checkpoint.rejects(downloadNpmTarball(config, ref, file), /invalid npm registry cache size/)
+    checkpoint.equal(requests.length, 4)
+    await writeFile(index, validators)
+    await writeFile(join(cache, entry), 'corrupt')
+    await checkpoint.rejects(downloadNpmTarball(config, ref, file), { code: 'EINTEGRITY' })
+    checkpoint.deepEqual(await readdir(root), ['cache'])
+    status = 200
+    cacheControl = 'no-store'
+    const productionArchive = registry + 'a'.repeat(64) + '/confirmation.json'
+    await downloadNpmTarball({ ...config, productionArchive }, ref, file)
+    checkpoint.deepEqual(requests.at(-1), [undefined, undefined])
+    checkpoint.equal((await readdir(cache)).length, 2)
+    await rm(file)
+    await downloadNpmTarball(config, ref, file)
+    checkpoint.deepEqual(await readdir(cache), [])
+    checkpoint.deepEqual(await readFile(file), bytes)
+  } finally {
+    if (previous === undefined) delete process.env.https_proxy
+    else process.env.https_proxy = previous
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(root, { recursive: true, force: true })
+  }
 })

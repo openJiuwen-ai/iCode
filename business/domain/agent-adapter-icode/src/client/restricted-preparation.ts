@@ -627,7 +627,7 @@ export class RestrictedPreparations {
               break
             }
             if (Date.now() >= deadline) throw new Error('等待模型初始回复已超过 5 分钟，请核对原会话；不会重复创建或发送。')
-            await new Promise(resolve => setTimeout(resolve, 50))
+            await current.connection.waitForPreparationChange(sessionId, deadline)
           }
         } finally { await dispose() }
         await measured('session.persisted.verify', async () => {

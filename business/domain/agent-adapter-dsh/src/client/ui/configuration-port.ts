@@ -1,12 +1,12 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { shareConfigurationQueries } from '@icode-teams/plugin-sdk/ui/agent'
-import { mcpTargetPolicy } from '@icode-teams/plugin-sdk/foundation/agent-runtime/mcp-ownership-policy'
+import { shareConfigurationQueries } from '@icode-teams/internal-agent-adapter-ui'
+import { mcpTargetPolicy } from '@icode-teams/internal-agent-adapter-ui/mcp-ownership-policy'
 import type { ConfigurationDefinition, ConfigurationDocument, ConfigurationObservation, ConfigurationPort, ConfigurationQueryContext, ConfigurationResource, ManagedCategory } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
-import { decodedField, field, group, jsonValue } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-fields'
-import { unverifiedVersionReadOnlyReason } from '@icode-teams/plugin-sdk/foundation/agent-runtime/verified-versions'
+import { decodedField, field, group, jsonValue } from '@icode-teams/internal-agent-adapter-ui/configuration-fields'
+import { unverifiedVersionReadOnlyReason } from '@icode-teams/internal-agent-adapter-ui/configuration-messages'
 import { isVerifiedDshVersion } from '../../shared/verified-version.js'
-import { isPlainObject as object } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
+import { isPlainObject as object } from '@icode-teams/internal-agent-adapter-ui/agent-file-parse'
 import {
   defaultMcpRowId,
   defaultProviderRowId,

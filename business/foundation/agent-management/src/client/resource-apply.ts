@@ -8,11 +8,10 @@ import { materializeMcp } from '@icode-teams/plugin-sdk/node/agent-runtime-utils
 import type { CallClientPlugin } from '@icode-teams/plugin-sdk/host'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { retiredApplicationTargets } from '@icode-teams/plugin-sdk/foundation/agent-runtime/static-descriptors'
 import type { AgentAdapterDescription } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter'
 import type { SessionInstance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/native-session'
 import { applicationFreshness, configurationApplicationKey, isNotCommitted, type ConfigurationCatalog, type ConfigurationCatalogClient, type ConfigurationPort, type ManagedCategory, type ResourceApplyRelation, type ResourceApplyResult, type ResourceApplyRow, type ResourceApplyTarget, type ResourceApplyView, type SharedConfigurationResource } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
-import { isChrysApplicationRole, parseChrysApplicationNativeId } from '@icode-teams/internal-agent-domain/chrys-configuration'
+import { isRoleApplicationTarget, parseRoleApplicationNativeId } from './role-target.js'
 import { inspectManagedSkillOwnership, inspectManagedSkillTarget, installManagedSkill, planManagedSkillInstall, resourceApplyEligibility, userSharedAgentsRoot, type ManagedSkillIdentity } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { USER_SHARED_SKILLS_OWNER, USER_SHARED_SKILLS_TARGET } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 import { acquireFileLock } from '@icode-teams/plugin-sdk/node/file-lock'
@@ -62,7 +61,7 @@ const placeholderRefs = (resource: SharedConfigurationResource) => {
   return { credentials: [...new Set(values.flatMap(value => [...value.matchAll(/\$\{credential:([A-Za-z][A-Za-z0-9_]*)\}/g)].map(match => match[1]!)))], parameters: [...new Set(values.flatMap(value => [...value.matchAll(/\$\{parameter:([A-Za-z][A-Za-z0-9_]*)\}/g)].map(match => match[1]!)))] }
 }
 const roleAddress = (resource: SharedConfigurationResource, nativeId: string) => {
-  const address = parseChrysApplicationNativeId(nativeId)
+  const address = parseRoleApplicationNativeId(nativeId)
   return address?.category === resource.category ? address : undefined
 }
 
@@ -110,7 +109,7 @@ export function projectResourceApplyTarget(resource: SharedConfigurationResource
     add(role ? `${roleLabels.get(role)}${roleRelations.get(role)! > 1 ? ` · 应用 ${index}` : ''}` : related.length > 1 ? `应用 ${index}` : '应用此目标', role, relation, duplicate ? '应用关系无法唯一定位，请逐条核对' : undefined)
   }
   if (roleBased) {
-    for (const [role, label] of roleLabels) if (!usedRoles.has(role)) add(label, role, undefined, !isChrysApplicationRole(role) || roleCounts.get(role)! > 1 ? '应用角色标识无法唯一定位' : undefined)
+    for (const [role, label] of roleLabels) if (!usedRoles.has(role)) add(label, role, undefined, !isRoleApplicationTarget(role) || roleCounts.get(role)! > 1 ? '应用角色标识无法唯一定位' : undefined)
     if (!roleLabels.size) target.disabledReason ??= '目标未提供可应用角色'
   } else if (!related.length && target.owner.adapterId === 'opencode' && resource.category === 'mcp' && roles?.length) {
     for (const [key, path] of roles) add(path, key)
@@ -161,7 +160,7 @@ export function resourceApplication(deps: Dependencies) {
       if (request.expectedNativeId !== undefined && !address) throw new Error('此应用标识不属于当前角色通道，请从原生配置核对')
       if (address) { if (role !== undefined && role !== address.role) throw new Error('同步角色与原应用不一致'); role = address.role }
       const roles = context.description.applicationTargets ?? []
-      if (role !== undefined && (!isChrysApplicationRole(role) || roles.filter(([key]) => key === role).length !== 1)) throw new Error('所选应用角色不存在或无法唯一定位')
+      if (role !== undefined && (!isRoleApplicationTarget(role) || roles.filter(([key]) => key === role).length !== 1)) throw new Error('所选应用角色不存在或无法唯一定位')
     }
     const installed = context.catalog.mcpInstallations?.find(row => row.id === context.resource.mcpProgram?.installationId)
     const installedFiles = installed && await verifyRuntime(deps.dataDir, context.resource, installed)
@@ -215,7 +214,6 @@ export function resourceApplication(deps: Dependencies) {
         const prefix = '[' + JSON.stringify(id) + ','
         for (const relation of relations) if (relation.target.startsWith(prefix)) relation.syncDisabledReason = reason
       }
-      for (const [id, target] of retiredApplicationTargets) explainUnavailableTarget(id, target.reason)
       if (resource.payload.kind === 'skill') {
         const target: ResourceApplyTarget = { owner: { ...USER_SHARED_SKILLS_OWNER }, name: '跨 Agent 用户共享目录（~/.agents/skills）', target: USER_SHARED_SKILLS_TARGET, rows: [], requiresCredentials: [], requiresParameters: [], skillSource: 'managed' }
         let installed = false
@@ -258,7 +256,14 @@ export function resourceApplication(deps: Dependencies) {
         view.targets.push(target)
         return view
       }
-      const adapters = (await deps.adapters(call)).filter(adapter => resource.toolType === null || adapter.toolType === undefined || adapter.toolType === resource.toolType)
+      const allAdapters = await deps.adapters(call)
+      const knownPrefixes = allAdapters.map(adapter => '[' + JSON.stringify(adapter.id) + ',')
+      for (const relation of relations) {
+        if (relation.target !== USER_SHARED_SKILLS_TARGET && !knownPrefixes.some(prefix => relation.target.startsWith(prefix))) {
+          relation.syncDisabledReason = '所选 Agent 适配器未安装或已不再支持'
+        }
+      }
+      const adapters = allAdapters.filter(adapter => resource.toolType === null || adapter.toolType === undefined || adapter.toolType === resource.toolType)
       await Promise.all(adapters.map(async adapter => {
         const explainUnavailable = (reason: string) => explainUnavailableTarget(adapter.id, reason)
         if (adapter.supportStatus === 'unsupported') {

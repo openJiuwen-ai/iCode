@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import type { DemoTaskDraft } from "@icode-teams/plugin-sdk/ui/workspace";
+import type { DemoTaskDraft } from "./demo-contract.js";
 export const initialTasks: DemoTaskDraft[] = [
   {
     id: "T104",

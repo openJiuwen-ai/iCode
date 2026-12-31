@@ -4,7 +4,7 @@ import type { ClientPluginConfig } from '@icode-teams/plugin-sdk/host'
 import type { BuiltinSkillPin, PreparedBuiltinSkill } from '@icode-teams/plugin-sdk/host'
 export type { PreparedBuiltinSkill }
 import type { CallClientPlugin } from '@icode-teams/plugin-sdk/host'
-import type { AgentAdapterRegistry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
+import type { AgentAdapterRegistry } from '../../contracts/adapter-registry.js'
 import type { SessionInstance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/native-session'
 import type { BuiltinSkillBasis } from './builtin-skill-basis.js'
 

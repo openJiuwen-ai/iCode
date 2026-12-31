@@ -205,7 +205,7 @@
     },
     {
       "id": "platform-upgrade-lab",
-      "title": "平台升级实验台（Docker 升级矩阵 U01–U12）",
+      "title": "平台升级实验台（Docker 容器升级矩阵）",
       "area": "部署与设备运维",
       "path": "operations/tests/system/applications/deployment/client-upgrade.test.ts",
       "components": [

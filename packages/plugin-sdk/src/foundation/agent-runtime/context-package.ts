@@ -87,22 +87,18 @@ export interface ContextLoadObservation {
 }
 export const contextPackageLimits = { maxManifestBytes: 262144, maxMaterials: 513, maxBytes: 536870912 + 32768, maxChunkBytes: 262144 } as const
 
-export function checkWorkflowPreparationPlan(plan: ContextPackagePlan, componentId: string): void {
+export function checkPreparationPresentationPlan(plan: ContextPackagePlan, componentId: string): void {
   if (plan.manifest.preparationPresentation === undefined) return
   const presentation = checkedPreparationPresentation(plan.manifest.preparationPresentation)
-  const context = plan.manifest.inlineContext.value.businessContext as { target?: { scene?: string; templateId?: string } } | undefined
-  const target = context?.target, capability = plan.manifest.cliCapability
-  const shared = target?.scene === 'shared-template'
-  if (componentId !== 'collaboration-workflow' || !plan.businessContextId || !target?.templateId
-    || !['shared-template', 'project-template'].includes(target.scene ?? '')
-    || capability?.capability !== `collaboration-workflow.${shared ? 'shared' : 'project'}-authoring`
-    || capability.guidance.skill !== 'teams-configuration' || !capability.guidance.topics.includes('workflow-authoring')
-    || !capability.commands.some(command => command.componentId === componentId && command.commandId === (shared ? 'shared-authoring-read' : 'authoring-read'))
-    || presentation.readOnly === capability.commands.some(command => command.componentId === componentId && command.commandId === (shared ? 'shared-draft-save' : 'draft-save'))) throw new Error('Workflow presentation differs from its authorized configuration scene')
+  const capability = plan.manifest.cliCapability
+  if (!plan.businessContextId || !capability?.capability.startsWith(`${componentId}.`)) {
+    throw new Error('Preparation presentation differs from its authorized configuration scene')
+  }
   const matches = plan.manifest.materials.filter(material => material.id === presentation.materialId)
   const material = matches[0], reference = material?.reference
   if (matches.length !== 1 || !material.required || material.mediaType !== 'application/json'
-    || !reference || Object.keys(reference).sort().join(',') !== 'businessContextId,kind,requestId,templateId'
-    || reference.kind !== 'configuration-workflow-overview' || reference.businessContextId !== plan.businessContextId
-    || reference.requestId !== plan.manifest.packageId || reference.templateId !== target.templateId) throw new Error('Workflow presentation material differs from its fixed request')
+    || !reference || reference.businessContextId !== plan.businessContextId
+    || reference.requestId !== plan.manifest.packageId) {
+    throw new Error('Preparation presentation material differs from its fixed request')
+  }
 }

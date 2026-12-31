@@ -4,7 +4,7 @@ import { createNodeOtlpBudget } from '../../node-otlp-budget.js'
 import { gzipSync } from 'node:zlib'
 
 type Signal = 'traces' | 'logs'
-type Batch = { signal: Signal; lane: number; resources: unknown[]; records: number; inputs: number; deadline: number; started: boolean; work: Promise<void> }
+type Batch = { signal: Signal; lane: number; resources: unknown[]; records: number; entry: boolean; inputs: number; deadline: number; started: boolean; work: Promise<void> }
 
 export function createOtlpRelay(controlUrl?: string, credential?: string, maxPending = 16, budget = createNodeOtlpBudget()) {
   const pending = new Set<Batch>()
@@ -22,12 +22,17 @@ export function createOtlpRelay(controlUrl?: string, credential?: string, maxPen
       const resources = payload[key]
       if (!Array.isArray(resources)) throw new Error('invalid OTLP resource batch')
       let records = 0
+      let entry = false
       for (const resource of resources) {
         const scopes = resource?.[scopeKey]
         if (!Array.isArray(scopes)) throw new Error('invalid OTLP scopes')
         for (const scope of scopes) {
           if (!Array.isArray(scope?.[recordKey])) throw new Error('invalid OTLP records')
           records += scope[recordKey].length
+          if (signal === 'traces' && !entry) {
+            entry = scope[recordKey].some((span: { attributes?: unknown }) => Array.isArray(span?.attributes)
+              && span.attributes.some(attr => attr?.key === 'entry.scope' && attr.value?.stringValue === 'task'))
+          }
         }
       }
       if (records > 100) throw new Error('OTLP batch exceeds 100 records')
@@ -45,6 +50,7 @@ export function createOtlpRelay(controlUrl?: string, credential?: string, maxPen
         if (bytes <= 1_048_576) {
           previous.resources = merged
           previous.records += records
+          previous.entry ||= entry
           previous.inputs++
           return
         }
@@ -57,7 +63,7 @@ export function createOtlpRelay(controlUrl?: string, credential?: string, maxPen
       const lanes = [0, 1].map(lane => [...pending].filter(batch => batch.signal === signal && batch.lane === lane))
       const lane = lanes[0]!.length <= lanes[1]!.length ? 0 : 1
       const predecessor = lanes[lane]!.at(-1)
-      const batch: Batch = { signal, lane, resources, records, inputs: 1, deadline: performance.now() + 2_000, started: false, work: Promise.resolve() }
+      const batch: Batch = { signal, lane, resources, records, entry, inputs: 1, deadline: performance.now() + 2_000, started: false, work: Promise.resolve() }
       batch.work = (async () => {
         await Promise.all([predecessor?.work, records > 0 && records < 100
           ? new Promise<void>(resolve => setTimeout(resolve, budget.collectionMs())) : undefined])
@@ -65,7 +71,7 @@ export function createOtlpRelay(controlUrl?: string, credential?: string, maxPen
         const remaining = Math.floor(batch.deadline - performance.now())
         try {
           if (remaining <= 0) throw new DOMException('OTLP relay deadline elapsed', 'TimeoutError')
-          const refusal = budget.admit()
+          const refusal = budget.admit(batch.entry)
           if (refusal) {
             health.failed += batch.inputs
             health.lastError = refusal

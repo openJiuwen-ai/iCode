@@ -13,7 +13,7 @@ import {
   type SessionSourceIdentity,
   type SharedSnapshotRef,
 } from '@icode-teams/internal-session-ui/session-sharing'
-import { archiveSourceGet, archiveTextPublish, archiveTextRead } from './archive-peer.js'
+import { archiveSourceGet, archiveTextPublish, archiveTextRead, confirmedTextIndex } from './archive-peer.js'
 import { projectAggregates, projectPage } from './project-query.js'
 import { adapterDisplayLabel } from '../session-display.js'
 import { normalizeCanonicalAdapterId, redactSessionText } from '../redact.js'
@@ -403,7 +403,7 @@ export async function handleIndexUpsert(
     ...(redactedTitle !== undefined ? { title: redactedTitle } : {}),
     ...(redactedCwd !== undefined ? { cwd: redactedCwd } : {}),
     ...(redactedRepo !== undefined ? { repoIdentity: redactedRepo } : {}),
-    touchedFiles: [...touchedSet],
+    ...(input.touchedFiles !== undefined ? { touchedFiles: [...touchedSet] } : {}),
     ...(input.text !== undefined ? { text: input.text } : {}),
     ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
     projectId: projectId ?? null,
@@ -419,7 +419,8 @@ export async function handleIndexUpsert(
     }
   }
 
-  if (publishedResult.published === false || publishedResult.replay === true) {
+  const replay = publishedResult.replay === true
+  if (publishedResult.published === false || (replay && (!isRecord(input.text) || input.text.final !== true))) {
     return {
       ...publishedResult,
       streamId: targetStreamId,
@@ -428,9 +429,8 @@ export async function handleIndexUpsert(
     }
   }
 
+  const textIndex = isRecord(input.text) ? confirmedTextIndex(publishedResult, targetStreamId, input.text.version) : undefined
   if (projectId) await helpers.projectAccess(projectId, subject, callPlugin)
-
-  const hasTextPayload = input.text !== undefined
 
   return await database.transaction(async tx => {
     const store = sessionManagementStore(tx)
@@ -452,7 +452,11 @@ export async function handleIndexUpsert(
       const scopeJson = canonical(targetScope)
       await store.query('lock', [`project-session.claim:${projectId}:${targetSessionId}`])
       existingBinding = (await store.query<BindingRow>('lockedBinding', [targetSessionId])).rows[0]
-      if (existingBinding?.revoked_at && !explicitAssign) {
+      if (existingBinding && (existingBinding.owner_id !== subject || existingBinding.stream_id !== targetStreamId ||
+        existingBinding.owner_peer !== PROJECT_SESSION_OWNER || canonical(existingBinding.scope) !== scopeJson)) {
+        fail('revision-conflict', 'contribution identity belongs to another pointer', 409)
+      }
+      if (existingBinding?.revoked_at && (!explicitAssign || replay || !preExistingBinding?.revoked_at)) {
         return {
           streamId: targetStreamId,
           adapterId: effectiveAdapterId,
@@ -461,6 +465,12 @@ export async function handleIndexUpsert(
           meaningful: false,
           excluded: true,
         }
+      }
+      if (!existingBinding) {
+        const nativeBinding = (await store.query<BindingRow>('findAnyBindingByNative', [
+          subject, PROJECT_SESSION_OWNER, scopeJson, effectiveAdapterId, src.identity!.nativeSessionId,
+        ])).rows[0]
+        if (nativeBinding) fail('revision-conflict', 'project session target has changed', 409)
       }
       const activeOther = targetStreamId === streamId
         ? txClaims
@@ -471,41 +481,58 @@ export async function handleIndexUpsert(
     }
 
     const existingIndex = (await store.query<SessionIndexRow>('sessionIndex', [targetStreamId])).rows[0]
-    const finalTouched = new Set(touchedSet)
-    if (Array.isArray(publishedResult.touchedFiles)) {
-      for (const file of publishedResult.touchedFiles) {
-        if (typeof file === 'string' && file.trim() && finalTouched.size < 200) {
-          finalTouched.add(file.trim().slice(0, 512))
-        }
+    if (existingIndex && existingIndex.owner_id !== subject) fail('permission-denied', 'session index owner changed', 403)
+    const currentRevision = Number(existingIndex?.text_revision ?? 0)
+    const incomingRevision = Number(publishedResult.textRevision ?? 0)
+    if (currentRevision > incomingRevision ||
+      (currentRevision > 0 && currentRevision === incomingRevision && existingIndex?.text_version !== publishedResult.textVersion)) {
+      fail('revision-conflict', 'session index has a different text head', 409)
+    }
+    if (textIndex && currentRevision === incomingRevision && existingIndex?.updated_at != null &&
+      Number(existingIndex.synced_ms) === textIndex.syncedMs && existingIndex.turn_count === textIndex.turnCount &&
+      existingIndex.latest_preview === textIndex.latestPreview && existingIndex.meaningful === textIndex.meaningful &&
+      (!projectId || existingBinding)) {
+      return {
+        streamId: targetStreamId, adapterId: effectiveAdapterId, published: true,
+        version: textIndex.textVersion, turnCount: textIndex.turnCount, meaningful: textIndex.meaningful,
+        ...(replay ? { replay: true, latestPreview: textIndex.latestPreview } : {}),
+        redactedTurns: publishedResult.redactedTurns,
+        ...(existingBinding ? { projectSessionId: existingBinding.binding_id } : {}),
       }
     }
-    if (!hasTextPayload || (isRecord(input.text) && typeof input.text.offset === 'number' && input.text.offset >= (existingIndex?.turn_count ?? 0) && input.touchedFiles === undefined)) {
+    if (replay && textIndex) {
+      const head = await archiveSourceGet(callPlugin, { streamId: targetStreamId })
+      if (!head.found || head.streamId !== targetStreamId || head.ownerId !== subject ||
+        head.textVersion !== textIndex.textVersion || head.textRevision !== textIndex.textRevision || head.syncedMs !== textIndex.syncedMs) {
+        fail('revision-conflict', 'session text head changed during replay', 409)
+      }
+    }
+
+    if (!textIndex) {
+      for (const file of publishedResult.touchedFiles ?? []) {
+        if (typeof file === 'string' && file.trim() && touchedSet.size < 200) touchedSet.add(file.trim().slice(0, 512))
+      }
       for (const file of existingIndex?.touched_files ?? []) {
-        if (finalTouched.size < 200) finalTouched.add(file)
+        if (touchedSet.size < 200) touchedSet.add(file)
       }
     }
-
-    const turnCount = hasTextPayload
-      ? (publishedResult.turnCount ?? existingIndex?.turn_count ?? 0)
-      : (publishedResult.turnCount && publishedResult.turnCount > 0 ? publishedResult.turnCount : (existingIndex?.turn_count ?? 0))
-    const latestPreview = hasTextPayload
-      ? (publishedResult.latestPreview ?? existingIndex?.latest_preview ?? '')
-      : (publishedResult.latestPreview || existingIndex?.latest_preview || '')
-    const meaningful = hasTextPayload
-      ? (publishedResult.meaningful ?? existingIndex?.meaningful ?? false)
-      : Boolean(publishedResult.meaningful || existingIndex?.meaningful)
-    const redactedTurns = publishedResult.redactedTurns ?? 0
-
-    const resolvedTitle = redactedTitle
-      ?? publishedResult.title
-      ?? (existingIndex?.updated_at != null && existingIndex.title ? existingIndex.title : undefined)
-      ?? (src.title ? redactSessionText(src.title).text : src.identity!.nativeSessionId)
-    const sourceTitle = redactedTitle ?? existingIndex?.source_title ?? src.title ?? null
-    const textVersion = publishedResult.textVersion ?? publishedResult.version ?? existingIndex?.text_version ?? null
-    const textRevision = publishedResult.textRevision ?? publishedResult.revision ?? (existingIndex?.text_revision != null ? Number(existingIndex.text_revision) : null)
-    const syncedMs = publishedResult.syncedMs
-      ?? (textVersion && hasTextPayload ? Date.now() : (existingIndex?.synced_ms != null ? Number(existingIndex.synced_ms) : null))
-
+    const index = textIndex ?? {
+      indexedRevision,
+      tool,
+      title: redactedTitle ?? publishedResult.title
+        ?? (existingIndex?.updated_at != null && existingIndex.title ? existingIndex.title : undefined)
+        ?? (src.title ? redactSessionText(src.title).text : src.identity!.nativeSessionId),
+      cwd: redactedCwd ?? publishedResult.cwd ?? existingIndex?.cwd ?? null,
+      repoIdentity: redactedRepo ?? publishedResult.repoIdentity ?? existingIndex?.repo_identity ?? null,
+      touchedFiles: [...touchedSet],
+      turnCount: publishedResult.turnCount && publishedResult.turnCount > 0 ? publishedResult.turnCount : (existingIndex?.turn_count ?? 0),
+      latestPreview: publishedResult.latestPreview || existingIndex?.latest_preview || '',
+      meaningful: Boolean(publishedResult.meaningful || existingIndex?.meaningful),
+      textVersion: publishedResult.textVersion ?? existingIndex?.text_version ?? null,
+      textRevision: publishedResult.textRevision ?? existingIndex?.text_revision ?? null,
+      syncedMs: publishedResult.syncedMs ?? existingIndex?.synced_ms ?? null,
+    }
+    const sourceTitle = replay ? index.title : redactedTitle ?? existingIndex?.source_title ?? src.title ?? null
     await store.query('upsertSessionIndex', [
       targetStreamId,
       existingIndex?.owner_id ?? subject,
@@ -513,26 +540,26 @@ export async function handleIndexUpsert(
       JSON.stringify(existingIndex?.identity ?? src.identity!),
       sourceTitle,
       normalizeTimestampParam(tx, existingIndex?.source_created_at ?? src.createdAt),
-      Math.max(indexedRevision, Number(existingIndex?.indexed_revision ?? 0)),
+      Math.max(index.indexedRevision, Number(existingIndex?.indexed_revision ?? 0)),
       effectiveAdapterId,
-      tool,
-      resolvedTitle,
-      redactedCwd ?? publishedResult.cwd ?? existingIndex?.cwd ?? null,
-      redactedRepo ?? publishedResult.repoIdentity ?? existingIndex?.repo_identity ?? null,
-      JSON.stringify([...finalTouched]),
-      turnCount,
-      latestPreview,
-      meaningful,
-      textVersion,
-      textRevision,
-      syncedMs,
+      index.tool,
+      index.title,
+      index.cwd,
+      index.repoIdentity,
+      JSON.stringify(index.touchedFiles),
+      index.turnCount,
+      index.latestPreview,
+      index.meaningful,
+      index.textVersion,
+      index.textRevision,
+      index.syncedMs,
     ])
 
     let projectSessionId: string | undefined
     let reconciledTasks = 0
     if (projectId && targetSessionId && targetScope) {
       const previous = existingBinding?.revoked_at ? undefined : existingBinding
-      await store.query('claim', [
+      if (!replay || !existingBinding) await store.query('claim', [
         targetSessionId,
         subject,
         PROJECT_SESSION_OWNER,
@@ -574,10 +601,11 @@ export async function handleIndexUpsert(
     return {
       streamId: targetStreamId,
       adapterId: effectiveAdapterId,
-      turnCount,
-      ...(hasTextPayload && textVersion ? { version: textVersion, published: true } : {}),
-      redactedTurns,
-      meaningful,
+      turnCount: index.turnCount,
+      ...(textIndex ? { version: textIndex.textVersion, published: true } : {}),
+      ...(replay ? { replay: true, latestPreview: index.latestPreview } : {}),
+      redactedTurns: publishedResult.redactedTurns ?? 0,
+      meaningful: index.meaningful,
       ...(projectSessionId ? { projectSessionId } : {}),
       ...(reconciledTasks > 0 ? { reconciledTasks } : {}),
     }

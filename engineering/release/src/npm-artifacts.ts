@@ -1,27 +1,22 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import type { ObserveService } from '../../../framework/shared/plugin-contracts/observation.js'
-import { createWriteStream } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { Readable, PassThrough } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
-import { createGunzip } from 'node:zlib'
 import { dirname, join } from 'node:path'
-import { publish } from 'libnpmpublish'
-import fetchArtifact from 'make-fetch-happen'
-import { create, extract, Parser } from 'tar'
+import { createTarArchive, extractArchive } from '../../../framework/shared/archive/safe-tar.js'
+import { visitTar } from '../../../framework/shared/archive/tar-reader.js'
+import { publishNpmPackage } from '../../../framework/shared/http/npm-publish.js'
+import { artifactRequest, boundedResponse } from '../../../framework/shared/http/artifact-request.js'
+import { installationBody, registryDocument, saveTarball } from './npm-transfer.js'
 import { valid } from 'semver'
 import type { ComponentDependency } from '../../../framework/shared/plugin-contracts/declarations.js'
 import type { ReleaseSource } from '../contracts/releases.js'
 import { checkedCatalogDependencyDeclarations, checkedDependencyDeclarations } from '../../../framework/shared/plugin-validation/declarations.js'
 import { releaseHost } from '../contracts/release-dependencies.js'
-import { forEachReleaseItem } from './bounded-work.js'
-import { dependencySatisfied } from '../../../framework/shared/dependencies/dependencies.js'
 import { checkPluginReleaseDependencies } from '../contracts/plugin-release-validation.js'
-import { execFile } from 'node:child_process'
-import { promisify, isDeepStrictEqual } from 'node:util'
+import { isDeepStrictEqual } from 'node:util'
 import { productionPackageUrl } from './production-archive.js'
 
 export type NpmArtifactMetadata = ({
@@ -30,10 +25,10 @@ export type NpmArtifactMetadata = ({
   kind: 'installation'; componentId: string; version: string; platform: string; filename: string
 }) & { publication?: { source: ReleaseSource; metadataSha256: string } }
 
-import type { NpmArtifactRef, FrozenNpmLock } from '../contracts/artifacts.js'
+import type { NpmArtifactRef } from '../contracts/artifacts.js'
 import { checkedNpmArtifactIdentity, checkedNpmArtifactRef, checkedNpmRegistry } from './npm-artifact-ref.js'
 export { checkedNpmArtifactRef, checkedNpmRegistry } from './npm-artifact-ref.js'
-export type { NpmArtifactRef, FrozenNpmLock } from '../contracts/artifacts.js'
+export type { NpmArtifactRef } from '../contracts/artifacts.js'
 
 export interface NpmArtifactRegistry {
   registry: string
@@ -55,7 +50,7 @@ interface ArtifactManifest {
   teamsArtifact: { schemaVersion: 1; releaseFormat?: 2; metadata: NpmArtifactMetadata; files: PayloadFile[] }
 }
 
-const digest = (bytes: Buffer, algorithm: 'sha256' | 'sha512' = 'sha256') => createHash(algorithm).update(bytes).digest(algorithm === 'sha512' ? 'base64' : 'hex')
+const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
 const componentPattern = /^[a-z0-9][a-z0-9-]{0,127}$/
 const artifactBin = (metadata: NpmArtifactMetadata) => metadata.kind === 'component' && metadata.hostApi === 'operator-cli-v1'
   ? { 'icode-teams-control': 'payload/icode-teams-control.js' } : undefined
@@ -97,46 +92,25 @@ function checkedMetadata(value: NpmArtifactMetadata, options: { allowUnknownDepe
 function options(config: NpmTransport) {
   const registry = checkedNpmRegistry(config.registry)
   if (!config.cache) throw new Error('npm artifact cache directory is required')
-  const url = new URL(registry)
-  return { registry, cache: config.cache, ...(config.noProxy ? { noProxy: config.noProxy } : {}), ...(config.token ? { [`//${url.host}${url.pathname}:_authToken`]: config.token } : {}),
-    fetchRetries: 0, fetchTimeout: 60_000, ignoreScripts: true, replaceRegistryHost: 'never', preferOnline: true,
-    redirect: 'error' as const }
+  return { registry, cache: config.cache, noProxy: config.noProxy, token: config.token }
 }
 
 type NpmTransport = Pick<NpmArtifactRegistry, 'registry' | 'cache' | 'token' | 'noProxy' | 'productionArchive'>
 
-async function requestNpmArtifact(config: NpmTransport, url: string, integrity?: string) {
+function archiveRequest(config: NpmTransport, reference: NpmArtifactRef) {
   const opts = options(config)
-  const abort = new AbortController()
-  const request: fetchArtifact.FetchOptions & { algorithms?: string[]; signal: AbortSignal } = {
-    cachePath: opts.cache, cache: 'no-cache', retry: { retries: 0 }, redirect: opts.redirect, timeout: opts.fetchTimeout,
-    noProxy: config.noProxy, strictSSL: true, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(opts.fetchTimeout)]),
-    ...(integrity ? { integrity, algorithms: ['sha512'], compress: false } : {}),
-    headers: {
-      ...(integrity ? { 'accept-encoding': 'identity' } : { accept: 'application/json' }),
-      ...(config.token && !(integrity && config.productionArchive) ? { authorization: `Bearer ${config.token}` } : {}),
-    },
+  checkedNpmArtifactRef(reference, opts.registry)
+  if (config.productionArchive) {
+    return { transport: { ...opts, token: undefined }, url: new URL(productionPackageUrl(config.productionArchive, reference)) }
   }
-  let response
-  try {
-    response = await fetchArtifact(url, request)
-    if (response.status !== 200) throw Object.assign(new Error(`npm registry request failed (${response.status})`), { code: `E${response.status}`, statusCode: response.status })
-    if (response.headers.get('x-local-cache-status') === 'stale') throw new Error('npm registry returned a stale cache entry')
-  } catch (error) {
-    abort.abort(error)
-    const body = response?.body as Readable | undefined
-    body?.destroy()
-    throw error
-  }
-  return response
+  return { transport: opts, url: new URL(reference.tarball) }
 }
 
 export async function readNpmArtifactReference(config: NpmTransport, name: string, version: string): Promise<NpmArtifactRef> {
   const registry = checkedNpmRegistry(config.registry)
   checkedNpmArtifactIdentity(name, version)
   const url = new URL(name.replace('/', '%2f'), registry)
-  const response = await requestNpmArtifact(config, url.href)
-  const document = await response.json() as { name?: string; versions?: Record<string, { name?: string; version?: string; dist?: { integrity?: string; tarball?: string } }> }
+  const document = await registryDocument(options(config), url) as { name?: string; versions?: Record<string, { name?: string; version?: string; dist?: { integrity?: string; tarball?: string } }> }
   if (document?.name !== name || !document.versions || typeof document.versions !== 'object' || Array.isArray(document.versions)) throw new Error('invalid npm package metadata')
   if (!Object.hasOwn(document.versions, version)) throw Object.assign(new Error(`npm version not found: ${name}@${version}`), { code: 'ETARGET' })
   const manifest = document.versions[version]
@@ -147,25 +121,18 @@ export async function readNpmArtifactReference(config: NpmTransport, name: strin
 }
 
 export async function downloadNpmTarball(config: NpmTransport, reference: NpmArtifactRef, file: string): Promise<void> {
-  checkedNpmArtifactRef(reference, checkedNpmRegistry(config.registry))
-  const url = config.productionArchive ? productionPackageUrl(config.productionArchive, reference) : reference.tarball
-  const response = await requestNpmArtifact(config, url, reference.integrity)
-  await pipeline(response.body, createWriteStream(file, { flags: 'wx', mode: 0o600 }))
+  const { transport, url } = archiveRequest(config, reference)
+  await saveTarball(transport, url, reference.integrity, file)
 }
 
 async function extractNpmTarball(file: string, cwd: string) {
-  const seen = new Set<string>()
-  await extract({
-    file, cwd, strip: 1, strict: true, preserveOwner: false, preservePaths: false, noMtime: true, codecs: [],
-    filter(raw, entry) {
-      const directory = entry.type === 'Directory'
-      const path = directory && raw.endsWith('/') ? raw.slice(0, -1) : raw
-      if (!safePath(path) || entry.header.path?.includes('\\') || seen.has(path)
-        || (directory ? entry.size !== 0 : entry.type !== 'File')) throw new Error('invalid npm artifact payload member')
+  await extractArchive({
+    file, cwd, label: 'npm artifact payload', stripPackage: true, canonical: true,
+    maxEntries: 100_000, maxExtractedBytes: 16 * 1024 ** 3, maxDecodedBytes: 17 * 1024 ** 3,
+    onMember({ path, directory }) {
+      if (!safePath(path)) throw new Error('invalid npm artifact payload member')
       if (!(directory && (path === 'package' || path === 'package/payload')) && !(path === 'package/package.json' && !directory)
         && !path.startsWith('package/payload/')) throw new Error('unexpected file outside npm artifact payload')
-      seen.add(path)
-      return path !== 'package'
     },
   })
 }
@@ -223,6 +190,12 @@ async function frozenReleaseProof(metadata: NpmArtifactMetadata, payload: string
 }
 
 type PublicationContract = { schemaVersion?: unknown; samePackageWrite?: unknown; storageOwners?: unknown; catalogCommit?: unknown; releaseFormat?: unknown; environmentAdmission?: unknown; catalogStorage?: unknown; deploymentMaterials?: unknown; installationPlans?: unknown; catalogDiscovery?: unknown }
+const publicationErrors = [
+  'trusted GitHub Actions identity required', 'GitHub Actions identity is not trusted for protected publication',
+  'shared publication is disabled', 'publication is not authorized', 'invalid GitHub OIDC token', 'GitHub OIDC signature rejected',
+  'component batch plan source differs from its signed publication run', 'component batch plan payload differs from its publication source',
+  'another publication is writing this package; refresh the publication plan',
+]
 const verifiedContracts = new WeakMap<NpmArtifactRegistry, Map<string, Promise<PublicationContract>>>()
 
 async function readPublicationContract(config: NpmArtifactRegistry, registry: string): Promise<PublicationContract> {
@@ -231,9 +204,12 @@ async function readPublicationContract(config: NpmArtifactRegistry, registry: st
   let pending = byRegistry.get(registry)
   if (!pending) {
     pending = (async () => {
-      const response = await fetch(new URL('-/teams-publication-contract', registry), { redirect: 'error', signal: AbortSignal.timeout(30_000) })
-      if (!response.ok) throw new Error(`npm registry lacks the required exclusive publication contract (${response.status})`)
-      const contract = await response.json() as PublicationContract
+      const response = await artifactRequest(new URL('-/teams-publication-contract', registry), { timeout: 30_000, noProxy: config.noProxy })
+      if (!response.ok) {
+        await response.body?.cancel()
+        throw new Error(`npm registry lacks the required exclusive publication contract (${response.status})`)
+      }
+      const contract = JSON.parse((await boundedResponse(response, 64 * 1024)).toString('utf8')) as PublicationContract
       if (contract?.schemaVersion !== 1 || contract.samePackageWrite !== 'exclusive' || contract.storageOwners !== 1 || contract.catalogCommit !== 'compare-and-set' || contract.releaseFormat !== 2) throw new Error('npm registry lacks the required exclusive publication contract')
       return contract
     })()
@@ -271,24 +247,17 @@ export async function publishNpmArtifact(config: NpmArtifactRegistry, input: { m
       const files = await inventory(payload)
       const releaseProof = await frozenReleaseProof(metadata, payload)
       if (!files.length) throw new Error('artifact payload cannot be empty')
-      const peerDependencies = metadata.kind === 'component' ? Object.fromEntries(metadata.dependencies
-        .filter(dependency => !dependency.host || dependency.host === releaseHost(metadata.hostApi))
-        .map(dependency => [npmArtifactName({ kind: 'component', componentId: dependency.componentId }), dependency.range])) : {}
-      const peerDependenciesMeta = metadata.kind === 'component' ? Object.fromEntries(metadata.dependencies
-        .filter(dependency => dependency.optional && (!dependency.host || dependency.host === releaseHost(metadata.hostApi)))
-        .map(dependency => [npmArtifactName({ kind: 'component', componentId: dependency.componentId }), { optional: true as const }])) : {}
+      const { peerDependencies, peerDependenciesMeta } = artifactPeers(metadata)
       const bin = artifactBin(metadata)
       const manifest: ArtifactManifest = { name, version: metadata.version, ...(Object.keys(peerDependencies).length ? { peerDependencies } : {}), ...(Object.keys(peerDependenciesMeta).length ? { peerDependenciesMeta } : {}), ...(bin ? { bin } : {}), teamsArtifact: { schemaVersion: 1, releaseFormat: 2, metadata, files } }
       await writeFile(join(packageRoot, 'package.json'), JSON.stringify(manifest))
       const packed = join(scratch, 'package.tgz')
       const alreadyCompressed = metadata.kind === 'installation' && /\.(?:tgz|tar\.gz|gz|zip|xz|zst)$/i.test(metadata.filename)
-      await create({ cwd: scratch, file: packed, gzip: alreadyCompressed ? { level: 1 } : true, portable: true }, ['package'])
-      const bytes = await readFile(packed), integrity = `sha512-${digest(bytes, 'sha512')}`
+      await createTarArchive({ cwd: scratch, file: packed, mtime: new Date(0), gzip: alreadyCompressed ? { level: 1 } : true, portable: true }, ['package'])
+      const bytes = await readFile(packed)
       if (input.tag !== undefined && !/^[a-z][a-z0-9-]{0,63}$/.test(input.tag)) throw new Error('invalid publication tag')
-      const githubOidcToken = config.githubOidcToken ? await config.githubOidcToken() : undefined
-      await publish(manifest, bytes, { ...opts, access: 'public', defaultTag: input.tag ?? 'candidate', headers: {
-        ...(githubOidcToken ? { 'x-teams-github-oidc': githubOidcToken } : {}),
-      } })
+      const integrity = await publishNpmPackage(manifest, bytes, { ...opts, defaultTag: input.tag ?? 'candidate',
+        githubOidcToken: config.githubOidcToken, publicErrors: publicationErrors })
       const published = await readNpmArtifactReference(config, name, metadata.version)
       const reference: NpmArtifactRef = { ...published, ...releaseProof }
       checkedNpmArtifactRef(reference, opts.registry)
@@ -314,12 +283,7 @@ export async function resumeNpmCandidate(config: NpmArtifactRegistry, input: { m
     if (JSON.stringify(existing.metadata) !== JSON.stringify(metadata)) throw new Error('candidate recovery rejected: publication source or declarations differ')
     const expected = metadata.kind === 'component' ? await inventory(input.source) : [{ path: metadata.filename, sha256: digest(await readFile(input.source)), mode: (await lstat(input.source)).mode & 0o777 }]
     const actual = await inventory(existing.payload)
-    const peers = metadata.kind === 'component' ? Object.fromEntries(metadata.dependencies
-      .filter(dependency => !dependency.host || dependency.host === releaseHost(metadata.hostApi))
-      .map(dependency => [npmArtifactName({ kind: 'component', componentId: dependency.componentId }), dependency.range])) : {}
-    const peerDependenciesMeta = metadata.kind === 'component' ? Object.fromEntries(metadata.dependencies
-      .filter(dependency => dependency.optional && (!dependency.host || dependency.host === releaseHost(metadata.hostApi)))
-      .map(dependency => [npmArtifactName({ kind: 'component', componentId: dependency.componentId }), { optional: true as const }])) : {}
+    const { peerDependencies: peers, peerDependenciesMeta } = artifactPeers(metadata)
     const bin = artifactBin(metadata)
     const expectedManifest: ArtifactManifest = { name, version: metadata.version, ...(Object.keys(peers).length ? { peerDependencies: peers } : {}), ...(Object.keys(peerDependenciesMeta).length ? { peerDependenciesMeta } : {}), ...(bin ? { bin } : {}),
       teamsArtifact: { schemaVersion: 1, releaseFormat: 2, metadata, files: expected } }
@@ -337,10 +301,27 @@ export async function resumeNpmCandidate(config: NpmArtifactRegistry, input: { m
 
 export { options as npmRegistryOptions, checkedNpmArtifactRef as checkNpmArtifactRef }
 
+function artifactPeers(metadata: NpmArtifactMetadata) {
+  const dependencies = metadata.kind === 'component'
+    ? metadata.dependencies.filter(item => !item.host || item.host === releaseHost(metadata.hostApi)) : []
+  const peerDependencies = Object.fromEntries(dependencies.map(item => [npmArtifactName({ kind: 'component', componentId: item.componentId }), item.range]))
+  const peerDependenciesMeta = Object.fromEntries(dependencies.filter(item => item.optional)
+    .map(item => [npmArtifactName({ kind: 'component', componentId: item.componentId }), { optional: true as const }]))
+  return { peerDependencies, peerDependenciesMeta }
+}
+
 function checkedArtifactManifest(manifest: ArtifactManifest, reference: NpmArtifactRef) {
   if (!manifest || manifest.name !== reference.name || manifest.version !== reference.version || manifest.teamsArtifact?.schemaVersion !== 1) throw new Error('downloaded npm artifact identity mismatch')
   const metadata = checkedMetadata(manifest.teamsArtifact.metadata, { allowUnknownDependencyFields: true })
   if (npmArtifactName(metadata) !== reference.name || metadata.version !== reference.version) throw new Error('downloaded component metadata identity mismatch')
+  if (metadata.kind === 'component') {
+    const peers = artifactPeers(metadata)
+    if (!isDeepStrictEqual(manifest.peerDependencies === undefined ? {} : manifest.peerDependencies, peers.peerDependencies)
+      || !isDeepStrictEqual(manifest.peerDependenciesMeta === undefined ? {} : manifest.peerDependenciesMeta, peers.peerDependenciesMeta)
+      || ['dependencies', 'optionalDependencies', 'bundleDependencies', 'bundledDependencies', 'scripts'].some(key => Object.hasOwn(manifest, key))) {
+      throw new Error('npm dependencies do not match frozen release peers')
+    }
+  }
   const expected = manifest.teamsArtifact.files
   if (!Array.isArray(expected) || !expected.length || expected.some(file => !file || typeof file.path !== 'string' || !safePath(file.path) || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isInteger(file.mode) || file.mode < 0 || file.mode > 0o777)
     || new Set(expected.map(file => file.path)).size !== expected.length) throw new Error('invalid npm artifact file inventory')
@@ -351,157 +332,33 @@ function checkedArtifactManifest(manifest: ArtifactManifest, reference: NpmArtif
 
 export async function readNpmInstallationArtifact(config: NpmArtifactRegistry, reference: NpmArtifactRef, maximumBytes: number): Promise<{ metadata: Extract<NpmArtifactMetadata, { kind: 'installation' }>; bytes: Buffer }> {
   return config.observe.run('artifact.npm.fetch', {}, async operation => {
-    const opts = options(config)
-    checkedNpmArtifactRef(reference, opts.registry)
+    const { transport, url } = archiveRequest(config, reference)
     if (!reference.name.startsWith('@icode-teams/installation-')) throw new Error('read-only artifact must be an installation')
     if (!Number.isSafeInteger(maximumBytes) || maximumBytes < 1 || maximumBytes > 8 * 1024 * 1024) throw new Error('installation read requires an explicit byte budget')
     const envelopeBytes = 64 * 1024, maximumPackedBytes = maximumBytes + envelopeBytes
     const abort = new AbortController()
-    let response
+    const source = await installationBody(transport, url, reference.integrity, maximumPackedBytes, abort.signal)
+    const files = new Map<string, Buffer>()
     try {
-      const request: fetchArtifact.FetchOptions & { algorithms: string[]; signal: AbortSignal } = {
-        cache: 'no-store', retry: { retries: 0 }, redirect: 'error', timeout: opts.fetchTimeout,
-        strictSSL: true, maxSockets: 24,
-        noProxy: config.noProxy, integrity: reference.integrity, algorithms: ['sha512'], compress: false,
-        headers: { 'accept-encoding': 'identity', ...(config.token && !config.productionArchive ? { authorization: `Bearer ${config.token}` } : {}) },
-        signal: AbortSignal.any([abort.signal, AbortSignal.timeout(opts.fetchTimeout)]),
-      }
-      response = await fetchArtifact(config.productionArchive ? productionPackageUrl(config.productionArchive, reference) : reference.tarball, request)
+      await visitTar(source, {
+        label: 'npm installation', canonical: true, maxEntries: 4, maxDecodedBytes: maximumPackedBytes,
+        maxExtractedBytes: maximumPackedBytes, maxMetadataBytes: envelopeBytes,
+      }, ({ path, directory, size }) => {
+        if (!safePath(path) || (directory ? !['package', 'package/payload'].includes(path)
+          : path !== 'package/package.json' && !/^package\/payload\/[^/]+$/.test(path))) {
+          throw new Error('invalid npm installation archive member')
+        }
+        if (directory) return
+        if (size > (path === 'package/package.json' ? envelopeBytes : maximumBytes)) throw new Error('npm installation archive exceeds byte budget')
+        const bytes = Buffer.alloc(size)
+        let offset = 0
+        files.set(path, bytes)
+        return chunk => { offset += chunk.copy(bytes, offset) }
+      })
     } catch (error) {
       abort.abort(error)
       throw error
     }
-    const source = response.body as NodeJS.ReadableStream & AsyncIterable<Buffer> & { destroy(): void }
-    if (response.status !== 200) {
-      const error = new Error(`npm installation download failed (${response.status})`)
-      abort.abort(error)
-      source.destroy()
-      throw error
-    }
-    const files = await (async () => {
-      const files = new Map<string, Buffer>(), members = new Set<string>()
-      let failure: Error | undefined, entryBytes = 0, archiveEnded = false
-      let currentPath: string | undefined, currentSize = 0, currentReceived = 0, currentChunks: Buffer[] = []
-      const fail = (error: Error) => { failure ??= error }
-      const parser = new Parser({
-        strict: true,
-        maxMetaEntrySize: envelopeBytes,
-        onwarn: (_code, message) => fail(new Error(message)),
-      })
-      const drainParser = () => {
-        try {
-          for (let event = parser.next(); event && !failure; event = parser.next()) {
-            if (event.type === 'entry') {
-              const entry = event.entry
-              const directory = entry.type === 'Directory'
-              const path = directory && entry.path.endsWith('/') ? entry.path.slice(0, -1) : entry.path
-              if (!safePath(path) || entry.header.path?.includes('\\') || members.has(path)
-                || (directory ? !['package', 'package/payload'].includes(path) || entry.size !== 0
-                  : entry.type !== 'File' || (path !== 'package/package.json' && !/^package\/payload\/[^/]+$/.test(path)))) {
-                fail(new Error('invalid npm installation archive member'))
-                entry.ignore = true
-                continue
-              }
-              entryBytes += entry.size
-              if (!Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > (path === 'package/package.json' ? envelopeBytes : maximumBytes)
-                || entryBytes > maximumPackedBytes) {
-                fail(new Error('npm installation archive exceeds byte budget'))
-                entry.ignore = true
-                continue
-              }
-              members.add(path)
-              if (directory) {
-                entry.ignore = true
-              } else {
-                currentPath = path
-                currentSize = entry.size
-                currentReceived = 0
-                currentChunks = []
-              }
-            } else if (event.type === 'body' && currentPath) {
-              currentReceived += event.data.length
-              if (currentReceived > currentSize) fail(new Error('npm installation entry size mismatch'))
-              else currentChunks.push(Buffer.from(event.data))
-            } else if (event.type === 'entryEnd' && currentPath) {
-              if (currentReceived !== currentSize) fail(new Error('npm installation entry size mismatch'))
-              else files.set(currentPath, Buffer.concat(currentChunks))
-              currentPath = undefined
-              currentChunks = []
-            } else if (event.type === 'end') {
-              archiveEnded = true
-            }
-          }
-        } catch (error) {
-          fail(error instanceof Error ? error : new Error(String(error)))
-        }
-      }
-      let sourceClosed = false, transferError: Error | undefined, budgetError: Error | undefined
-      source.on('error', (error: Error) => { transferError ??= error })
-      async function* packedChunks() {
-        let received = 0
-        try { for await (const chunk of source) {
-          received += chunk.length
-          if (received > maximumPackedBytes) throw budgetError = new Error('npm installation packed archive exceeds byte budget')
-          yield chunk as Buffer
-        } } finally { sourceClosed = true }
-      }
-      const iterator = packedChunks()[Symbol.asyncIterator]()
-      try {
-        let prefix = Buffer.alloc(0)
-        while (prefix.length < 2) {
-          const next = await iterator.next()
-          if (next.done) break
-          prefix = Buffer.concat([prefix, next.value])
-        }
-        const input = Readable.from((async function* () {
-          yield prefix
-          for (;;) { const next = await iterator.next(); if (next.done) return; yield next.value }
-        })())
-        const gzip = prefix[0] === 0x1f && prefix[1] === 0x8b
-        let unpackedBytes = 0, firstBlock = true, remainder: Buffer = Buffer.alloc(0)
-        const consumeBlock = (block: Buffer) => {
-          if (failure) return
-          if (firstBlock) {
-            firstBlock = false
-            if (block[0] === 0x1f && block[1] === 0x8b) {
-              fail(new Error('nested compression is not a tar installation archive'))
-              return
-            }
-          }
-          if (archiveEnded) {
-            if (block.some(byte => byte !== 0)) fail(new Error('unexpected member after npm installation archive end'))
-          } else {
-            parser.push(block)
-            drainParser()
-          }
-        }
-        await pipeline(input, gzip ? createGunzip() : new PassThrough(), async decoded => {
-          for await (const chunk of decoded) {
-            unpackedBytes += chunk.length
-            if (unpackedBytes > maximumPackedBytes) throw budgetError = new Error('npm installation unpacked archive exceeds byte budget')
-            const bytes: Buffer = remainder.length ? Buffer.concat([remainder, chunk]) : chunk
-            let offset = 0
-            for (; offset + 512 <= bytes.length; offset += 512) consumeBlock(bytes.subarray(offset, offset + 512))
-            remainder = bytes.subarray(offset)
-          }
-          if (remainder.length) consumeBlock(remainder)
-          if (!failure) {
-            parser.end()
-            drainParser()
-          }
-        })
-        if (failure) throw failure
-        return files
-      } catch (error) {
-        const cause = budgetError ?? transferError ?? error
-        if (budgetError || !sourceClosed && !transferError) abort.abort(cause)
-        if (!sourceClosed) {
-          try { await iterator.return?.() }
-          catch (cleanup) { throw new AggregateError([cause, cleanup], (cause as Error).message, { cause }) }
-        }
-        throw cause
-      }
-    })()
     const manifestBytes = files.get('package/package.json')
     if (!manifestBytes) throw new Error('npm installation archive is missing package.json')
     const { metadata, expected } = checkedArtifactManifest(JSON.parse(manifestBytes.toString('utf8')), reference)
@@ -546,125 +403,5 @@ export async function fetchNpmArtifact(config: NpmArtifactRegistry, reference: N
       await rm(directory, { recursive: true, force: true })
       throw error
     }
-  })
-}
-
-const pnpmVersion = '11.19.0' as const
-const runFile = promisify(execFile)
-
-export function checkedFrozenNpmLock(value: FrozenNpmLock): void {
-  if (!value || value.schemaVersion !== 1 || !['core', 'service'].includes(value.host) || value.pnpmVersion !== pnpmVersion
-    || !Array.isArray(value.roots) || !value.roots.length || new Set(value.roots.map(ref => ref.name)).size !== value.roots.length
-    || typeof value.lockfile !== 'string' || value.lockfile.length > 16 * 1024 * 1024 || digest(Buffer.from(value.lockfile)) !== value.sha256) throw new Error('invalid frozen pnpm lock')
-  const registry = checkedNpmRegistry(value.roots[0]!.registry)
-  for (const reference of value.roots) checkedNpmArtifactRef(reference, registry)
-}
-
-async function withPnpmRoots<T>(config: NpmArtifactRegistry, host: 'core' | 'service', roots: NpmArtifactRef[], stagingParent: string,
-  action: (directory: string, expected: Map<string, { manifest: ArtifactManifest; metadata: Extract<NpmArtifactMetadata, { kind: 'component' }> }>) => Promise<T>): Promise<T> {
-  const registry = checkedNpmRegistry(config.registry)
-  if (!roots.length || new Set(roots.map(ref => ref.name)).size !== roots.length) throw new Error('pnpm roots must select one exact version per component')
-  await mkdir(stagingParent, { recursive: true })
-  const work = await mkdtemp(join(stagingParent, 'pnpm-prepare-'))
-  const expected = new Map<string, { manifest: ArtifactManifest; metadata: Extract<NpmArtifactMetadata, { kind: 'component' }> }>()
-  try {
-    await forEachReleaseItem(roots, async reference => {
-      checkedNpmArtifactRef(reference, registry)
-      const prepared = await fetchNpmArtifact(config, reference, join(work, 'verified'))
-      const metadata = prepared.metadata
-      if (metadata.kind !== 'component' || releaseHost(metadata.hostApi) !== host) throw new Error('pnpm root does not belong to the requested plugin host')
-      const manifest = JSON.parse(await readFile(join(prepared.directory, 'package.json'), 'utf8')) as ArtifactManifest
-      const peers = Object.fromEntries(metadata.dependencies.filter(dep => !dep.host || dep.host === host)
-        .map(dep => [npmArtifactName({ kind: 'component', componentId: dep.componentId }), dep.range]))
-      if (JSON.stringify(manifest.peerDependencies ?? {}) !== JSON.stringify(peers)) throw new Error('npm peers differ from authored same-host dependencies')
-      const peerMeta = Object.fromEntries(metadata.dependencies.filter(dep => dep.optional && (!dep.host || dep.host === host))
-        .map(dep => [npmArtifactName({ kind: 'component', componentId: dep.componentId }), { optional: true }]))
-      if (JSON.stringify(manifest.peerDependenciesMeta ?? {}) !== JSON.stringify(peerMeta)) throw new Error('npm peer optionality differs from authored dependencies')
-      expected.set(reference.name, { manifest, metadata })
-    }, 8)
-    const selected = new Map([...expected.values()].map(item => [item.metadata.componentId, item.metadata.version]))
-    for (const { metadata } of expected.values()) for (const dependency of metadata.dependencies.filter(dep => !dep.host || dep.host === host)) {
-      const version = selected.get(dependency.componentId)
-      if (version === undefined && dependency.optional) continue
-      if (!dependencySatisfied(version, dependency.range)) throw new Error(`pnpm host conflict: ${metadata.componentId} requires ${dependency.componentId}@${dependency.range}`)
-    }
-    const project = join(work, 'project')
-    await mkdir(project)
-    await writeFile(join(project, 'package.json'), JSON.stringify({ name: `teams-${host}-installation`, private: true, packageManager: `pnpm@${pnpmVersion}`,
-      dependencies: Object.fromEntries(roots.map(ref => [ref.name, ref.version])) }))
-    await writeFile(join(project, 'pnpm-workspace.yaml'), JSON.stringify({
-      minimumReleaseAge: 0,
-    }))
-    const origin = new URL(registry)
-    await writeFile(join(project, '.npmrc'), [
-      `registry=${registry}`, `@icode-teams:registry=${registry}`, 'strict-peer-dependencies=true', 'auto-install-peers=false',
-      'ignore-scripts=true', 'fetch-retries=0', 'manage-package-manager-versions=false', 'package-manager-strict-version=true',
-      ...(config.noProxy ? [`noproxy=${config.noProxy}`] : []),
-      ...(config.token ? [`//${origin.host}${origin.pathname}:_authToken=${config.token}`] : []),
-    ].join('\n') + '\n', { mode: 0o600 })
-    return await action(project, expected)
-  } finally { await rm(work, { recursive: true, force: true }) }
-}
-
-async function runPnpm(config: NpmArtifactRegistry, directory: string, frozen: boolean): Promise<void> {
-  const executable = process.env.ICODE_PNPM_BINARY ?? 'pnpm'
-  const actual = (await runFile(executable, ['--version'], { cwd: directory, timeout: 30_000 })).stdout.trim()
-  if (actual !== pnpmVersion) throw new Error(`pnpm ${pnpmVersion} is required, found ${actual}`)
-  try {
-    await runFile(executable, ['install', '--ignore-scripts', '--store-dir', join(config.cache, 'pnpm-store'), '--cache-dir', join(config.cache, 'pnpm-cache'),
-      ...(frozen ? ['--frozen-lockfile'] : ['--no-frozen-lockfile']), '--reporter=ndjson', '--loglevel=error'],
-      { cwd: directory, timeout: 120_000, maxBuffer: 1024 * 1024, env: { ...process.env, CI: 'true', ...(config.noProxy ? { NO_PROXY: config.noProxy, no_proxy: config.noProxy } : {}) } })
-  } catch (cause) {
-    const failure = cause as { code?: unknown; signal?: unknown; killed?: unknown; stdout?: string; stderr?: string }
-    const detail = typeof failure.code === 'number' ? `exit ${failure.code}` : failure.killed ? 'timed out' : 'process failed'
-    const codes = new Set<string>()
-    for (const line of `${failure.stdout ?? ''}\n${failure.stderr ?? ''}`.split('\n')) {
-      let record
-      try { record = JSON.parse(line) } catch { continue }
-      if (record?.level !== 'error') continue
-      for (const code of [record.code, record.err?.code]) {
-        if (typeof code === 'string' && /^ERR_PNPM_[A-Z0-9_]{1,96}$/.test(code) && codes.size < 3) codes.add(code)
-      }
-    }
-    throw new Error(`pnpm host installation failed (${detail}${codes.size ? `; ${[...codes].join(', ')}` : ''}); staged files were not activated`)
-  }
-}
-
-async function verifyPnpmRoots(directory: string, expected: Map<string, { manifest: ArtifactManifest; metadata: Extract<NpmArtifactMetadata, { kind: 'component' }> }>, host: 'core' | 'service'): Promise<void> {
-  const installed = new Map<string, string>()
-  await forEachReleaseItem([...expected.entries()], async ([name, trusted]) => {
-    const root = join(directory, 'node_modules', name)
-    const actual = JSON.parse(await readFile(join(root, 'package.json'), 'utf8')) as ArtifactManifest
-    if (JSON.stringify(actual) !== JSON.stringify(trusted.manifest)) throw new Error('pnpm installed metadata differs from the frozen npm artifact')
-    const files = await inventory(join(root, 'payload'))
-    if (files.length !== trusted.manifest.teamsArtifact.files.length
-      || files.some(file => !trusted.manifest.teamsArtifact.files.some(item => item.path === file.path && item.sha256 === file.sha256))) throw new Error('pnpm installed payload differs from the frozen npm artifact')
-    installed.set(trusted.metadata.componentId, actual.version)
-  }, 8)
-  for (const { metadata } of expected.values()) for (const dependency of metadata.dependencies.filter(dep => !dep.host || dep.host === host)) {
-    const version = installed.get(dependency.componentId)
-    if (version === undefined && dependency.optional) continue
-    if (!dependencySatisfied(version, dependency.range)) throw new Error('pnpm installed host does not satisfy the frozen dependency ranges')
-  }
-}
-
-export async function createFrozenNpmLock(config: NpmArtifactRegistry, host: 'core' | 'service', roots: NpmArtifactRef[], stagingParent: string): Promise<FrozenNpmLock> {
-  return withPnpmRoots(config, host, roots, stagingParent, async (directory, expected) => {
-    await runPnpm(config, directory, false)
-    await verifyPnpmRoots(directory, expected, host)
-    const lockfile = await readFile(join(directory, 'pnpm-lock.yaml'), 'utf8')
-    const result: FrozenNpmLock = { schemaVersion: 1, host, pnpmVersion, roots, lockfile, sha256: digest(Buffer.from(lockfile)) }
-    checkedFrozenNpmLock(result)
-    return result
-  })
-}
-
-export async function verifyFrozenNpmLock(config: NpmArtifactRegistry, lock: FrozenNpmLock, stagingParent: string): Promise<void> {
-  checkedFrozenNpmLock(lock)
-  await withPnpmRoots(config, lock.host, lock.roots, stagingParent, async (directory, expected) => {
-    await writeFile(join(directory, 'pnpm-lock.yaml'), lock.lockfile)
-    await runPnpm(config, directory, true)
-    await verifyPnpmRoots(directory, expected, lock.host)
-    if (await readFile(join(directory, 'pnpm-lock.yaml'), 'utf8') !== lock.lockfile) throw new Error('pnpm changed a frozen installation lock')
   })
 }

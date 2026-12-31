@@ -102,7 +102,7 @@ flowTest('Control rejects false dependency hosts and freezes unready Service pre
         artifact: 'artifact.json', sha256: sha256(bytes), publisher: 'owner',
         dependencies: componentId === 'consumer' ? [{ componentId: version === '1.0.0' ? 'false-provider' : 'provider', range: compatibleDependencyRange(version), host: 'service' }] : [] }))
     }
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'state.json'), releaseDir, baselineComponents: [], ...archive.options })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'state.json'), releaseDir, baselineComponents: [], ...archive.options })
     const http = controlFlow(flow, () => control!)
     const request = (path: string, body: unknown, credential?: string) => ({ method: 'POST', headers: { 'content-type': 'application/json', ...(credential ? { authorization: `Bearer ${credential}` } : {}) }, body: JSON.stringify(body) })
     const session = await http.request('/api/admin/bootstrap', request('/api/admin/bootstrap', { username: 'review', password: 'correct-horse' }), { status: 201, event: 'control.identity.committed', attributes: { bootstrap: true, users: 1 } }, async (assert: Assertions, response) => {

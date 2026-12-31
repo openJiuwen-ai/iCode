@@ -80,7 +80,7 @@ flowTest('server bootstrap validates the complete dependency set before installi
       const executable = join(root, 'bootstrap-business-plugins.mjs')
       await buildBootstrap(executable)
       const bootstrap = async (...args: string[]) => { await writeDescriptions(); return exec(process.execPath, [executable, ...args], {
-        cwd: root, env: { ...process.env, ICODE_PLUGIN_POLICY: JSON.stringify({ defaults: [], disabled: [], config: {} }), ICODE_BUSINESS_MANAGEMENT_URL: app.url, ICODE_BUSINESS_TOKEN: 'management' },
+        cwd: root, env: { ...process.env, ICODE_PLUGIN_POLICY: JSON.stringify({ disabled: [], config: {} }), ICODE_BUSINESS_MANAGEMENT_URL: app.url, ICODE_BUSINESS_TOKEN: 'management' },
       }) }
       const management = { authorization: 'Bearer management' }
       await assert.rejects(bootstrap(), /requires team-groups-server/)
@@ -214,7 +214,7 @@ flowTest('full server reinstall replaces obsolete default declarations and resto
     await writeFile(key, randomBytes(32).toString('base64url'), { mode: 0o600 }); await writeFile(token, 'private-token', { mode: 0o600 })
     await writeFile(join(controlData, 'identity.json'), 'original identity')
     const initial = await payload('1.0.0')
-    await prepareBootstrapCandidates(initial, businessData, { defaults: [], disabled: [], config: {} }); await start()
+    await prepareBootstrapCandidates(initial, businessData, { disabled: [], config: {} }); await start()
     const originalOwner = await requestJson<{ accessToken: string }>(url + '/business/account-access-server/call', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ input: { action: 'register', username: 'retained-owner', password: 'retained-password' } }) })
     await writeFile(join(root, 'session'), originalOwner.accessToken)
     await stop()
@@ -236,7 +236,7 @@ flowTest('full server reinstall replaces obsolete default declarations and resto
     }
     await writeFile(join(businessData, 'server-components/active.json'), JSON.stringify(oldIds.map(componentId => ({ componentId, version: '0.0.3-test.3', previousVersion: '0.0.3-test.3' }))))
     await writeFile(join(root, 'old-compose.yaml'), compose)
-    await writeFile(config, [`ICODE_PLUGIN_POLICY={"defaults":[],"disabled":[],"config":{}}`, `ICODE_DEPLOYMENT_ENVIRONMENT=test`, `ICODE_STATE_ROOT=${state}`, `ICODE_COMPOSE_FILE=${join(root, 'old-compose.yaml')}`,
+    await writeFile(config, [`ICODE_PLUGIN_POLICY={"disabled":[],"config":{}}`, `ICODE_DEPLOYMENT_ENVIRONMENT=test`, `ICODE_STATE_ROOT=${state}`, `ICODE_COMPOSE_FILE=${join(root, 'old-compose.yaml')}`,
       `ICODE_DEPLOYMENT_ROOT=${deploymentRoot}`, `ICODE_TEAMS_IMAGE=example/teams@sha256:${'a'.repeat(64)}`,
       `ICODE_CONTROL_BIND_PORT=46830`, `ICODE_BUSINESS_BIND_PORT=${port}`, `ICODE_CONTROL_MEMORY_LIMIT=256m`, `ICODE_BUSINESS_MEMORY_LIMIT=320m`,
       `ICODE_ARTIFACT_ARCHIVE_ORIGIN=https://archive.example.invalid`, `ICODE_CHRYS_ARCHIVE_ORIGIN=https://archive.example.invalid`,

@@ -5,9 +5,8 @@ import { commandSearchContributionPoint, uiMonogramFor, type CommandSearchItem, 
 import { readyUiState, type UiExtensionsDeclaration, type UiPluginConfig, type UiStateOwner, type UiStateRef } from '@icode-teams/plugin-sdk/ui/state'
 import { AccountBoundUiError, accountBoundUiCall, accountIdentityState } from '../../../../../foundation/account-access/src/contract.js'
 import { teamSelectionState, type TeamSelectionSnapshot } from '../../../../../foundation/team-groups/src/contract.js'
-import { projectSelectionState, type ProjectSelectionSnapshot } from '@icode-teams/plugin-sdk/foundation/workspace'
+import { projectAssistantPage, projectSelectionState, type ProjectSelectionSnapshot } from '@icode-teams/plugin-sdk/foundation/workspace'
 import { liveAccess, liveProject } from './project-live-client.js'
-import { projectAssistantPage } from '@icode-teams/plugin-sdk/foundation/assistant'
 import { projectAssistant } from './assistant-page.js'
 
 export const projectCommandSearchState: UiStateRef<CommandSearchSnapshot, never> = { id: 'project-management.command-search', version: 1 }

@@ -6,9 +6,18 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { build } from 'esbuild'
+import { testGate } from '../../../../engineering/testing/async.js'
 import { caseTest, checkpoint, flowTest, type Assertions } from '../../../../engineering/testing/flow-test.js'
 import { observedOperation, observedTestContext } from '../../../../engineering/testing/observed-operation-flow.js'
-import { launchTestBrowser, selectAntdOption, waitForAntdOverlayHidden } from '../../../../engineering/testing/browser.js'
+import {
+  assertLocatorChecked,
+  assertLocatorCount,
+  assertLocatorDisabled,
+  assertLocatorInnerText,
+  launchTestBrowser,
+  selectAntdOption,
+  waitForAntdOverlayHidden,
+} from '../../../../engineering/testing/browser.js'
 import { createPluginIsolationObservation } from '../../../../observability/telemetry/src/adapters/plugin-isolation.js'
 import { BundleHost } from '../../../../framework/client/plugins/src/bundle-host.js'
 import { createClientInstallationServices } from '../../../../framework/client/plugins/src/installation-services.js'
@@ -30,7 +39,9 @@ import {
   externalRecordsResponseTooLarge,
   extractRecordKeyFromLink,
   formatExternalMaterialTitle,
+  type ExternalAuthSource,
   type ExternalRecordDetail,
+  type ExternalRecordListResult,
   type ExternalSourceDescriptor,
 } from '../../../../framework/shared/plugin-contracts/external-records.js'
 import {
@@ -44,7 +55,7 @@ import {
   type ExternalProviderStatus,
 } from '../../../domain/enterprise-connections/src/client/external-records-commands.js'
 import { createExternalDataSourceHub } from '../../../domain/enterprise-connections/src/client/external-records-hub.js'
-import { buildTaskExternalSourceProjection, normalizeTaskMaterialLinkUrl, sanitizeTaskMaterialTitle } from '@icode-teams/plugin-sdk/ui/workspace'
+import { buildTaskExternalSourceProjection, normalizeTaskMaterialLinkUrl, sanitizeTaskMaterialTitle, type TaskExternalImportCandidate, type TaskExternalRecordsInput } from '@icode-teams/plugin-sdk/ui/workspace'
 
 const identityA: ClientRequestIdentity = { contractVersion: 1, subject: 'alice', serviceBindingId: `sha256:${'a'.repeat(64)}` }
 const identityB: ClientRequestIdentity = { contractVersion: 1, subject: 'bob', serviceBindingId: `sha256:${'a'.repeat(64)}` }
@@ -201,7 +212,7 @@ caseTest('ExternalDataSourceHub handles capability discovery, TTL caching, ident
         const key = String(input.key)
         if (key === 'BUG202600000404') throw externalRecordNotFound(key)
         if (key === 'BUG202600000401') return { state: 'login-required', sourceKey: String(input.sourceKey) }
-        return { state: 'ok', item: sampleDetail(key, { title: `${target}:${key}` }) }
+        return { state: 'ok', item: sampleDetail(key, { title: `${target}:${input.sourceKey}:${key}` }) }
       }
       if (input.action === 'datasource.items.list') {
         if (input.pageSize === 200) throw externalRecordsResponseTooLarge()
@@ -264,6 +275,20 @@ caseTest('ExternalDataSourceHub handles capability discovery, TTL caching, ident
   checkpoint.equal(f1.state, 'ok')
   checkpoint.equal(f2.state, 'ok')
   checkpoint.equal(calls.length, beforeFlight + 1)
+
+  const beforeSources = calls.length
+  const sources = ['prod', 'prod:west']
+  const details = await Promise.all(sources.map(sourceKey =>
+    hub.execute({ action: 'datasource.items.get', providerId: 'tracker-a', sourceKey, key: 'BUG42' }, identityA)))
+  checkpoint.equal(calls.length, beforeSources + 2)
+  for (const [index, sourceKey] of sources.entries()) {
+    const detail = details[index]!
+    checkpoint.equal(detail.state, 'ok')
+    checkpoint.equal(detail.item.title, `tracker-a:${sourceKey}:BUG42`)
+    const batch = await hub.execute({ action: 'datasource.items.batch-get', providerId: 'tracker-a', sourceKey, keys: ['BUG42'] }, identityA)
+    checkpoint.deepEqual(batch, { state: 'ok', results: [{ status: 'ok', key: 'BUG42', item: detail.item }] })
+  }
+  checkpoint.equal(calls.length, beforeSources + 2)
 
   clock += 180_001
   const beforeExpired = calls.length
@@ -492,6 +517,11 @@ async function externalRecordsUiFixture(options: {
   providers?: ExternalProviderStatus[]
   authenticated?: boolean
   readonly?: boolean
+  projectImport?: {
+    sources: ExternalAuthSource[]
+    existingSources?: TaskExternalRecordsInput['existingSources']
+    list(sourceKey: string, pageIndex: number): ExternalRecordListResult | { error: string }
+  }
   links?: Array<{ materialId: string; title: string; url: string; author: string; at: string; removable?: boolean }>
 } = {}) {
   cachedExternalUiBundle ??= build({
@@ -513,7 +543,12 @@ async function externalRecordsUiFixture(options: {
             ...browserObservation,
             async tracedJson(name, url, init) {
               const answer = await browserObservation.tracedJson(name, url, init);
-              if (JSON.parse(init.body).action === 'datasource.providers') globalThis.__providersRead = answer.value.result.providers.length;
+              const command = JSON.parse(init.body);
+              if (command.action === 'datasource.providers') globalThis.__providersRead = answer.value.result.providers.length;
+              if (command.action === 'datasource.items.list' && globalThis.__holdList) {
+                await globalThis.__holdList(command.sourceKey);
+                globalThis.__releasedSource = command.sourceKey;
+              }
               return answer;
             },
           },
@@ -527,7 +562,8 @@ async function externalRecordsUiFixture(options: {
           appearance: { mode: () => 'light', subscribe: () => () => {} },
           regionInput: {
             schema: 'task-external-records-v1', requestIdentity: config.identity, projectId: 'project-a', teamId: 'team-a',
-            taskId: 'task-1', readonly: config.readonly, links: config.links,
+            taskId: config.mode === 'project-import' ? '' : 'task-1', readonly: config.readonly, links: config.links,
+            mode: config.mode, existingSources: config.existingSources,
           },
           emitIntent: intent => { document.getElementById('intent').textContent = JSON.stringify(intent); },
         };
@@ -564,6 +600,19 @@ async function externalRecordsUiFixture(options: {
           let result: unknown
           if (action === 'datasource.providers') {
             result = { providers }
+          } else if (action === 'datasource.sources' && options.projectImport) {
+            result = { state: 'ok', sources: options.projectImport.sources }
+          } else if (action === 'datasource.items.list' && options.projectImport) {
+            const command = checkedExternalRecordsCommand(body)
+            if (command.action !== 'datasource.items.list' || command.providerId !== 'tracker-a' || !command.pageIndex || !command.pageSize) {
+              throw new Error('unexpected project import query')
+            }
+            const answer = options.projectImport.list(command.sourceKey, command.pageIndex)
+            if ('error' in answer) {
+              response.writeHead(502, { 'content-type': 'application/json' }).end(JSON.stringify(answer))
+              return
+            }
+            result = checkedExternalRecordListResponse(answer, command.pageIndex, command.pageSize, command.sourceKey)
           } else if (action === 'datasource.sources') {
             result = { state: 'ok', sources: [{ key: 'prod', name: '生产源', status: authenticated ? 'authenticated' : 'anonymous' }] }
           } else if (action === 'datasource.items.batch-get') {
@@ -632,6 +681,8 @@ async function externalRecordsUiFixture(options: {
   const hash = encodeURIComponent(JSON.stringify({
     identity: identityA,
     readonly: options.readonly ?? false,
+    mode: options.projectImport ? 'project-import' : undefined,
+    existingSources: options.projectImport?.existingSources,
     links: options.links ?? [],
   }))
   return {
@@ -648,6 +699,189 @@ async function externalRecordsUiFixture(options: {
     },
   }
 }
+
+function projectImportFixture() {
+  const sources = [
+    { key: 'prod', name: '一号源', status: 'authenticated' },
+    { key: 'prod:west', name: '二号源', status: 'authenticated' },
+  ]
+  return {
+    sources,
+    existingSources: [
+      { identityKey: JSON.stringify(['tracker-a', 'prod', 'BUG43']), taskId: 'linked', title: '已导入' },
+      { identityKey: JSON.stringify(['tracker-a', 'prod', 'west:BUG42']), taskId: 'other', title: '含分隔符的编号' },
+    ],
+    list(sourceKey: string, pageIndex: number): ExternalRecordListResult | { error: string } {
+      const source = sources.find(item => item.key === sourceKey)
+      if (source?.status !== 'authenticated') throw new Error(`unexpected source ${sourceKey}`)
+      const first = pageIndex === 1
+      const key = first ? 'BUG42' : 'BUG43'
+      const id = (sourceKey === 'prod' ? 40 : 80) + pageIndex
+      const item = { key, title: `${source.name} ${key}`, url: `https://records.example.internal/item/${id}` }
+      return { state: 'ok', page: { pageIndex, pageSize: 20, items: [item], hasMore: first } }
+    },
+  }
+}
+
+caseTest('project import rejects stale rows after a source error and binds single and cross-page imports to the successful retry', {
+  category: 'unit',
+  reason: 'Exercises the mounted project-import region and SDK projection with controlled datasource responses and captured intents.',
+}, async t => {
+  const projectImport = projectImportFixture()
+  const list = projectImport.list
+  let fail = true
+  projectImport.list = (key, index) => key === 'prod:west' && fail ? { error: '查询二号源失败' } : list(key, index)
+  const fixture = await externalRecordsUiFixture({ projectImport })
+  t.after(() => fixture.close())
+  const { page } = fixture
+  await page.goto(fixture.url)
+  const source = page.getByRole('combobox', { name: '缺陷工单鉴权源' })
+  const batch = page.getByRole('button', { name: /^导入为任务/ }).first()
+  const row = (title: string) => page.getByRole('row').filter({ hasText: title })
+  await row('一号源 BUG42').getByRole('checkbox').check()
+  await page.getByRole('button', { name: '导入为任务 (1)' }).waitFor()
+  await selectAntdOption(page, source, '二号源')
+  await page.getByText('查询二号源失败').waitFor()
+  await assertLocatorDisabled(batch, true)
+  await assertLocatorCount(page.getByRole('row').getByRole('button'), 0)
+  await assertLocatorCount(row('一号源 BUG42'), 0)
+  await assertLocatorInnerText(page.locator('#intent'), '')
+
+  fail = false
+  await page.getByRole('button', { name: /刷\s*新/ }).click()
+  const second = row('二号源 BUG42')
+  await second.getByRole('button', { name: '导入为任务' }).click()
+  const imports = async () => {
+    const intent = JSON.parse(await page.locator('#intent').innerText()) as { type: string; items: TaskExternalImportCandidate[] }
+    checkpoint.equal(intent.type, 'task.external.import')
+    return intent.items.map(({ title, externalSource: { identityKey, url } }) => ({ title, identityKey, url }))
+  }
+  const expected = { title: '二号源 BUG42', identityKey: '["tracker-a","prod:west","BUG42"]', url: 'https://records.example.internal/item/81' }
+  checkpoint.deepEqual(await imports(), [expected])
+  await second.getByRole('checkbox').check()
+  await page.getByRole('button', { name: '下一页' }).click()
+  await row('二号源 BUG43').getByRole('checkbox').check()
+  await page.getByRole('button', { name: '导入为任务 (2)' }).click()
+  checkpoint.deepEqual(await imports(), [
+    expected,
+    { title: '二号源 BUG43', identityKey: '["tracker-a","prod:west","BUG43"]', url: 'https://records.example.internal/item/82' },
+  ])
+  await selectAntdOption(page, source, '一号源')
+  await row('一号源 BUG42').waitFor()
+  await page.getByRole('button', { name: '下一页' }).click()
+  await row('一号源 BUG43').getByRole('button', { name: '查看任务' }).click()
+  checkpoint.deepEqual(JSON.parse(await page.locator('#intent').innerText()), { type: 'task.external.open', taskId: 'linked' })
+  checkpoint.deepEqual(fixture.errors, [])
+})
+
+caseTest('project import drops a delayed list across a round trip and requires fresh results even on return to the same key', {
+  category: 'unit',
+  reason: 'Pauses already-read responses at the UI transport boundary to exercise source changes independently of network cancellation.',
+}, async t => {
+  const projectImport = projectImportFixture()
+  const fixture = await externalRecordsUiFixture({ projectImport })
+  t.after(() => fixture.close())
+  const { page } = fixture
+  await page.goto(fixture.url)
+  await page.getByRole('row', { name: /一号源 BUG42/ }).getByRole('checkbox').check()
+  const source = page.getByRole('combobox', { name: '缺陷工单鉴权源' })
+  const old = testGate(t, 'second source response')
+  const fresh = testGate(t, 'return to first source')
+  await page.exposeFunction('__holdList', (key: string) => key === 'prod' ? fresh.enter() : old.enter())
+  await selectAntdOption(page, source, '二号源')
+  await old.entered
+  const rows = page.getByRole('row').filter({ hasText: 'BUG42' })
+  await assertLocatorCount(rows, 0)
+  await selectAntdOption(page, source, '一号源')
+  await fresh.entered
+  await assertLocatorCount(rows, 0)
+  fresh.release()
+  await page.getByText('一号源 BUG42').waitFor()
+  old.release()
+  await page.waitForFunction('globalThis.__releasedSource === "prod:west"')
+  await assertLocatorChecked(rows.getByRole('checkbox'), false)
+  await assertLocatorDisabled(page.getByRole('button', { name: /^导入为任务/ }).first(), true)
+  await rows.getByRole('button', { name: '导入为任务' }).click()
+  const { items } = JSON.parse(await page.locator('#intent').innerText())
+  checkpoint.equal(items[0].externalSource.identityKey, '["tracker-a","prod","BUG42"]')
+  checkpoint.equal(items[0].externalSource.url, 'https://records.example.internal/item/41')
+  checkpoint.deepEqual(fixture.errors, [])
+})
+
+caseTest('project import clears selection on automatic source replacement even when no list can be requested', {
+  category: 'unit',
+  reason: 'Checks source discovery, login gating and recovery through the production region refresh listener.',
+}, async t => {
+  const projectImport = projectImportFixture()
+  const fixture = await externalRecordsUiFixture({ projectImport })
+  t.after(() => fixture.close())
+  const { page } = fixture
+  await page.goto(fixture.url)
+  await page.getByRole('row', { name: /一号源 BUG42/ }).getByRole('checkbox').check()
+  await page.getByRole('button', { name: '导入为任务 (1)' }).waitFor()
+  projectImport.sources.shift()
+  projectImport.sources[0]!.status = 'expired'
+  await page.evaluate('globalThis.__notifyExternalRecordsRefresh()')
+  await page.getByText(/prod:west.*未登录/).waitFor()
+  const lists = () => fixture.calls.filter(entry => entry.action === 'datasource.items.list').map(entry => entry.body.sourceKey)
+  checkpoint.deepEqual(lists(), ['prod'])
+  await assertLocatorDisabled(page.getByRole('button', { name: /^导入为任务/ }).first(), true)
+  projectImport.sources[0]!.status = 'authenticated'
+  await page.getByRole('button', { name: '重新加载' }).click()
+  const row = page.getByRole('row', { name: /二号源 BUG42/ })
+  await row.waitFor()
+  checkpoint.deepEqual(lists(), ['prod', 'prod:west'])
+  await assertLocatorChecked(row.getByRole('checkbox'), false)
+  await assertLocatorInnerText(page.locator('#intent'), '')
+  checkpoint.deepEqual(fixture.errors, [])
+})
+
+caseTest('project import forgets a login challenge when discovery switches to a different authenticated source', {
+  category: 'unit',
+  reason: 'Exercises the provider refresh path without a manual source selection or a retry against the removed source.',
+}, async t => {
+  const projectImport = projectImportFixture()
+  const list = projectImport.list
+  projectImport.list = (key, index) => key === 'prod' ? { state: 'login-required', sourceKey: key } : list(key, index)
+  const fixture = await externalRecordsUiFixture({ projectImport })
+  t.after(() => fixture.close())
+  const { page } = fixture
+  await page.goto(fixture.url)
+  await page.getByText(/prod.*未登录/).waitFor()
+  projectImport.sources.shift()
+  await page.evaluate('globalThis.__notifyExternalRecordsRefresh()')
+  await page.getByRole('combobox', { name: '缺陷工单鉴权源' }).waitFor({ state: 'detached' })
+  await assertLocatorCount(page.getByText(/prod.*未登录/), 0)
+  await page.getByText('二号源 BUG42').waitFor()
+  checkpoint.deepEqual(fixture.calls.filter(entry => entry.action === 'datasource.items.list').map(entry => entry.body.sourceKey), ['prod', 'prod:west'])
+  checkpoint.deepEqual(fixture.errors, [])
+})
+
+caseTest('project import disables a checked batch on discovery failure and refreshes the source list before retrying', {
+  category: 'unit',
+  reason: 'Holds the authenticated source list unavailable independently of the records endpoint, then recovers with a different source.',
+}, async t => {
+  const projectImport = projectImportFixture()
+  const fixture = await externalRecordsUiFixture({ projectImport })
+  t.after(() => fixture.close())
+  const { page } = fixture
+  await page.goto(fixture.url)
+  await page.getByRole('row', { name: /一号源 BUG42/ }).getByRole('checkbox').check()
+  await page.getByRole('button', { name: '导入为任务 (1)' }).waitFor()
+  const endpoint = '**/api/bundles/enterprise-connections/call-bound'
+  await page.route(endpoint, route => route.request().postDataJSON().action === 'datasource.sources'
+    ? route.fulfill({ status: 502, json: { error: '读取鉴权源失败' } })
+    : route.continue())
+  await page.evaluate('globalThis.__notifyExternalRecordsRefresh()')
+  await page.getByText('读取鉴权源失败').waitFor()
+  await assertLocatorDisabled(page.getByRole('button', { name: /^导入为任务/ }).first(), true)
+  await page.unroute(endpoint)
+  projectImport.sources.shift()
+  await page.getByRole('button', { name: /刷\s*新/ }).click()
+  await page.getByText('二号源 BUG42').waitFor()
+  checkpoint.deepEqual(fixture.calls.filter(entry => entry.action === 'datasource.items.list').map(entry => entry.body.sourceKey), ['prod', 'prod:west'])
+  checkpoint.deepEqual(fixture.errors, [])
+})
 
 caseTest('task external-records UI panel stays silent when empty, recovers on refresh, lazy-loads dynamic sections, links items and clears on account switch', {
   category: 'unit',

@@ -21,14 +21,13 @@ interface ScheduleEntry {
   source: 'manifest' | 'dynamic'
   spec: PluginScheduleDeclaration
   timer?: NodeJS.Timeout
-  running: boolean
-  inFlight?: Promise<void>
 }
 
 export type ScheduleDispatcher = (pluginId: string, input: { action: string; scheduleId: string; payload?: unknown }) => Promise<unknown>
 
 export class PluginScheduler {
   private readonly entries = new Map<string, ScheduleEntry>()
+  private readonly inFlight = new Map<string, { pluginId: string; done: Promise<void> }>()
   private readonly persistedDynamic = new Map<string, PluginScheduleDeclaration[]>()
   private readonly paused = new Set<string>()
   private persistChain: Promise<void> = Promise.resolve()
@@ -122,7 +121,6 @@ export class PluginScheduler {
         pluginId,
         source: 'dynamic',
         spec: structuredClone(spec),
-        running: false,
       }
       this.entries.set(key, entry)
       this.arm(entry, true)
@@ -169,7 +167,7 @@ export class PluginScheduler {
         if (existing.timer) clearTimeout(existing.timer)
         this.entries.delete(key)
       }
-      const entry: ScheduleEntry = { key, pluginId, source: 'manifest', spec, running: false }
+      const entry: ScheduleEntry = { key, pluginId, source: 'manifest', spec }
       this.entries.set(key, entry)
       this.arm(entry, true)
     }
@@ -188,14 +186,7 @@ export class PluginScheduler {
       throw new Error(`plugin ${pluginId} exceeded maximum schedule count (${MAX_SCHEDULES_PER_PLUGIN})`)
     }
     if (existing?.timer) clearTimeout(existing.timer)
-    const entry: ScheduleEntry = {
-      key,
-      pluginId,
-      source: 'dynamic',
-      spec,
-      running: existing?.running ?? false,
-      inFlight: existing?.inFlight,
-    }
+    const entry: ScheduleEntry = { key, pluginId, source: 'dynamic', spec }
     this.entries.set(key, entry)
     this.syncPersistedForPlugin(pluginId)
     this.arm(entry, true)
@@ -243,25 +234,24 @@ export class PluginScheduler {
 
   async drainPlugin(pluginId: string, timeoutMs: number): Promise<void> {
     const active: Promise<void>[] = []
-    for (const entry of this.entries.values()) {
-      if (entry.pluginId === pluginId && entry.inFlight) active.push(entry.inFlight)
+    for (const run of this.inFlight.values()) {
+      if (run.pluginId === pluginId) active.push(run.done)
     }
     if (!active.length) return
-    await within(Promise.allSettled(active).then(() => {}), timeoutMs, `plugin ${pluginId} schedule drain`)
+    await within(Promise.all(active), timeoutMs, `plugin ${pluginId} schedule drain`)
   }
 
   async close(timeoutMs: number): Promise<void> {
     this.closing = true
-    const active: Promise<void>[] = []
     for (const entry of this.entries.values()) {
       if (entry.timer) {
         clearTimeout(entry.timer)
         entry.timer = undefined
       }
-      if (entry.inFlight) active.push(entry.inFlight)
     }
+    const active = [...this.inFlight.values()].map(run => run.done)
     if (active.length) {
-      await within(Promise.allSettled(active).then(() => {}), timeoutMs, 'plugin scheduler shutdown')
+      await within(Promise.all(active), timeoutMs, 'plugin scheduler shutdown')
     }
     await within(this.persistChain, timeoutMs, 'plugin scheduler persistence drain')
     this.entries.clear()
@@ -317,7 +307,7 @@ export class PluginScheduler {
         this.arm(entry, false)
         return
       }
-      if (entry.running) {
+      if (this.inFlight.has(entry.key)) {
         this.context.observe?.event('plugin.schedule.skipped', {
           componentId: entry.pluginId,
           'schedule.id': entry.spec.id,
@@ -326,17 +316,15 @@ export class PluginScheduler {
         this.arm(entry, false)
         return
       }
-      entry.running = true
       this.arm(entry, false)
-      const run = this.runEntry(entry).finally(() => {
-        entry.running = false
-        if (entry.inFlight === run) entry.inFlight = undefined
-      })
-      entry.inFlight = run
+      void this.runEntry(entry)
     })
   }
 
   private async runEntry(entry: ScheduleEntry): Promise<void> {
+    let finish!: () => void
+    const done = new Promise<void>(resolve => { finish = resolve })
+    this.inFlight.set(entry.key, { pluginId: entry.pluginId, done })
     try {
       await otelContext.with(ROOT_CONTEXT, () => this.context.observe.run('plugin.schedule.trigger', {
         componentId: entry.pluginId,
@@ -358,6 +346,9 @@ export class PluginScheduler {
         scheduleId: entry.spec.id,
         error,
       })
+    } finally {
+      this.inFlight.delete(entry.key)
+      finish()
     }
   }
 }

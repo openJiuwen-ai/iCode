@@ -64,7 +64,7 @@ function remoteOperation(flow: Parameters<typeof processTrace>[0], records: Tele
 
 caseTest('remote flush reports actual rejected export without failing the Core operation', { category: 'trace-contract', reason: 'Runs the remote command against a rejecting OTLP receiver.' }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'icode-remote-flush-'))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json') })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json') })
   let core: Awaited<ReturnType<typeof startCore>> | undefined
   let daemon: DaemonRuntime | undefined
   let rejected = 0
@@ -124,7 +124,7 @@ flowTest('Core executes normal operations while Daemon remembers recovery result
   const dataFile = join(root, 'server.json')
   const dataDir = join(root, 'node')
   const corePort = 20_000 + process.pid % 10_000
-  let app: TeamsServer | undefined = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+  let app: TeamsServer | undefined = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
   let daemon: DaemonRuntime | undefined
   const records: TelemetryRecord[] = []
   const observed = remoteOperation(flow, records, { name: 'daemon.remote-operation', componentId: 'client-daemon', event: 'daemon.remote-operation.result', kind: 'restart-core', status: 'succeeded' })
@@ -202,7 +202,7 @@ flowTest('Core executes normal operations while Daemon remembers recovery result
     delete replay.result
     await writeFile(dataFile, JSON.stringify(store, null, 2))
 
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
     daemon = await startDaemon(options())
     const replayed = (await completed(restart.id)).find(value => value.id === restart.id)!
     checkpoint.equal(replayed.status, 'succeeded')
@@ -245,7 +245,7 @@ for (const restart of [false, true]) flowTest(`Core preserves operation replay p
   const root = await mkdtemp(join(tmpdir(), 'icode-operation-final-commit-'))
   const dataDir = join(root, 'node')
   const blocked = join(dataDir, `core-operations.json.tmp-${process.pid}`)
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'server.json') })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'server.json') })
   let executions = 0
   let management: { state: () => { error?: string }; close: () => Promise<void> } | undefined
   const records: TelemetryRecord[] = []
@@ -325,7 +325,7 @@ flowTest('Control commits one operation outcome and acknowledges only identical 
   const root = await mkdtemp(join(tmpdir(), 'icode-operation-result-'))
   const dataFile = join(root, 'server.json')
   const records: TelemetryRecord[] = []
-  let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, observationEnabled: true, recordTelemetry: record => { records.push(record) } })
+  let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, observationEnabled: true, recordTelemetry: record => { records.push(record) } })
   const observed = remoteOperation(flow, records, { name: 'control.operation.result', componentId: 'teams-server', event: 'control.operation.result.committed', status: 'succeeded' })
   await observed.checkpoint('result', async (checkpoint: Assertions) => {
   const post = (path: string, body: unknown, credential?: string) => fetch(`${app.url}${path}`, {
@@ -360,7 +360,7 @@ flowTest('Control commits one operation outcome and acknowledges only identical 
     checkpoint.equal(await readFile(dataFile, 'utf8'), committed)
     await rm(`${dataFile}.tmp`, { recursive: true })
     await app.close()
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, observationEnabled: true, recordTelemetry: record => { records.push(record) } })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, observationEnabled: true, recordTelemetry: record => { records.push(record) } })
     checkpoint.equal((await post(path, retry, node.credential)).status, 200)
     checkpoint.equal((await post(path, { status: 'failed', error: 'late overwrite' }, node.credential)).status, 409)
     checkpoint.equal(await readFile(dataFile, 'utf8'), committed, 'replay cannot rewrite outcome or completion time after restart')
@@ -374,7 +374,7 @@ flowTest('Control commits one operation outcome and acknowledges only identical 
 
 flowTest('remote diagnose returns bounded redacted log evidence and collection health from the running Core', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-diagnose-evidence-'))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json') })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json') })
   let core: Awaited<ReturnType<typeof startCore>> | undefined
   let daemon: DaemonRuntime | undefined
   const records: TelemetryRecord[] = []
@@ -442,7 +442,7 @@ flowTest('real Runner startup stderr reaches Control through Daemon without losi
     assert.equal(events.filter(record => record.phase === 'started').length, 1)
     runner.kill('SIGTERM')
     await runnerClosed
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json') })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json') })
     const post = <T>(path: string, body: unknown, token?: string) => requestJson<T>(`${app!.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) })
     const session = await post<Session>('/api/admin/bootstrap', { username: 'runner-owner', password: 'correct-horse-password' })
     const node = await post<NodeRegistration>('/api/nodes/register', { hostname: 'runner-node', platform: process.platform }, session.accessToken)
@@ -558,7 +558,7 @@ caseTest('collect-logs end-to-end uploads via Daemon and standalone Core to FsSt
   const storageRoot = join(root, 'object-store')
   const dataFile = join(root, 'control.json')
   const app = await createTeamsServer({
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     dataFile,
     objectStorage: {
       schemaVersion: 1,
@@ -576,7 +576,7 @@ caseTest('collect-logs end-to-end uploads via Daemon and standalone Core to FsSt
     },
   })
   const unconfiguredApp = await createTeamsServer({
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     dataFile: join(root, 'unconfigured.json'),
   })
   let daemon: DaemonRuntime | undefined
@@ -796,7 +796,7 @@ caseTest('collect-remote-logs pulls attached headless logs via Daemon + Gateway 
   })
 
   app = await createTeamsServer({
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     dataFile,
     businessUrl: `http://127.0.0.1:${businessPort}`,
     businessToken: 'test-business-token',

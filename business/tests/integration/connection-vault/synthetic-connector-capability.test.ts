@@ -9,7 +9,6 @@ import { Pool } from 'pg'
 import {
   CONNECTION_CONNECTOR_EXTENSION_POINT,
   CONNECTION_CONNECTOR_SPI_VERSION,
-  ConnectorRegistry,
   checkedCommand,
   checkedConnection,
   checkedConnectionTest,
@@ -27,6 +26,7 @@ import {
   type ConnectorSourceSummary,
   type ConnectorSpiCommand,
 } from '@icode-teams/plugin-sdk/foundation/connection-vault'
+import { ConnectorRegistry } from '../../../foundation/scm-platform/src/service/connector-registry.js'
 import { createExtensionRegistry } from '../../../../framework/shared/plugin-contracts/extensions.js'
 import type { PluginDatabase, PluginDatabaseTransaction, PluginQueryResult } from '../../../../framework/shared/plugin-contracts/server-service.js'
 import { caseTest, checkpoint } from '../../../../engineering/testing/flow-test.js'

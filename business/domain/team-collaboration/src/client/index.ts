@@ -11,6 +11,7 @@ import { resolveTaskAssistantScope } from './assistant-scope.js'
 import type { ICodeEntryCommand, ICodeEntryPreviewCommand, ICodeRecentSessionsCommand, ICodeAssociatedSessionsCommand } from '../../contracts/icode-entry.js'
 import { hasSessionManagementPlugin, isTaskSessionAction, taskSessionAction } from './task-session.js'
 import { withProgressSession } from '@icode-teams/plugin-sdk/foundation/agent-runtime/progress-session'
+import { progressScope } from './progress-scope.js'
 import { taskMaterialCliCall } from './task-materials.js'
 import { executeTaskExtensionCli } from './task-extension-cli.js'
 import { taskSourceCliCall } from './task-sources.js'
@@ -335,10 +336,10 @@ export default function teamCollaboration(ctx: Context, config: ClientPluginConf
         return { subject, serviceBinding: new URL(config.businessUrl).href }
       }
       if (isProjectWorkLaunch(input)) { if (!callPlugin) throw new Error('Agent management is unavailable'); return projectWorkLaunch(input, callPlugin, command => forward(callPlugin, command), config) }
-      if (isProjectWorkCli(input)) { if (!callPlugin) throw new Error('Client call unavailable'); return withProgressSession(input, config.businessUrl, callPlugin, (value, observe) => executeProjectWorkCli(value, (command, invocation) => { observe(command); return extensionForward(command, invocation) })) }
+      if (isProjectWorkCli(input)) { if (!callPlugin) throw new Error('Client call unavailable'); return withProgressSession(input, config.businessUrl, callPlugin, (value, observe) => executeProjectWorkCli(value, (command, invocation) => { observe(command); return extensionForward(command, invocation) }), progressScope) }
       if (isProjectWorkCommand(input)) return forward(callPlugin, checkedProjectWorkCommand(input))
       if (isMissionLaunch(input)) { if (!callPlugin) throw new Error('Agent management is unavailable'); return missionLaunch(input, callPlugin, command => forward(callPlugin, command), config.businessUrl) }
-      if (isMissionCli(input)) { if (!callPlugin) throw new Error('Client call unavailable'); return withProgressSession(input, config.businessUrl, callPlugin, (value, observe) => executeMissionCli(value, command => { observe(command); return forward(callPlugin, command) })) }
+      if (isMissionCli(input)) { if (!callPlugin) throw new Error('Client call unavailable'); return withProgressSession(input, config.businessUrl, callPlugin, (value, observe) => executeMissionCli(value, command => { observe(command); return forward(callPlugin, command) }), progressScope) }
       if (isCollaborationWorkCommand(input)) {
         if (!callPlugin) throw new Error('client dependency is unavailable')
         return collaborationWork(input, callPlugin, command => forward(callPlugin, command), config.businessUrl)
@@ -347,10 +348,10 @@ export default function teamCollaboration(ctx: Context, config: ClientPluginConf
         if (!callPlugin) throw new Error('client dependency is unavailable')
         return attachDeliverySession(input, callPlugin, command => forward(callPlugin, command), config.businessUrl)
       }
-      if (isDeliveryCliCommand(input)) { if (!callPlugin) throw new Error('Client call unavailable'); return withProgressSession(input, config.businessUrl, callPlugin, (value, observe) => executeDeliveryCli(ctx, value, command => { observe(command); return forward(callPlugin, command) }, callPlugin)) }
+      if (isDeliveryCliCommand(input)) { if (!callPlugin) throw new Error('Client call unavailable'); return withProgressSession(input, config.businessUrl, callPlugin, (value, observe) => executeDeliveryCli(ctx, value, command => { observe(command); return forward(callPlugin, command) }, callPlugin), progressScope) }
       if (isReleaseCliCommand(input)) {
         if (!callPlugin) throw new Error('client dependency is unavailable')
-        return withProgressSession(input as { action: string; values: unknown }, config.businessUrl, callPlugin, (value, observe) => executeReleaseCli(value, callPlugin, observe))
+        return withProgressSession(input as { action: string; values: unknown }, config.businessUrl, callPlugin, (value, observe) => executeReleaseCli(value, callPlugin, observe), progressScope)
       }
       if (isMissionCommand(input)) return forward(callPlugin, checkedMissionCommand(input))
       if (isDeliveryAction(input)) return forward(callPlugin, checkedDeliveryCommand(input))

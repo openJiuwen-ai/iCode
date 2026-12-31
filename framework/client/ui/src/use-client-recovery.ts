@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { BrowserObservation } from './contracts/browser-observation.js'
 import { readCoreRecovery, RecoveryReadError, type CoreRecoveryObservation } from './client-management/recovery.js'
+import { formatClientServiceError } from './client-service-error.js'
 
 const HEALTHY_RECOVERY_POLL_MS = 30_000
 const UNHEALTHY_RECOVERY_POLL_MS = 2_000
@@ -77,7 +78,7 @@ export function useClientRecovery(observation: Pick<BrowserObservation, 'tracedJ
         const now = Date.now()
         failedSince.current ??= now
         if (halted.current || new URLSearchParams(location.search).has('recovery') || now - failedSince.current >= 5_000) {
-          const message = cause instanceof Error ? cause.message : String(cause)
+          const message = formatClientServiceError(cause, '读取客户端救援状态超时，请检查网络或点击重新检查')
           commitRescueError(message)
         }
       }

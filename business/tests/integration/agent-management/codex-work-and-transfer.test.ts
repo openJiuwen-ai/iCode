@@ -51,7 +51,7 @@ import {
   isCodexTerminalOpen,
 } from '../../../domain/agent-adapter-codex/src/client/restricted-preparation.js'
 import { preparationReader } from '../../../foundation/agent-execution/src/client/preparation-reader.js'
-import type { CodexInstallation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import type { CodexInstallation } from '../../../domain/agent-adapter-codex/src/shared/protocol-contract.js'
 
 function buildSampleRollout(sessionId: string, cwd: string, model = 'deepseek-flash'): string {
   const turnId = randomUUID()

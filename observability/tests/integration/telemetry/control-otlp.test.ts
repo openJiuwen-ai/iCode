@@ -27,7 +27,7 @@ const resource = { attributes: attrs({ 'service.name': 'client-core', 'service.v
 caseTest('a fully received node OTLP batch survives sender disconnect while business authorization is queued', { category: 'trace-contract', reason: 'A slow business commit must not discard an already received activation batch when its optional sender deadline expires.' }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'icode-otlp-admission-'))
   const dataFile = join(root, 'state.json')
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
   const fs = (await import('node:fs/promises')).default
   const { syncBuiltinESMExports } = await import('node:module')
   const original = fs.writeFile
@@ -93,7 +93,7 @@ caseTest('a fully received node OTLP batch survives sender disconnect while busi
 
 caseTest('Control accepts versioned OTLP HTTP JSON and restores Teams span and event contracts', { category: 'trace-contract', reason: 'Exercises telemetry transport, correlation or failure isolation itself; evidence may deliberately be absent.' }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'icode-control-otlp-'))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'state.json') })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'state.json') })
   const post = <T>(path: string, body: unknown, credential?: string) => requestJson<T>(`${app.url}${path}`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...(credential ? { authorization: `Bearer ${credential}` } : {}) }, body: JSON.stringify(body),
   })
@@ -141,7 +141,7 @@ caseTest('Control accepts versioned OTLP HTTP JSON and restores Teams span and e
 
 caseTest('shared SDK batches a real operation through OTLP into the Control query view', { category: 'trace-contract', reason: 'Exercises telemetry transport, correlation or failure isolation itself; evidence may deliberately be absent.' }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'icode-control-sdk-otlp-'))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'state.json') })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'state.json') })
   const post = <T>(path: string, body: unknown, credential?: string) => requestJson<T>(`${app.url}${path}`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...(credential ? { authorization: `Bearer ${credential}` } : {}) }, body: JSON.stringify(body),
   })
@@ -218,7 +218,7 @@ caseTest('shared SDK batches a real operation through OTLP into the Control quer
 
 caseTest('independent SDK log events retain a valid Trace identity through Control OTLP', { category: 'trace-contract', reason: 'Background events without a parent span must remain valid standalone OTLP Logs, not be rejected as zero Trace IDs.' }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'icode-control-standalone-otlp-'))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'state.json'), businessToken: 'standalone-token' })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'state.json'), businessToken: 'standalone-token' })
   let telemetry: ReturnType<typeof setupTelemetry> | undefined
   try {
     const session = await requestJson<Session>(`${app.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'standalone-owner', password: 'correct-horse-password' }) })
@@ -326,7 +326,7 @@ caseTest('Control OTLP endpoints decompress gzip batches and reject unsupported 
 }, async () => {
   const { gzipSync } = await import('node:zlib')
   const root = await mkdtemp(join(tmpdir(), 'icode-control-otlp-gzip-'))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'state.json'), businessToken: 'gzip-biz-token' })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'state.json'), businessToken: 'gzip-biz-token' })
   try {
     const session = await requestJson<Session>(`${app.url}/api/admin/bootstrap`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'gzip-owner', password: 'correct-horse-password' }),

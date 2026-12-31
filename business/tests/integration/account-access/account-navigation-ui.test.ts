@@ -65,21 +65,35 @@ document.querySelector('[data-login]').onclick=async()=>{await fetch('/fixture-l
 })
 
 caseTest('Account registration distinguishes a saved account from failed device binding', {category:'unit', reason:'Browser fixture verifies that both registration and OAuth completion reload through the startup gate once the session is committed even when device binding fails, then surface status.deviceBindError persistently across remounts until claim-device succeeds.', timeout:60_000}, async()=>{
-  let account: { username: string } | null = null, oauthStage: 'awaiting-completion' | undefined, deviceBindError: string | undefined, pageLoads = 0
+  let account: { userId: string; username: string } | null = null, oauthStage: 'awaiting-completion' | undefined, deviceBindError: string | undefined, pageLoads = 0
   const source=await build({stdin:{contents:`import {mount} from './business/foundation/account-access/src/client/ui/index.ts'; import {browserObservation} from './observability/telemetry/src/adapters/browser/telemetry.ts';
+import {installAccountIdentity,uiExtensions} from './business/foundation/account-access/src/client/ui/identity-provider.ts';
+import {UiStateRuntime} from './framework/client/ui/src/ui-state-runtime.ts';
+const runtime=new UiStateRuntime(),lease=runtime.prepare('account-access',uiExtensions);
+installAccountIdentity({state:lease.access,provide:lease.provide.bind(lease),onRefresh:lease.onRefresh.bind(lease),observation:browserObservation,signal:lease.controller.signal});
+runtime.activate(lease);
 let unmount: (() => void) | undefined;
-const mountPage = () => { unmount?.(); const controller = new AbortController(); const cleanup = mount(document.querySelector('main')!,{observation:browserObservation,signal:controller.signal,setDirty(){},reportError(){},contributionId:'fixture',preview:false}); unmount = () => { controller.abort(); cleanup?.(); }; };
+const mountPage = () => { unmount?.(); const controller = new AbortController(); const cleanup = mount(document.querySelector('main')!,{state:lease.access,observation:browserObservation,signal:controller.signal,setDirty(){},reportError(){},contributionId:'fixture',preview:false}); unmount = () => { controller.abort(); cleanup?.(); }; };
 (window as any).remountAccount = mountPage;
 mountPage();`,resolveDir:process.cwd(),loader:'ts'},bundle:true,write:false,format:'esm',platform:'browser',define:{BUNDLE_VERSION:'"fixture"'}})
   const server=createServer(async(req,res)=>{
     if(req.url==='/app.js'){res.setHeader('content-type','text/javascript');res.end(source.outputFiles[0].text);return}
-    if(req.url==='/api/bundles/account-access/call'){
+    if(req.url==='/api/bundles/account-access/call'||req.url==='/api/bundles/account-access/call-bound'){
       let text='';for await(const chunk of req)text+=chunk
       const command=JSON.parse(text);res.setHeader('content-type','application/json')
-      if(command.action==='register'){account={username:'fixture-user'};deviceBindError='账号已登录，但当前设备绑定失败：unauthorized';res.statusCode=400;res.end(JSON.stringify({error:deviceBindError}));return}
+      const identity = { contractVersion: 1, subject: account?.userId, serviceBindingId: 'sha256:' + 'a'.repeat(64) }
+      if (command.action === 'request-identity' && account) { res.end(JSON.stringify({ result: identity })); return }
+      if (command.action === 'profile-get' || command.action === 'avatar-image') {
+        assert.equal(req.url, '/api/bundles/account-access/call-bound')
+        assert.deepEqual(JSON.parse(String(req.headers['x-icode-expected-identity'])), identity)
+        res.end(JSON.stringify({ result: command.action === 'avatar-image' ? null : { ...account, confirmationRequired: false, directoryConfigured: false, enterpriseIdentity: false } }))
+        return
+      }
+      if(command.action==='register'){account={userId:'fixture-id',username:'fixture-user'};deviceBindError='账号已登录，但当前设备绑定失败：unauthorized';res.statusCode=400;res.end(JSON.stringify({error:deviceBindError}));return}
       if(command.action==='oauth-login'){oauthStage='awaiting-completion';res.end(JSON.stringify({result:{oauth:oauthStage,authorizeUrl:'https://idp.fixture.example/authorize'}}));return}
-      if(command.action==='oauth-complete'){account={username:'oauth-user'};oauthStage=undefined;deviceBindError='账号已登录，但当前设备绑定失败：oauth-bind-failed';res.statusCode=400;res.end(JSON.stringify({error:deviceBindError}));return}
+      if(command.action==='oauth-complete'){account={userId:'oauth-id',username:'oauth-user'};oauthStage=undefined;deviceBindError='账号已登录，但当前设备绑定失败：oauth-bind-failed';res.statusCode=400;res.end(JSON.stringify({error:deviceBindError}));return}
       if(command.action==='claim-device'){deviceBindError=undefined;res.end(JSON.stringify({result:{account,device:{bound:true}}}));return}
+      if (!['status', 'login-methods'].includes(command.action)) { res.writeHead(400).end('{"error":"unexpected action"}'); return }
       res.end(JSON.stringify({result:command.action==='login-methods'?[{id:'local',kind:'local',name:'账号密码'},{id:'oauth',kind:'oauth2',name:'W3'}]:{account,...(account&&deviceBindError?{deviceBindError}:{}),...(oauthStage&&!account?{oauth:oauthStage}:{})}}));return
     }
     if(req.url==='/favicon.ico'){res.statusCode=204;res.end();return}

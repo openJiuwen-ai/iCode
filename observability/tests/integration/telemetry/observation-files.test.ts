@@ -1009,3 +1009,78 @@ caseTest('evidence gap survives restart until acknowledged and rejects corrupted
     await rm(directory, { recursive: true, force: true })
   }
 })
+
+caseTest('openObservationFiles migrates pre-redactionPolicy segments while preserving tamper rejection', {
+  category: 'unit',
+  reason: 'Strengthened telemetry redaction rules shrink previously indexed segment records on decode; startup migration must verify raw sha256/bytes, rewrite redacted segments to redactionPolicy 2, clean stale segments, and still reject tampered indexes.',
+}, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'observation-redaction-migration-'))
+  try {
+    const file = join(directory, 'control.json')
+    const rawRecords = [
+      {
+        ...record(1),
+        name: 'http Bearer raw-secret-token-value',
+        attributes: {
+          keep: 'ok',
+          session_text: 'private transcript to redact',
+          detail: 'Authorization: Bearer another-secret-token',
+        },
+      },
+      record(2),
+    ]
+    const bytes = Buffer.from(JSON.stringify(rawRecords))
+    const oldSha = createHash('sha256').update(bytes).digest('hex')
+    await mkdir(`${file}.telemetry-segments`, { recursive: true })
+    await writeFile(join(`${file}.telemetry-segments`, `${oldSha}.json`), bytes)
+    const entries = rawRecords.map(item => ({
+      key: createHash('sha256').update(telemetryRecordIdentity(item)).digest('hex'),
+      bytes: telemetryRecordBytes(item),
+      important: isImportantTelemetryRecord(item),
+    }))
+    await writeFile(`${file}.telemetry-index.json`, JSON.stringify({
+      schemaVersion: 2,
+      importantPolicy: 2,
+      segments: [{ sha256: oldSha, entries }],
+    }))
+
+    const migrated = await openObservationFiles(file, 2, { present: false, value: undefined })
+    assert.equal(migrated.count, 2)
+    const records = await migrated.readRecords()
+    assert.equal(records.length, 2)
+    assert.equal(records[0]?.name, 'http Bearer [REDACTED]')
+    assert.equal(records[0]?.attributes?.keep, 'ok')
+    assert.equal(records[0]?.attributes?.session_text, undefined)
+    assert.equal(records[0]?.attributes?.detail, 'Authorization: [REDACTED]')
+
+    const upgradedManifest = JSON.parse(await readFile(`${file}.telemetry-index.json`, 'utf8')) as {
+      importantPolicy?: number
+      redactionPolicy?: number
+      segments: Array<{ sha256: string }>
+    }
+    assert.equal(upgradedManifest.importantPolicy, 2)
+    assert.equal(upgradedManifest.redactionPolicy, 2)
+    assert.notEqual(upgradedManifest.segments[0]?.sha256, oldSha)
+    const segmentFiles = await readdir(`${file}.telemetry-segments`)
+    assert.deepEqual(segmentFiles, [`${upgradedManifest.segments[0]!.sha256}.json`])
+
+    const reopened = await openObservationFiles(file, 2, { present: false, value: undefined })
+    assert.equal((await reopened.readRecords()).length, 2)
+
+    const tamperedFile = join(directory, 'tampered.json')
+    await mkdir(`${tamperedFile}.telemetry-segments`, { recursive: true })
+    await writeFile(join(`${tamperedFile}.telemetry-segments`, `${oldSha}.json`), bytes)
+    const tamperedEntries = entries.map((item, idx) => idx === 0 ? { ...item, bytes: item.bytes + 1 } : item)
+    await writeFile(`${tamperedFile}.telemetry-index.json`, JSON.stringify({
+      schemaVersion: 2,
+      importantPolicy: 2,
+      segments: [{ sha256: oldSha, entries: tamperedEntries }],
+    }))
+    await assert.rejects(
+      openObservationFiles(tamperedFile, 2, { present: false, value: undefined }),
+      /observation segment index differs from records/,
+    )
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})

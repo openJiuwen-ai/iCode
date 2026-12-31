@@ -29,7 +29,7 @@ import { hostTransactionComponents } from '../../../../applications/deployment/s
 async function fixture(flow: Flow, business?: TeamsServerOptions['businessRuntime']) {
   const root = await mkdtemp(join(tmpdir(), 'coordinated-deployment-'))
   const archive = await createArtifactArchive(join(root, 'archive'))
-  const options: TeamsServerOptions = { environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), baselineComponents: [], deploymentPrepareTimeoutMs: 0, ...archive.options, ...(business ? { businessRuntime: business } : {}) }
+  const options: TeamsServerOptions = { environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), baselineComponents: [], deploymentPrepareTimeoutMs: 0, ...archive.options, ...(business ? { businessRuntime: business } : {}) }
   let control = await createTeamsServer(options)
   const http = controlFlow(flow, () => control)
   const post = (body: unknown, credential: string) => ({ method: 'POST', headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' }, body: JSON.stringify(body) })

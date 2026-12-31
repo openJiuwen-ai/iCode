@@ -7,10 +7,8 @@ import {
   Section,
   Tag,
 } from "@icode-teams/plugin-sdk/ui/workspace";
-import type {
-  DemoTaskDraft,
-  ProjectPage,
-} from "@icode-teams/plugin-sdk/ui/workspace";
+import type { ProjectPage } from "@icode-teams/plugin-sdk/ui/workspace";
+import type { DemoTaskDraft } from "./demo-contract.js";
 import {
   taskNodes,
   type DemoState,

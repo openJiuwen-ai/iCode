@@ -14,7 +14,7 @@ import type { BuiltinSkillPin, PreparedBuiltinSkill } from '@icode-teams/plugin-
 import { checkedClientRequestIdentity } from '@icode-teams/plugin-sdk/host'
 import { checkWorkInvocationAuthority, checkedWorkInvocationContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/work-invocation'
 import type { WorkLaunchPlan, WorkSharedSkillsCapability, WorkSkillApplication } from '@icode-teams/plugin-sdk/foundation/agent-runtime/work-launch'
-import { isPlainObject as object } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
+import { isPlainObject as object } from '@icode-teams/internal-agent-adapter-ui/agent-file-parse'
 import { archiveSupersededSkills, inspectBuiltinSkill, installBuiltinSkill, userSharedAgentsRoot, verifyBuiltinSkillPin } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { canonicalSharedSkillRoot, physicalSharedSkillRoot } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { isVerifiedClaudeCodeVersion } from '../shared/verified-version.js'

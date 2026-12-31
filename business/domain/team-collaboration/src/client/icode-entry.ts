@@ -11,7 +11,8 @@ import type { ICodeEntryCommand, ICodeEntryResult, ICodeEntryScope, ICodeEntryPr
 import type { ProjectWork, ProjectWorkLaunchCommand } from '../../contracts/work.js'
 import type { WorkLaunchPreview } from '@icode-teams/plugin-sdk/foundation/agent-runtime/work-launch'
 import type { WorkHistoryEntry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/work-history'
-import { HEADLESS_LINUX_ICODE_GUIDANCE, isHeadlessLinuxEnvironment } from '@icode-teams/plugin-sdk/foundation/agent-runtime/linux-guidance'
+import { isHeadlessLinuxEnvironment } from '@icode-teams/plugin-sdk/foundation/agent-runtime/linux-guidance'
+import { HEADLESS_LINUX_ICODE_GUIDANCE } from '@icode-teams/internal-collab-ui/configuration-session'
 import { projectWorkLaunch } from './project-work.js'
 import { hasSessionManagementPlugin, openedReceiptFromError, taskSessionAction, type TaskSessionPrefetchedContext } from './task-session.js'
 

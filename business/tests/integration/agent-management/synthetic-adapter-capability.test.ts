@@ -5,13 +5,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { caseTest, checkpoint as assert } from '../../../../engineering/testing/flow-test.js'
 import { observedTestContext } from '../../../../engineering/testing/observed-operation-flow.js'
-import { AgentAdapterRegistry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
+import { AgentAdapterRegistry } from '../../../foundation/agent-execution/contracts/adapter-registry.js'
 import { createExtensionRegistry } from '@icode-teams/plugin-sdk/host'
-import { staticAdapterDescriptors } from '@icode-teams/plugin-sdk/foundation/agent-runtime/static-descriptors'
+import type { AgentAdapterDescription } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter'
 import { checkedWorkReportSource } from '@icode-teams/plugin-sdk/foundation/agent-runtime/work-report'
 import { checkedWorkInvocationContext, checkedWorkInvocationRebuild } from '@icode-teams/plugin-sdk/foundation/agent-runtime'
 import { checkedSessionImportBaselineCommand, checkedSessionImportBaselineOpenResult } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-baseline'
-import { sessionExportCapabilities } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-export'
+import { SESSION_EXPORT_LIMITS } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-export'
 import { chrysApplicationNativeId } from '@icode-teams/internal-agent-domain/chrys-configuration'
 import type { ConfigurationPort } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 import { configurationResourceStore } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
@@ -32,6 +32,45 @@ const SAMPLE_IDENTITY = {
   contractVersion: 1 as const,
   subject: 'owner-1',
   serviceBindingId: 'sha256:' + 'a'.repeat(64),
+}
+
+const WORK_ADAPTER_DESCRIPTOR: AgentAdapterDescription = {
+  id: 'synthetic-work',
+  name: 'Synthetic Work',
+  uiBundleId: 'agent-adapter-synthetic-work',
+  actions: ['adapter.probe', 'adapter.launch'],
+  workSessions: true,
+  workAnalysis: true,
+  nativeSessions: true,
+  sessionCapabilities: { capture: true, export: false, import: false, sessionIdFormat: 'uuid' },
+}
+const CODEX_ADAPTER_DESCRIPTOR: AgentAdapterDescription = {
+  id: 'codex',
+  toolType: 'codex',
+  name: 'Codex',
+  uiBundleId: 'agent-adapter-codex',
+  actions: ['adapter.probe', 'adapter.launch', 'adapter.skill-locations', 'configuration.application', 'codex.discover', 'codex.inspect'],
+  recordActions: { inspect: 'codex.inspect', discover: 'codex.discover' },
+  workSessions: true,
+  workAnalysis: true,
+  nativeSessions: true,
+  snapshotFormats: ['codex-rollout-jsonl'],
+  configurationCapabilities: { minVersion: '0.155.1', requiresConfigRoot: true, versionLabel: 'engine', applyCategories: ['skill', 'mcp'] },
+  sessionCapabilities: { capture: true, sessionsDirectory: 'sessions', export: true, import: true, sessionIdFormat: 'uuid', canonicalToolId: 'codex' },
+}
+const ICODE_ADAPTER_DESCRIPTOR: AgentAdapterDescription = {
+  id: 'chrys',
+  toolType: 'icode',
+  name: 'iCode',
+  uiBundleId: 'agent-adapter-icode',
+  actions: ['adapter.probe', 'adapter.launch', 'adapter.skill-locations', 'configuration.application'],
+  instanceProbeProjection: true,
+  workSessions: true,
+  workAnalysis: true,
+  nativeSessions: true,
+  snapshotFormats: ['icode-session-json'],
+  configurationCapabilities: { requiresConfigRoot: true, applyCategories: ['agent', 'model', 'skill', 'mcp'], applicationTargetKind: 'role' },
+  sessionCapabilities: { capture: true, export: true, import: true, sessionIdFormat: 'uuid', canonicalToolId: 'icode' },
 }
 
 caseTest('AgentAdapterRegistry discovers and invokes a synthetic adapter dynamically via adapter.describe', {
@@ -77,9 +116,8 @@ caseTest('agent-management work.analysis.models gates solely by descriptor workA
   try {
     const dataDir = join(root, 'plugins', 'agent-management', 'data')
     await mkdir(dataDir, { recursive: true })
-    const builtins = staticAdapterDescriptors()
-    const targetDescriptor = builtins.find(item => item.workSessions === true && !item.recordActions && !item.instanceProbeProjection && item.supportStatus !== 'unsupported')
-    assert.ok(targetDescriptor, 'expected at least one single-instance work adapter descriptor')
+    const builtins: AgentAdapterDescription[] = [WORK_ADAPTER_DESCRIPTOR]
+    const targetDescriptor = WORK_ADAPTER_DESCRIPTOR
 
     const prefs = fileAgentToolStateStore(dataDir)
     await prefs.setAttached(SYNTHETIC_ADAPTER_ID, SYNTHETIC_ADAPTER_ID, true)
@@ -216,10 +254,15 @@ caseTest('instanceGate blocks unavailable Codex CLI installations and fails clos
     }, null)
     const resourceId = saved.resources[0]!.id
 
-    const builtins = staticAdapterDescriptors()
+    const builtins: AgentAdapterDescription[] = [ICODE_ADAPTER_DESCRIPTOR, CODEX_ADAPTER_DESCRIPTOR]
     let configAppCalls = 0
     const call = async (componentId: string, payload: unknown): Promise<unknown> => {
       const message = payload as { action?: string; command?: { action?: string } }
+      if (message.action === 'adapter.describe') {
+        const descriptor = builtins.find(item => item.uiBundleId === componentId)
+        if (!descriptor) throw new Error(`Unknown adapter component: ${componentId}`)
+        return descriptor
+      }
       if (message.command?.action === 'configuration.application') {
         configAppCalls += 1
         throw new Error('configuration.application must not be invoked for unavailable Codex CLI')
@@ -334,7 +377,7 @@ caseTest('role-targeted adapters retain role projection and draft safety when de
     const nativeId = chrysApplicationNativeId('Code', 'mcp', 'role-mcp')
     await store.bind({ resourceId: resource.id, target: targetKey, category: 'mcp', nativeId, appliedRevision: resource.revision, created: true }, saved.revision!)
 
-    const icodeDescriptor = staticAdapterDescriptors().find(item => item.id === 'chrys')!
+    const icodeDescriptor = ICODE_ADAPTER_DESCRIPTOR
     assert.equal(icodeDescriptor.configurationCapabilities?.applicationTargetKind, 'role')
 
     let instanceDisabledReason: string | undefined
@@ -485,7 +528,7 @@ caseTest('shared agent contracts accept a synthetic adapterId without hardcoded 
     },
     provenanceSha256: digest,
     expected: { sha256: digest, bytes: 128 },
-    maxChunkBytes: sessionExportCapabilities.maxChunkBytes,
+    maxChunkBytes: SESSION_EXPORT_LIMITS.maxChunkBytes,
   }
   const baselineOpen = baseline as Extract<typeof baseline, { action: 'session.import.baseline.open' }>
   const opened = checkedSessionImportBaselineOpenResult(openBase, baselineOpen, deviceId)
@@ -519,7 +562,6 @@ caseTest('轻量位置能力按声明接入未知工具，合并实际路径且�
     assert.deepEqual(result.users[0].owners.map(owner => owner.name), ['one', 'two'])
     assert.deepEqual(result.failures.map(row => row.name), ['unknown'])
     assert.deepEqual(result.projects, [{ relative: '.synthetic/skills', depth: 1 }])
-    assert.ok(staticAdapterDescriptors().every(adapter => adapter.actions.includes('adapter.skill-locations')))
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 

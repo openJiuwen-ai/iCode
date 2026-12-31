@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from container_upgrade_lab import IMAGE, REPOSITORY, ROOT, ProductFailure, Scenario, require
 
@@ -275,6 +276,17 @@ def u08_download_fault_and_resume(lab):
     lab.upgrade([CORE, PROBE], "d", expect_drained=True)
 
 
+def wait_account_service(lab):
+    def account_service_restored():
+        status = lab.local(f"/api/bundles/{ACCOUNT}/call", {"action": "status"})
+        if status["status"] == 503 and status["body"].get("error", "").startswith("account-access requires running service account-access-server@"):
+            return False
+        require(status["status"] == 200, f"account service failed after recovery: {status}")
+        return status
+
+    return lab.wait(account_service_restored, "account service dependency refreshed after recovery", 35)
+
+
 def u09_mid_switch_crash_and_offline_boot_recovery(lab):
     lab.push([CORE, PROBE], "stalled")
     lab.restart_update()
@@ -293,14 +305,7 @@ def u09_mid_switch_crash_and_offline_boot_recovery(lab):
                 "the offline rollback changed the bound device identity")
     finally:
         lab.release_fault(offline)
-    def account_service_restored():
-        status = lab.local(f"/api/bundles/{ACCOUNT}/call", {"action": "status"})
-        if status["status"] == 503 and status["body"].get("error", "").startswith("account-access requires running service account-access-server@"):
-            return False
-        require(status["status"] == 200, f"account service failed after reconnecting Control: {status}")
-        return True
-
-    lab.wait(account_service_restored, "account service dependency refreshed after reconnecting Control", 35)
+    wait_account_service(lab)
     lab.verify_version([CORE, PROBE], "a", expect_drained=False, check_pg=True)
     lab.assert_business_healthy()
 
@@ -676,66 +681,66 @@ await fs.rm('/opt/teams/state/plugins/client-configuration', { recursive: true, 
         require(DEPENDENT not in inv_ids, f"non-default plugin {DEPENDENT} unexpectedly present on client {idx}: {inv_ids}")
 
     rollout_components = [*ALL_CLIENT_OFFICIAL, DEPENDENT, disabled_plugin]
-    preview, _ = lab.preview(rollout_components, "b", indices=[0, 1], installed_only=True)
-    require(preview["status"] == 200, f"installedOnly preview rejected: {preview}")
+    preview, _ = lab.preview(rollout_components, "b", indices=[0, 1])
+    require(preview["status"] == 200, f"full rollout preview rejected: {preview}")
     for nid in (node0, node1):
         dev = next((d for d in preview["body"].get("devices", []) if d.get("nodeId") == nid), None)
-        require(dev is not None and dev.get("status") != "rejected", f"installedOnly preview rejected device {nid}: {dev}")
+        require(dev is not None and dev.get("status") != "rejected", f"full rollout preview rejected device {nid}: {dev}")
 
-    lab.push(rollout_components, "b", indices=[0, 1], installed_only=True)
+    lab.push(rollout_components, "b", indices=[0, 1])
 
     prep0 = lab.prepared(0)
     prep1 = lab.prepared(1)
     ids0 = {r.get("componentId") for r in (prep0.get("target") or {}).get("releases") or []}
     ids1 = {r.get("componentId") for r in (prep1.get("target") or {}).get("releases") or []}
     require(
-        CONFIG in ids0 and CORE in ids0 and PROBE in ids0,
-        f"installedOnly rollout did not deliver never-installed default plugin {CONFIG} to client 0: {sorted(ids0)}",
+        CONFIG in ids0 and DEPENDENT in ids0 and CORE in ids0 and PROBE in ids0,
+        f"full rollout did not deliver never-installed published plugins ({CONFIG}, {DEPENDENT}) to client 0: {sorted(ids0)}",
     )
     require(
-        DEPENDENT not in ids0 and disabled_plugin not in ids0,
-        f"installedOnly rollout leaked non-default/disabled plugin to client 0: {sorted(ids0)}",
+        disabled_plugin not in ids0,
+        f"full rollout unexpectedly re-delivered explicitly disabled plugin to client 0: {sorted(ids0)}",
     )
     require(
-        CORE in ids1 and PROBE in ids1 and CONFIG not in ids1,
-        f"installedOnly rollout unexpectedly re-delivered explicitly disabled default plugin {CONFIG} to client 1: {sorted(ids1)}",
+        CORE in ids1 and PROBE in ids1 and DEPENDENT in ids1 and CONFIG not in ids1,
+        f"full rollout unexpectedly re-delivered explicitly disabled plugin {CONFIG} to client 1: {sorted(ids1)}",
     )
     require(
-        DEPENDENT not in ids1 and disabled_plugin not in ids1,
-        f"installedOnly rollout leaked non-default/disabled plugin to client 1: {sorted(ids1)}",
+        disabled_plugin not in ids1,
+        f"full rollout unexpectedly re-delivered explicitly disabled plugin to client 1: {sorted(ids1)}",
     )
 
     lab.restart_update(0)
     lab.restart_update(1)
     term0 = lab.terminal(0)
     term1 = lab.terminal(1)
-    require(term0["phase"] == "applied", f"client 0 installedOnly rollout did not settle applied: {term0}")
-    require(term1["phase"] == "applied", f"client 1 installedOnly rollout did not settle applied: {term1}")
+    require(term0["phase"] == "applied", f"client 0 full rollout did not settle applied: {term0}")
+    require(term1["phase"] == "applied", f"client 1 full rollout did not settle applied: {term1}")
 
-    lab.verify_version(ALL_CLIENT_OFFICIAL, "b", index=0, business=False)
+    lab.verify_version([*ALL_CLIENT_OFFICIAL, DEPENDENT], "b", index=0, business=False)
     lab.assert_business_healthy(0)
     cfg0 = lab.gateway_call(CONFIG, {"action": "read"}, 0)
     require(cfg0["status"] == 200 and "revision" in cfg0["body"].get("result", {}),
-            f"newly delivered default plugin {CONFIG} is not active on client 0: {cfg0}")
+            f"newly delivered plugin {CONFIG} is not active on client 0: {cfg0}")
     inv0 = {row["current"]["manifest"]["id"]: row for row in lab.read(ROOT + "/state/native-inventory.json", 0) if "current" in row}
     require(inv0.get(CONFIG, {}).get("enabled") is True, f"{CONFIG} not enabled on client 0: {inv0.get(CONFIG)}")
-    require(DEPENDENT not in inv0, f"non-default {DEPENDENT} unexpectedly installed on client 0")
+    require(inv0.get(DEPENDENT, {}).get("enabled") is True, f"{DEPENDENT} not enabled on client 0: {inv0.get(DEPENDENT)}")
     require(inv0.get(disabled_plugin, {}).get("enabled") is False, f"{disabled_plugin} unexpectedly enabled on client 0")
     acct0 = lab.local(f"/api/bundles/{ACCOUNT}/call", {"action": "status"}, 0)
     require(acct0["status"] == 200 and acct0["body"]["result"]["account"]["username"] == lab.seeded_accounts[0]["username"],
             f"client 0 account login lost: {acct0}")
 
-    lab.verify_version([c for c in ALL_CLIENT_OFFICIAL if c != CONFIG], "b", index=1, business=False)
+    lab.verify_version([c for c in [*ALL_CLIENT_OFFICIAL, DEPENDENT] if c != CONFIG], "b", index=1, business=False)
     lab.assert_business_healthy(1)
     inv1 = {row["current"]["manifest"]["id"]: row for row in lab.read(ROOT + "/state/native-inventory.json", 1) if "current" in row}
     require(
         CONFIG in inv1 and inv1[CONFIG]["enabled"] is False
         and inv1[CONFIG]["current"]["manifest"]["version"] == lab.fixtures["versions"]["a"],
-        f"explicitly disabled default plugin {CONFIG} was unexpectedly upgraded/enabled on client 1: {inv1.get(CONFIG)}",
+        f"explicitly disabled plugin {CONFIG} was unexpectedly upgraded/enabled on client 1: {inv1.get(CONFIG)}",
     )
     cfg1 = lab.gateway_call(CONFIG, {"action": "read"}, 1)
-    require(cfg1["status"] != 200, f"disabled default plugin {CONFIG} unexpectedly answered on client 1: {cfg1}")
-    require(DEPENDENT not in inv1, f"non-default {DEPENDENT} unexpectedly installed on client 1")
+    require(cfg1["status"] != 200, f"disabled plugin {CONFIG} unexpectedly answered on client 1: {cfg1}")
+    require(inv1.get(DEPENDENT, {}).get("enabled") is True, f"{DEPENDENT} not enabled on client 1: {inv1.get(DEPENDENT)}")
     require(inv1.get(disabled_plugin, {}).get("enabled") is False, f"{disabled_plugin} unexpectedly enabled on client 1")
     acct1 = lab.local(f"/api/bundles/{ACCOUNT}/call", {"action": "status"}, 1)
     require(acct1["status"] == 200 and acct1["body"]["result"]["account"]["username"] == lab.seeded_accounts[1]["username"],
@@ -784,9 +789,27 @@ def u16_genesis_schema_jump_and_cold_rollback(lab):
             f"cold rollback did not restore baseline cold provider after hung dispose: {recovered_cold}")
     recovered_rows = {row["id"] for row in lab.server_rows(node_id)}
     require(f"seed-{node_id}" in recovered_rows, f"cold rollback broke upgrade-lab-provider rows: {recovered_rows}")
-    acct = lab.local(f"/api/bundles/{ACCOUNT}/call", {"action": "status"})
-    require(acct["status"] == 200 and acct["body"]["result"]["account"]["username"] == lab.seeded_accounts[0]["username"],
-            f"cold rollback broke account-access-server: {acct}")
+    acct = wait_account_service(lab)
+    require(acct["body"]["result"]["account"]["username"] == lab.seeded_accounts[0]["username"],
+            "cold rollback changed the signed-in account")
+
+
+
+def require_applied_first_hop(lab, index, target_id, timeout):
+    require(re.fullmatch(r"[a-f0-9]{64}", target_id), "invalid first hop target")
+    path = f"{ROOT}/installation/transactions/{target_id}/record.json"
+
+    def first_hop():
+        if not lab.exists(path, index):
+            return None
+        record = lab.read(path, index)
+        require(record["target"]["id"] == target_id, "first hop transaction target mismatch")
+        phase = record["phase"]
+        require(phase not in ("rolled-back", "failed", "repair-required", "cancelled"),
+                f"client {index} first hop ended in {phase}")
+        return phase == "applied"
+
+    lab.wait(first_hop, f"client {index} first hop applied: {target_id}", timeout)
 
 
 def u17_capability_gated_dual_repo_two_hop_client_upgrade(lab):
@@ -881,7 +904,7 @@ def u17_capability_gated_dual_repo_two_hop_client_upgrade(lab):
     require((prep1_hop1.get("target") or {}).get("productRelease") is None,
             f"legacy-online hop 1 must omit productRelease while components are deferred: {prep1_hop1.get('target')}")
     lab.restart_update(1)
-    require(lab.terminal(1)["phase"] == "applied", "legacy-online hop 1 failed")
+    require_applied_first_hop(lab, 1, hop1_id, 150)
 
     def hop2_prepared(index, prev_target_id):
         cur = lab.current(index)
@@ -912,13 +935,7 @@ def u17_capability_gated_dual_repo_two_hop_client_upgrade(lab):
 
     lab.cli("start", index=2)
     hop1_id_2 = lab.clients[2]["expected_target"]
-    lab.wait(
-        lambda: (lab.current(2).get("target") or {}).get("id") == hop1_id_2
-        and lab.current(2).get("phase") == "applied"
-        or (lab.current(2).get("target") or {}).get("id") not in (None, hop1_id_2),
-        "legacy-offline applied hop 1 on cold start",
-        60,
-    )
+    require_applied_first_hop(lab, 2, hop1_id_2, 60)
     prep2_hop2 = lab.wait(lambda: hop2_prepared(2, hop1_id_2), "legacy-offline automatic hop 2 prepared", 60)
     lab.clients[2]["expected_target"] = prep2_hop2["target"]["id"]
     require((prep2_hop2.get("target") or {}).get("productRelease", {}).get("id") == expected_product_b,
@@ -951,7 +968,7 @@ def u18_airgapped_dual_repo_bundle_upgrade(lab):
 import { createServer } from 'node:http';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { create as createTar } from 'tar';
+import { createTarArchive as createTar } from './framework/shared/archive/safe-tar.ts';
 import { exportOfflineReleaseBundle } from './engineering/release/src/offline-release-bundle.ts';
 import { commitNpmReleaseCatalog } from './engineering/release/src/npm-release-catalog.ts';
 import { pluginPackageVersion, pluginPayload, pluginRelease } from './engineering/release/src/private-plugins.ts';
@@ -1216,22 +1233,312 @@ console.log(JSON.stringify({
 
 
 SCENARIOS = [
-    Scenario("U01-hot-upgrade-browser", 1, "运行中热升级与真实浏览器点击重启恢复", u01_hot_upgrade_and_browser_recovery),
-    Scenario("U02-cold-start-and-open-idempotency", 1, "停机冷启动升级、启动配置门控与运行中 open 幂等", u02_cold_start_and_open_idempotency, baseline=False),
-    Scenario("U03-offline-multihop-direct-upgrade", 1, "离线跨多版本一步直升", u03_offline_multihop_direct_upgrade),
-    Scenario("U04-server-data-preserving-upgrade", 1, "服务端保数据升级与 PG schema_migrations 回退兼容", u04_server_data_preserving_upgrade, exclusive_server=True),
-    Scenario("U05-server-first-mixed-version-compat", 1, "服务端先升旧客户端未升混跑兼容", u05_server_first_mixed_version_compat, exclusive_server=True),
-    Scenario("U06-withdraw-supersede-and-rollback", 2, "生效前撤回、新目标覆盖与已生效后指定版本回退", u06_withdraw_supersede_and_rollback, exclusive_server=True),
-    Scenario("U07-fleet-wave-and-dual-uid-isolation", 2, "多设备批次灰度推进与同机双 Linux UID 隔离升级", u07_fleet_wave_and_dual_uid_isolation, clients=3),
-    Scenario("U08-download-fault-and-resume", 3, "下载准备期截断非零断点续传与磁盘满恢复", u08_download_fault_and_resume),
-    Scenario("U09-mid-switch-crash-and-offline-boot-recovery", 3, "切换中途容器重启、断网开机自愈与丢失回执幂等补报", u09_mid_switch_crash_and_offline_boot_recovery, exclusive_server=True),
-    Scenario("U10-framework-failure-auto-rollback-no-loop", 3, "基础框架启动失败自动回退且不死循环重试", u10_framework_failure_auto_rollback_no_loop, exclusive_server=True),
-    Scenario("U11-single-plugin-or-service-fault-keeps-upgrade", 4, "单业务插件崩溃或远端 Service 停摆保升级通道", u11_single_plugin_or_service_fault_keeps_upgrade, exclusive_server=True),
-    Scenario("U12-install-sh-cover-legacy-and-repair-required", 4, "显式迁移历史 systemd 安装、迁移失败恢复和覆盖修复", u12_install_sh_cover_legacy_and_repair_required, clients=2, baseline=False, exclusive_server=True),
-    Scenario("U13-local-plugin-upgrade-and-hostapi-guard", 4, "含本地插件设备官方升级防空壳保留及 hostApi 拒升看护", u13_local_plugin_upgrade_and_hostapi_guard, exclusive_server=True),
-    Scenario("U14-terminal-failure-no-loop-self-retry-and-withdrawn-409", 4, "终态不死循环重推、客户端自助重试完成升级与撤回版本 409 看护", u14_terminal_failure_no_loop_self_retry_and_withdrawn_409, exclusive_server=True),
-    Scenario("U15-installed-only-delivers-new-default-plugin", 2, "installedOnly 滚动升级自动补装未安装默认插件并保留停用与非默认边界", u15_installed_only_delivers_new_default_plugin, clients=2),
-    Scenario("U16-genesis-schema-jump-and-cold-rollback", 1, "创世建表跨版本跳升与冷激活回退强杀卡死 Worker 恢复基线", u16_genesis_schema_jump_and_cold_rollback, exclusive_server=True),
-    Scenario("U17-capability-gated-dual-repo-two-hop-client-upgrade", 2, "基于心跳能力的双仓两跳自举（含离线老设备与现代单跳设备）", u17_capability_gated_dual_repo_two_hop_client_upgrade, clients=3, exclusive_server=True),
-    Scenario("U18-airgapped-dual-repo-bundle-upgrade", 4, "纯断网内网双仓离线包导出导入与签名 feed 验签闭环", u18_airgapped_dual_repo_bundle_upgrade, clients=0, baseline=False, exclusive_server=True),
+    Scenario(
+        "U01-hot-upgrade-browser",
+        1,
+        "运行中热升级与真实浏览器点击重启恢复",
+        u01_hot_upgrade_and_browser_recovery,
+        summary="验证运行中单插件热升级不重启底座，以及全量官方组件推送后经真实浏览器点击重启更新并完成数据排空。",
+        domain_key="plat-client",
+        related_domain_keys=("plat-control", "ops-deployment-devices"),
+        flow_refs=(("product-release-delivery", "client-rollout"),),
+        actors=("admin", "user", "system"),
+        steps=(
+            "先仅推送单业务插件至版本 b，校验核心底座保持版本 a 且队列排空",
+            "推送全量官方客户端组件至版本 c，在真实浏览器页面触发重启更新",
+            "核验终态为 applied、全部官方组件切换至版本 c 且业务数据与队列完整",
+        ),
+    ),
+    Scenario(
+        "U02-cold-start-and-open-idempotency",
+        1,
+        "停机冷启动升级、启动配置门控与运行中 open 幂等",
+        u02_cold_start_and_open_idempotency,
+        baseline=False,
+        summary="验证启动配置门控、停机期间推送后冷启动自动生效升级，以及运行中执行 open 仅打开页面而不误消费 prepared 更新。",
+        domain_key="plat-client",
+        related_domain_keys=("plat-control", "ops-deployment-devices"),
+        flow_refs=(("product-release-delivery", "client-rollout"), ("product-release-delivery", "install-deploy")),
+        actors=("user", "admin", "system"),
+        steps=(
+            "安装基线版本 a 并修改客户端配置，重启验证启动配置门控生效且基线就绪",
+            "停机后推送版本 b，重新启动客户端验证冷启动自动完成升级",
+            "再次推送版本 c 至 prepared 状态，执行 open 命令验证不重启 Core 且保留待确认更新",
+        ),
+    ),
+    Scenario(
+        "U03-offline-multihop-direct-upgrade",
+        1,
+        "离线跨多版本一步直升",
+        u03_offline_multihop_direct_upgrade,
+        summary="验证离线客户端连续跨越 b、c、d 多版本推送后，开机仅执行单次 apply 一步直升至最终目标版本 d。",
+        domain_key="plat-client",
+        related_domain_keys=("plat-control", "ops-deployment-devices"),
+        flow_refs=(("product-release-delivery", "client-rollout"),),
+        actors=("admin", "system"),
+        steps=(
+            "停止客户端后连续下发 b、c、d 三跳目标版本",
+            "重启客户端触发离线收敛并等待终态 applied",
+            "核验 apply 仅执行 1 次、所有受管组件直接到达版本 d 且数据队列排空",
+        ),
+    ),
+    Scenario(
+        "U04-server-data-preserving-upgrade",
+        1,
+        "服务端保数据升级与 PG schema_migrations 回退兼容",
+        u04_server_data_preserving_upgrade,
+        exclusive_server=True,
+        summary="验证服务端插件升级、回退再升全过程保留 PostgreSQL 既有与增量业务数据，兼容 schema_migrations 账本。",
+        domain_key="plat-service",
+        related_domain_keys=("ops-deployment-devices", "plat-control"),
+        flow_refs=(("product-release-delivery", "server-upgrade"), ("product-release-delivery", "recovery-rollback")),
+        actors=("admin", "system"),
+        steps=(
+            "刷新基线数据落库后将服务端插件升级至版本 c 并写入新记录",
+            "将服务端插件回退至版本 a，核验升级前后数据零丢失并继续写入记录",
+            "再次升回版本 c，核验三阶段 PostgreSQL 记录与耦合种子全部完整保留",
+        ),
+    ),
+    Scenario(
+        "U05-server-first-mixed-version-compat",
+        1,
+        "服务端先升旧客户端未升混跑兼容",
+        u05_server_first_mixed_version_compat,
+        exclusive_server=True,
+        summary="验证服务端先升级至 d 时旧客户端基础调用与队列冲洗保持兼容、不兼容新契约显式报错，且客户端跟升后恢复完整能力。",
+        domain_key="plat-service",
+        related_domain_keys=("plat-client", "plat-framework-shared", "ops-deployment-devices"),
+        flow_refs=(("product-release-delivery", "server-upgrade"), ("product-release-delivery", "plugin-compat")),
+        actors=("admin", "system"),
+        steps=(
+            "先将服务端插件升至版本 d，验证版本 a 客户端的基础调用与队列冲洗仍正常",
+            "调用仅 d 版本支持的 v2-strict 接口，核验返回明确的版本不匹配错误",
+            "将客户端升级至版本 d，验证 v2-strict 调用恢复成功且数据库记录完整",
+        ),
+    ),
+    Scenario(
+        "U06-withdraw-supersede-and-rollback",
+        2,
+        "生效前撤回、新目标覆盖与已生效后指定版本回退",
+        u06_withdraw_supersede_and_rollback,
+        exclusive_server=True,
+        summary="验证依赖不满足拒推、已准备目标撤回阻断生效、新目标覆盖跳过旧目标，以及生效后指定历史版本回退。",
+        domain_key="plat-control",
+        related_domain_keys=("plat-client", "ops-deployment-devices"),
+        flow_refs=(("product-release-delivery", "client-rollout"), ("product-release-delivery", "recovery-rollback")),
+        actors=("admin", "system"),
+        steps=(
+            "校验缺失服务端依赖的组件推送在预览或启动阶段被显式拒绝",
+            "推送版本 b 至 prepared 后撤回，触发重启确认阻断应用并维持版本 a",
+            "推送版本 c 后以版本 d 覆盖并应用，再指定回退至版本 c 验证数据与版本收敛",
+        ),
+    ),
+    Scenario(
+        "U07-fleet-wave-and-dual-uid-isolation",
+        2,
+        "多设备批次灰度推进与同机双 Linux UID 隔离升级",
+        u07_fleet_wave_and_dual_uid_isolation,
+        clients=3,
+        summary="验证多设备分批灰度互不干扰、同机双普通 Linux UID 套接字与状态隔离，以及单用户独立升级与彻底卸载。",
+        domain_key="ops-deployment-devices",
+        related_domain_keys=("plat-control", "plat-client"),
+        flow_refs=(("product-release-delivery", "client-rollout"), ("product-release-delivery", "install-deploy")),
+        actors=("admin", "user", "system"),
+        steps=(
+            "对设备 0 推送版本 b，校验未命中设备 1/2 保持版本 a 且无更新意图",
+            "向设备 1/2 下发第二批次并分步确认重启，验证先后独立收敛至版本 b",
+            "在同机安装两个普通 UID 实例，核验跨用户套接字与状态拒绝访问及独立升级卸载",
+        ),
+    ),
+    Scenario(
+        "U08-download-fault-and-resume",
+        3,
+        "下载准备期截断非零断点续传与磁盘满恢复",
+        u08_download_fault_and_resume,
+        summary="验证下载阶段制品截断后的非零 Range 断点续传，以及磁盘满（ENOSPC）显式失败保基线与空间恢复后再升级。",
+        domain_key="plat-client",
+        related_domain_keys=("plat-control", "ops-deployment-devices"),
+        flow_refs=(("product-release-delivery", "client-rollout"), ("product-release-delivery", "recovery-rollback")),
+        actors=("admin", "system"),
+        steps=(
+            "对 client-core@b 注入下载截断故障，释放故障后验证非零 Range 断点续传并完成升级",
+            "将下载缓存切换至受限配额目录推送版本 c，验证显式记录 ENOSPC 失败且保持版本 b",
+            "恢复正常下载目录后推送版本 d，核验升级成功与队列排空",
+        ),
+    ),
+    Scenario(
+        "U09-mid-switch-crash-and-offline-boot-recovery",
+        3,
+        "切换中途容器重启、断网开机自愈与丢失回执幂等补报",
+        u09_mid_switch_crash_and_offline_boot_recovery,
+        exclusive_server=True,
+        summary="验证切换中途掉电重启后断网开机自动回退且保留设备身份，以及应用回执丢包后的幂等补报不重复安装。",
+        domain_key="plat-client",
+        related_domain_keys=("plat-control", "ops-deployment-devices", "plat-observability"),
+        flow_refs=(("product-release-delivery", "recovery-rollback"), ("product-release-delivery", "client-rollout")),
+        actors=("admin", "system"),
+        steps=(
+            "在候选切换中途断开 Control 并强杀重启容器，验证断网开机自动回退至版本 a 且 nodeId 不变",
+            "恢复 Control 连接后确认账号服务与业务健康，推送版本 b 并拦截 applied 回执响应",
+            "重启 Daemon 并解除拦截，核验补报幂等确认、不重复执行 apply 且保持原始 appliedAt",
+        ),
+    ),
+    Scenario(
+        "U10-framework-failure-auto-rollback-no-loop",
+        3,
+        "基础框架启动失败自动回退且不死循环重试",
+        u10_framework_failure_auto_rollback_no_loop,
+        exclusive_server=True,
+        summary="验证基础框架启动失败后自动回退至基线且重启守护进程不进入重试死循环，撤回坏包后可正常升级。",
+        domain_key="plat-client",
+        related_domain_keys=("plat-control", "ops-deployment-devices"),
+        flow_refs=(("product-release-delivery", "recovery-rollback"), ("product-release-delivery", "client-rollout")),
+        actors=("admin", "system"),
+        steps=(
+            "推送含启动故障的基础框架坏包 bad，核验自动回退至版本 a 且数据完整",
+            "重启 Daemon 验证终态坏目标不重复执行 apply，无重试死循环",
+            "在 Control 撤回 bad 制品后推送正常版本 c，核验顺利升级生效",
+        ),
+    ),
+    Scenario(
+        "U11-single-plugin-or-service-fault-keeps-upgrade",
+        4,
+        "单业务插件崩溃或远端 Service 停摆保升级通道",
+        u11_single_plugin_or_service_fault_keeps_upgrade,
+        exclusive_server=True,
+        summary="验证单业务插件崩溃或远端 BusinessHost 停摆时客户端升级通道仍保持独立可用，并可经修复版本恢复业务。",
+        domain_key="plat-client",
+        related_domain_keys=("plat-service", "plat-control", "ops-deployment-devices"),
+        flow_refs=(("product-release-delivery", "recovery-rollback"), ("product-release-delivery", "plugin-compat")),
+        actors=("admin", "system"),
+        steps=(
+            "推送故障插件 badPlugin，核验该插件调用失败但账号插件与更新通道均正常可用",
+            "损坏插件数据并暂停远端 BusinessHost，通过守护进程推送并应用修复版本 d",
+            "恢复 BusinessHost 后重新验证插件业务健康与版本收敛",
+        ),
+    ),
+    Scenario(
+        "U12-install-sh-cover-legacy-and-repair-required",
+        4,
+        "显式迁移历史 systemd 安装、迁移失败恢复和覆盖修复",
+        u12_install_sh_cover_legacy_and_repair_required,
+        clients=2,
+        baseline=False,
+        exclusive_server=True,
+        summary="验证历史 systemd 安装的显式迁移、迁移失败无损还原，以及回退基线损坏进入 repair-required 后的覆盖安装修复。",
+        domain_key="ops-deployment-devices",
+        related_domain_keys=("plat-client", "mod-ops-deployment"),
+        flow_refs=(("product-release-delivery", "install-deploy"), ("product-release-delivery", "recovery-rollback")),
+        actors=("user", "admin", "system"),
+        steps=(
+            "在历史 systemd 客户端验证隐式切换被拒、坏包迁移失败后完整还原旧服务与绑定",
+            "执行显式迁移至 Node 管理器并核验旧 systemd 单元停用且保留 nodeId",
+            "在第二台设备制造回退基线损坏进入 repair-required，执行覆盖安装版本 d 完成修复",
+        ),
+    ),
+    Scenario(
+        "U13-local-plugin-upgrade-and-hostapi-guard",
+        4,
+        "含本地插件设备官方升级防空壳保留及 hostApi 拒升看护",
+        u13_local_plugin_upgrade_and_hostapi_guard,
+        exclusive_server=True,
+        summary="验证含本地插件设备参与官方产品升级时不生成空壳目标、保留本地插件溯源并阻断不兼容 hostApi 安装升级。",
+        domain_key="plat-client",
+        related_domain_keys=("plat-control", "plat-framework-shared"),
+        flow_refs=(("product-release-delivery", "plugin-compat"), ("product-release-delivery", "client-rollout")),
+        actors=("user", "admin", "system"),
+        steps=(
+            "在客户端安装本地插件并等待 Control 心跳感知，预览与推送官方版本 b 校验非空目标清单",
+            "完成官方升级后核验本地插件仍保持 local 归属且调用正常",
+            "校验高版本不兼容 hostApi 的官方推送与本地安装均被显式拒绝",
+        ),
+    ),
+    Scenario(
+        "U14-terminal-failure-no-loop-self-retry-and-withdrawn-409",
+        4,
+        "终态不死循环重推、客户端自助重试完成升级与撤回版本 409 看护",
+        u14_terminal_failure_no_loop_self_retry_and_withdrawn_409,
+        exclusive_server=True,
+        summary="验证终态失败回退后不死循环重推、用户自助重试可完成升级，以及对已撤回版本重试返回显式 HTTP 409。",
+        domain_key="plat-client",
+        related_domain_keys=("plat-control", "ops-deployment-devices"),
+        flow_refs=(("product-release-delivery", "recovery-rollback"), ("product-release-delivery", "client-rollout")),
+        actors=("user", "admin", "system"),
+        steps=(
+            "注入一次性故障使升级回退至终态，重启 Daemon 确认不自动重推",
+            "通过客户端自助重试入口重新触发升级并核验最终收敛至版本 b",
+            "推送坏包回退后在 Control 撤回该版本，核验重试接口显式返回 409 且不重执行",
+        ),
+    ),
+    Scenario(
+        "U15-installed-only-delivers-new-default-plugin",
+        2,
+        "全量滚动升级自动补装未安装发布插件并保留本地停用边界",
+        u15_installed_only_delivers_new_default_plugin,
+        clients=2,
+        summary="验证客户端全量滚动推送自动补装未安装的新发布插件，同时严格保持设备本地已停用插件不被重新启用。",
+        domain_key="plat-control",
+        related_domain_keys=("plat-client", "ops-deployment-devices"),
+        flow_refs=(("product-release-delivery", "client-rollout"),),
+        actors=("admin", "system"),
+        steps=(
+            "构造设备 0 缺失发布插件、设备 1 本地显式停用插件，并确认两机均停用禁用对照插件",
+            "执行全量批量预览与推送，核验下发清单对两台设备的差异化筛选",
+            "重启生效后核验设备 0 补装并激活所有未停用发布插件，设备 1 保持本地停用插件不重新启用",
+        ),
+    ),
+    Scenario(
+        "U16-genesis-schema-jump-and-cold-rollback",
+        1,
+        "创世建表跨版本跳升与冷激活回退强杀卡死 Worker 恢复基线",
+        u16_genesis_schema_jump_and_cold_rollback,
+        exclusive_server=True,
+        summary="验证服务端创世表结构跨版本跳升补齐迁移与数据保留，以及冷激活失败卡死 Worker 时的强杀回退恢复。",
+        domain_key="plat-service",
+        related_domain_keys=("ops-deployment-devices", "plat-control"),
+        flow_refs=(("product-release-delivery", "server-upgrade"), ("product-release-delivery", "recovery-rollback")),
+        actors=("admin", "system"),
+        steps=(
+            "构造缺少新增列的创世表结构并跨版本部署服务端 d，核验列恢复与既有数据完整",
+            "部署冷激活基线插件组后推送故障版本触发卡死与冷回退",
+            "核验强杀卡死 Worker 后冷基线与账号服务及业务表全部恢复健康",
+        ),
+    ),
+    Scenario(
+        "U17-capability-gated-dual-repo-two-hop-client-upgrade",
+        2,
+        "基于心跳能力的双仓两跳自举（含离线老设备与现代单跳设备）",
+        u17_capability_gated_dual_repo_two_hop_client_upgrade,
+        clients=3,
+        exclusive_server=True,
+        summary="验证 Control 按心跳能力门控双仓扩展推送：现代设备单跳生效，在线与离线老设备自动两跳升级底座后再收敛外部扩展与产品版本。",
+        domain_key="plat-control",
+        related_domain_keys=("plat-client", "ops-deployment-devices", "plat-framework-shared"),
+        flow_refs=(("product-release-delivery", "client-rollout"), ("product-release-delivery", "plugin-compat")),
+        actors=("admin", "system"),
+        steps=(
+            "构造支持 external-feeds 的现代设备及在线/离线老设备，预览双仓产品推送核验差异化延迟清单",
+            "现代设备单跳完成官方与外部扩展升级并写入 product-release.json",
+            "在线与离线老设备第一跳仅升底座不写产品版本，重启上报能力后自动完成第二跳扩展收敛",
+        ),
+    ),
+    Scenario(
+        "U18-airgapped-dual-repo-bundle-upgrade",
+        4,
+        "纯断网内网双仓离线包导出导入与签名 feed 验签闭环",
+        u18_airgapped_dual_repo_bundle_upgrade,
+        clients=0,
+        baseline=False,
+        exclusive_server=True,
+        summary="验证 Docker --internal 断网容器内双仓离线制品包导出、重复导入幂等与 Ed25519 签名插件源验签闭环（不含客户端实机升级）。",
+        domain_key="ops-deployment-devices",
+        related_domain_keys=("eng-release", "mod-ops-deployment", "plat-control"),
+        flow_refs=(("enterprise-airgap-delivery", "dual-repo-bundle"), ("enterprise-airgap-delivery", "airgap-isolation")),
+        actors=("admin", "system"),
+        steps=(
+            "在导出容器打包主仓制品、签名扩展插件源、推广记录与 Ed25519 公钥为离线制品包",
+            "在 --internal 断网容器确认外网不可达并连续两次导入离线制品包，核验第二次导入幂等跳过",
+            "拉取内网目录并用导出的公钥验签合并外部插件源及推广签名，确认主仓与扩展条目完整",
+        ),
+    ),
 ]

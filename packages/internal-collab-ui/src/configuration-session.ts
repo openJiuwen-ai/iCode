@@ -9,10 +9,33 @@ import { acquireFileLock } from '@icode-teams/plugin-sdk/node/file-lock'
 import type { ClientPluginConfig } from '@icode-teams/plugin-sdk/host'
 import { checkedClientRequestIdentity, type CallClientPlugin, type ClientRequestIdentity } from '@icode-teams/plugin-sdk/host'
 import type { PluginCliContribution } from '@icode-teams/plugin-sdk/host'
-import { checkWorkflowPreparationPlan, contextPackageLimits, type ContextPackagePlan, type ContextPackageReceipt } from '@icode-teams/plugin-sdk/foundation/agent-runtime/context-package'
+import { contextPackageLimits, type ContextPackagePlan, type ContextPackageReceipt } from '@icode-teams/plugin-sdk/foundation/agent-runtime/context-package'
 import { checkedPreparationPresentation, type WorkflowPreparationPresentation, type WorkflowOverviewMaterial } from '@icode-teams/plugin-sdk/foundation/agent-runtime/preparation-presentation'
 import { checkedBusinessCliCapability, checkedBusinessInvocationContext, checkBusinessInvocationAuthority, isConfigurationInvocation, resolvedBusinessCliScope, type BusinessCliCapability, type ConfigurationInvocationContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/cli-scope'
-import { HEADLESS_LINUX_ICODE_GUIDANCE, isHeadlessLinuxEnvironment } from '@icode-teams/plugin-sdk/foundation/agent-runtime/linux-guidance'
+import { isHeadlessLinuxEnvironment } from '@icode-teams/plugin-sdk/foundation/agent-runtime/linux-guidance'
+
+export const HEADLESS_LINUX_ICODE_GUIDANCE =
+  '当前 Linux 环境无桌面终端，暂不支持从 Teams 自动拉起 iCode 窗口。请主动在 Linux 上启动 iCode，直接用自然语言完成任务查询、创建、工作、状态同步及 Teams 配置管理。'
+
+export function checkWorkflowPreparationPlan(plan: ContextPackagePlan, componentId: string): void {
+  if (plan.manifest.preparationPresentation === undefined) return
+  const presentation = checkedPreparationPresentation(plan.manifest.preparationPresentation)
+  const context = plan.manifest.inlineContext.value.businessContext as { target?: { scene?: string; templateId?: string } } | undefined
+  const target = context?.target, capability = plan.manifest.cliCapability
+  const shared = target?.scene === 'shared-template'
+  if (componentId !== 'collaboration-workflow' || !plan.businessContextId || !target?.templateId
+    || !['shared-template', 'project-template'].includes(target.scene ?? '')
+    || capability?.capability !== `collaboration-workflow.${shared ? 'shared' : 'project'}-authoring`
+    || capability.guidance.skill !== 'teams-configuration' || !capability.guidance.topics.includes('workflow-authoring')
+    || !capability.commands.some(command => command.componentId === componentId && command.commandId === (shared ? 'shared-authoring-read' : 'authoring-read'))
+    || presentation.readOnly === capability.commands.some(command => command.componentId === componentId && command.commandId === (shared ? 'shared-draft-save' : 'draft-save'))) throw new Error('Workflow presentation differs from its authorized configuration scene')
+  const matches = plan.manifest.materials.filter(material => material.id === presentation.materialId)
+  const material = matches[0], reference = material?.reference
+  if (matches.length !== 1 || !material.required || material.mediaType !== 'application/json'
+    || !reference || Object.keys(reference).sort().join(',') !== 'businessContextId,kind,requestId,templateId'
+    || reference.kind !== 'configuration-workflow-overview' || reference.businessContextId !== plan.businessContextId
+    || reference.requestId !== plan.manifest.packageId || reference.templateId !== target.templateId) throw new Error('Workflow presentation material differs from its fixed request')
+}
 
 type Target = Readonly<Record<string, unknown>>
 export interface ConfigurationSessionDefinition {

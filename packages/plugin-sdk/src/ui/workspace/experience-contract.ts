@@ -6,7 +6,7 @@ import type { UiRequestIdentity } from './contract.js';
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 interface SourceSelection {
   connectionId: string;
-  sourceRef: { provider: 'github' | 'codehub' | 'gitcode'; instance: string; repositoryId: string; kind: 'issue' | 'pull-request'; number: number };
+  sourceRef: { provider: string; instance: string; repositoryId: string; kind: 'issue' | 'pull-request'; number: number };
 }
 interface NodeDeliverableSpec {
   key: string;
@@ -90,37 +90,12 @@ type TaskTemplateRef = { id: string; manifestSha256: string; nodeMapping: Array<
   | { kind: 'project'; version: string }
   | { kind: 'draft-snapshot'; snapshotId: string }
 );
-export interface TaskTrialRestart {
-  sourceTaskId: string;
-  sourceNodeId: string;
-  sourceFlowRevision: number;
-  sourceRequirementRevision: number;
-  adoptedInputs: string[];
-  adoptedResults: Array<{ nodeId: string; resultId: string; version: 1 }>;
-}
-export interface TaskTrialFile {
-  reference: { kind: 'task-material'; scope: { projectId: string; taskId: string }; materialId: string; version: number };
-  name: string;
-  contentType: string;
-  sizeBytes: number;
-  sha256: string;
-}
-export interface TaskTrialBasis {
-  restart?: TaskTrialRestart;
-  participantIds: string[];
-  materials: string[];
-  materialFiles?: TaskTrialFile[];
-  files?: TaskTrialFile[];
-  directory: { bindingId: string; expectedRevision: number; selectionRevision: number } | null;
-}
-
-export type ExperienceOverviewCardId = 'my-work' | 'task-summary' | 'quality' | 'environments' | 'domains' | 'ai-guide';
+export type ExperienceOverviewCardId = string;
 export interface ExperienceOverviewConfig {
   cards?: Array<{ id: ExperienceOverviewCardId; enabled: boolean }>;
   checklistDismissed?: boolean;
 }
-export type WorkflowNodeStandard = WorkflowManifest['standards'][number];
-export type ExperiencePage = "testing" | "environments" | 'overview' | 'ai-guide' | 'blueprint' | 'architecture' | 'tasks' | 'workspace' | 'sessions' | 'templates' | 'settings';
+export type ExperiencePage = string;
 export type ExperienceAccess = 'owner' | 'member' | 'public';
 export type ExperienceScene = 'normal' | 'empty' | 'loading' | 'error' | 'conflict' | 'session-unavailable';
 export interface ExperienceMember { id: string; name: string; username?: string; employeeNumber?: string; department?: string }
@@ -128,7 +103,7 @@ export interface ExperienceProject {
   id: string; name: string; description: string; teamId: string; teamName: string;
   repositories?: Array<{ repositoryId: string; identity: string; remoteUrl?: string }>; repository: string; repositoryUrl: string; ownerId: string; isPublic: boolean; localPath: string;
 }
-export type ICodeScope = { kind: 'project' } | { kind: 'task'; taskId: string } | { kind: 'node'; taskId: string; nodeId: string };
+export type WorkSessionScope = { kind: 'project' } | { kind: 'task'; taskId: string } | { kind: 'node'; taskId: string; nodeId: string };
 export interface ExperienceBlueprintFlowStep {
   key: string;
   title: string;
@@ -176,7 +151,7 @@ export interface ProjectExperienceInput {
   localPathDiagnostic?: string;
   taskFilterRequest?: { id: number; projectId: string; filter: ExperienceTaskFilter };
   templateTrial?: boolean;
-  command?: { id: number; type: 'icode'; scope: ICodeScope; mode?: 'default' | 'new' } | { id: number; type: 'sessions' | 'create-task' };
+  command?: { id: number; type: 'icode'; scope: WorkSessionScope; mode?: 'default' | 'new' } | { id: number; type: 'sessions' | 'create-task' };
 }
 export type ProjectExperienceIntent =
   | { type: 'experience.navigate'; page: ExperiencePage; taskId?: string; nodeId?: string; templateId?: string; templateVersion?: string; taskFilter?: ExperienceTaskFilter; domain?: string; guideQuery?: string }
@@ -326,7 +301,7 @@ export type WorkflowLibraryIntent =
 export function projectExperienceInput(value: unknown): ProjectExperienceInput {
   if (!value || typeof value !== 'object' || (value as ProjectExperienceInput).schema !== 'project-experience-v1') throw new Error('项目 UX 上下文无效');
   const input = value as ProjectExperienceInput;
-  if (!input.project?.id || !input.actor?.id || !Array.isArray(input.members) || !['owner', 'member', 'public'].includes(input.access) || !['overview', 'tasks', 'workspace', 'templates', 'settings'].includes(input.page)) throw new Error('项目 UX 上下文不完整');
+  if (!input.project?.id || !input.actor?.id || !Array.isArray(input.members) || !['owner', 'member', 'public'].includes(input.access) || typeof input.page !== 'string' || !input.page.trim()) throw new Error('项目 UX 上下文不完整');
   return input;
 }
 

@@ -2,7 +2,7 @@
 
 import type { ReactNode } from 'react'
 import { Button, Select, Spin, Tag, Typography } from 'antd'
-import type { AssistantObject } from '@icode-teams/plugin-sdk/foundation/assistant'
+import type { AssistantObject } from '@icode-teams/plugin-sdk/host/assistant'
 import {
   SessionEnvironmentStrip,
   SessionInfoHint,

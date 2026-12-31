@@ -288,3 +288,92 @@ caseTest('UI bundles support async disposer arrays, surface disposer errors, and
     await rm(root, { recursive: true, force: true })
   }
 })
+
+caseTest('syncUiBundles bounds concurrent imports and schedules startup-declared bundles first without hardcoded IDs', {
+  category: 'unit',
+  reason: 'Controlled dynamic module fixtures verify bounded import concurrency and contract-driven startup prioritization while preserving non-startup commit order.',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'icode-ui-import-limit-'))
+  const state = {
+    inFlight: 0,
+    maxInFlight: 0,
+    starts: [] as string[],
+    releases: [] as Array<() => void>,
+    waiters: [] as Array<() => void>,
+  }
+  const notify = () => {
+    const callbacks = state.waiters.splice(0)
+    for (const fn of callbacks) fn()
+  }
+  const waitForStarts = async (count: number) => {
+    while (state.starts.length < count) {
+      await new Promise<void>(resolve => state.waiters.push(resolve))
+    }
+  }
+  ;(globalThis as { __uiImportLimit?: unknown }).__uiImportLimit = {
+    enter(id: string) {
+      state.inFlight++
+      if (state.inFlight > state.maxInFlight) state.maxInFlight = state.inFlight
+      state.starts.push(id)
+      let release!: () => void
+      const gate = new Promise<void>(resolve => {
+        release = () => {
+          state.inFlight--
+          resolve()
+        }
+      })
+      state.releases.push(release)
+      notify()
+      return gate
+    },
+  }
+  const makeBundle = async (id: string, slot: 'page' | 'startup'): Promise<UiBundle> => {
+    const file = join(root, `${id}.mjs`)
+    const contribution: SlotContribution = { id: `${id}-slot`, slot, title: id }
+    await writeFile(file, `
+      await globalThis.__uiImportLimit.enter(${JSON.stringify(id)});
+      export const version = '1.0.0';
+      export const uiApi = '5';
+      export function mount() {}
+      export default function(_ctx, config) { config.register(${JSON.stringify(contribution)}); }
+    `)
+    return {
+      id,
+      version: '1.0.0',
+      uiApi: '5',
+      contributions: [contribution],
+      module: pathToFileURL(file).href,
+    }
+  }
+  try {
+    const pageIds = Array.from({ length: 8 }, (_, index) => `z-page-${index + 1}`)
+    const pageBundles = await Promise.all(pageIds.map(id => makeBundle(id, 'page')))
+    const startupBundle = await makeBundle('synthetic-startup-gate', 'startup')
+    const requested = [...pageBundles.slice(0, 6), startupBundle, ...pageBundles.slice(6)]
+    const syncPromise = syncUiBundles(requested, undefined, browserObservation)
+    await waitForStarts(3)
+    checkpoint.equal(state.starts[0], 'synthetic-startup-gate')
+    checkpoint.equal(state.inFlight, 3)
+    checkpoint.equal(state.maxInFlight, 3)
+    while (state.releases.length > 0 || state.starts.length < requested.length) {
+      const release = state.releases.shift()
+      if (release) release()
+      else await new Promise<void>(resolve => state.waiters.push(resolve))
+    }
+    const slots = await syncPromise
+    checkpoint.equal(state.maxInFlight, 3)
+    checkpoint.deepEqual(
+      slots.filter(slot => slot.slot === 'page').map(slot => slot.bundleId),
+      pageIds,
+    )
+    checkpoint.deepEqual(
+      slots.filter(slot => slot.slot === 'startup').map(slot => slot.bundleId),
+      ['synthetic-startup-gate'],
+    )
+  } finally {
+    while (state.releases.length > 0) state.releases.shift()!()
+    await syncUiBundles([], undefined, browserObservation).catch(() => undefined)
+    delete (globalThis as { __uiImportLimit?: unknown }).__uiImportLimit
+    await rm(root, { recursive: true, force: true })
+  }
+})

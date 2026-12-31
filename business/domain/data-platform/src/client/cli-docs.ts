@@ -248,7 +248,7 @@ const commandSpecs: CommandSpec[] = [
     path: ['sessions', 'capture'],
     effect: 'write',
     description: 'Capture an immutable shared-session snapshot for a local native session',
-    summary: 'Trigger explicit shared-session snapshot capture for a verified local iCode session with durable --operation-id idempotency.',
+    summary: 'Trigger explicit shared-session snapshot capture for a verified local native session with durable --operation-id idempotency.',
     options: [
       OPERATION_ID_OPTION,
       { name: 'session-id', type: 'string', description: 'Native local session ID (required unless supplied in --input / --input-file)' },
@@ -656,7 +656,7 @@ const commandSpecs: CommandSpec[] = [
       { name: 'session-id', type: 'string', description: 'Native local session ID whose active capture should be aborted (required unless supplied in --input / --input-file)' },
       { name: 'workspace-id', type: 'string', description: 'Workspace identifier of the active capture (required unless supplied in --input)' },
       { name: 'instance-id', type: 'string', description: 'Exact local iCode instanceId for nativeOwner (mutually exclusive with --native-owner)' },
-      { name: 'native-owner', type: 'string', description: 'JSON SessionOwner { adapterId: "chrys", instanceId, environment: "local" } (alternative to --instance-id)' },
+      { name: 'native-owner', type: 'string', description: 'JSON SessionOwner { adapterId, instanceId, environment: "local" } (alternative to --instance-id)' },
       { name: 'scope', type: 'string', description: 'Optional JSON SessionStorageScope to narrow which capture stage is aborted' },
       INPUT_OPTION('{ sessionId, workspaceId, nativeOwner, scope?, operationId? }'),
     ],

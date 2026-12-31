@@ -38,13 +38,13 @@ caseTest('TEST Control restarts with its valid server installation hold and stil
     const store = emptyStore(), hold = { candidateId: 'a'.repeat(64), createdBy: 'authorized-admin', createdAt: new Date().toISOString() }
     store.mainDeploymentHold = hold
     await createFileCommitter(file, undefined, store).commit({ store, operationsChanged: false })
-    const app = await createOverviewApplication({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: file })
+    const app = await createOverviewApplication({ environmentPlugins: { disabled: [], config: {} }, dataFile: file })
     try { assert.equal((await fetch(app.url + '/api/instance')).status, 401, 'the restarted Control serves its authenticated instance boundary') }
     finally { await app.close() }
     const persisted = JSON.parse(await readFile(file, 'utf8'))
     assert.deepEqual(persisted.mainDeploymentHold, hold)
     await writeFile(file, JSON.stringify({ ...persisted, mainDeploymentHold: { ...hold, candidateId: 'invalid' } }))
-    await assert.rejects(createOverviewApplication({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: file }), /invalid persisted main installation hold/)
+    await assert.rejects(createOverviewApplication({ environmentPlugins: { disabled: [], config: {} }, dataFile: file }), /invalid persisted main installation hold/)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
@@ -96,7 +96,7 @@ caseTest('large operation history rolls back to the last published generation an
   }))
   let app: Awaited<ReturnType<typeof createControlApplication>> | undefined
   let state!: ReturnType<typeof createControlState>
-  const start = () => createControlApplication({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: file }, runtime => {
+  const start = () => createControlApplication({ environmentPlugins: { disabled: [], config: {} }, dataFile: file }, runtime => {
     state = runtime.state
     return { modules: [], routes: [] }
   })
@@ -455,7 +455,7 @@ caseTest('idle heartbeats leave unrelated nodes untouched and still reject confl
   let state!: ReturnType<typeof createControlState>
   try {
     await createFileCommitter(file, undefined, store).commit({ store, operationsChanged: true })
-    app = await createControlApplication({ dataFile: file, environmentPlugins: { defaults: [], disabled: [], config: {} } }, runtime => {
+    app = await createControlApplication({ dataFile: file, environmentPlugins: { disabled: [], config: {} } }, runtime => {
       state = runtime.state
       const deployment = createControlDeployment(runtime)
       return { modules: [deployment], routes: [deployment.routes.heartbeat] }
@@ -495,7 +495,7 @@ caseTest('default heartbeat commits remain readable by array-only Control throug
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'heartbeat-rollback-')), file = join(root, 'control.json')
   const index = `${file}.nodes.json`
-  const options = { environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: file }
+  const options = { environmentPlugins: { disabled: [], config: {} }, dataFile: file }
   let state!: ReturnType<typeof createControlState>
   const open = () => createControlApplication(options, runtime => {
     state = runtime.state
@@ -747,7 +747,7 @@ caseTest('startup converts validated manifests atomically before serving an arra
   store.observationStoreVersion = 2
   const writer = createControlState(store, createFileCommitter(file, undefined, store, undefined, { oldestHeartbeatReader: 'segmented' }), () => {})
   let app: Awaited<ReturnType<typeof createControlApplication>> | undefined
-  const open = () => createControlApplication({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: file }, () => ({ modules: [], routes: [] }))
+  const open = () => createControlApplication({ environmentPlugins: { disabled: [], config: {} }, dataFile: file }, () => ({ modules: [], routes: [] }))
   try {
     await writer.save()
     for (const nodes of [store.nodes.slice(0, 32), store.nodes.slice(30, 33)]) {
@@ -851,7 +851,7 @@ caseTest('Control validates legacy heartbeat blocks before applying them and upg
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'heartbeat-upgrade-')), file = join(root, 'control.json')
   const store = heartbeatFleet(161)
-  const options = { environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: file, oldestHeartbeatReader: 'segmented' as const }
+  const options = { environmentPlugins: { disabled: [], config: {} }, dataFile: file, oldestHeartbeatReader: 'segmented' as const }
   let state!: ReturnType<typeof createControlState>
   const open = () => createControlApplication(options, runtime => {
     state = runtime.state
@@ -1111,7 +1111,7 @@ caseTest('Control upgrades a flat heartbeat snapshot and rejects missing or corr
   category: 'unit', reason: 'Reopens real file snapshots to check legacy rows, generation and credential fences, page integrity and rollback after restart.',
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'heartbeat-restart-')), file = join(root, 'control.json')
-  const options = { environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: file, oldestHeartbeatReader: 'segmented' as const }
+  const options = { environmentPlugins: { disabled: [], config: {} }, dataFile: file, oldestHeartbeatReader: 'segmented' as const }
   let state!: ReturnType<typeof createControlState>
   const open = () => createControlApplication(options, runtime => {
     state = runtime.state

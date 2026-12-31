@@ -18,7 +18,7 @@ async function productionFixture(root: string) {
   return { ...fixture, env: { ICODE_NPM_REGISTRY: fixture.config.registry, ICODE_MAIN_CANDIDATE_FILE: fixture.candidateFile, ICODE_INSTANCE_PURPOSE: 'prod' } }
 }
 
-async function start(flow: Flow, dataFile: string, environment: 'test' | 'prod', credentials: NodeJS.ProcessEnv, event: string, verify: (assert: Assertions, result: { url: string; error: string; code: number | null; records: TelemetryRecord[] }) => Promise<void>, policy: { defaults: string[]; disabled: string[]; config: Record<string, Record<string, string | number | boolean>> } = { defaults: [], disabled: [], config: {} }) {
+async function start(flow: Flow, dataFile: string, environment: 'test' | 'prod', credentials: NodeJS.ProcessEnv, event: string, verify: (assert: Assertions, result: { url: string; error: string; code: number | null; records: TelemetryRecord[] }) => Promise<void>, policy: { disabled: string[]; config: Record<string, Record<string, string | number | boolean>> } = { disabled: [], config: {} }) {
   const directory = join(dirname(dataFile), 'logs/control-startup')
   await mkdir(directory, { recursive: true })
   const existing = new Set(await readdir(directory))
@@ -111,6 +111,6 @@ flowTest('Control entry keeps starting an existing environment whose plugin poli
     await start(flow, join(root, 'server.json'), 'test', { ICODE_ADMIN_USERNAME: 'deployment-owner', ICODE_ADMIN_PASSWORD: 'deployment-password' }, 'control.started', async (assert: Assertions, result) => {
       assert.equal(result.code, null)
       assert.ok(result.records.some(record => record.kind === 'event' && record.name === 'control.environment-plugins.retired' && record.attributes?.plugins === 'agent-adapter-chrys,agent-adapter-gemini'))
-    }, { defaults: ['account-access', 'agent-adapter-gemini'], disabled: ['agent-adapter-chrys'], config: {} })
+    }, { disabled: ['agent-adapter-chrys'], config: { 'agent-adapter-gemini': { retained: true } } })
   } finally { await fixture.close(); await rm(root, { recursive: true, force: true }) }
 })

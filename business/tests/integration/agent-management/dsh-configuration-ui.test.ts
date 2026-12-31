@@ -9,7 +9,7 @@ import {
 } from '../../../../engineering/testing/browser.js'
 import { uiCss } from '../../../../framework/client/gateway/src/server.js'
 import { probeDsh } from '../../../domain/agent-adapter-dsh/src/client/runtime.js'
-import type { AgentCategorySummary } from '@icode-teams/plugin-sdk/ui/agent'
+import type { AgentCategorySummary } from '@icode-teams/plugin-sdk/foundation/agent-runtime/ui-contract'
 
 caseTest('DSH adoption UI surfaces probe errors and exposes healthy installations after refresh', {
   category: 'unit',

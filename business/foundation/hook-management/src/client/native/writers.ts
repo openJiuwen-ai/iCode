@@ -2,7 +2,7 @@
 
 import { join } from 'node:path'
 import type { CallClientPlugin } from '@icode-teams/plugin-sdk/host'
-import type { HookWriter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-registry'
+import type { HookWriter } from './hook-writer-registry.js'
 import type { HookWriterDescription, HookWriterEntry, HookWriterReading, HookWriterTarget } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-contract'
 import type { NativeHookCapabilities, NativeHookTarget, NativeHookTargetView } from '../../contract.js'
 import type { NativeHookFile } from './owned-hooks.js'

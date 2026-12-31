@@ -1,12 +1,25 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { deliveryPolicy } from '../../../security/delivery-dependencies.js'
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { caseTest, checkpoint as assert } from '../../../testing/flow-test.js'
 import { platformAcceptanceTestingBundle, checkedTestingBundle, type ImportContext } from '../../../testing/project-testing/adapters.js'
 import { exportDfxCatalog, exportRepositoryQuality } from '../../../testing/project-testing/catalog.js'
+import {
+  assertCatalogBlueprintRefs,
+  checkedCatalog,
+  validateCatalogBlueprintRefs,
+} from '../../../testing/project-testing/contracts/index.js'
+import {
+  loadUpgradeScenarioSpecs,
+  upgradeOutcome,
+  upgradeSummary,
+  type UpgradeMatrixEntry,
+  type UpgradeScenarioSpec,
+} from '../../../testing/project-testing/dfx-results.js'
 import {
   loadSecretAllowlist,
   parseSecretAllowlist,
@@ -228,6 +241,82 @@ caseTest('SAST AST scanner catches dangerous anti-patterns and allows safe const
     }),
     /no globs/i,
   )
+})
+
+caseTest('delivery checks follow the contributing lock path and preserve shared runtime packages', {
+  category: 'unit', reason: 'Hoisting and workspace links can give a tool and an application the same package or separate installations of one version.',
+}, async test => {
+  const root = await mkdtemp(join(tmpdir(), 'delivery-lock-'))
+  test.after(() => rm(root, { recursive: true, force: true }))
+  const packages = {
+    '': { name: 'app', version: '1.0.0', devDependencies: { c8: '1' }, dependencies: { runtime: '1' } },
+    'node_modules/c8': { version: '1.0.0', dependencies: { glob: '1', shared: '1' } },
+    'node_modules/runtime': { version: '1.0.0', dependencies: { glob: '1' }, peerDependenciesMeta: { color: { optional: true } } },
+    'node_modules/shared': { version: '1.0.0' },
+    'node_modules/glob': { version: '1.0.0', dependencies: { color: '1' } },
+    'node_modules/color': { version: '1.0.0' },
+    'node_modules/runtime/node_modules/glob': { version: '1.0.0' },
+    'node_modules/client': { link: true, resolved: 'packages/client' },
+    'packages/client': { name: 'client', version: '1.0.0', dependencies: { shared: '1' } },
+  }
+  const save = async () => {
+    await writeFile(join(root, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages }))
+    return deliveryPolicy(root)
+  }
+  const policy = await save()
+  const glob = { name: 'glob', version: '1.0.0' }
+  assert.throws(() => policy.checkSource(join(root, 'node_modules/glob'), glob), /Development dependency.*glob@1/)
+  policy.checkSource(join(root, 'node_modules/runtime/node_modules/glob'), glob)
+  assert.throws(() => policy.checkSource(join(root, 'node_modules/runtime/node_modules/glob'), { ...glob, version: '2.0.0' }), /differs from lock/)
+  policy.checkSource(join(root, 'node_modules/color'), { name: 'color', version: '1.0.0' })
+  policy.checkSource(join(root, 'node_modules/shared'), { name: 'shared', version: '1.0.0' })
+  const linked = join(root, 'checkout')
+  await mkdir(linked)
+  await mkdir(join(root, 'node_modules'))
+  await symlink(join(root, 'node_modules'), join(linked, 'node_modules'), 'junction')
+  await writeFile(join(linked, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages }))
+  const checkout = deliveryPolicy(linked)
+  checkout.checkSource(join(root, 'node_modules/runtime/node_modules/glob'), glob)
+  assert.throws(() => checkout.checkSource(join(root, 'node_modules/glob'), glob), /Development dependency/)
+  assert.throws(() => checkout.checkSource(join(root, 'node_modules-copy/runtime/node_modules/glob'), glob), /Development dependency/)
+  assert.throws(() => checkout.checkSource(join(root, 'node_modules/runtime/node_modules/glob'), { ...glob, version: '2.0.0' }), /differs from lock/)
+  const developmentOnly = { ...packages, 'packages/client': { name: 'client', version: '1.0.0' } }
+  await writeFile(join(root, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: developmentOnly }))
+  assert.throws(() => deliveryPolicy(root).checkSource(join(root, 'node_modules/shared'), { name: 'shared', version: '1.0.0' }), /Development dependency/)
+})
+
+caseTest('full lock SBOM keeps tooling while delivery rejects nested tooling and unreachable data packages', {
+  category: 'unit', reason: 'A development inventory, a copied installation and the base64 component payload have different scopes.',
+}, async test => {
+  const { bom } = await generateSbomFromLockfile('package-lock.json')
+  const policy = deliveryPolicy('.')
+  for (const name of ['eslint', 'typescript-eslint', 'eslint-plugin-react-hooks', 'c8', 'glob', 'minimatch', '@isaacs/nonrecursive-glob-match', 'minipass', 'path-scurry', 'lru-cache', 'caniuse-lite']) {
+    const component = bom.components.find(item => (item.group ? item.group + '/' : '') + item.name === name)
+    assert.ok(component, name)
+    assert.throws(() => policy.checkSource(join('node_modules/stray/node_modules', name), { name, version: component.version }), /Development dependency/, name)
+  }
+  const root = await mkdtemp(join(tmpdir(), 'delivery-tree-'))
+  test.after(() => rm(root, { recursive: true, force: true }))
+  const nested = 'node_modules/@example/eslint/node_modules/lru-cache'
+  await mkdir(join(root, nested), { recursive: true })
+  const files: Record<string, string> = {}
+  const add = async (path: string, pkg: object) => {
+    const text = JSON.stringify(pkg)
+    await writeFile(join(root, path), text)
+    files['app/' + path] = Buffer.from(text).toString('base64')
+  }
+  await add('package.json', { dependencies: { '@example/eslint': '1' }, devDependencies: { c8: '1' } })
+  await add('node_modules/@example/eslint/package.json', { name: '@example/eslint', version: '1.0.0', dependencies: { 'lru-cache': '7' } })
+  await add(nested + '/package.json', { name: 'lru-cache', version: '7.18.3' })
+  files['app/NOTICE'] = Buffer.from('eslint@10 node_modules/c8/package.json').toString('base64')
+  policy.checkInstalled(root)
+  policy.checkArtifact(files)
+  await add('node_modules/@example/eslint/package.json', { name: '@example/eslint', version: '1.0.0' })
+  assert.throws(() => policy.checkInstalled(root), /Development dependency.*lru-cache@7/)
+  assert.throws(() => policy.checkArtifact(files), /Development dependency.*lru-cache@7/)
+  await add(nested + '/package.json', { name: 'c8', version: '12.0.0' })
+  assert.throws(() => policy.checkInstalled(root), /Development dependency.*c8@12/)
+  assert.throws(() => policy.checkArtifact(files), /Development dependency.*c8@12/)
 })
 
 caseTest('CycloneDX 1.5 SBOM generator deterministically builds complete components, hashes, and dependency graph', {
@@ -635,4 +724,164 @@ caseTest('repository quality catalog exports live DFX definitions when caseRoot 
   } finally {
     await rm(missingAssetDir, { recursive: true, force: true })
   }
+})
+
+caseTest('dynamic upgradeOutcome derives denominator and client-container rules from authoritative scenario metadata', {
+  category: 'unit',
+  reason: 'Verifies upgradeOutcome dynamically supports 18/18 (including client-less U18), 17/18 failures, partial runs, historical 15/15 reports, and future U19 additions without hardcoding counts or scenario IDs.',
+}, () => {
+  const specs = loadUpgradeScenarioSpecs()
+  const total = specs.length
+  const ratio = (passed: number) => `${Number((passed * 100 / total).toFixed(2))}%（${passed}/${total}）`
+  const original = specs.filter(spec => Number(spec.code.slice(1)) <= 18)
+  assert.deepEqual(original.map(spec => spec.code), Array.from({ length: 18 }, (_, i) => 'U' + String(i + 1).padStart(2, '0')))
+  const u18Spec = specs.find(spec => spec.code === 'U18')
+  assert.ok(u18Spec)
+  assert.equal(u18Spec!.requiresClientContainers, false)
+  assert.equal(original.filter(spec => spec.requiresClientContainers).length, 17)
+
+  const makeEntry = (spec: UpgradeScenarioSpec, status = 'passed', withClient = spec.requiresClientContainers): UpgradeMatrixEntry => ({
+    id: spec.id,
+    status,
+    containers: (withClient ? ['pg', 'server', 'client1'] : ['pg', 'server', 'exporter', 'airgap-importer'])
+      .map(role => `teams-ul-${spec.code.slice(1).padStart(12, '0')}-${role}`),
+    startedAt: '2026-12-30T00:00:00.000Z',
+    finishedAt: '2026-12-30T00:01:00.000Z',
+  })
+
+  const fullMatrix = upgradeOutcome(specs.map(spec => makeEntry(spec)), { notRun: 0 })!
+  assert.equal(fullMatrix.status, 'PASS')
+  assert.equal(fullMatrix.dfxMetrics.find(m => m.key === 'matrixPassRate')?.actual, ratio(total))
+  assert.equal(fullMatrix.dfxMetrics.find(m => m.key === 'matrixPassRate')?.status, 'passed')
+  assert.equal(fullMatrix.dfxMetrics.find(m => m.key === 'rollbackDataLoss')?.actual, '0 项')
+  assert.equal(fullMatrix.dfxMetrics.find(m => m.key === 'convergenceFailedNodes')?.actual, '0 台')
+
+  const missingClientEvidence = upgradeOutcome(
+    specs.map(spec => makeEntry(spec, 'passed', spec.code === 'U01' ? false : spec.requiresClientContainers)),
+    { notRun: 0 },
+  )!
+  assert.equal(missingClientEvidence.status, 'FAIL')
+  assert.equal(missingClientEvidence.dfxMetrics.find(m => m.key === 'matrixPassRate')?.actual, ratio(total - 1))
+  assert.equal(missingClientEvidence.dfxMetrics.find(m => m.key === 'rollbackDataLoss'), undefined)
+  assert.equal(missingClientEvidence.dfxMetrics.find(m => m.key === 'convergenceFailedNodes'), undefined)
+
+  const oneFailed = upgradeOutcome(
+    specs.map(spec => makeEntry(spec, spec.code === 'U18' ? 'failed' : 'passed')),
+    { notRun: 0 },
+  )!
+  assert.equal(oneFailed.status, 'FAIL')
+  assert.equal(oneFailed.dfxMetrics.find(m => m.key === 'matrixPassRate')?.actual, ratio(total - 1))
+  assert.equal(oneFailed.dfxMetrics.find(m => m.key === 'rollbackDataLoss'), undefined)
+  assert.equal(oneFailed.dfxMetrics.find(m => m.key === 'convergenceFailedNodes'), undefined)
+
+  const u17Spec = specs.find(spec => spec.code === 'U17')!
+  const partialU17 = upgradeOutcome([makeEntry(u17Spec)], { notRun: total - 1 })!
+  assert.equal(partialU17.status, 'FAIL')
+  assert.equal(partialU17.dfxMetrics.find(m => m.key === 'matrixPassRate')?.actual, ratio(1))
+  assert.equal(partialU17.dfxMetrics.find(m => m.key === 'rollbackDataLoss'), undefined)
+  assert.equal(partialU17.dfxMetrics.find(m => m.key === 'convergenceFailedNodes'), undefined)
+
+  const historical15Entries = specs.slice(0, 15).map(spec => makeEntry(spec, 'passed', true))
+  const historical15 = upgradeOutcome(historical15Entries, { notRun: 0 }, { expectedCount: 15 })!
+  assert.equal(historical15.status, 'PASS')
+  assert.equal(historical15.dfxMetrics.find(m => m.key === 'matrixPassRate')?.actual, '100%（15/15）')
+  assert.equal(historical15.dfxMetrics.find(m => m.key === 'rollbackDataLoss')?.actual, '0 项')
+  assert.equal(historical15.dfxMetrics.find(m => m.key === 'convergenceFailedNodes')?.actual, '0 台')
+
+  const simulated19Specs: UpgradeScenarioSpec[] = [
+    ...original,
+    { id: 'U19-simulated-future-upgrade', code: 'U19', name: 'Simulated U19', requiresClientContainers: true },
+  ]
+  const simulated19Summary = upgradeSummary(
+    {
+      schema: 1,
+      results: simulated19Specs.map(spec => makeEntry(spec)),
+      notRun: [],
+    },
+    undefined,
+    { expectedScenarios: simulated19Specs },
+  )
+  assert.equal(simulated19Summary.cases[0]?.status, 'PASS')
+  assert.equal(simulated19Summary.cases[0]?.dfxMetrics.find(m => m.key === 'matrixPassRate')?.actual, '100%（19/19）')
+  assert.equal(simulated19Summary.cases[0]?.dfxMetrics.find(m => m.key === 'rollbackDataLoss')?.actual, '0 项')
+
+  assert.throws(
+    () => upgradeOutcome([makeEntry(specs[0]!), makeEntry(specs[0]!)]),
+    /Invalid upgrade matrix entry/,
+  )
+  assert.throws(
+    () => upgradeOutcome([{ id: `U${total + 1}-unknown`, status: 'passed' }]),
+    /Unexpected upgrade matrix scenario/,
+  )
+})
+
+caseTest('project-testing Phase 1 contracts validate catalog provenance and blueprint domain/flow references', {
+  category: 'unit',
+  reason: 'Verifies synced contract validation rejects unknown domains, unknown flow steps, and domain-mismatched flowRefs while accepting aligned multi-repo catalogs.',
+}, () => {
+  const blueprint = {
+    domains: [
+      { key: 'eng-release' },
+      { key: 'ops-deployment-devices' },
+      { key: 'plat-client' },
+    ],
+    flows: [
+      {
+        key: 'enterprise-airgap-delivery',
+        title: 'Airgap delivery',
+        steps: [
+          { key: 'dual-repo-bundle', title: 'Dual repo bundle', domainKeys: ['eng-release', 'ops-deployment-devices'] },
+        ],
+      },
+    ],
+  }
+  const catalog = checkedCatalog({
+    schemaVersion: 2,
+    sourceId: 'repository',
+    repository: 'https://github.com/example/teams',
+    revision: 'a'.repeat(40),
+    provenance: {
+      sources: [
+        { repository: 'https://github.com/example/teams', revision: 'a'.repeat(40), role: 'main' },
+      ],
+      blueprintRevision: 'b'.repeat(40),
+    },
+    capabilities: [
+      {
+        key: 'airgap-delivery',
+        title: 'Airgap delivery',
+        method: 'unit',
+        owners: ['release'],
+        scope: 'airgap',
+        conditions: ['none'],
+        limits: ['none'],
+        assets: ['engineering/tests/unit/release/offline-release-bundle.test.ts'],
+        entry: { command: 'npm run test:focus -- engineering/tests/unit/release/offline-release-bundle.test.ts' },
+        maintenance: [],
+        useCases: [
+          {
+            id: 'dlv-airgap-sample',
+            group: 'airgap',
+            title: 'Airgap roundtrip',
+            actors: ['admin'],
+            steps: ['export and import'],
+            source: { title: 'offline-release-bundle.test.ts', path: 'engineering/tests/unit/release/offline-release-bundle.test.ts' },
+            domainKey: 'eng-release',
+            relatedDomainKeys: ['ops-deployment-devices'],
+            flowRefs: [{ flowKey: 'enterprise-airgap-delivery', stepKey: 'dual-repo-bundle' }],
+          },
+        ],
+      },
+    ],
+  })
+  assert.deepEqual(validateCatalogBlueprintRefs(catalog, blueprint), [])
+  assertCatalogBlueprintRefs(catalog, blueprint)
+
+  const mismatched = structuredClone(catalog)
+  mismatched.capabilities[0]!.useCases![0]!.domainKey = 'plat-client'
+  mismatched.capabilities[0]!.useCases![0]!.relatedDomainKeys = []
+  const issues = validateCatalogBlueprintRefs(mismatched, blueprint)
+  assert.equal(issues.length, 1)
+  assert.equal(issues[0]?.kind, 'flow-step-domain-mismatch')
+  assert.throws(() => assertCatalogBlueprintRefs(mismatched, blueprint), /do not intersect/)
 })

@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import type { CatalogInput, DeliveryReleaseInput, PrImpactSummaryInput, QualityMapInput, QualityPresentation, ReleaseReadinessSnapshotInput, RunInput, TestingCommand } from './contract.js'
+import type { CatalogBlueprintIssue, CatalogInput, DeliveryReleaseInput, PrImpactSummaryInput, QualityFlow, QualityMapInput, QualityPresentation, ReleaseReadinessSnapshotInput, RunInput, TestingCommand } from './contract.js'
 export function testingError(status: number, code: string, message: string): Error & { status: number; code: string } {
   return Object.assign(new Error(message), { status, code })
 }
@@ -127,9 +127,27 @@ function checkedDfxPresentationMetadata(presentation: QualityPresentation) {
     }
   }
 }
+function checkedCatalogProvenance(value: unknown) {
+  const provenance = record(value)
+  fields(provenance, ['sources', 'blueprintRevision', 'inputDigest'], ['sources'])
+  const sources = list(provenance.sources, item => {
+    const src = record(item)
+    fields(src, ['repository', 'revision', 'role'], ['repository', 'revision'])
+    safeTestingUrl(src.repository)
+    text(src.revision, 'source revision', 512)
+    if (src.role !== undefined) identifier(src.role)
+    return src
+  }, 32)
+  if (!sources.length) invalid('empty catalog provenance sources')
+  unique(sources.map(src => `${String(src.repository)}::${String(src.role ?? '')}`))
+  if (provenance.blueprintRevision !== undefined) text(provenance.blueprintRevision, 'blueprint revision', 512)
+  if (provenance.inputDigest !== undefined) text(provenance.inputDigest, 'input digest', 128)
+  return provenance
+}
 function version(o: Record<string, unknown>) { if (o.schemaVersion !== 2) invalid('unsupported quality schema'); identifier(o.sourceId); text(o.revision, 'revision', 512) }
 export function checkedCatalog(v: unknown): CatalogInput {
-  const o = record(v); fields(o, ['schemaVersion', 'sourceId', 'repository', 'revision', 'capabilities']); version(o); safeTestingUrl(o.repository)
+  const o = record(v); fields(o, ['schemaVersion', 'sourceId', 'repository', 'revision', 'capabilities', 'provenance'], ['schemaVersion', 'sourceId', 'repository', 'revision', 'capabilities']); version(o); safeTestingUrl(o.repository)
+  if (o.provenance !== undefined) checkedCatalogProvenance(o.provenance)
   const caseIds: string[] = []
   const rows = list(o.capabilities, v => {
     const c = record(v)
@@ -150,8 +168,26 @@ export function checkedCatalog(v: unknown): CatalogInput {
     if (c.useCases !== undefined) {
       const cases = list(c.useCases, value => {
         const item = record(value)
-        fields(item, ['id', 'group', 'title', 'actors', 'steps', 'source', 'presentation'], ['id', 'group', 'title', 'actors', 'steps', 'source'])
+        fields(
+          item,
+          ['id', 'group', 'title', 'actors', 'steps', 'source', 'domainKey', 'relatedDomainKeys', 'flowRefs', 'presentation'],
+          ['id', 'group', 'title', 'actors', 'steps', 'source'],
+        )
         identifier(item.group); playbookText(item.title); strings(item.actors, 64); reference(item.source)
+        const primaryDomain = item.domainKey === undefined ? undefined : identifier(item.domainKey)
+        if (item.relatedDomainKeys !== undefined) {
+          const related = list(item.relatedDomainKeys, identifier, 32)
+          unique(related)
+          if (primaryDomain && related.includes(primaryDomain)) invalid('relatedDomainKeys must not repeat domainKey')
+        }
+        if (item.flowRefs !== undefined) {
+          const refs = list(item.flowRefs, refValue => {
+            const ref = record(refValue)
+            fields(ref, ['flowKey', 'stepKey'])
+            return `${identifier(ref.flowKey)}:${identifier(ref.stepKey)}`
+          }, 32)
+          unique(refs)
+        }
         const steps = list(item.steps, step => {
           if (typeof step === 'string') return playbookText(step)
           const scenario = record(step)
@@ -171,6 +207,137 @@ export function checkedCatalog(v: unknown): CatalogInput {
   }); unique(rows.map(x => text(x.key)))
   unique(caseIds)
   return o as unknown as CatalogInput
+}
+export function validateCatalogBlueprintRefs(
+  catalog: Pick<CatalogInput, 'sourceId' | 'capabilities'>,
+  blueprint: { domains: ReadonlyArray<{ key: string; parentKey?: string }>; flows?: ReadonlyArray<QualityFlow> } | null,
+): CatalogBlueprintIssue[] {
+  const issues: CatalogBlueprintIssue[] = []
+  const domainParent = new Map<string, string | undefined>()
+  const childrenByDomain = new Map<string, string[]>()
+  if (blueprint) {
+    for (const domain of blueprint.domains) {
+      domainParent.set(domain.key, domain.parentKey)
+      if (domain.parentKey) {
+        const list = childrenByDomain.get(domain.parentKey) ?? []
+        list.push(domain.key)
+        childrenByDomain.set(domain.parentKey, list)
+      }
+    }
+  }
+  const lineageOf = (key: string): Set<string> => {
+    const lineage = new Set<string>([key])
+    let cursor = domainParent.get(key)
+    while (cursor && !lineage.has(cursor)) {
+      lineage.add(cursor)
+      cursor = domainParent.get(cursor)
+    }
+    const queue = [key]
+    while (queue.length) {
+      const current = queue.shift()!
+      for (const child of childrenByDomain.get(current) ?? []) {
+        if (!lineage.has(child)) {
+          lineage.add(child)
+          queue.push(child)
+        }
+      }
+    }
+    return lineage
+  }
+  const flowsByKey = new Map<string, Map<string, QualityFlow['steps'][number]>>()
+  for (const flow of blueprint?.flows ?? []) {
+    flowsByKey.set(flow.key, new Map(flow.steps.map(step => [step.key, step])))
+  }
+  for (const capability of catalog.capabilities) {
+    for (const useCase of capability.useCases ?? []) {
+      const hasRefs = Boolean(useCase.domainKey || useCase.relatedDomainKeys?.length || useCase.flowRefs?.length)
+      if (!hasRefs) continue
+      if (!blueprint) {
+        issues.push({
+          sourceId: catalog.sourceId,
+          caseId: useCase.id,
+          kind: 'missing-blueprint',
+          ref: useCase.domainKey ?? useCase.flowRefs?.[0]?.flowKey ?? useCase.relatedDomainKeys?.[0] ?? '',
+          message: `Use case "${useCase.id}" declares blueprint references but project has no active blueprint`,
+        })
+        continue
+      }
+      const caseDomains: string[] = []
+      if (useCase.domainKey) {
+        if (!domainParent.has(useCase.domainKey)) {
+          issues.push({
+            sourceId: catalog.sourceId,
+            caseId: useCase.id,
+            kind: 'unknown-domain',
+            ref: useCase.domainKey,
+            message: `Use case "${useCase.id}" references unknown blueprint domain "${useCase.domainKey}"`,
+          })
+        } else {
+          caseDomains.push(useCase.domainKey)
+        }
+      }
+      for (const related of useCase.relatedDomainKeys ?? []) {
+        if (!domainParent.has(related)) {
+          issues.push({
+            sourceId: catalog.sourceId,
+            caseId: useCase.id,
+            kind: 'unknown-related-domain',
+            ref: related,
+            message: `Use case "${useCase.id}" references unknown related blueprint domain "${related}"`,
+          })
+        } else {
+          caseDomains.push(related)
+        }
+      }
+      const caseLineage = new Set<string>()
+      for (const domainKey of caseDomains) {
+        for (const key of lineageOf(domainKey)) caseLineage.add(key)
+      }
+      for (const ref of useCase.flowRefs ?? []) {
+        const flowSteps = flowsByKey.get(ref.flowKey)
+        if (!flowSteps) {
+          issues.push({
+            sourceId: catalog.sourceId,
+            caseId: useCase.id,
+            kind: 'unknown-flow',
+            ref: ref.flowKey,
+            message: `Use case "${useCase.id}" references unknown blueprint flow "${ref.flowKey}"`,
+          })
+          continue
+        }
+        const step = flowSteps.get(ref.stepKey)
+        if (!step) {
+          issues.push({
+            sourceId: catalog.sourceId,
+            caseId: useCase.id,
+            kind: 'unknown-flow-step',
+            ref: `${ref.flowKey}/${ref.stepKey}`,
+            message: `Use case "${useCase.id}" references unknown step "${ref.stepKey}" in flow "${ref.flowKey}"`,
+          })
+          continue
+        }
+        if (caseDomains.length > 0 && step.domainKeys.length > 0 && !step.domainKeys.some(key => caseLineage.has(key))) {
+          issues.push({
+            sourceId: catalog.sourceId,
+            caseId: useCase.id,
+            kind: 'flow-step-domain-mismatch',
+            ref: `${ref.flowKey}/${ref.stepKey}`,
+            message: `Use case "${useCase.id}" domains (${caseDomains.join(', ')}) do not intersect flow step "${ref.flowKey}/${ref.stepKey}" domains (${step.domainKeys.join(', ')})`,
+          })
+        }
+      }
+    }
+  }
+  return issues
+}
+export function assertCatalogBlueprintRefs(
+  catalog: Pick<CatalogInput, 'sourceId' | 'capabilities'>,
+  blueprint: { domains: ReadonlyArray<{ key: string; parentKey?: string }>; flows?: ReadonlyArray<QualityFlow> },
+): void {
+  const issues = validateCatalogBlueprintRefs(catalog, blueprint)
+  if (issues.length > 0) {
+    invalid(issues.slice(0, 5).map(issue => issue.message).join('; '))
+  }
 }
 export function checkedMap(v: unknown): QualityMapInput {
   const o = record(v); fields(o, ['schemaVersion', 'sourceId', 'revision', 'dimensions', 'concerns', 'links', 'methodColumns', 'stages'], ['schemaVersion', 'sourceId', 'revision', 'dimensions', 'concerns', 'links']); version(o)
@@ -613,6 +780,31 @@ export function checkedTestingCommand(v: unknown): TestingCommand {
     fields(o, [...common, 'limit', 'offset'], common)
     if (o.limit !== undefined) integer(o.limit, 1, 100)
     if (o.offset !== undefined) integer(o.offset)
+  } else if (action === 'quality.case.latest') {
+    fields(o, [...common, 'sourceId', 'targetIdentity', 'targetQuery', 'caseIds', 'offset', 'limit'], common)
+    if (o.targetQuery !== undefined) {
+      text(o.targetQuery, 'targetQuery', 512)
+      if (o.targetIdentity !== undefined) invalid('choose an exact target or a search term')
+    }
+    for (const k of ['targetIdentity', 'sourceId']) if (o[k] !== undefined) text(o[k], k, 512)
+    if (o.caseIds !== undefined) {
+      const ids = list(o.caseIds, identifier, 200)
+      if (!ids.length) invalid('empty caseIds filter')
+      unique(ids)
+    }
+    if (o.offset !== undefined) integer(o.offset)
+    if (o.limit !== undefined) integer(o.limit, 1, 100)
+  } else if (action === 'quality.case.history') {
+    fields(o, [...common, 'sourceId', 'caseId', 'targetIdentity', 'targetQuery', 'offset', 'limit'], [...common, 'sourceId', 'caseId'])
+    identifier(o.sourceId)
+    identifier(o.caseId)
+    if (o.targetQuery !== undefined) {
+      text(o.targetQuery, 'targetQuery', 512)
+      if (o.targetIdentity !== undefined) invalid('choose an exact target or a search term')
+    }
+    if (o.targetIdentity !== undefined) text(o.targetIdentity, 'targetIdentity', 512)
+    if (o.offset !== undefined) integer(o.offset)
+    if (o.limit !== undefined) integer(o.limit, 1, 100)
   } else if (action === 'quality.run.list') {
     fields(o, [...common, 'dfxOnly', 'telemetryOnly', 'targetIdentity', 'targetQuery', 'sourceId', 'includeOutcomes', 'hasCaseOutcomes', 'offset', 'limit'], common)
     if (o.targetQuery !== undefined) {

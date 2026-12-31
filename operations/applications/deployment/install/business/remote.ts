@@ -313,7 +313,7 @@ export async function businessPluginDisable(input: Pick<RemoteBusinessInput, 'st
   if (!id) {
     const clients: Array<{ id: string; components: ComponentState[] }> = []
     const catalogInput = input.spec.releases ?? (Array.isArray((overview as { releases?: unknown }).releases) ? (overview as { releases: ReleaseManifest[] }).releases : undefined)
-    const resolvedDisable = resolveEnvironmentPlugins({ defaults: [], disabled: deployment.disabledPlugins, config: {} }, catalogInput)
+    const resolvedDisable = resolveEnvironmentPlugins({ disabled: deployment.disabledPlugins, config: {} }, catalogInput)
     const components = new Set([...resolvedDisable.disabledComponents, ...deployment.disabled])
     for (const retirement of input.spec.testRetirements ?? []) components.delete(retirement.componentId)
     const affected = clients.filter((node: { lifecycle?: string; components: Array<{ id: string; installation?: { enabled: boolean } }> }) => !['revoked', 'uninstalled'].includes(node.lifecycle ?? '') && node.components.some(item => components.has(item.id) && item.installation?.enabled))
@@ -649,7 +649,7 @@ export async function remoteBusiness(input: RemoteBusinessInput): Promise<Record
   }
   if (input.action === 'selection' || input.action === 'disable-selection') {
     const deployment = spec.deployment!
-    if (input.action === 'selection' && deployment.defaultPlugins !== undefined && !overview.deploymentCapabilities?.environmentPlugins) throw new Error('Control must support environment plugins before applying this YAML')
+    if (input.action === 'selection' && deployment.disabledPlugins !== undefined && !overview.deploymentCapabilities?.environmentPlugins) throw new Error('Control must support environment plugins before applying this YAML')
     const disable = await businessPluginDisable(input, overview, false)
     if (disable.disablePreviewId) return { plugins: spec.plugins, ...disable }
     if (input.action === 'disable-selection') return { plugins: spec.plugins }
@@ -680,7 +680,7 @@ export async function remoteBusiness(input: RemoteBusinessInput): Promise<Record
     }
     if (input.candidateContent) {
       const candidate = checkedMainCandidate(JSON.parse(input.candidateContent))
-      const targets = input.targets ?? await mainEnvironmentTargets(candidate, { defaults: deployment.defaultPlugins ?? [], disabled: deployment.disabledPlugins ?? [], config: {} }, 'server', overview.components)
+      const targets = input.targets ?? await mainEnvironmentTargets(candidate, { disabled: deployment.disabledPlugins ?? [], config: {} }, 'server', overview.components)
       const preview = await requestMainPreview({ candidateId: candidate.id, key: hash(`${candidate.id}:server`), name: 'server',
         args: ['--scope', 'server', '--targets', targets.map(item => `${item.componentId}@${item.version}`).join(','), '--enable-components', targets.map(item => item.componentId).join(',')],
         selection: { scope: 'server', nodeIds: [], targets, enableTargets: targets.map(item => item.componentId) }, requestIdentity: overview.deploymentCapabilities?.requestIdentity === true,
@@ -689,13 +689,13 @@ export async function remoteBusiness(input: RemoteBusinessInput): Promise<Record
       for (const target of targets) if (!preview.plan.hosts.some((host: { role: string; components: Array<{ enabled: boolean; release: { componentId: string; version: string } }> }) => host.role === 'server' && host.components.some(item => item.enabled && item.release.componentId === target.componentId && item.release.version === target.version))) throw new Error(`MAIN preview omits required component: ${target.componentId}`)
       return { previewId: preview.id, targets, plugins: targets.filter(item => item.componentId.endsWith('-server')) }
     }
-    if (!deployment.components.length && !deployment.defaultPlugins?.length) return { plugins: [], disabled: deployment.disabled }
+    if (!deployment.components.length) return { plugins: [], disabled: deployment.disabled }
     const preview = await runBusinessControl(input, ['deployments', 'preview', '--scope', 'server', ...(deployment.strategy === 'latest'
-      ? deployment.defaultPlugins ? ['--plugins', deployment.defaultPlugins.join(','), '--plugin-action', 'install'] : ['--all-latest', '--components', deployment.components.join(',')]
+      ? ['--all-latest', '--components', deployment.components.join(',')]
       : ['--targets', spec.plugins.map(target => `${target.componentId}@${target.version}`).join(','), ...(overview.components.some((item: { id: string; installation?: { enabled: boolean } }) => deployment.components.includes(item.id) && item.installation?.enabled === false) ? ['--enable-components', deployment.components.join(',')] : [])])])
     if (preview.error || preview.blockingReasons?.length || !preview.plan) throw new Error(`Control rejected the requested domain deployment; inspect preview ${typeof preview.id === 'string' && /^[a-f0-9]{64}$/.test(preview.id) ? preview.id : 'unavailable'}`)
     const planned = preview.plan.hosts.filter((host: { role: string }) => host.role === 'server').flatMap((host: { components: Array<{ release: { componentId: string; version: string } }> }) => host.components.map(item => item.release))
-    const requested = deployment.strategy === 'latest' && deployment.defaultPlugins ? preview.selection.targets.map((item: { componentId: string }) => item.componentId) : deployment.components
+    const requested = deployment.components
     const plugins = requested.map((componentId: string) => {
       const release = planned.find((item: { componentId: string }) => item.componentId === componentId)
       const installed = overview.components.find((item: { id: string }) => item.id === componentId)
@@ -742,10 +742,10 @@ export async function remoteBusiness(input: RemoteBusinessInput): Promise<Record
   const initializedSeeds = await runtimeSeeds(false, true)
   const verifiedMigrations = await migrations('verify')
   const pendingClientConfiguration: Array<{ componentId: string; nodeIds: string[]; status: 'not-run' }> = []
-  if (spec.deployment?.defaultPlugins !== undefined && spec.deployment.disabledPlugins !== undefined) {
+  if (spec.deployment?.disabledPlugins !== undefined) {
     const policy = await runBusinessControl(input, ['plugins', 'policy'])
     const sameIds = (left: string[], right: string[]) => JSON.stringify([...left].sort()) === JSON.stringify([...right].sort())
-    if (!sameIds(policy.defaults, spec.deployment.defaultPlugins) || !sameIds(policy.disabled, spec.deployment.disabledPlugins)) throw new Error('environment plugin policy is not effective in Control')
+    if (!sameIds(policy.disabled, spec.deployment.disabledPlugins)) throw new Error('environment plugin policy is not effective in Control')
     const disabled = new Set(spec.deployment!.disabledPlugins!.filter(id => !id.endsWith('-server')))
     for (const componentId of disabled) pendingClientConfiguration.push({ componentId, nodeIds: [], status: 'not-run' })
   }
@@ -771,7 +771,7 @@ export async function remoteBusiness(input: RemoteBusinessInput): Promise<Record
   }
   if (input.candidateContent && spec.deployment) {
     const candidate = checkedMainCandidate(JSON.parse(input.candidateContent))
-    const required = await mainEnvironmentTargets(candidate, { defaults: spec.deployment.defaultPlugins ?? [], disabled: spec.deployment.disabledPlugins ?? [], config: {} }, 'server', overview.components)
+    const required = await mainEnvironmentTargets(candidate, { disabled: spec.deployment.disabledPlugins ?? [], config: {} }, 'server', overview.components)
     assertMainTargetInstallations(candidate, required, overview.components)
   }
   await prepareBusinessDatabase(input.databaseConnection, spec.database.name, spec.database.probePort)

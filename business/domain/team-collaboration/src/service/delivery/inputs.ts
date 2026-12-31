@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import type { CallBusinessPlugin } from '@icode-teams/plugin-sdk/host'
-import type { InputRecord } from '@icode-teams/plugin-sdk/foundation/intake-collaboration'
+import type { InputRecord } from '../../shared/external-intake.js'
 import type { InputReference } from '../../../contracts/contract.js'
 import { fail } from '../store.js'
 

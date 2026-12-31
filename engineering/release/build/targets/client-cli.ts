@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import { checkDeliveryInputs } from '../delivery-check.js'
 import { build } from 'esbuild'
 import { UI_DISCOVERY_API_VERSION } from '../../../../framework/client/ui/src/contracts/ui.js'
 import { writeComponentArtifact } from '../component-artifact.js'
@@ -13,7 +14,8 @@ const entries = {
 export async function buildClientCli(context: PackageBuildContext): Promise<void> {
   if (!context.has('client-cli')) return
   const version = context.componentVersion('client-cli')
-  const cliWorkerSource = (await build({
+  const worker = await build({
+    metafile: true,
     entryPoints: ['framework/shared/plugin-isolation/plugin-worker.ts'],
     bundle: true,
     platform: 'node',
@@ -22,7 +24,9 @@ export async function buildClientCli(context: PackageBuildContext): Promise<void
     write: false,
     minify: true,
     keepNames: true,
-  })).outputFiles[0]?.text
+  })
+  await checkDeliveryInputs([worker.metafile])
+  const cliWorkerSource = worker.outputFiles[0]?.text
   if (!cliWorkerSource) throw new Error('client CLI plugin worker build produced no source')
   await buildNodeArtifact(entries, 'dist', version, {
     __ICODE_PLUGIN_WORKER_SOURCE__: JSON.stringify(cliWorkerSource),

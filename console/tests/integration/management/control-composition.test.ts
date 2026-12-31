@@ -51,7 +51,7 @@ caseTest('static browser assets bypass the Store and operation journal', {
       ],
     }
     const controlAssets = createControlAssets(manifest, new Map([['app.js', app], ['style.css', style], ['theme.js', theme], ['shell.js', shell]]))
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), controlAssets })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), controlAssets })
     const directory = join(root, 'logs/control-operations')
     const before = await readdir(directory).catch(error => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
@@ -80,7 +80,7 @@ caseTest('Control accepts browser observation only with an admin session and kee
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined
   try {
     control = await createTeamsServer({
-      environmentPlugins: { defaults: [], disabled: [], config: {} },
+      environmentPlugins: { disabled: [], config: {} },
       dataFile: join(root, 'control.json'),
       initialAdmin: { username: 'owner', password: 'owner-password' },
       recordTelemetry(record) { records.push(record) },
@@ -189,7 +189,7 @@ caseTest('Control matches method and path before acquiring the Store for access 
   const root = await mkdtemp(join(tmpdir(), 'control-route-match-'))
   let totals!: () => number[]
   const app = await createControlApplication({
-    environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'),
+    environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'),
   }, runtime => {
     const access = createControlAccess(runtime), management = createControlManagement(runtime)
     totals = () => ['read', 'write'].map(operation => runtime.metrics.snapshot().histograms
@@ -232,7 +232,7 @@ caseTest('Control group reads release the Store during directory calls and reche
   let unavailable = false
   let gate = { component: 'account-access-server', entered: deferred(), release: deferred() }
   const control = await createTeamsServer({
-    environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'),
+    environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'),
     businessUrl: 'http://127.0.0.1:1', businessToken: 'group-directory-test', metricsToken,
     recordTelemetry: record => { records.push(record) },
     businessRuntime: {
@@ -317,7 +317,7 @@ caseTest('deployment and heartbeat HTTP operations finish before slow background
   const journals = async (directory: string) => (await Promise.all((await readdir(directory)).filter(name => name.endsWith('.ndjson'))
     .map(async name => (await readFile(join(directory, name), 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as TelemetryRecord)))).flat()
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} },
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} },
       dataFile: join(root, 'control.json'), initialAdmin: { username: 'owner', password: 'owner-password' },
       artifactArchiveDir: join(root, 'archive'), artifactArchiveOrigin: 'http://127.0.0.1:18089', artifactArchiveSigningKey: 'a'.repeat(43),
       businessRuntime: businessRuntimeIdentity('1.0.0', 'b'.repeat(64)), deploymentPrepareTimeoutMs: 0,
@@ -406,7 +406,7 @@ caseTest('full Control composition preserves authenticated overview-to-deploymen
   let requests = 0
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined
   const options = {
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     dataFile: join(root, 'control.json'), initialAdmin: { username: 'owner', password: 'owner-password' },
     businessRuntime: businessRuntimeIdentity('1.0.0', 'b'.repeat(64)),
     recordTelemetry: (record: TelemetryRecord) => records.push(record),
@@ -473,7 +473,7 @@ caseTest('group-scoped diagnostic credentials restrict records, joins, counts an
   let runtime!: ControlContext
   let gate: { entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred> } | undefined
   const app = await createControlApplication({
-    environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'),
+    environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'),
     businessUrl: 'http://127.0.0.1:1', businessToken: 'fixture-directory',
     businessRuntime: {
       ...businessRuntimeIdentity('1.0.0', 'b'.repeat(64)),

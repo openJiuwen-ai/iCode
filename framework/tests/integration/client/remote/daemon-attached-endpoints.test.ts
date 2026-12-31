@@ -56,7 +56,7 @@ caseTest('startDaemonHeartbeat reports attachedEndpoints to real Control, persis
   const control = await createTeamsServer({
     dataFile: join(root, 'control.json'),
     enrollmentToken,
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     initialAdmin: { username: 'admin', password: 'admin-password' },
   })
   let management: ReturnType<typeof startDaemonHeartbeat> | undefined

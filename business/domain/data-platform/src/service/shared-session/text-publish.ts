@@ -43,6 +43,26 @@ interface SourceRow {
   created_at: Date
 }
 
+function archiveIndex(index: TextIndex) {
+  return {
+    streamId: index.stream_id,
+    adapterId: index.adapter_id,
+    tool: index.tool,
+    title: index.title,
+    cwd: index.cwd,
+    repoIdentity: index.repo_identity,
+    touchedFiles: index.touched_files,
+    turnCount: index.turn_count,
+    latestPreview: index.latest_preview,
+    meaningful: index.meaningful,
+    indexedRevision: Number(index.indexed_revision),
+    textVersion: index.text_version,
+    textRevision: index.text_revision != null ? Number(index.text_revision) : null,
+    syncedMs: index.synced_ms != null ? Number(index.synced_ms) : null,
+    updatedAt: toIso(index.updated_at),
+  }
+}
+
 export async function handleArchiveTextPublish(
   database: PluginDatabase,
   input: Json,
@@ -112,6 +132,12 @@ export async function handleArchiveTextPublish(
     if (text) {
       const result = await publishSessionText(tx, prepared, streamId, projectId, existingIndex, text, writerId)
       if (result.stage) return { prepare: () => prepareSessionText(database, textObjects, streamId, existingIndex, text, result.fresh) }
+      if (result.replay && result.published && text.final) {
+        if (!existingIndex || indexedVersion(existingIndex) !== result.version || existingIndex.synced_ms == null) {
+          fail('revision-conflict', 'published session text head is unavailable', 409)
+        }
+        return { ...result, ...archiveIndex(existingIndex) }
+      }
       if (!result.published || result.replay) {
         return { streamId, adapterId: effectiveAdapterId, ...result }
       }
@@ -148,23 +174,9 @@ export async function handleArchiveTextPublish(
 
     const saved = (await store.query<TextIndex>('textIndex', [streamId])).rows[0]!
     return {
-      streamId,
-      adapterId: effectiveAdapterId,
-      tool,
-      title: resolvedTitle,
-      cwd: resolvedCwd,
-      repoIdentity: resolvedRepo,
-      touchedFiles: [...mergedTouched],
-      turnCount,
-      latestPreview,
-      meaningful,
+      ...archiveIndex(saved),
       redactedTurns,
-      indexedRevision: resolvedIndexedRevision,
       ...(text ? { version: text.version, published: true } : {}),
-      textVersion: saved.text_version ?? null,
-      textRevision: saved.text_revision != null ? Number(saved.text_revision) : null,
-      syncedMs: saved.synced_ms != null ? Number(saved.synced_ms) : null,
-      updatedAt: toIso(saved.updated_at),
       identity: src.identity,
       ownerId: src.owner_id,
       ownerPeer: src.owner_peer,

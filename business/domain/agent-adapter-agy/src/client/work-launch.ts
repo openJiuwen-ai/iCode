@@ -8,7 +8,6 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { acquireFileLock } from '@icode-teams/plugin-sdk/node/file-lock'
 import type { BuiltinSkillPin, PreparedBuiltinSkill } from '@icode-teams/plugin-sdk/host'
 import { checkedClientRequestIdentity } from '@icode-teams/plugin-sdk/host'
-import { headlessLinuxLaunchMessage } from '@icode-teams/plugin-sdk/foundation/agent-runtime/linux-guidance'
 import type { NativeSession } from '@icode-teams/plugin-sdk/foundation/agent-runtime/native-session'
 import { checkWorkInvocationAuthority, checkedWorkInvocationContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/work-invocation'
 import type { WorkLaunchPlan, WorkSharedSkillsCapability, WorkSkillApplication } from '@icode-teams/plugin-sdk/foundation/agent-runtime/work-launch'
@@ -86,7 +85,7 @@ function buildSanitizedManualInstructions(
   const cmdLine = [command, ...args].map(quote).join(' ')
   const instructions = `cd ${quote(cwd)} && ${envPrefix.length ? `env ${envPrefix.join(' ')} ` : ''}${cmdLine}`
   return {
-    message: headlessLinuxLaunchMessage(hostname(), userInfo().username, 'Antigravity CLI'),
+    message: `当前客户端运行在无桌面环境的 Linux 机器（${hostname()} / ${userInfo().username}）上，无法自动拉起交互式终端运行 Antigravity CLI，请使用本地终端或 SSH 登录后手动运行。`,
     instructions,
   }
 }

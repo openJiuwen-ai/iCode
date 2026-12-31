@@ -12,7 +12,7 @@ import type { SessionImportBaselineOpenResult } from '@icode-teams/plugin-sdk/fo
 import type { SessionOwner } from '@icode-teams/plugin-sdk/foundation/agent-runtime/native-session'
 import type { ChrysSessionExports } from './session-export.js'
 import { checkedSessionImportCommand } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import'
-import { checkedSessionImportProvenance, sessionImportProvenanceFile, sessionImportProvenanceMaxBytes, type SessionImportInheritedBaseline } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-provenance'
+import { checkedSessionImportProvenance, sessionImportProvenanceFile, sessionImportProvenanceMaxBytes, type SessionImportInheritedBaseline } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-baseline'
 import type { ChrysInstallation } from './discovery.js'
 import { chrysConfiguration } from './configuration/configuration.js'
 import { stageImportSnapshot, ownedDirectory, mappedDirectory } from './import-snapshot.js'

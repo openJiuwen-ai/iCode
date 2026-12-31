@@ -5,15 +5,15 @@ import { createHash } from 'node:crypto'
 import { tmpdir, homedir } from 'node:os'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { caseTest, checkpoint as assert } from '../../../../engineering/testing/flow-test.js'
-import { agentFiles as mechanicalFiles, type AgentFilesRuntime } from '@icode-teams/plugin-sdk/node/configuration-files'
+import { agentFiles as mechanicalFiles, type AgentFilesRuntime } from '@icode-teams/internal-agent-adapter-ui/agent-files-node'
 import { codexSources, validateCodexSaved } from '../../../domain/agent-adapter-codex/src/client/agent-files.js'
 import { codexSkillSources, codexConfigurationSources, validateCodexConfiguration } from '../../../domain/agent-adapter-codex/src/client/configuration-files.js'
 import { openCodeSources } from '../../../domain/agent-adapter-opencode/src/client/configuration.js'
-import type { AgentFileCommand } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-file-contract'
+import type { AgentFileCommand } from '@icode-teams/internal-agent-adapter-ui/agent-file-contract'
 const agentFiles = (command: AgentFileCommand, runtime: AgentFilesRuntime) => mechanicalFiles(command, runtime, runtime.target.tool === 'codex' ? codexSources : openCodeSources, runtime.target.tool === 'codex' ? validateCodexSaved : undefined)
-import { nativeRolePort } from '@icode-teams/plugin-sdk/ui/agent'
-import { checkedCommand } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
-import { parseAgentFile, patchAgentFile } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
+import { nativeRolePort } from '@icode-teams/internal-agent-adapter-ui'
+import { checkedAgentFiles as checkedCommand } from '@icode-teams/internal-agent-adapter-ui/agent-file-contract'
+import { parseAgentFile, patchAgentFile } from '@icode-teams/internal-agent-adapter-ui/agent-file-parse'
 
 async function isolateUserHome(context:{after(cleanup:()=>Promise<void>):void}){
   const root=await mkdtemp(join(tmpdir(),'agent-file-user-')),previous={HOME:process.env.HOME,USERPROFILE:process.env.USERPROFILE}

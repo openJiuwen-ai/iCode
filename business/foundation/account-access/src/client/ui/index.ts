@@ -9,7 +9,8 @@ import { requireUiState, type UiPluginConfig } from '@icode-teams/plugin-sdk/ui/
 import { accountIdentityState, accountSessionRefreshRequested, classifyBusinessFailure, isValidProfileText, sanitizeProfileSeed } from '../../contract.js'
 import { installAccountIdentity } from './identity-provider.js'
 export { uiExtensions } from './identity-provider.js'
-import type { AccountProfile as RemoteAccountProfile, LoginMethod } from '../../contract.js'
+import { bindProfile, ProfileIdentityError, type ProfileSession } from './profile-session.js'
+import type { LoginMethod } from '../../contract.js'
 import { OAuthBrowserTab } from './oauth-browser-tab.js'
 import { clearProfile, directorySyncFailureMessage, displayProfile, formatPasswordLoginError, isStartupGateActive, mountStartupGate, readProfile, RETURN_ROUTE_KEY, saveProfileAvatar, saveProfileDetails, setDirectorySyncFailure, USERNAME_INPUT_PATTERN, writeProfile } from './startup-gate.js'
 
@@ -126,11 +127,11 @@ export function mount(container: HTMLElement, context: UiMountContext) {
   const view = container.querySelector<HTMLElement>('[data-view]')!
   const status = container.querySelector<HTMLElement>('[data-status]')!
   const show = (message: string, error = false) => { status.textContent = message; status.hidden = !message; status.classList.toggle('error', error) }
-  const call = async (input: unknown) => {
+  const call = async (input: unknown, signal = context.signal) => {
     if (!context.observation) throw new Error('账号页面需要宿主观测能力')
-    const response = await context.observation.tracedFetch('account-access.ui.call', '/api/bundles/account-access/call', { method: 'POST', signal: context.signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) })
+    const response = await context.observation.tracedFetch('account-access.ui.call', '/api/bundles/account-access/call', { method: 'POST', signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify(input) })
     const body = await response.json()
-    context.signal.throwIfAborted()
+    signal.throwIfAborted()
     if (!response.ok) {
       const status = typeof body?.status === 'number' && Number.isSafeInteger(body.status) && body.status >= 400 && body.status < 600 ? body.status : response.status
       const code = typeof body?.code === 'string' && body.code ? body.code : undefined
@@ -308,9 +309,10 @@ export function mount(container: HTMLElement, context: UiMountContext) {
     view.replaceChildren(section)
   }
 
-  const renderLoggedIn = (account: { username: string }) => {
-    const storedProfile = readProfile(account.username)
-    const profile = storedProfile ?? displayProfile(account.username)
+  const renderLoggedIn = (session: ProfileSession) => {
+    const { owner: account } = session
+    const storedProfile = readProfile(account)
+    const profile = storedProfile ?? displayProfile(account)
     let savedNickname = profile.nickname
     let savedDepartment = typeof profile.department === 'string' ? profile.department : ''
     const employeeId = typeof profile.employeeId === 'string' ? profile.employeeId.trim() : ''
@@ -362,12 +364,18 @@ export function mount(container: HTMLElement, context: UiMountContext) {
         swatch.style.background = tone
         swatch.setAttribute('aria-label', `头像颜色 ${index + 1}`)
         swatch.setAttribute('aria-pressed', String(tone === selectedColor))
-        swatch.addEventListener('click', () => {
-          selectedColor = tone
-          const current = readProfile(account.username) ?? displayProfile(account.username)
-          writeProfile({ ...current, color: tone })
-          window.dispatchEvent(new Event('teams-account-profile-changed'))
-          renderColorSwatches()
+        swatch.addEventListener('click', async () => {
+          try {
+            await session.verify()
+            if (!view.contains(swatch)) return
+            selectedColor = tone
+            const current = readProfile(account) ?? displayProfile(account)
+            writeProfile({ ...current, color: tone })
+            window.dispatchEvent(new Event('teams-account-profile-changed'))
+            renderColorSwatches()
+          } catch (error) {
+            if (!context.signal.aborted) show(failureMessage(error), true)
+          }
         })
         return swatch
       }))
@@ -380,11 +388,15 @@ export function mount(container: HTMLElement, context: UiMountContext) {
     const nicknameInput = profileFields.querySelector<HTMLInputElement>('[name=nickname]')!
     const departmentInput = profileFields.querySelector<HTMLInputElement>('[name=department]')!
     const saveButton = card.querySelector<HTMLButtonElement>('[data-action=save-profile]')!
+    const directoryRetry = card.querySelector<HTMLButtonElement>('[data-retry-directory]')!
+    directoryRetry.disabled = true
     let profileRevision = 0
     let savingProfile = false
+    let loadingProfile = true
     const syncProfileDirty = () => {
       const changed = nicknameInput.value !== savedNickname || departmentInput.value !== savedDepartment
-      saveButton.disabled = savingProfile || !changed
+      directoryRetry.disabled = loadingProfile || savingProfile
+      saveButton.disabled = loadingProfile || savingProfile || !changed
       if (!changed && !savingProfile) queueMicrotask(() => {
         if (nicknameInput.value === savedNickname && departmentInput.value === savedDepartment) drafts.discard(profileFields)
       })
@@ -399,7 +411,7 @@ export function mount(container: HTMLElement, context: UiMountContext) {
       metaElement.textContent = metaText(savedNickname, savedDepartment)
     }
     const saveProfile = () => {
-      if (savingProfile) return
+      if (loadingProfile || savingProfile) return
       const nextNickname = nicknameInput.value.trim()
       if (!nextNickname) { show('请填写姓名。', true); nicknameInput.focus(); return }
       if (!isValidProfileText(nextNickname, 1, 64)) { show('姓名需为 1-64 个有效字符且不能包含控制字符。', true); nicknameInput.focus(); return }
@@ -408,23 +420,23 @@ export function mount(container: HTMLElement, context: UiMountContext) {
       const saved = drafts.capture(profileFields)
       const revision = ++profileRevision
       savingProfile = true
-      saveButton.disabled = true
+      syncProfileDirty()
       nicknameInput.disabled = true
       departmentInput.disabled = true
       show('正在保存个人资料…')
       void (async () => {
         try {
-          const remote = await call({ action: 'profile-update', displayName: nextNickname, department: nextDepartment }) as RemoteAccountProfile
-          if (context.signal.aborted || revision !== profileRevision) return
+          const remote = await session.profile({ action: 'profile-update', displayName: nextNickname, department: nextDepartment })
+          if (context.signal.aborted || revision !== profileRevision || !view.contains(card)) return
           if (!remote || typeof remote !== 'object' || typeof remote.displayName !== 'string' || !remote.displayName) throw new Error('个人资料响应无效')
-          const updated = saveProfileDetails(account.username, { nickname: remote.displayName, department: remote.department ?? '' })
+          const updated = saveProfileDetails(account, { nickname: remote.displayName, department: remote.department ?? '' })
           applySavedProfileDisplay(updated.nickname, updated.department, { nickname: true, department: true })
           saved()
           show('个人资料已保存。')
         } catch (error) {
-          if (!context.signal.aborted) show(`个人资料保存失败：${failureMessage(error)}`, true)
+          if (!context.signal.aborted && view.contains(card)) show(`个人资料保存失败：${failureMessage(error)}`, true)
         } finally {
-          if (!context.signal.aborted && revision === profileRevision) {
+          if (!context.signal.aborted && revision === profileRevision && view.contains(card)) {
             savingProfile = false
             nicknameInput.disabled = false
             departmentInput.disabled = false
@@ -441,24 +453,27 @@ export function mount(container: HTMLElement, context: UiMountContext) {
     }
     void (async () => {
       try {
-        const remote = await call({ action: 'profile-get' }) as RemoteAccountProfile
-        if (profileRevision !== 0 || context.signal.aborted) return
+        const remote = await session.profile({ action: 'profile-get' })
+        if (profileRevision !== 0 || context.signal.aborted || !view.contains(card)) return
         if (!remote || typeof remote !== 'object') throw new Error('个人资料响应无效')
         const hasRemote = remote.updatedAt !== undefined || remote.displayName !== undefined || remote.department !== undefined
-        if (!hasRemote) return
+        loadingProfile = false
+        if (!hasRemote) { syncProfileDirty(); return }
         const remoteNickname = sanitizeProfileSeed(remote.displayName, 1, 64) ?? account.username
         const remoteDepartment = remote.department !== undefined ? (sanitizeProfileSeed(remote.department, 0, 128) ?? '') : (remote.updatedAt ? '' : savedDepartment)
         const nicknameClean = nicknameInput.value === savedNickname
         const departmentClean = departmentInput.value === savedDepartment
         const changed = remoteNickname !== savedNickname || remoteDepartment !== savedDepartment
         applySavedProfileDisplay(remoteNickname, remoteDepartment, { nickname: nicknameClean, department: departmentClean })
-        const cached = readProfile(account.username)
+        const cached = readProfile(account)
         if (changed || !cached || cached.nickname !== remoteNickname || cached.department !== remoteDepartment) {
-          saveProfileDetails(account.username, { nickname: remoteNickname, department: remoteDepartment })
+          saveProfileDetails(account, { nickname: remoteNickname, department: remoteDepartment })
         }
         syncProfileDirty()
       } catch (error) {
-        if (!context.signal.aborted) {
+        if (!context.signal.aborted && profileRevision === 0 && view.contains(card)) {
+          loadingProfile = error instanceof ProfileIdentityError
+          syncProfileDirty()
           const classified = classifyBusinessFailure(error)
           if (classified.kind === 'offline') {
             status.title = failureMessage(error)
@@ -472,7 +487,6 @@ export function mount(container: HTMLElement, context: UiMountContext) {
     })()
     const directoryNotice = card.querySelector<HTMLElement>('[data-directory-notice]')!
     const directoryError = card.querySelector<HTMLElement>('[data-directory-error]')!
-    const directoryRetry = card.querySelector<HTMLButtonElement>('[data-retry-directory]')!
     const employeeField = card.querySelector<HTMLElement>('[data-employee-field]')!
     const employeeInput = card.querySelector<HTMLInputElement>('[name=employee]')!
     const renderDirectoryNotice = () => {
@@ -482,25 +496,35 @@ export function mount(container: HTMLElement, context: UiMountContext) {
     }
     renderDirectoryNotice()
     directoryRetry.addEventListener('click', () => {
-      directoryRetry.disabled = true
+      if (loadingProfile || savingProfile) return
+      ++profileRevision
+      savingProfile = true
+      syncProfileDirty()
       void (async () => {
         try {
-          const synced = await call({ action: 'profile-sync' }) as RemoteAccountProfile
-          if (context.signal.aborted) return
+          const synced = await session.profile({ action: 'profile-sync' })
+          if (context.signal.aborted || !view.contains(card)) return
           if (!synced || typeof synced !== 'object' || typeof synced.displayName !== 'string' || !synced.displayName) throw new Error('企业人员目录响应无效')
           setDirectorySyncFailure('')
           const remoteNickname = sanitizeProfileSeed(synced.displayName, 1, 64) ?? account.username
           const remoteDepartment = synced.department !== undefined ? (sanitizeProfileSeed(synced.department, 0, 128) ?? '') : savedDepartment
           const remoteEmployeeId = typeof synced.employeeNumber === 'string' && synced.employeeNumber ? synced.employeeNumber : employeeId
-          const updated = saveProfileDetails(account.username, { nickname: remoteNickname, department: remoteDepartment, employeeId: remoteEmployeeId })
+          const updated = saveProfileDetails(account, { nickname: remoteNickname, department: remoteDepartment, employeeId: remoteEmployeeId })
           employeeInput.value = remoteEmployeeId
           employeeField.hidden = !remoteEmployeeId
-          applySavedProfileDisplay(updated.nickname, updated.department, { nickname: true, department: true })
+          applySavedProfileDisplay(updated.nickname, updated.department, { nickname: nicknameInput.value === savedNickname, department: departmentInput.value === savedDepartment })
           show('已从企业人员目录更新姓名、部门与工号。')
         } catch (error) {
-          if (!context.signal.aborted) setDirectorySyncFailure(failureMessage(error))
+          if (!context.signal.aborted && view.contains(card)) {
+            if (error instanceof ProfileIdentityError) show(failureMessage(error), true)
+            else setDirectorySyncFailure(failureMessage(error))
+          }
         } finally {
-          if (!context.signal.aborted) { directoryRetry.disabled = false; renderDirectoryNotice() }
+          if (!context.signal.aborted && view.contains(card)) {
+            savingProfile = false
+            syncProfileDirty()
+            renderDirectoryNotice()
+          }
         }
       })()
     })
@@ -512,14 +536,14 @@ export function mount(container: HTMLElement, context: UiMountContext) {
     let avatarRevision = 0
     void (async () => {
       try {
-        const image = await call({ action: 'avatar-image' }) as { contentType: string; bytesBase64: string } | null
-        if (avatarRevision === 0 && !context.signal.aborted) {
+        const image = await session.avatar({ action: 'avatar-image' }) as { contentType: string; bytesBase64: string } | null
+        if (avatarRevision === 0 && !context.signal.aborted && view.contains(card)) {
           const dataUrl = image ? `data:${image.contentType};base64,${image.bytesBase64}` : null
           showAvatarImage(dataUrl)
-          saveProfileAvatar(account.username, dataUrl)
+          saveProfileAvatar(account, dataUrl)
         }
       } catch (error) {
-        if (!context.signal.aborted) {
+        if (!context.signal.aborted && view.contains(card) && avatarRevision === 0) {
           const classified = classifyBusinessFailure(error)
           if (classified.kind === 'offline') {
             status.title = failureMessage(error)
@@ -542,14 +566,14 @@ export function mount(container: HTMLElement, context: UiMountContext) {
         show('正在上传头像…')
         try {
           const payload = await encodeAvatar(file, context.signal)
-          await call({ action: 'avatar-upload', ...payload }) as { avatar?: { digest: string } }
-          if (context.signal.aborted || revision !== avatarRevision) return
+          await session.avatar({ action: 'avatar-upload', ...payload }) as { avatar?: { digest: string } }
+          if (context.signal.aborted || revision !== avatarRevision || !view.contains(card)) return
           const dataUrl = `data:${payload.contentType};base64,${payload.bytesBase64}`
           showAvatarImage(dataUrl)
-          saveProfileAvatar(account.username, dataUrl)
+          saveProfileAvatar(account, dataUrl)
           show('头像已更新。')
         } catch (error) {
-          show(`头像上传失败：${failureMessage(error)}`, true)
+          if (!context.signal.aborted && view.contains(card)) show(`头像上传失败：${failureMessage(error)}`, true)
         }
       })()
     })
@@ -590,11 +614,11 @@ export function mount(container: HTMLElement, context: UiMountContext) {
 
   const load = async (notice = '') => {
     try {
-      const state = await call({ action: 'status' }) as { account: { username: string } | null; oauth?: 'authorizing' | 'awaiting-completion'; deviceBindError?: string }
+      const state = await call({ action: 'status' }) as { account: { userId: string; username: string } | null; oauth?: 'authorizing' | 'awaiting-completion'; deviceBindError?: string }
       if (state.account) {
         stopPolling()
         const bindError = notice ? '' : (state.deviceBindError ?? '')
-        renderLoggedIn(state.account)
+        renderLoggedIn(await bindProfile(context, state.account, call))
         show(notice || bindError, Boolean(bindError))
       } else {
         const methods = await call({ action: 'login-methods' }) as LoginMethod[]

@@ -4,7 +4,7 @@ import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Alert, Button, Empty, Space, Tag, Typography } from 'antd'
 import type { UiMountContext } from '@icode-teams/plugin-sdk/ui'
-import type { AssistantRegionInput } from '@icode-teams/plugin-sdk/foundation/assistant'
+import type { AssistantRegionInput } from '@icode-teams/plugin-sdk/host/assistant'
 import { readSessionSelection, rememberSessionSelection, sessionSelectionKey } from './session-selection.js'
 import {
   ConfigurationLaunchView,

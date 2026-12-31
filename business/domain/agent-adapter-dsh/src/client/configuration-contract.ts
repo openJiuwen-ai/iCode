@@ -2,7 +2,7 @@
 
 import { isMap, isPair, isScalar, isSeq, parseDocument, Scalar, YAMLMap, YAMLSeq, type Document, type Node } from 'yaml'
 import { load as loadYaml } from 'js-yaml'
-import { isPlainObject as object } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
+import { isPlainObject as object } from '@icode-teams/internal-agent-adapter-ui/agent-file-parse'
 
 export type DshCategory = 'agent' | 'model' | 'skill' | 'mcp' | 'hook' | 'plugin'
 export const dshCategories: DshCategory[] = ['agent', 'model', 'skill', 'mcp', 'hook', 'plugin']

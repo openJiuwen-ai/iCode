@@ -45,7 +45,7 @@ function fixture(server: ComponentState[], clients: Array<{ id: string; componen
     withStore: async (run: () => Promise<unknown>) => run(), save: async () => {} }
   const preparations = new Map<string, { request: any; phase: string; installations: Record<string, unknown>; operations: never[]; admitted: boolean }>()
   const serverRecord = (id: string) => preparations.get(id)!
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state, dataDir, prepareTimeoutMs: 60_000,
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state, dataDir, prepareTimeoutMs: 60_000,
     offlineAfterMs: 60_000, now: () => Date.parse('2026-09-23T00:00:00.000Z'), observe: { event() {} }, runAdvance: async () => {},
     allowAutoConfirmCore: false, catalog: async () => ({ revision: 'f'.repeat(64), releases, baselineReleases: releases }),
     serverComponents: async () => server, artifact: async (item: ReleaseManifest) => Buffer.from(`${item.componentId}@${item.version}`), artifactUrl: () => 'https://example.test/artifact',

@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 import { lstat, readdir, realpath } from 'node:fs/promises'
 import { basename, isAbsolute, join, resolve } from 'node:path'
-import { isPlainObject as object } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
+import { isPlainObject as object } from '@icode-teams/internal-agent-adapter-ui/agent-file-parse'
 import { checkedDirectory, readBoundedFile } from '@icode-teams/plugin-sdk/node/configuration-files'
 import {
   AGY_AGENT_UNAVAILABLE_REASON,

@@ -15,7 +15,7 @@ import { sharedSessionFixture } from '../../support/data-platform/shared-session
 import type { ProjectSessionTextPage, SharedSnapshotRef } from '@icode-teams/internal-session-ui/session-sharing'
 import type { CallClientPlugin } from '../../../../framework/shared/plugin-contracts/calls.js'
 import type { PluginDatabase, PluginDatabaseTransaction } from '../../../../framework/shared/plugin-contracts/server-service.js'
-import { AgentAdapterRegistry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
+import { AgentAdapterRegistry } from '../../../foundation/agent-execution/contracts/adapter-registry.js'
 import { checkedSessionCaptureCommand, type SessionCaptureSource, type SessionCaptureTextCommand } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-capture'
 import { checkedSessionExportCommand } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-export'
 import { checkedSessionSnapshotCommand } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-snapshot'

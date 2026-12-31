@@ -19,7 +19,7 @@ import { claudeCodeConfigurationPort } from '../../../domain/agent-adapter-claud
 import { resolveAgentManagementDataDir } from '../../../domain/agent-adapter-claude-code/src/client/work-launch.js'
 import { preparationReader } from '../../../foundation/agent-execution/src/client/preparation-reader.js'
 import { checkedAdapterDescription } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter'
-import { checkedSessionImportProvenance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-provenance'
+import { checkedSessionImportProvenance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-baseline'
 import { AgentEnvironment } from '@icode-teams/plugin-sdk/node/local-terminal'
 import type { CallClientPlugin } from '../../../../framework/shared/plugin-contracts/calls.js'
 import type { ClientPluginCaller } from '../../../../framework/shared/plugin-contracts/client-service.js'

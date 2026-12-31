@@ -4,12 +4,17 @@ import { caseTest, checkpoint as assert } from '../../../../engineering/testing/
 import { USERNAME_INPUT_PATTERN } from '../../../foundation/account-access/src/client/ui/startup-gate.js'
 import { build } from 'esbuild'
 import type { Request } from 'playwright'
-import { launchTestBrowser, assertLocatorInnerText, assertLocatorText } from '../../../../engineering/testing/browser.js'
+import { launchTestBrowser, assertLocatorCount, assertLocatorInnerText, assertLocatorText, assertLocatorValue } from '../../../../engineering/testing/browser.js'
 import { once } from 'node:events'
-import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type ServerResponse } from 'node:http'
 import { startUiServer } from '../../../../framework/client/gateway/src/server.js'
-import { waitFor } from '../../../../engineering/testing/async.js'
+import { startCore } from '../../../../framework/client/core/src/runtime.js'
+import { currentClientPlatformApis, installClientPlatformFixture } from '../../../../engineering/testing/client-platform-fixture.js'
+import { packAccountAccess } from '../../../foundation/account-access/src/client/pack.js'
+import { testGate, waitFor } from '../../../../engineering/testing/async.js'
 
 interface AccountFixtureState {
   statusAccount: { username: string } | null
@@ -65,6 +70,7 @@ async function startupAccountFixture(overrides?: Partial<AccountFixtureState>) {
   const moduleText = await accountBundle()
   const manifest = JSON.parse(await readFile('business/foundation/account-access/manifest.json', 'utf8')).client
   const statusAccount = () => state.statusAccount ? { ...state.statusAccount, userId: `fixture:${state.statusAccount.username}` } : null
+  const identity = () => ({ contractVersion: 1, subject: statusAccount()?.userId, serviceBindingId: 'sha256:' + 'a'.repeat(64) })
   const streams = new Set<ServerResponse>()
   const heldStatus: ServerResponse[] = []
   const heldProfileGet: ServerResponse[] = []
@@ -90,7 +96,7 @@ async function startupAccountFixture(overrides?: Partial<AccountFixtureState>) {
     const result = ((): unknown => {
       switch (command.action) {
         case 'status': return state.oauthStage && !state.statusAccount ? { account: null, oauth: state.oauthStage } : { account: statusAccount(), ...(state.deviceBindingPending ? { deviceBindingPending: true } : {}), ...(state.deviceActivationPending ? { deviceActivationPending: true } : {}), ...(state.statusAccount && state.deviceBindError ? { deviceBindError: state.deviceBindError } : {}) }
-        case 'request-identity': return { contractVersion: 1, subject: `fixture:${state.statusAccount!.username}`, serviceBindingId: 'sha256:' + 'a'.repeat(64) }
+        case 'request-identity': return state.statusAccount ? identity() : { __status: 401, error: 'business login is required' }
         case 'login-methods': return state.loginMethods
         case 'login': {
           state.statusAccount = { username: command.username! }
@@ -192,8 +198,23 @@ async function startupAccountFixture(overrides?: Partial<AccountFixtureState>) {
     if (url.pathname === '/api/bundles/account-access/ui.js') {
       response.writeHead(200, { 'content-type': 'text/javascript' }).end(moduleText); return
     }
-    if (url.pathname === '/api/bundles/account-access/call') {
-      let body = ''; request.on('data', chunk => { body += chunk }); request.on('end', () => answer(JSON.parse(body), response)); return
+    if (url.pathname === '/api/bundles/account-access/call' || url.pathname === '/api/bundles/account-access/call-bound') {
+      let body = ''
+      request.on('data', chunk => { body += chunk })
+      request.on('end', () => {
+        const input = JSON.parse(body)
+        const bound = url.pathname.endsWith('/call-bound')
+        if (bound !== /^(profile-|avatar-)/.test(input.action)) {
+          response.writeHead(400).end('{"error":"unexpected account route"}')
+          return
+        }
+        if (bound && request.headers['x-icode-expected-identity'] !== JSON.stringify(identity())) {
+          response.writeHead(409).end('{"error":"account-request-identity-changed"}')
+          return
+        }
+        answer(input, response)
+      })
+      return
     }
     const value = url.pathname === '/api/local-state' ? { connected: true, components: [], updates: { items: [], requiresConfirmation: false } }
       : url.pathname === '/api/bundles/contributions' ? { bundles: [{ id: 'account-access', version: 'fixture', uiApi: manifest.uiApi, uiExtensions: manifest.uiExtensions, contributions: manifest.contributions, module: `/api/bundles/account-access/ui.js?v=${state.bundleVersion}` }] }
@@ -211,7 +232,7 @@ async function startupAccountFixture(overrides?: Partial<AccountFixtureState>) {
   const browser = await launchTestBrowser()
   const page = await browser.newPage(); page.setDefaultTimeout(15_000)
   const pendingCalls = new Set<Request>()
-  page.on('request', request => { if (new URL(request.url()).pathname === '/api/bundles/account-access/call') pendingCalls.add(request) })
+  page.on('request', request => { if (new URL(request.url()).pathname.startsWith('/api/bundles/account-access/call')) pendingCalls.add(request) })
   page.on('requestfinished', request => { pendingCalls.delete(request) })
   page.on('requestfailed', request => { pendingCalls.delete(request) })
   const origin = `http://127.0.0.1:${(gateway.address() as { port: number }).port}`
@@ -599,6 +620,222 @@ caseTest('the startup gate offers self-service registration that establishes a s
     await f.page.getByRole('button', { name: '绑定当前设备', exact: true }).click()
     await f.page.getByText(/当前设备已绑定到 bind-fail-user/).waitFor()
     assert.equal(f.state.deviceBindError, undefined)
+  } finally { await f.close() }
+})
+
+caseTest('an open profile form stays bound across CLI login, foreground refresh, service replacement and late replies', {
+  category: 'unit', reason: 'Chromium drives the real account form and Core CLI with isolated account Workers. A controlled HTTP authority records the authenticated target and pauses updates before replying.', timeout: 60_000,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'profile-identity-'))
+  const f = await startupAccountFixture()
+  const accounts = ['alice', 'bravo'].map((username, index) => ({
+    username, userId: `user-${index}`, accessToken: String(index).repeat(43), refreshToken: String(index + 2).repeat(43),
+  }))
+  const writes: string[] = []
+  const refreshes: string[] = []
+  let gate: ReturnType<typeof testGate<void>> | undefined
+  let rejectUpdate = false
+  let wrongSubject = false
+  let pendingIdentity: ReturnType<typeof testGate<void>> | undefined
+  const services = [0, 1].map(service => createServer(async (req, res) => {
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    const { input } = JSON.parse(raw)
+    const account = accounts.find(entry => input.action === 'login' ? entry.username === input.username : req.headers.authorization === `Bearer ${entry.accessToken}`)
+    if (input.action === 'refresh') {
+      const current = accounts.find(entry => entry.refreshToken === input.refreshToken)
+      if (!current) { res.writeHead(401).end('{"error":"unexpected refresh"}'); return }
+      refreshes.push(current.username)
+      current.accessToken = input.nextAccessToken
+      current.refreshToken = input.nextRefreshToken
+      res.end(JSON.stringify({ userId: current.userId, operationId: input.operationId, accessExpiresAt: Date.now() + 900_000 }))
+      return
+    }
+    if (!account) { res.writeHead(401).end('{"error":"expired"}'); return }
+    const { userId, username, accessToken, refreshToken } = account
+    if (input.action === 'login') { res.end(JSON.stringify({ userId, accessToken, refreshToken })); return }
+    if (input.action === 'status') { res.end(JSON.stringify({ userId, username })); return }
+    if (input.action === 'avatar-image') { res.end('null'); return }
+    if (input.action === 'profile-update') {
+      writes.push(`${service}:${username}:${input.displayName}:${input.department}`)
+      if (gate) {
+        await gate.enter()
+        if (rejectUpdate) { res.writeHead(401).end('{"error":"expired"}'); return }
+      }
+    } else if (input.action !== 'profile-get') { res.writeHead(400).end('{"error":"unexpected action"}'); return }
+    res.end(JSON.stringify({ userId: wrongSubject && input.action === 'profile-update' ? 'unrelated-user' : userId, username, displayName: input.displayName ?? '原姓名', department: input.department ?? '原部门', confirmationRequired: false, directoryConfigured: false, enterpriseIdentity: false }))
+  }))
+  const cores: Awaited<ReturnType<typeof startCore>>[] = []
+  try {
+    const packed = await packAccountAccess('1.0.0', join(root, 'account.json'))
+    packed.manifest.sourceKind = 'teams'
+    const artifactPath = join(root, 'bundle')
+    await mkdir(artifactPath)
+    await writeFile(join(artifactPath, 'manifest.json'), JSON.stringify(packed.manifest))
+    for (const [name, content] of Object.entries(packed.files)) await writeFile(join(artifactPath, name), content)
+    const credential = 'profile-test'
+    for (const service of services) {
+      service.listen(0, '127.0.0.1')
+      await once(service, 'listening')
+      const businessUrl = `http://127.0.0.1:${(service.address() as { port: number }).port}`
+      const dataDir = join(root, `core-${cores.length}`)
+      await installClientPlatformFixture(dataDir, {}, currentClientPlatformApis)
+      cores.push(await startCore({ port: 0, credential, dataDir, businessUrl, initialBundles: [{ manifest: packed.manifest, artifactPath }] }))
+    }
+    let active = 0, sequence = 0
+    const origin = () => `http://127.0.0.1:${cores[active]!.port}`
+    const headers = { authorization: `Bearer ${credential}`, 'content-type': 'application/json' }
+    await f.page.route('**/api/bundles/account-access/call*', async route => {
+      const request = route.request()
+      const response = await route.fetch({ url: origin() + new URL(request.url()).pathname, headers: { ...request.headers(), ...headers } })
+      if (pendingIdentity && request.postDataJSON().action === 'request-identity') {
+        const held = pendingIdentity
+        pendingIdentity = undefined
+        await held.enter()
+      }
+      await route.fulfill({ response })
+    })
+    const login = async (username: string) => {
+      const result = await fetch(origin() + '/api/cli/execute', { method: 'POST', headers, body: JSON.stringify({
+        componentId: 'account-access', commandId: 'account-login', values: { username, password: 'fixture-password', 'operation-id': `profile-login-${++sequence}` },
+      }) })
+      assert.equal(result.status, 200)
+      assert.equal((await result.json() as { result: { value: { account: { username: string } } } }).result.value.account.username, username)
+    }
+    for (const scenario of ['normal', 'renew', 'before-refresh', 'after-refresh', 'same-user-other-service', 'late-401', 'late-success', 'late-service', 'late-refresh', 'wrong-subject']) {
+      active = 0
+      await login('alice')
+      await f.open()
+      await f.page.getByRole('link', { name: '个人信息与设置', exact: true }).click()
+      await assertLocatorText(f.page.locator('[data-account-nickname]'), '原姓名')
+      await f.settleCalls()
+      const original = await f.profile()
+      const name = f.page.locator('[data-account-card] [name=nickname]')
+      await name.fill('新姓名')
+      await f.page.locator('[data-account-card] [name=department]').fill('新部门')
+      if (scenario === 'same-user-other-service') { active = 1; await login('alice') }
+      if (scenario === 'before-refresh' || scenario === 'after-refresh') await login('bravo')
+      if (scenario === 'after-refresh') {
+        await f.page.evaluate(() => new Promise<void>(resolve => {
+          window.addEventListener('teams-account-state-changed', () => resolve(), { once: true })
+          window.dispatchEvent(new Event('teams-account-session-changed'))
+        }))
+      }
+      writes.length = 0
+      wrongSubject = scenario === 'wrong-subject'
+      rejectUpdate = scenario === 'late-401' || scenario === 'renew'
+      if (scenario.startsWith('late-') || scenario === 'renew') gate = testGate(t, scenario)
+      await f.page.locator('[data-action=save-profile]').click()
+      const refresh = scenario === 'late-refresh' ? testGate(t, scenario + ' identity') : undefined
+      if (gate) {
+        await gate.entered
+        if (refresh) {
+          pendingIdentity = refresh
+          await f.page.evaluate(() => { window.dispatchEvent(new Event('teams-account-session-changed')) })
+          await refresh.entered
+        }
+        if (scenario === 'late-service') { active = 1; await login('alice') }
+        else if (scenario !== 'renew') await login('bravo')
+        gate.release()
+        gate = undefined
+      }
+      const status = f.page.locator('#account-access [data-status]')
+      await assertLocatorInnerText(status, /已保存|保存失败|重新加载/)
+      refresh?.release()
+      const message = await status.innerText()
+      const cached = await f.profile()
+      const expectedWrites = scenario === 'renew' ? ['0:alice:新姓名:新部门', '0:alice:新姓名:新部门']
+        : scenario === 'normal' || wrongSubject || scenario.startsWith('late-') ? ['0:alice:新姓名:新部门'] : []
+      if (scenario === 'normal' || scenario === 'renew') {
+        assert.match(message, /已保存/)
+        assert.equal(cached?.nickname, '新姓名')
+        assert.equal(cached?.department, '新部门')
+      } else {
+        assert.deepEqual(cached, original, scenario)
+        assert.match(message, /重新加载/, scenario)
+        await assertLocatorValue(name, '新姓名', scenario)
+        await assertLocatorText(f.page.locator('[data-account-nickname]'), '原姓名')
+      }
+      assert.deepEqual(writes, expectedWrites, scenario)
+    }
+    assert.deepEqual(refreshes, ['alice'])
+  } finally {
+    gate?.release()
+    await f.close()
+    for (const core of cores) await core.close()
+    for (const service of services) if (service.listening) await new Promise<void>(resolve => { service.close(() => resolve()); service.closeAllConnections() })
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+caseTest('profile editing ignores unbound or foreign cached fields and preserves input during a delayed load', {
+  category: 'unit', reason: 'Chromium seeds the old sidebar cache and a cache from another Service with the same username and subject. The profile response is paused while the user edits.', timeout: 30_000,
+}, async t => {
+  const f = await startupAccountFixture({ statusAccount: { username: 'alice' }, profiles: { alice: { displayName: '当前姓名', confirmedAt: '2026-01-01T00:00:00.000Z' } } })
+  try {
+    await f.page.addInitScript(() => localStorage.setItem('teams.account.profile', JSON.stringify({
+      username: 'alice', nickname: '历史姓名', department: '历史部门', employeeId: 'old', color: 'var(--ui-color-avatar-2)',
+    })))
+    await f.open()
+    await f.page.locator('.application-bar').waitFor()
+    const current = await f.profile()
+    assert.equal(current?.department, '')
+    assert.equal(current?.employeeId, '')
+    await f.page.evaluate(() => localStorage.setItem('teams.account.profile', JSON.stringify({
+      username: 'alice', nickname: '其他服务', department: '其他部门', employeeId: 'other', color: 'var(--ui-color-avatar-3)',
+      identity: { contractVersion: 1, subject: 'fixture:alice', serviceBindingId: 'sha256:' + 'b'.repeat(64) },
+    })))
+    const loading = testGate(t, 'profile-get response')
+    await f.page.route('**/api/bundles/account-access/call-bound', async route => {
+      if (route.request().postDataJSON().action === 'profile-get') await loading.enter()
+      await route.continue()
+    })
+    await f.page.getByRole('link', { name: '个人信息与设置', exact: true }).click()
+    await loading.entered
+    const name = f.page.locator('[data-account-card] [name=nickname]')
+    const department = f.page.locator('[data-account-card] [name=department]')
+    await assertLocatorValue(name, 'alice')
+    await assertLocatorValue(department, '')
+    await name.fill('手动编辑')
+    loading.release()
+    await assertLocatorText(f.page.locator('[data-account-nickname]'), '当前姓名')
+    await assertLocatorValue(name, '手动编辑')
+    await name.press('Enter')
+    await f.page.getByText('个人资料已保存。').waitFor()
+    assert.equal(f.state.profiles.alice?.displayName, '手动编辑')
+    assert.equal(f.state.profiles.alice?.department, '')
+  } finally { await f.close() }
+})
+
+caseTest('profile onboarding and directory retry cannot commit against another account', {
+  category: 'unit', reason: 'Exercise both production forms through the Gateway and reject stale confirmation and directory synchronization before updating cached or fixture profiles.', timeout: 30_000,
+}, async () => {
+  const f = await startupAccountFixture({ statusAccount: { username: 'alice' } })
+  try {
+    await f.open()
+    await f.page.locator('[data-onboard] [name=nickname]').fill('待确认')
+    f.state.statusAccount = { username: 'bravo' }
+    await f.page.locator('[data-save]').click()
+    await assertLocatorInnerText(f.page.locator('[data-error]'), /重新加载/)
+    assert.equal(f.state.calls.includes('profile-confirm'), false)
+    assert.equal(await f.profile(), null)
+    await assertLocatorCount(f.page.locator('.application-bar'), 0)
+    f.state.statusAccount = { username: 'alice' }
+    f.state.directoryConfigured = true
+    f.state.enterpriseAccounts.add('alice')
+    f.state.syncFailures = 1
+    f.state.profiles.alice = { displayName: '已确认', confirmedAt: '2026-01-01T00:00:00.000Z' }
+    await f.page.reload()
+    await f.page.getByRole('link', { name: '个人信息与设置', exact: true }).click()
+    await f.page.locator('[data-retry-directory]').waitFor()
+    await f.settleCalls()
+    const original = await f.profile()
+    f.state.statusAccount = { username: 'bravo' }
+    await f.page.locator('[data-retry-directory]').click()
+    await assertLocatorInnerText(f.page.locator('#account-access [data-status]'), /重新加载/)
+    assert.equal(f.state.calls.filter(action => action === 'profile-sync').length, 1)
+    assert.equal(f.state.profiles.bravo, undefined)
+    assert.deepEqual(await f.profile(), original)
   } finally { await f.close() }
 })
 

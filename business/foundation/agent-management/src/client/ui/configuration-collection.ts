@@ -2,7 +2,7 @@
 
 import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
 import { ui } from '@icode-teams/plugin-sdk/ui'
-import { pathTooltip } from '@icode-teams/plugin-sdk/ui/agent'
+import { pathTooltip } from './path-tooltip.js'
 import type { CollectionPlan } from '../configuration-library.js'
 
 export function mountConfigurationCollection(host: HTMLElement, options: {

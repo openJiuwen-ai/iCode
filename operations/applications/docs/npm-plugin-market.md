@@ -8,7 +8,7 @@
 2. 运行 `icode-teams-test plugin-list` 查看当前可见插件和已配置的 Registry URL。下面命令里的 `<REGISTRY_URL>` 必须填该地址；CLI 会拒绝与已验证市场 Registry 不同的发布目标。Registry 不可用或尚未配置时应先修复服务配置，不能换用任意 npm 源。
 3. 把包命名为 `@teams-user-<本人业务 UUID>/<name>`，或在自己管理的团队下用 `@teams-group-<团队 UUID>/<name>`。`package.json` 声明 `"icodeTeams": { "manifest": "dist/manifest.json" }`；该文件是 Host API 6 的 Native manifest，须包含 `"sourceKind": "third-party"`，且版本与 npm 包版本一致。Manifest 引用的业务脚本、合同、UI 和资源文件放在同一目录。统一三方插件契约、UI Token 与本地合规测试工具见 [`@icode-teams/plugin-sdk`](../../../framework/sdk/README.md)。
 
-原生依赖必须在构建产物里完整交付，并声明目标 `runtimePlatform`。客户端内部用自带的固定版本 pnpm，在独立数据目录安装确切版本，安装脚本禁用；发布者和安装者都无需单独安装 pnpm。不要依赖安装时执行 `postinstall` 来补齐资源。
+原生依赖必须在构建产物里完整交付，并声明目标 `runtimePlatform`。客户端只从已验证的市场读取指定版本，校验 SHA-512 完整性和清单，再将清单列出的文件归档激活。请将运行时用到的第三方代码打入构建产物。包中可保留 dependencies 声明，客户端不会解析或安装依赖，也不会执行安装脚本。不要依赖安装时执行 `postinstall` 来补齐资源。
 
 ## 发布包并登记市场
 
@@ -34,7 +34,7 @@ Registry 会检查业务 token、包 scope 所有者和压缩包大小；群组�
 icode-teams-test plugin-install <包名> <确切版本> --registry <REGISTRY_URL>
 ```
 
-该命令经 Core 安装并激活 Native 插件。任意项目目录里的 `npm install` 只安装普通项目依赖，不会激活 Teams 插件；不要求用户手动运行 pnpm。订阅与安装独立，新版本不自动更新，用户手动选择新版本。停用、启用、回滚和卸载在“Teams 扩展 → 我的扩展”处理；程序版本回滚不承诺业务数据回滚，卸载不自动删除业务数据。插件启动健康与其连接的外部业务系统状态也须分别判断。
+该命令经 Core 安装并激活 Native 插件。任意项目目录里的 `npm install` 只安装普通项目依赖，不会激活 Teams 插件。订阅与安装独立，新版本不自动更新，用户手动选择新版本。停用、启用、回滚和卸载在“Teams 扩展 → 我的扩展”处理；程序版本回滚不承诺业务数据回滚，卸载不自动删除业务数据。插件启动健康与其连接的外部业务系统状态也须分别判断。
 
 ## 本地开发安装（不经过服务端发布）
 
@@ -56,6 +56,8 @@ icode-teams plugin-local-uninstall <plugin-id>
 
 本地安装与市场/受管插件隔离：不能覆盖同名受管插件或市场插件，同版本可原地重载；安装入口仅限本机 CLI，客户端“Teams 扩展 → 我的扩展”会以「本地安装」标识展示，支持启停、重载、回滚与卸载。
 
+本地与市场安装共用流式归档校验。插件文件必须位于 `package/` 内，只支持普通文件和目录。符号链接、硬链接、目录穿越、重复路径、大小写或 Unicode 规范化后冲突的路径都会导致整包被拒绝。市场安装还会复核包身份、清单指针及运行依赖，安装目录只对当前用户开放。
+
 ## 额度与运维边界
 
-页面上传上限为 200 MiB 压缩包；Control 配置 `ICODE_PLUGIN_ORDINARY_PACKAGE_BYTES`（默认 50 MiB）及 `ICODE_PLUGIN_GROUP_ADMIN_PACKAGE_BYTES`（默认 200 MiB），真正额度由 Registry 按业务身份校验，不能只靠页面限制。Verdaccio 部署配置需设置 `plugin_market_control_url` 指向 Control，`max_body_size_mb` 至少 512；Control 通过 `ICODE_PLUGIN_MARKET_REGISTRY` 指向该市场源（必须为 https 地址，仅回环例外），未配置时市场回退使用受管仓 `ICODE_NPM_REGISTRY`（此时市场插件与受管插件同仓，该地址同样必须为 https），两者均未配置时依赖 Registry 的市场操作返回 503。客户端 Native 归档限制市场插件单文件 256 MiB、Manifest 所列文件合计 512 MiB；它不把 npm 包中未引用的文件当作运行文件。服务端配置、权限和兼容条件须分别满足，不能把下载到磁盘误报为业务已就绪。
+页面上传上限为 200 MiB 压缩包；Control 配置 `ICODE_PLUGIN_ORDINARY_PACKAGE_BYTES`（默认 50 MiB）及 `ICODE_PLUGIN_GROUP_ADMIN_PACKAGE_BYTES`（默认 200 MiB），真正额度由 Registry 按业务身份校验，不能只靠页面限制。Verdaccio 部署配置需设置 `plugin_market_control_url` 指向 Control，`max_body_size_mb` 至少 512；Control 通过 `ICODE_PLUGIN_MARKET_REGISTRY` 指向该市场源（必须为 https 地址，仅回环例外），未配置时市场回退使用受管仓 `ICODE_NPM_REGISTRY`（此时市场插件与受管插件同仓，该地址同样必须为 https），两者均未配置时依赖 Registry 的市场操作返回 503。客户端市场解包最多接受 20,000 个条目，计入隐式父目录后路径总数也不得超过 20,000。单文件上限 256 MiB，全部文件合计上限 512 MiB，含归档头和填充的解压流上限 544 MiB；它不把 npm 包中未引用的文件当作运行文件。服务端配置、权限和兼容条件须分别满足，不能把下载到磁盘误报为业务已就绪。

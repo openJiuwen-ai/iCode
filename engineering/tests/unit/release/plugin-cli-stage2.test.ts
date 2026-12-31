@@ -7,12 +7,14 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { caseTest, checkpoint as assert } from '../../../testing/flow-test.js'
-import { packPluginSdkTarball } from '../../../../packages/plugin-sdk/scripts/pack-sdk.js'
+import type { PackedSdkTarball } from '../../../../packages/plugin-sdk/scripts/pack-sdk.js'
 import { assertSdkOutputs, inspectSdkExports } from '../../../../packages/plugin-sdk/scripts/sdk-exports.js'
 import { buildPlugin } from '../../../../packages/plugin-cli/src/build.js'
 import { checkPlugin } from '../../../../packages/plugin-cli/src/check.js'
 import { runPluginCli } from '../../../../packages/plugin-cli/src/index.js'
 import { buildPluginCli } from '../../../release/build/build-plugin-cli.js'
+import { checkDeliveryInputs } from '../../../release/build/delivery-check.js'
+import { build as buildPluginBundle } from '../../../release/build/plugin-esbuild.js'
 import { bundleNotices } from '../../../release/build/package-licenses.js'
 import { validatePluginArtifact } from '../../../release/build/plugin.js'
 import { pluginRelease, verifyPluginPublication } from '../../../release/src/private-plugins.js'
@@ -81,6 +83,30 @@ async function createSampleJsPlugin(dir: string, id = 'demo-notes'): Promise<voi
   ].join('\n'))
 }
 
+caseTest('delivery checks reject actual tool code and data before packaging', {
+  category: 'unit', reason: 'Exercises the plugin build with real esbuild output and the common package notice input selection.',
+}, async test => {
+  const root = await mkdtemp(join(tmpdir(), 'delivery-build-'))
+  test.after(() => rm(root, { recursive: true, force: true }))
+  const bundle = (contents: string) => buildPluginBundle({
+    stdin: { contents, resolveDir: REPO_ROOT }, bundle: true, write: false, platform: 'node',
+  })
+  const clean = await bundle("export const note = 'eslint c8 node_modules/caniuse-lite/data.js'")
+  assert.ok(clean.outputFiles?.[0].text.includes('eslint'))
+  await checkDeliveryInputs([{ inputs: {}, outputs: { 'out.js': {
+    bytes: 1, exports: [], imports: [], inputs: {
+      'src/eslint/index.js': { bytesInOutput: 1 },
+      'node_modules/eslint/LICENSE': { bytesInOutput: 30 },
+      'node_modules/eslint/index.d.ts': { bytesInOutput: 20 },
+      'node_modules/eslint/index.js': { bytesInOutput: 0 },
+    },
+  } } }], root)
+  await assert.rejects(bundle("export { default as config } from '@eslint/js'"), /Development dependency.*@eslint\/js@/)
+  await assert.rejects(bundle("export { default as data } from 'caniuse-lite/data/agents.js'"), /Development dependency.*caniuse-lite@/)
+  await assert.rejects(bundle("export { default as cache } from 'lru-cache/package.json'"), /Development dependency.*lru-cache@/)
+  await bundle("export { default as version } from 'semver'")
+})
+
 caseTest('only shipped inputs contribute to notices and missing license texts block packaging', {
   category: 'unit', reason: 'Checks license coverage for nested dependencies independently of the SDK dependency graph.',
 }, async test => {
@@ -99,6 +125,16 @@ caseTest('only shipped inputs contribute to notices and missing license texts bl
   await writeFile(join(root, dir, 'LICENSE'), 'License text')
   await writeFile(join(root, dir, 'NOTICE'), 'Credit')
   assert.equal(await render(), '@example/library@1.0.0 (MIT)\n\nLicense text\n\nCredit')
+  const stagedNotice = async (output: string) => {
+    const staged = join(root, output, 'node_modules', 'bundled')
+    await mkdir(staged, { recursive: true })
+    await writeFile(join(staged, 'package.json'), JSON.stringify({ name: 'bundled', version: '1.0.0', license: 'ISC' }))
+    await writeFile(join(staged, 'LICENSE'), 'Bundled terms')
+    return bundleNotices([{ outputs }], root, [staged])
+  }
+  const expected = 'bundled@1.0.0 (ISC)\n\nBundled terms\n\n' + await render()
+  assert.equal(await stagedNotice('a-output'), expected)
+  assert.equal(await stagedNotice('z-output'), expected)
 })
 
 caseTest('SDK package exports require both emitted files for each concrete source', {
@@ -129,7 +165,16 @@ caseTest('packPluginSdkTarball produces a standalone tarball installable offline
   test.after(() => rm(root, { recursive: true, force: true }))
 
   const sdkPkg = JSON.parse(await readFile(resolve('packages/plugin-sdk/package.json'), 'utf8')) as { version: string }
-  const packed = await packPluginSdkTarball(join(root, 'sdk-out'))
+  const pack = (mask: string): PackedSdkTarball => JSON.parse(execFileSync(process.execPath, [
+    '--import', 'tsx', '--input-type=module', '-e', `
+      import { packPluginSdkTarball } from './packages/plugin-sdk/scripts/pack-sdk.ts'
+      process.umask(process.argv[1])
+      console.log(JSON.stringify(await packPluginSdkTarball(process.argv[2])))
+    `, mask, join(root, mask),
+  ], { cwd: REPO_ROOT, encoding: 'utf8' }))
+  const packed = pack('0022')
+  const privateBuild = pack('0077')
+  assert.ok((await readFile(packed.tarballPath)).equals(await readFile(privateBuild.tarballPath)))
   assert.equal(packed.version, sdkPkg.version)
   assert.ok(packed.tarballPath.endsWith(`icode-teams-plugin-sdk-${sdkPkg.version}.tgz`), packed.tarballPath)
 
@@ -164,15 +209,19 @@ caseTest('packPluginSdkTarball produces a standalone tarball installable offline
   assert.match(notice, /js-yaml@/)
   assert.ok(notice.includes(`yaml@${installed.dependencies.yaml} (ISC)`))
   assert.ok(notice.includes((await readFile(join(yamlDir, 'LICENSE'), 'utf8')).trim()))
-  assert.match(notice, /tar@.*BlueOak-1\.0\.0/)
-  assert.match(notice, /Blue Oak Model License/)
+  assert.match(notice, /tar-stream@3\.2\.0 \(MIT\)/)
+  assert.match(notice, /Copyright \(c\) 2014 Mathias Buus/)
+  assert.doesNotMatch(notice, /\btar@\d/)
   assert.doesNotMatch(notice, /libnpmpublish@/)
 
+  await mkdir(join(externalDir, 'node_modules/@types'), { recursive: true })
+  await symlink(join(REPO_ROOT, 'node_modules/@types/node'), join(externalDir, 'node_modules/@types/node'), 'junction')
   const yamlConsumer = join(externalDir, 'sdk-yaml.mts')
   await writeFile(yamlConsumer, [
-    "import { parseConfiguration } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-fields'",
-    "const parsed = parseConfiguration('enabled: true', 'yaml')",
-    "if (parsed.enabled !== true) throw new Error('SDK YAML parser')",
+    "import { skillFrontmatter } from '@icode-teams/plugin-sdk/node/skill-source'",
+    "import { inspectMcpOwnership } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'",
+    "const parsed = skillFrontmatter('---\\nname: demo\\ndescription: ok\\n---\\nbody')",
+    "if (parsed.name !== 'demo' || typeof inspectMcpOwnership !== 'function') throw new Error('SDK YAML parser')",
   ].join('\n'))
   execFileSync(process.execPath, ['--experimental-strip-types', yamlConsumer], { cwd: externalDir })
   execFileSync(resolve(REPO_ROOT, 'node_modules/.bin/tsc'), [

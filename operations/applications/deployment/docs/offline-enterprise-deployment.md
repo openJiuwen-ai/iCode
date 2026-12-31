@@ -121,7 +121,7 @@ node --import tsx engineering/release/import-release-bundle.ts \
 
 私有插件支持两条发布路径，与官方版本更新包共存且互不覆盖：
 
-- **企业受管插件 Feed（客户端 + 服务端，推荐用于企业统一推送）**：使用 `teams-plugin pack --sign` 以企业 Ed25519 密钥签发到内网 Verdaccio 的 `@teams-private-<org>/plugins` scope，并在 Control 配置 `ICODE_PLUGIN_FEED_FILE` 与 `ICODE_PLUGIN_POLICY`（启用 `defaults` / `config` / 隔离 `secrets`）。
+- **企业受管插件 Feed（客户端 + 服务端，推荐用于企业统一推送）**：使用 `teams-plugin pack --sign` 以企业 Ed25519 密钥签发到内网 Verdaccio 的 `@teams-private-<org>/plugins` scope，并在 Control 配置 `ICODE_PLUGIN_FEED_FILE` 与 `ICODE_PLUGIN_POLICY`（配置 `disabled` / `config` / 隔离 `secrets`）。
 - **内网 npm 三方插件市场（客户端可选插件）**：通过 `icode-teams plugin-publish` 发布到内网 Verdaccio（`@teams-user-<uuid>/*` 或 `@teams-group-<uuid>/*`）并在市场登记，终端用户按需安装。
 
 当企业后续导入官方新版（如 `v2` → `v3`）并升级基座与官方插件时：

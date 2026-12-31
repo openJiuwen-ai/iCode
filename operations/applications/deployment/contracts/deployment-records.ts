@@ -15,7 +15,6 @@ export interface DeploymentSelection {
   targets: Array<{ componentId: string; version: string }>
   nodeIds: string[]
   allLatest?: boolean
-  installedOnly?: boolean
   mainRollout?: boolean
   mainRolloutParentId?: string
   clientRolloutParentId?: string

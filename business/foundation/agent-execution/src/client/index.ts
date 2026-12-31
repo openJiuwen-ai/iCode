@@ -18,8 +18,7 @@ import type { ClientPluginConfig, ClientPluginCaller } from '@icode-teams/plugin
 import type { PluginExtensionRegistry } from '@icode-teams/plugin-sdk/host'
 import type { Context } from '@deepseek-ai/cordis'
 import type { CallClientPlugin } from '@icode-teams/plugin-sdk/host'
-import { AgentAdapterRegistry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
-import { staticAdapterComponentId, staticAdapterDescription } from '@icode-teams/plugin-sdk/foundation/agent-runtime/static-descriptors'
+import { AgentAdapterRegistry } from '../../contracts/adapter-registry.js'
 import { checkedSessionCommand, object, text } from '@icode-teams/plugin-sdk/foundation/agent-runtime/native-session'
 
 declare const BUNDLE_VERSION: string
@@ -36,15 +35,11 @@ export default function agentExecution(
       installation?: unknown
     }
   >()
-  const hasActiveHostComponent = (componentId: string) =>
-    Boolean(config?.components?.getSnapshot().components.some(item => item.id === componentId && item.active))
   const extensions = config?.extensions ?? (ctx && typeof ctx === 'object' && !('root' in ctx) ? (ctx as { extensions?: PluginExtensionRegistry }).extensions : undefined)
   const registry = new AgentAdapterRegistry(
     extensions ?? (() => []),
     {
       getRevision: () => config?.components?.getSnapshot().revision,
-      componentIdForAdapter: staticAdapterComponentId,
-      getStaticDescriptor: componentId => hasActiveHostComponent(componentId) ? staticAdapterDescription(componentId) : undefined,
     },
   )
   const resolveAdapterComponentId = async (adapterId: string, call?: CallClientPlugin): Promise<string | undefined> => {

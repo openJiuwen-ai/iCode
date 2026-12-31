@@ -228,11 +228,13 @@ export function parseConfigurationForMigration(source: string, environment: Node
     const resolved = resolveEnvironmentPlugins(s.plugins)
     s.plugins = resolved.policy
     const serviceEntries: Array<[string, Record<string, unknown>]> = []
-    for (const id of [...resolved.policy.defaults, ...resolved.policy.disabled]) {
+    const disabledSet = new Set(resolved.policy.disabled)
+    const pluginIds = [...new Set([...Object.keys(resolved.policy.config), ...resolved.policy.disabled])]
+    for (const id of pluginIds) {
       const known = pluginCatalog.find(plugin => plugin.id === id)
       if (known && !known.service) continue
       serviceEntries.push([id, {
-        enabled: resolved.policy.defaults.includes(id),
+        enabled: !disabledSet.has(id),
         ...(Object.hasOwn(resolved.policy.config, id) ? { config: resolved.policy.config[id] } : {}),
       }])
     }
@@ -242,11 +244,12 @@ export function parseConfigurationForMigration(source: string, environment: Node
   } else if (s.plugins !== undefined) {
     const resolved = resolveEnvironmentPlugins(s.plugins)
     s.plugins = resolved.policy
+    const disabledSet = new Set(resolved.policy.disabled)
     s.domains = Object.fromEntries(
-      [...resolved.policy.defaults, ...resolved.policy.disabled]
+      [...new Set([...Object.keys(resolved.policy.config), ...resolved.policy.disabled])]
         .filter(id => { const known = pluginCatalog.find(plugin => plugin.id === id); return !known || Boolean(known.service) })
         .map(id => [id, {
-          enabled: resolved.policy.defaults.includes(id),
+          enabled: !disabledSet.has(id),
           ...(Object.hasOwn(resolved.policy.config, id) ? { config: resolved.policy.config[id] } : {}),
         }]),
     )
@@ -283,11 +286,28 @@ export function parseConfigurationForMigration(source: string, environment: Node
   if (deployment.strategy === 'latest' && deployment.targets !== undefined) throw new Error('latest strategy cannot contain explicit targets')
   if (deployment.strategy === 'explicit') {
     const enabled = Object.entries(domains).filter(([, d]) => d.enabled).map(([name]) => hasLegacyDomains ? legacyDomainComponent(name) : domainComponent(name))
-    const targets = object(deployment.targets, [...enabled, 'control-host', 'business-host', 'control-cli', 'server-runtime', 'server-deployment', 'server-install'])
+    const rawTargets = deployment.targets
+    if (!rawTargets || typeof rawTargets !== 'object' || Array.isArray(rawTargets)) throw new Error('unknown or invalid YAML configuration field')
+    const disabledServices = new Set(hasLegacyDomains
+      ? Object.entries(domains).filter(([, d]) => !d.enabled).map(([name]) => legacyDomainComponent(name))
+      : resolveEnvironmentPlugins(s.plugins as EnvironmentPlugins).disabledComponents)
+    const allowedInfra = new Set(['control-host', 'business-host', 'control-cli', 'server-runtime', 'server-deployment', 'server-install'])
+    for (const key of Object.keys(rawTargets)) {
+      if (['__proto__', 'constructor', 'prototype'].includes(key) || !/^[a-z][a-z0-9-]{0,127}$/.test(key)) throw new Error('unknown or invalid YAML configuration field')
+      if (hasLegacyDomains && !enabled.includes(key) && !allowedInfra.has(key)) throw new Error('unknown or invalid YAML configuration field')
+      if (!hasLegacyDomains && disabledServices.has(key)) throw new Error('explicit versions cannot target disabled plugins')
+    }
+    const targets = rawTargets as Record<string, unknown>
     if (enabled.some(id => !Object.hasOwn(targets, id)) || Object.values(targets).some(value => !scalar(value) || !/^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/.test(value))) throw new Error('explicit versions must match every enabled domain')
   }
   if (!legacy && s.storage !== undefined) {
-    const enabledServices = Object.entries(domains).filter(([, d]) => d.enabled).map(([name]) => domainComponent(name))
+    const disabledSet = new Set((s.plugins as EnvironmentPlugins).disabled)
+    const enabledServices = [...new Set([
+      ...pluginCatalog
+        .filter(plugin => plugin.service && !disabledSet.has(plugin.id) && !disabledSet.has(plugin.service))
+        .map(plugin => plugin.service!),
+      ...Object.entries(domains).filter(([, d]) => d.enabled).map(([name]) => domainComponent(name)),
+    ])]
     assertBusinessStorageCapabilities(s.storage as Omit<ObjectStorageConfig, 'schemaVersion'>, enabledServices)
   }
   return { ...s, artifacts, domains } as unknown as BusinessYaml

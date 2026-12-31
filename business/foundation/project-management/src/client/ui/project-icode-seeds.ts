@@ -4,7 +4,7 @@ import {
   workKey,
   type DemoWorkContext,
   type DemoWorkTarget,
-} from "@icode-teams/plugin-sdk/ui/workspace";
+} from "./demo-state.js";
 
 export function sessionSeeds(projectId: string): DemoWorkContext[] {
   const teams = projectId === "teams";

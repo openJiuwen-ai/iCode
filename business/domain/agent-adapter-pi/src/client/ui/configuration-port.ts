@@ -1,12 +1,12 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { requestConfigurationSave } from '@icode-teams/plugin-sdk/ui/agent'
-import { shareConfigurationQueries } from '@icode-teams/plugin-sdk/ui/agent'
-import type { PiConfigurationSummary } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import { requestConfigurationSave } from '@icode-teams/internal-agent-adapter-ui'
+import { shareConfigurationQueries } from '@icode-teams/internal-agent-adapter-ui'
+import type { PiConfigurationSummary } from '../../shared/protocol-contract.js'
 import type { ConfigurationPort, ConfigurationDocument, ConfigurationResource, ConfigurationQueryContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
-import { field, group, recordGroups, at, parseConfiguration, patchConfiguration, decodedField, jsonValue } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-fields'
-import type { AgentFileDocument } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-file-contract'
-import { unverifiedVersionReadOnlyReason } from '@icode-teams/plugin-sdk/foundation/agent-runtime/verified-versions'
+import { field, group, recordGroups, at, parseConfiguration, patchConfiguration, decodedField, jsonValue } from '@icode-teams/internal-agent-adapter-ui/configuration-fields'
+import type { AgentFileDocument } from '@icode-teams/internal-agent-adapter-ui/agent-file-contract'
+import { unverifiedVersionReadOnlyReason } from '@icode-teams/internal-agent-adapter-ui/configuration-messages'
 import { isVerifiedPiVersion } from '../../shared/verified-version.js'
 
 const REDACTED_SECRET = '[REDACTED]'

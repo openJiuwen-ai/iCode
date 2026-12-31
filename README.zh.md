@@ -12,7 +12,7 @@
 
 ## 相关文档
 
-[文档索引](docs/README.md) · [首次启动](docs/zh/tutorial/01-quick-start.md) · [插件模板](examples/third-party-plugin-template/README.md)
+[文档索引](docs/README.md) · [首次启动](docs/zh/tutorial/01-quick-start.md) · [通用质量接入](docs/zh/how-to/quality-onboarding.md) · [插件模板](examples/third-party-plugin-template/README.md)
 [贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md) · [版本记录](CHANGELOG.md)
 
 ## 环境要求

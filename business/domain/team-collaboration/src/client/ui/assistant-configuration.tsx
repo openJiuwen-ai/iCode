@@ -2,7 +2,7 @@
 
 import { useCallback, useLayoutEffect, useMemo, useRef } from 'react'
 import type { UiMountContext } from '@icode-teams/plugin-sdk/ui'
-import type { AssistantRegionInput } from '@icode-teams/plugin-sdk/foundation/assistant'
+import type { AssistantRegionInput } from '@icode-teams/plugin-sdk/host/assistant'
 import { createAssistantPagePublisher } from '@icode-teams/plugin-sdk/ui/assistant'
 import { ConfigurationSessionPanel } from '@icode-teams/internal-collab-ui/assistant'
 import { contextIdentity, ownerCall, record } from '@icode-teams/plugin-sdk/ui/workspace'

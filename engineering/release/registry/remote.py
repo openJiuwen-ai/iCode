@@ -22,6 +22,10 @@ from urllib.parse import urlparse
 
 VERSION = '6.10.3'
 NODE = '22.23.5'
+NODE_FILES = {
+    'bin/node': '2f822d544601dfff107f57d945b649d15c5bf6302595735a6bd9cdc7ee9669bd',
+    'LICENSE': 'c738ae413cf561f174e34f6961f8ca458aae2369a73640dda6234c629b98bcc4',
+}
 SYSTEMD_UNITS = Path('/etc/systemd/system')
 
 def fail(message):
@@ -44,6 +48,33 @@ def healthy(name, host, port):
             except (urllib.error.URLError, TimeoutError, ConnectionError): pass
         time.sleep(1)
     fail("Verdaccio did not become HTTP healthy")
+
+def verify_node_files(runtime):
+    if runtime.is_symlink() or (runtime/'bin').is_symlink(): fail('invalid Node runtime path')
+    for path, expected in NODE_FILES.items():
+        file = runtime/path
+        if file.is_symlink() or not file.is_file(): fail('invalid Node runtime file')
+        with file.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != expected: fail('Node runtime file checksum mismatch')
+
+def verify_runtime(release):
+    runtime = release / f'node-v{NODE}-linux-x64'
+    verify_node_files(runtime)
+    if {p.name for p in runtime.iterdir()} != {'bin', 'LICENSE'} or {p.name for p in (runtime/'bin').iterdir()} != {'node'}:
+        fail('unexpected Node runtime contents')
+    for name in ('LICENSE', 'NOTICE', 'sbom.cdx.json'):
+        file = release/name
+        if file.is_symlink() or not file.is_file() or not file.stat().st_size: fail('missing registry distribution notices')
+    if (runtime/'LICENSE').read_bytes() not in (release/'NOTICE').read_bytes(): fail('incomplete Node license in registry NOTICE')
+    sbom = json.loads((release/'sbom.cdx.json').read_text())
+    if sbom.get('bomFormat') != 'CycloneDX': fail('invalid registry SBOM')
+    for name, path in [('node', 'bin/node'), ('Node.js LICENSE', 'LICENSE')]:
+        entries = [item for item in sbom['components'] if item['name'] == name]
+        if len(entries) != 1 or entries[0]['hashes'] != [{'alg': 'SHA-256', 'content': NODE_FILES[path]}]:
+            fail('Node runtime SBOM checksum mismatch')
+        if name == 'node' and entries[0]['version'] != NODE: fail('Node runtime SBOM version mismatch')
+    actual_node = subprocess.check_output([str(runtime/'bin/node'),'--version'], text=True).strip()
+    if actual_node != 'v' + NODE: fail('Node bundle version mismatch')
 
 def verify_existing_config(program, config, specification):
     node = program/f'current/node-v{NODE}-linux-x64/bin/node'
@@ -179,6 +210,7 @@ def main():
             if old != s: fail('existing configuration differs; use update')
             if not (program/'current/node_modules/verdaccio/package.json').is_file(): fail('program missing')
             if (program/'current/.bundle-sha256').read_text().strip() != digest: fail('installed bundle differs; use update')
+            verify_node_files(program/f'current/node-v{NODE}-linux-x64')
             verify_existing_config(program,config,s)
             run('systemctl','enable','--now',name)
             healthy(name,listen,port)
@@ -208,19 +240,20 @@ def main():
                         target = (tmp/member.name).resolve()
                         if not target.is_relative_to(tmp.resolve()) or not (member.isfile() or member.isdir() or member.issym()): fail('unsafe bundle member')
                         if member.issym() and not (target.parent/member.linkname).resolve().is_relative_to(tmp.resolve()): fail('unsafe bundle symlink')
-                    tar.extractall(tmp)
+                    tar.extractall(tmp, filter='data')
                 package = json.loads((tmp/'node_modules/verdaccio/package.json').read_text())
                 if package['version'] != VERSION: fail('Verdaccio bundle version mismatch')
                 if not (tmp/'plugins/verdaccio-teams-publish-guard/index.cjs').is_file(): fail('publication guard missing from bundle')
                 if not (tmp/'plugins/verdaccio-teams-local-storage/index.cjs').is_file(): fail('bounded package index missing from bundle')
-                actual_node = subprocess.check_output([str(tmp/f'node-v{NODE}-linux-x64/bin/node'),'--version'], text=True).strip()
-                if actual_node != 'v' + NODE: fail('Node bundle version mismatch')
+                verify_runtime(tmp)
                 (tmp/'.bundle-sha256').write_text(digest + '\n')
                 run('chown','-R','0:0',str(tmp))
                 tmp.chmod(0o755)
                 tmp.rename(release)
             finally:
                 if tmp.exists(): shutil.rmtree(tmp)
+        else:
+            verify_runtime(release)
         if (release/'.bundle-sha256').read_text().strip() != digest: fail('existing program bundle identity mismatch')
         current = program/'current'
         if current.exists() and not current.is_symlink(): fail('current is not a symlink')

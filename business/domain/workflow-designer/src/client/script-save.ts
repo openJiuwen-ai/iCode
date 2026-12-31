@@ -111,6 +111,7 @@ export class TemporaryCleanupError extends Error {
 
 const WINDOWS_OWNER_TIMEOUT_MS = 15_000
 const WHOAMI_SID_PATTERN = /^"(?:""|[^"])*","(S-1-[0-9-]+)"$/
+const WINDOWS_SID_PATTERN = /^(S-1-[0-9-]+)$/
 
 export type WindowsCommandRunner = (binary: string, options?: ExecuteOptions) => Promise<ExecuteResult>
 
@@ -120,6 +121,16 @@ export function parseWindowsUserSid(output: string): string {
   const match = WHOAMI_SID_PATTERN.exec(last)
   if (!match?.[1]) {
     throw new Error(`无法从 whoami 输出解析当前 Windows 用户 SID：${last.slice(0, 120) || '(空输出)'}`)
+  }
+  return match[1]
+}
+
+export function parseWindowsOwnerSid(output: string): string {
+  const lines = output.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  const last = lines.at(-1) ?? ''
+  const match = WINDOWS_SID_PATTERN.exec(last)
+  if (!match?.[1]) {
+    throw new Error(`无法解析 Windows 文件属主 SID：${last.slice(0, 120) || '(空输出)'}`)
   }
   return match[1]
 }
@@ -149,15 +160,42 @@ async function resolveWindowsUserSid(runner: WindowsCommandRunner = execute, sys
   return await cachedWindowsUserSid
 }
 
+async function resolveWindowsFileOwnerSid(
+  filePath: string,
+  runner: WindowsCommandRunner = execute,
+  systemRoot = windowsSystemRoot(),
+): Promise<string> {
+  const result = await runner(join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), {
+    args: [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      '(Get-Acl -LiteralPath $env:ICODE_WORKFLOW_OWNER_PATH).GetOwner([System.Security.Principal.SecurityIdentifier]).Value',
+    ],
+    env: { ...process.env, ICODE_WORKFLOW_OWNER_PATH: filePath },
+    timeoutMs: WINDOWS_OWNER_TIMEOUT_MS,
+  })
+  if (result.timedOut) throw new Error(`查询 Windows 脚本属主超时（powershell.exe）：${filePath}`)
+  if (result.code !== 0) {
+    const detail = result.stderr.trim() || result.stdout.trim()
+    throw new Error(`查询 Windows 脚本属主失败（退出码 ${String(result.code)}，${filePath}）${detail ? `：${detail.slice(0, 200)}` : ''}`)
+  }
+  return parseWindowsOwnerSid(result.stdout)
+}
+
 export async function ensureWindowsCurrentUserOwner(
   filePath: string,
   options: { runner?: WindowsCommandRunner; systemRoot?: string } = {},
 ): Promise<void> {
   const runner = options.runner ?? execute
   const systemRoot = options.systemRoot ?? windowsSystemRoot()
-  const sid = await resolveWindowsUserSid(runner, systemRoot)
+  const [userSid, ownerSid] = await Promise.all([
+    resolveWindowsUserSid(runner, systemRoot),
+    resolveWindowsFileOwnerSid(filePath, runner, systemRoot),
+  ])
+  if (ownerSid === userSid) return
   const result = await runner(join(systemRoot, 'System32', 'icacls.exe'), {
-    args: [filePath, '/setowner', `*${sid}`, '/Q'],
+    args: [filePath, '/setowner', `*${userSid}`, '/Q'],
     timeoutMs: WINDOWS_OWNER_TIMEOUT_MS,
   })
   if (result.timedOut) throw new Error(`设置 Windows 脚本属主超时（icacls.exe）：${filePath}`)

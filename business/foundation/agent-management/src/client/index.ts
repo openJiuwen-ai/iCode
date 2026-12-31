@@ -19,8 +19,7 @@ import type { ClientPluginConfig, ClientPluginCaller } from '@icode-teams/plugin
 import type { PluginExtensionRegistry } from '@icode-teams/plugin-sdk/host'
 import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
-import { AgentAdapterRegistry, UnsupportedAgentAdapterError } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
-import { retiredApplicationTargets, staticAdapterComponentId, staticAdapterDescription } from '@icode-teams/plugin-sdk/foundation/agent-runtime/static-descriptors'
+import { AgentAdapterRegistry, UnregisteredAgentAdapterError, UnsupportedAgentAdapterError } from '../../../agent-execution/contracts/adapter-registry.js'
 import { isSingleInstanceCliAbsent } from './cli-presence.js'
 import type { AgentAdapterDescription, AgentInstallation, AgentInvocation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter'
 import { localTerminalContext, selectLocalTerminal, chooseLocalDirectory, startLocalTerminal } from '@icode-teams/plugin-sdk/node/local-terminal'
@@ -31,7 +30,7 @@ import { savedConfiguration, loadingResult, isConfigurationSaveCommand, configur
 import { AgentInstanceStore } from './instances.js'
 import { ConfigurationOperations, configurationSaveRead, configurationSaveScope, type ConfigurationSaveOperation } from './configuration-operations.js'
 import { sharedSkillConfiguration } from './configuration-shared-skills.js'
-import { configurationLoadPolicy } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-load-policy'
+import { configurationLoadPolicy } from './configuration-load-policy.js'
 import { acquireBuiltinSkillLock, createBuiltinSkillSync } from './builtin-skill-sync.js'
 import { sessionImportActions, checkedSessionImportCommand } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import'
 import { sessionImportBaselineActions, checkedSessionImportBaselineCommand } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-baseline'
@@ -101,8 +100,6 @@ export default async function agentManagement(ctx: Context, config: ClientPlugin
     extensions ?? (() => []),
     {
       getRevision: () => config.components?.getSnapshot().revision,
-      componentIdForAdapter: staticAdapterComponentId,
-      getStaticDescriptor: componentId => hasActiveHostComponent(componentId) ? staticAdapterDescription(componentId) : undefined,
     },
   )
   const supportsConfiguredRoot = (adapter: AgentAdapterDescription, format: string) =>
@@ -157,11 +154,17 @@ export default async function agentManagement(ctx: Context, config: ClientPlugin
   }
   const supportsWorkAdapter = (adapter: AgentAdapterDescription) =>
     adapter.workSessions === true || adapter.id === 'chrys' || adapter.id === 'codex' || adapter.actions.includes('work.capabilities') || adapter.actions.includes('work.*')
-  const adapterInstances = async (call: CallClientPlugin, adapter: AgentAdapterDescription, attachment: AgentAttachmentState, includeRemoved: boolean, allowPresenceSkip = false): Promise<SessionInstance[]> => {
+  const projectsInstallation = (adapter: AgentAdapterDescription) => extensions?.list('agent.adapter', { version: 1 }).some(entry =>
+    entry.componentId === adapter.uiBundleId && entry.capabilities?.includes('instance-probe-installation'))
+  type DiscoveryOptions = { allowPresenceSkip?: boolean; allowCachedProbe?: boolean }
+  const adapterInstances = async (call: CallClientPlugin, adapter: AgentAdapterDescription, attachment: AgentAttachmentState, includeRemoved: boolean,
+    { allowPresenceSkip = false, allowCachedProbe = false }: DiscoveryOptions = {}): Promise<SessionInstance[]> => {
       if (!includeRemoved && isSingleInstanceAdapter(adapter) && !isAgentAttached(attachment, adapter.id)) return []
       if (await shouldSkipAbsentCliProbe(adapter, attachment, includeRemoved, allowPresenceSkip)) return []
       if(adapter.id==='codex') return (await records.list('codex')).map(({installation})=>({installation,name:`Codex · ${installation.kind} · ${installation.version ?? '未知版本'}`,owner:{adapterId:'codex',instanceId:installation.id,environment:'local' as const}}))
-      const command = { action: 'adapter.probe', ...(adapter.instanceProbeProjection ? { projection: 'instances' } : {}) }
+      const providesInstallation = projectsInstallation(adapter)
+      const projectInstances = adapter.instanceProbeProjection || (providesInstallation && allowCachedProbe)
+      const command = { action: 'adapter.probe', ...(projectInstances ? { projection: 'instances' } : {}) }
       const state = await call(adapter.uiBundleId, { command }) as any
       if(adapter.id==='chrys') {
         if(state.status.discovery?.state==='failed') throw new ApplicationTargetUnavailable('discovery-failed', state.status.discovery.error ?? 'iCode discovery failed')
@@ -181,17 +184,24 @@ export default async function agentManagement(ctx: Context, config: ClientPlugin
       }
       if(!state.provider.detected) return []
       if(state.provider.health!=='healthy') throw new ApplicationTargetUnavailable('discovery-failed', state.provider.lastError ?? `${adapter.name} discovery failed`)
-      const launched = await call(adapter.uiBundleId, { command: { action: 'adapter.launch' } }) as {invocation:AgentInvocation}
-      const entry = typeof state.entry === 'string' ? state.entry : launched.invocation.command
-      const target = typeof state.target === 'string' ? state.target : launched.invocation.command
+      let { entry, target } = state
+      if (providesInstallation) {
+        if (![entry, target].every(value => typeof value === 'string' && value.trim())) {
+          throw new ApplicationTargetUnavailable('discovery-failed', `${adapter.name} returned an incomplete installation`)
+        }
+      } else {
+        const { invocation } = await call(adapter.uiBundleId, { command: { action: 'adapter.launch' } }) as { invocation: AgentInvocation }
+        if (typeof entry !== 'string') entry = invocation.command
+        if (typeof target !== 'string') target = invocation.command
+      }
       return [{name:`${adapter.name} · ${state.provider.version}`,owner:{adapterId:adapter.id,instanceId:adapter.id,environment:'local' as const},installation:{id:adapter.id,kind:'cli',entry,target,version:state.provider.version,...(typeof state.configRoot==='string'?{configRoot:state.configRoot}:adapter.id==='dsh'&&typeof state.home==='string'?{configRoot:state.home}:{}),...(typeof state.launch?.binding==='string'?{runtimeBindingDigest:state.launch.binding}:{}),checkedAt:new Date().toISOString(),status:'ready'}}]
   }
-  const sessionInstances = async (call: CallClientPlugin, only?: string, includeRemoved = false, allowPresenceSkip = only === undefined): Promise<SessionInstance[]> => {
+  const sessionInstances = async (call: CallClientPlugin, only?: string, includeRemoved = false, options: DiscoveryOptions = {}): Promise<SessionInstance[]> => {
     const adapters = only ? [await registry.resolve(call,only)] : await registry.list(call)
     const states = new Map(await Promise.all(adapters.map(async adapter => [adapter.id, await preferences.read(adapter.id)] as const)))
     return (await Promise.all(adapters.map(async adapter => {
       try {
-        return await adapterInstances(call, adapter, states.get(adapter.id)!, includeRemoved, allowPresenceSkip)
+        return await adapterInstances(call, adapter, states.get(adapter.id)!, includeRemoved, { allowPresenceSkip: only === undefined, ...options })
       } catch (error) {
         if (only !== undefined) throw error
         if (adapter.id === 'chrys' && error instanceof ApplicationTargetUnavailable && error.reason === 'discovery-failed') throw error
@@ -251,7 +261,7 @@ export default async function agentManagement(ctx: Context, config: ClientPlugin
     let probeSucceeded = false
     const pending = (async (): Promise<SessionInstance[]> => {
       try {
-        const items = await adapterInstances(call, adapter, attachment, false, allowPresenceSkip)
+        const items = await adapterInstances(call, adapter, attachment, false, { allowPresenceSkip })
         probeSucceeded = true
         return items
       } catch (error) {
@@ -266,7 +276,7 @@ export default async function agentManagement(ctx: Context, config: ClientPlugin
       }
     })().then(instances => {
       const currentGen = `${workAdapterGlobalGeneration}:${workAdapterGenerations.get(adapter.id) ?? 0}`
-      if (probeSucceeded && currentGen === generation && config.components?.getSnapshot().revision === revision) {
+      if (probeSucceeded && !projectsInstallation(adapter) && currentGen === generation && config.components?.getSnapshot().revision === revision) {
         workAdapterRecent.set(adapter.id, { at: Date.now(), revision, instances: cloneSessionInstances(instances) })
       }
       return instances
@@ -497,9 +507,14 @@ export default async function agentManagement(ctx: Context, config: ClientPlugin
     assertApplicableSkill(resource)
   }
   const applicationTarget = async (call: CallClientPlugin, adapterId: string, instanceId: string): Promise<SessionInstance> => {
-      const retired = retiredApplicationTargets.get(adapterId)
-      if (retired) throw new ApplicationTargetUnavailable('adapter-unsupported', retired.reason)
       if (adapterId === 'codex') {
+        try {
+          await registry.resolve(call, 'codex')
+        } catch (error) {
+          if (error instanceof UnsupportedAgentAdapterError) throw new ApplicationTargetUnavailable('adapter-unsupported', error.message)
+          if (error instanceof UnregisteredAgentAdapterError) throw new ApplicationTargetUnavailable('adapter-unsupported', '所选 Agent 适配器未安装或已不再支持')
+          throw error
+        }
         if (!isAgentAttached(await preferences.read('codex'), instanceId)) throw new ApplicationTargetUnavailable('instance-missing', 'Agent 已从 Teams 移除；请重新添加后执行此操作')
         const installation = (await records.list('codex')).find(item => item.installation.id === instanceId)?.installation
         if (!installation) throw new ApplicationTargetUnavailable('instance-missing', '所选 Agent 实例已不再受管理或未发现')
@@ -507,6 +522,7 @@ export default async function agentManagement(ctx: Context, config: ClientPlugin
       }
       const instances = await sessionInstances(call, adapterId).catch(error => {
         if (error instanceof UnsupportedAgentAdapterError) throw new ApplicationTargetUnavailable('adapter-unsupported', error.message)
+        if (error instanceof UnregisteredAgentAdapterError) throw new ApplicationTargetUnavailable('adapter-unsupported', '所选 Agent 适配器未安装或已不再支持')
         throw error
       })
       const item = instances.find(value => value.owner.instanceId === instanceId)
@@ -561,7 +577,7 @@ export default async function agentManagement(ctx: Context, config: ClientPlugin
     adapters: call => registry.listAll(call),
     instances: async (call, adapter) => {
       const attachment = await preferences.read(adapter.id)
-      return (await adapterInstances(call, adapter, attachment, false, true)).filter(item => isAgentAttached(attachment, item.owner.instanceId))
+      return (await adapterInstances(call, adapter, attachment, false, { allowPresenceSkip: true })).filter(item => isAgentAttached(attachment, item.owner.instanceId))
     },
     selected: async (call, owner) => (await sessionInstances(call, owner.adapterId)).find(item => item.owner.instanceId === owner.instanceId),
     gate: instanceGate, describe: describeCached, port: buildPort,
@@ -788,7 +804,7 @@ export default async function agentManagement(ctx: Context, config: ClientPlugin
           }
           let instances: SessionInstance[]
           try {
-            instances = await sessionInstances(call, adapter.id, false, true)
+            instances = await sessionInstances(call, adapter.id, false, { allowPresenceSkip: true, allowCachedProbe: true })
           } catch (error) {
             if ((error as { code?: string })?.code === 'plugin-call-context-ended') throw error
             ctx.observe.event?.('agent.session.capture-source-probe-failed', { componentId: 'agent-management', adapterId: adapter.id }, error)
@@ -813,7 +829,7 @@ export default async function agentManagement(ctx: Context, config: ClientPlugin
       }
       const captureRoot = captureBinding(adapter, command.owner.instanceId, caller.componentId)
       if (captureRoot) return call(adapter.uiBundleId, { command, captureRoot })
-      const matched = (await sessionInstances(call, command.owner.adapterId)).find(item => item.owner.instanceId === command.owner.instanceId)
+      const matched = (await sessionInstances(call, command.owner.adapterId, false, { allowCachedProbe: true })).find(item => item.owner.instanceId === command.owner.instanceId)
       if (!matched || matched.disabledReason) throw new Error('Selected Agent instance is unavailable for session capture')
       const minimum = adapter.captureMinVersion
       if (minimum && !semverAtLeast(matched.installation.version, minimum)) {
@@ -1225,7 +1241,7 @@ export default async function agentManagement(ctx: Context, config: ClientPlugin
     }
     if(request.action==='session.instances') {
       if(Object.keys(request).some(key=>key!=='action')) throw new Error('Invalid instance inventory request')
-      return {instances:await sessionInstances(call)}
+      return { instances: await sessionInstances(call, undefined, false, { allowCachedProbe: true }) }
     }
     if(request.action==='native.call') {
       if(Object.keys(request).sort().join(',')!=='action,command,owner') throw new Error('Invalid native management envelope')
@@ -1236,7 +1252,12 @@ export default async function agentManagement(ctx: Context, config: ClientPlugin
       let installation = singleRemote && command.action === 'native.cancel' ? remoteTurnInstallations.get(owner.adapterId) : undefined
       if (!installation) {
         if(owner.adapterId==='codex') installation=(await records.list('codex')).find(v=>v.installation.id===owner.instanceId)?.installation
-        else { const item=(await sessionInstances(call,owner.adapterId,true)).find(v=>v.owner.instanceId===owner.instanceId); if(item?.disabledReason) throw new Error(item.disabledReason); installation=item?.installation }
+        else {
+          const allowCachedProbe = ['native.capabilities', 'native.list', 'native.read', 'native.history', 'native.options'].includes(command.action)
+          const item = (await sessionInstances(call, owner.adapterId, true, { allowCachedProbe })).find(v => v.owner.instanceId === owner.instanceId)
+          if (item?.disabledReason) throw new Error(item.disabledReason)
+          installation = item?.installation
+        }
       }
       if (!isAgentAttached(await preferences.read(owner.adapterId), owner.instanceId) && !['native.capabilities','native.list','native.history','native.read','native.cancel','native.changes','native.options'].includes(command.action)) throw new Error('Agent 已从 Teams 移除；请重新添加后执行此操作')
       if(!installation) throw new Error('Selected native instance is no longer managed or discovered')

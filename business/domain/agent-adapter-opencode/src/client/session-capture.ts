@@ -4,7 +4,7 @@ import { ensurePrivateDirectory } from '@icode-teams/plugin-sdk/node/permissions
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { SESSION_CAPTURE_MAX_LIMIT, type SessionCaptureListCommand, type SessionCaptureListItem, type SessionCaptureListResult } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-capture'
-import { checkedSessionImportProvenance, type SessionImportProvenance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-provenance'
+import { checkedSessionImportProvenance, type SessionImportProvenance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-baseline'
 import { readImportRecord, removeImportRecord, saveImportRecord } from './import-record.js'
 import type { OpenCodeNativeSessions } from './native-sessions.js'
 import { extractOpenCodeDirectory } from './session-snapshot.js'

@@ -12,6 +12,7 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { caseTest } from '../../../../engineering/testing/flow-test.js'
+import { holdTimeout, waitFor } from '../../../../engineering/testing/async.js'
 import { taskSessionAction } from '../../../domain/team-collaboration/src/client/task-session.js'
 import type { WorkContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/work-launch'
 import { launchTestBrowser } from '../../../../engineering/testing/browser.js'
@@ -759,7 +760,7 @@ caseTest('real iCode page acknowledges durable startup and completes one native 
   const { disposeReadonlyConfigAcps } = await import('../../../domain/agent-adapter-icode/src/client/configuration/acp.js')
   const { ICodeEntryCoordinator } = await import('../../../domain/team-collaboration/src/client/icode-entry.js')
   const { WorkLaunchCoordinator } = await import('../../../foundation/agent-execution/src/client/work-launch.js')
-  const { AgentAdapterRegistry } = await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
+  const { AgentAdapterRegistry } = await import('../../../foundation/agent-execution/contracts/adapter-registry.js')
   const root = await realpath(await mkdtemp(join(tmpdir(), 'entry-native-config-')))
   const configRoot = join(root, 'config'), entry = join(root, process.platform === 'win32' ? 'node.exe' : 'native.cjs'), entryData = join(root, 'entry')
   const nativeOwner = { adapterId: 'chrys', instanceId: entry, environment: 'local' as const }
@@ -1202,7 +1203,7 @@ caseTest('project iCode entry converges an uncreated request after Official Skil
 }, async () => {
   const { ICodeEntryCoordinator } = await import('../../../domain/team-collaboration/src/client/icode-entry.js')
   const { WorkLaunchCoordinator } = await import('../../../foundation/agent-execution/src/client/work-launch.js')
-  const { AgentAdapterRegistry } = await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
+  const { AgentAdapterRegistry } = await import('../../../foundation/agent-execution/contracts/adapter-registry.js')
   const { mkdir, readdir, readFile, realpath, writeFile } = await import('node:fs/promises')
   const root = await realpath(await mkdtemp(join(tmpdir(), 'icode-entry-skill-upgrade-')))
   const entryData = join(root, 'entry-data'), configRoot = join(root, 'icode-config'), workspace = join(root, 'workspace')
@@ -1617,7 +1618,7 @@ caseTest('node launch orchestration keeps account-access calls strictly bounded 
   const { realpath, mkdir } = await import('node:fs/promises')
   const { ICodeEntryCoordinator } = await import('../../../domain/team-collaboration/src/client/icode-entry.js')
   const { ContextPackageCoordinator } = await import('../../../foundation/agent-execution/src/client/context-coordinator.js')
-  const { AgentAdapterRegistry } = await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
+  const { AgentAdapterRegistry } = await import('../../../foundation/agent-execution/contracts/adapter-registry.js')
   const { packBuiltinSkill } = await import('../../../../engineering/release/build/builtin-skills.js')
   const { obtainBuiltinSkill } = await import('../../../domain/agent-resources/src/client/builtin-skills.js')
 
@@ -2534,7 +2535,7 @@ caseTest('read_fixed_context bind delivers published task materials (file, repo,
 }, async () => {
   const { mkdir, realpath, writeFile } = await import('node:fs/promises')
   const { ContextPackageCoordinator } = await import('../../../foundation/agent-execution/src/client/context-coordinator.js')
-  const { AgentAdapterRegistry } = await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
+  const { AgentAdapterRegistry } = await import('../../../foundation/agent-execution/contracts/adapter-registry.js')
   const { packBuiltinSkill } = await import('../../../../engineering/release/build/builtin-skills.js')
   const { obtainBuiltinSkill } = await import('../../../domain/agent-resources/src/client/builtin-skills.js')
   const root = await realpath(await mkdtemp(join(tmpdir(), 'task-fixed-materials-')))
@@ -2755,6 +2756,51 @@ caseTest('launch modal stepper progression and ICodeEntryJobs initial progress s
     }
   } finally {
     releaseCheck()
+    jobs.dispose()
+    await rm(dataDir, { recursive: true, force: true })
+  }
+})
+
+caseTest('pending entry observation wakes on durable completion, expires and rechecks the caller identity', {
+  category: 'unit', reason: 'Waiting for a state change must avoid repeated status calls without disclosing a result after account changes.',
+}, async t => {
+  const { ICodeEntryJobs } = await import('../../../domain/team-collaboration/src/client/icode-entry-jobs.js')
+  const dataDir = await mkdtemp(join(tmpdir(), 'entry-status-change-'))
+  const timer = holdTimeout(t, 750)
+  let finish!: () => void
+  const work = new Promise<void>(resolve => { finish = resolve })
+  const call = async () => identity
+  const jobs = new ICodeEntryJobs({ dataDir, businessUrl, device: { nodeId: 'device' } as any,
+    dependencies: { call }, dispatch: { call } }, error => assert.fail(String(error)), async () => {
+    await work
+    return { status: 'setup', message: 'done' }
+  })
+  const command = { action: 'icode.entry.open', operationId: 'watch-1', mode: 'new', scope: { projectId: 'project', taskId: 'task' } } as const
+  const watch = { ...command, action: 'icode.entry.status', waitForUpdate: true } as const
+  try {
+    await assert.rejects(jobs.call({ ...command, waitForUpdate: true }, call), /Invalid iCode/)
+    assert.equal((await jobs.call(command, call)).status, 'pending')
+    await assert.rejects(jobs.call({ ...watch, mode: 'default' }, call), /身份或内容/)
+    const expired = jobs.call(watch, call)
+    await timer()
+    assert.equal((await expired).status, 'pending')
+    const waiting = Array.from({ length: 32 }, () => jobs.call(watch, call))
+    await waitFor(timer.pending, count => count === waiting.length, 'bounded status waiters')
+    await assert.rejects(jobs.call(watch, call), /等待队列已满/)
+    timer.releaseAll()
+    assert.ok((await Promise.all(waiting)).every(result => result.status === 'pending'))
+    let checks = 0
+    const changed = assert.rejects(jobs.call(watch, async () => ++checks === 1 ? identity : { ...identity, subject: 'other' }), /身份已变化/)
+    const completed = jobs.call(watch, call)
+    await waitFor(timer.pending, count => count === 2, 'two status waiters')
+    finish()
+    await changed
+    assert.deepEqual(await completed, { status: 'setup', message: 'done' })
+    assert.equal(timer.pending(), 0)
+    assert.equal((await jobs.call(watch, call)).status, 'setup')
+    assert.equal(timer.scheduled(), waiting.length + 3)
+  } finally {
+    finish()
     jobs.dispose()
     await rm(dataDir, { recursive: true, force: true })
   }

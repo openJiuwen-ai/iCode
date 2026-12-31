@@ -32,7 +32,6 @@ artifacts:
   #     promotionPublicKeyFile: /opt/icode-teams/main-secrets/acme-promo-pub.pem
   #     tokenFile: /opt/icode-teams/main-secrets/acme-npm-token
 plugins:
-  defaults: []
   disabled: []
   config: {}
   # secrets:

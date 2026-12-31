@@ -2,7 +2,7 @@
 
 import type { ProjectWork, ProjectWorkLaunchCommand } from '../../../contracts/work.js';
 import type { UiMountContext } from "@icode-teams/plugin-sdk/ui";
-import type { IntakeWorkClientCommand, DiscussionWorkAssociation } from "@icode-teams/plugin-sdk/foundation/intake-collaboration";
+import type { IntakeWorkClientCommand, DiscussionWorkAssociation } from "../../shared/external-intake.js";
 import type { CollaborationWorkCommand, CollaborationWorkSelection, MissionLaunchCommand } from "../../../contracts/work.js";
 import type { TaskSessionAssociation } from "../../../contracts/contract.js";
 import type { ReleaseAssociationResponse } from "../../../contracts/releases.js";

@@ -41,7 +41,7 @@ caseTest('supervised Core produces a parented supervision span before optional e
 
 caseTest('Daemon retirement verifies its actual child Core under the incoming trace and rejected identities have no downstream effect', { category: 'trace-contract', reason: 'Exercises telemetry transport, correlation or failure isolation itself; evidence may deliberately be absent.',  timeout: 15_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'icode-supervision-trace-'))
-  const teams = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json') })
+  const teams = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json') })
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined
   try {
     const post = <T>(path: string, body: unknown, token?: string) => requestJson<T>(`${teams.url}${path}`, {

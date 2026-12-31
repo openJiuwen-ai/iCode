@@ -1613,10 +1613,16 @@ export class RemoteEndpointManager {
         const stderrExcerpt = formatTransportStderrExcerpt(transportStderr)
         if (stderrExcerpt && !rawMessage.includes(stderrExcerpt)) {
           message = `${rawMessage} (${stderrExcerpt})`
-          effectiveError = error instanceof RemoteEndpointManagerError
-            ? new RemoteEndpointManagerError(message, error.code, error.status, error)
-            : new RemoteEndpointManagerError(message, 'REMOTE_TUNNEL_FAILED', 502, error)
         }
+        if (error instanceof RemoteEndpointManagerError) {
+          if (message !== rawMessage) {
+            effectiveError = new RemoteEndpointManagerError(message, error.code, error.status, error)
+          }
+        } else {
+          effectiveError = new RemoteEndpointManagerError(message, 'REMOTE_TUNNEL_FAILED', 502, error)
+        }
+      } else if (transport && !signal.aborted && !(error instanceof RemoteEndpointManagerError)) {
+        effectiveError = new RemoteEndpointManagerError(message, 'REMOTE_TUNNEL_FAILED', 502, error)
       }
       if (this.isEpochCurrent(id, epoch)) {
         this.setOverlay(id, {

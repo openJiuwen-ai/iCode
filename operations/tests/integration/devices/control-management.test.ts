@@ -233,7 +233,7 @@ caseTest('business claim verification binds fresh proof to the requested device'
 
 flowTest('management bootstrap is single-use and administrator provisioning remains independent of business identity', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-management-'))
-  const options = { environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json') }
+  const options = { environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json') }
   let app = await createTeamsServer(options)
   const http = controlFlow(flow, () => app)
   const post = (path: string, body: unknown, status: number, token?: string, event?: string, attributes?: Record<string, string | number | boolean>, verify?: (assert: Assertions, value: any) => Promise<void> | void) =>
@@ -318,7 +318,7 @@ flowTest('an offline device can be revoked while a withdrawn upgrade is still sw
     componentId, version: '1.0.0', hostApi: '4', artifact: 'artifact.json', sha256, publisher: 'fixture',
   }))
   const archive = await createArtifactArchive(join(root, 'archive'))
-  const options = { environmentPlugins: { defaults: [], disabled: [], config: {} },
+  const options = { environmentPlugins: { disabled: [], config: {} },
     dataFile: join(root, 'control.json'), releaseDir, baselineComponents: [], deploymentPrepareTimeoutMs: 0, offlineAfterMs: 0, ...archive.options }
   let app = await createTeamsServer(options)
   const http = controlFlow(flow, () => app)
@@ -406,7 +406,7 @@ flowTest('failed server rollback is recorded without disabling the component', {
     close: async () => {},
   }
   const archive = await createArtifactArchive(join(root, 'archive'))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir, businessRuntime, deploymentPrepareTimeoutMs: 0, ...archive.options })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir, businessRuntime, deploymentPrepareTimeoutMs: 0, ...archive.options })
   const http = controlFlow(flow, () => app)
   try {
     const session = await http.request('/api/admin/bootstrap', {

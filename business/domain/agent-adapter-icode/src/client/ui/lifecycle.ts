@@ -2,7 +2,7 @@
 
 import { bindMarkdownCopy, textCopy, writeClipboardText } from '@icode-teams/plugin-sdk/ui'
 import { failureMessage, withDiagnosticId } from '@icode-teams/plugin-sdk/ui/observation'
-import { createFeedback } from '@icode-teams/plugin-sdk/ui/agent'
+import { createFeedback } from '@icode-teams/internal-agent-adapter-ui'
 import type { SlotContribution } from '@icode-teams/plugin-sdk/ui'
 import type { Context } from '@deepseek-ai/cordis'
 
@@ -10,7 +10,7 @@ import { UI_OBSERVATION_API_VERSION, trackUiDrafts, type ObservedUiMountContext,
 import type { BrowserObservation } from '@icode-teams/plugin-sdk/ui/observation'
 import type { ChrysLaunchInstructions, ChrysRelease, ChrysRuntimeStatus, ChrysUpgradeOperation, ChrysRuntimeRequest } from '../../shared/chrys.js'
 import { checkedChrysCatalog, upgradeBlocked, upgradeRunning, needsInstallationCheck } from '../../shared/chrys.js'
-import { headlessLinuxLaunchMessage } from '@icode-teams/plugin-sdk/foundation/agent-runtime/linux-guidance'
+import { headlessLinuxLaunchMessage } from '@icode-teams/internal-agent-domain/linux-guidance'
 import { UpgradeController, type PrepareInstall } from './upgrade-controller.js'
 import { UpdateCheck } from './update-check.js'
 import { mountUpgradeTask, openOperationDiagnostics } from './upgrade-task.js'

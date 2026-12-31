@@ -8,7 +8,7 @@ import { once } from 'node:events'
 import { homedir } from 'node:os'
 import { isAbsolute } from 'node:path'
 import { stat } from 'node:fs/promises'
-import { terminateOpenCodeProcess } from './launch.js'
+import { openCodeProcessEnvironment, terminateOpenCodeProcess } from './launch.js'
 import { OPENCODE_SESSION_MAX_BYTES } from './session-snapshot.js'
 import { capabilities, object, text, type SessionCommand, type SessionSnapshot, type NativeSession, type SessionItem, type SessionOptions, type SessionRequest } from '@icode-teams/plugin-sdk/foundation/agent-runtime/native-session'
 export const openCodeSessionCapabilities = capabilities(
@@ -96,7 +96,7 @@ const isRequestTimeoutError = (error: unknown): boolean =>
 
 export class OpenCodeNativeSessions {
   private child?: ChildProcessWithoutNullStreams
-  private closed?: Promise<void>
+  private closed?: Promise<void | Error>
   private starting?: Promise<void>
   private url?: string
   private authorization = ''
@@ -108,13 +108,15 @@ export class OpenCodeNativeSessions {
     private readonly version: string,
     private readonly args: string[] = [],
     private readonly environment: NodeJS.ProcessEnv = process.env,
-    private readonly requestTimeoutMs = 30_000
+    private readonly requestTimeoutMs = 30_000,
+    private onInitialStartFailure?: (service: OpenCodeNativeSessions) => void
   ) {}
   private async start() {
     if (this.stopped) throw new Error('OpenCode adapter is unloaded')
     if (this.starting) return await this.starting
     if (this.url) return
     this.starting = (async () => {
+      if (this.child) await this.closeProcess()
       const reservation = createServer()
       reservation.listen(0, '127.0.0.1')
       await once(reservation, 'listening')
@@ -122,33 +124,28 @@ export class OpenCodeNativeSessions {
       await new Promise<void>((resolve, reject) =>
         reservation.close((error) => (error ? reject(error) : resolve()))
       )
-      if (this.stopped) throw new Error('OpenCode adapter is unloaded')
       const password = randomBytes(32).toString('hex')
       this.authorization =
         'Basic ' + Buffer.from('opencode:' + password).toString('base64')
-      const child = spawn(
-        this.entry,
-        [
-          ...this.args,
-          'serve',
-          '--stdio',
-          '--hostname',
-          '127.0.0.1',
-          '--port',
-          String(port)
-        ],
-        {
+      const execution = await openCodeProcessEnvironment(this.environment)
+      let child: ChildProcessWithoutNullStreams
+      try {
+        if (this.stopped) throw new Error('OpenCode adapter is unloaded')
+        child = spawn(this.entry, [...this.args, 'serve', '--stdio', '--hostname', '127.0.0.1', '--port', String(port)], {
           cwd: homedir(),
-          env: { ...this.environment, OPENCODE_PASSWORD: password, OPENCODE_SERVER_PASSWORD: undefined },
+          env: { ...execution.env, OPENCODE_PASSWORD: password, OPENCODE_SERVER_PASSWORD: undefined },
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe']
-        }
-      )
+        })
+      } catch (error) {
+        await execution.dispose?.()
+        throw error
+      }
       this.child = child
       observeChild(child, () => this.stopped)
-      this.closed = new Promise((resolve) =>
-        child.once('close', () => resolve())
-      )
+      this.closed = new Promise<void>(resolve => child.once('close', () => resolve()))
+        .then(() => execution.dispose?.())
+        .catch((error: Error) => error)
       let announcedUrl: string | undefined, startupOutput = '', invalidAnnouncement = false
       child.stdout.setEncoding('utf8')
       const announce = (chunk: string) => {
@@ -217,21 +214,24 @@ export class OpenCodeNativeSessions {
           child.stdout.resume()
           child.stderr.off('data', readStartupError)
           child.stderr.resume()
+          this.onInitialStartFailure = undefined
           this.url = url
           return
         }
         await new Promise((resolve) => setTimeout(resolve, 100))
       }
       throw new Error('OpenCode server startup deadline exceeded')
-    })()
-    try {
-      await this.starting
-    } catch (error) {
+    })().catch(async error => {
       await this.closeProcess()
+      if (!this.stopped && this.onInitialStartFailure) {
+        this.stopped = true
+        this.onInitialStartFailure(this)
+      }
       throw error
-    } finally {
+    }).finally(() => {
       this.starting = undefined
-    }
+    })
+    await this.starting
   }
   private async request(
     path: string,
@@ -594,7 +594,8 @@ export class OpenCodeNativeSessions {
       else child.kill()
       const timer = process.platform === 'win32' ? undefined : setTimeout(() => child.kill('SIGKILL'), 2000)
       try {
-        await this.closed
+        const cleanupError = await this.closed
+        if (cleanupError) throw cleanupError
       } finally {
         if (timer) clearTimeout(timer)
         this.child = undefined

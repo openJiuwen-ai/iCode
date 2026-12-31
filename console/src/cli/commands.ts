@@ -294,7 +294,7 @@ export async function registerControlCommands(registry: CliRegistry, configPath?
     if (!product || result.products.length !== 1) throw new Error('exact client product version is unavailable or ambiguous')
     return { value: await client.request('/api/deployments/client-update-preview', post({ nodeIds: csv(text(values, 'clients')),
       targets: product.members.filter(member => productMember('client', member)).map(({ componentId, version }) => ({ componentId, version })),
-      productReleaseId: product.id, installedOnly: true, requestKey: text(values, 'request-key'), requestExpiresAt: text(values, 'request-expires-at') })) }
+      productReleaseId: product.id, requestKey: text(values, 'request-key'), requestExpiresAt: text(values, 'request-expires-at') })) }
   }, [{ name: 'version', type: 'string', required: true, description: 'Exact published client product version' }, { name: 'clients', type: 'string', required: true, description: 'Exact comma-separated device IDs' },
     { name: 'request-key', type: 'string', required: true, description: 'Immutable request identity' }, { name: 'request-expires-at', type: 'string', required: true, description: 'Authorization expiry' }])
   command(['deployments', 'product-server-preview'], 'Freeze an exact server product version using the existing server deployment transaction', async (values, client) => {
@@ -440,7 +440,7 @@ export async function registerControlCommands(registry: CliRegistry, configPath?
     }
     const parsedTargets = targets ? csv(targets).map(item => { const split = item.lastIndexOf('@'); if (split < 1) throw new Error('targets must use component@version'); return { componentId: item.slice(0, split), version: item.slice(split + 1) } }) : []
     const selection = clients ? { nodeIds: csv(clients) } : group ? { groupId: group } : { nodeIds: [] }
-    return { value: await client.request('/api/deployments/preview', post({ ...selection, ...(text(values, 'request-key') ? { requestKey: text(values, 'request-key'), requestExpiresAt: text(values, 'request-expires-at') } : {}), scope, targets: parsedTargets, ...(text(values, 'plugins') ? { plugins: csv(text(values, 'plugins')), pluginAction: text(values, 'plugin-action') || 'install' } : {}), ...(values['installed-only'] ? { installedOnly: true } : {}), ...(values['all-latest'] ? { allLatest: true } : {}), ...(text(values, 'enable-components') ? { enableTargets: csv(text(values, 'enable-components')) } : {}), ...(text(values, 'components') ? { latestTargets: csv(text(values, 'components')) } : {}),
+    return { value: await client.request('/api/deployments/preview', post({ ...selection, ...(text(values, 'request-key') ? { requestKey: text(values, 'request-key'), requestExpiresAt: text(values, 'request-expires-at') } : {}), scope, targets: parsedTargets, ...(text(values, 'plugins') ? { plugins: csv(text(values, 'plugins')), pluginAction: text(values, 'plugin-action') || 'install' } : {}), ...(values['all-latest'] ? { allLatest: true } : {}), ...(text(values, 'enable-components') ? { enableTargets: csv(text(values, 'enable-components')) } : {}), ...(text(values, 'components') ? { latestTargets: csv(text(values, 'components')) } : {}),
       ...(values['auto-confirm-core'] ? { autoConfirmCore: true } : {}) })) }
   }, [
     { name: 'clients', type: 'string', required: false, description: 'Comma-separated client IDs' }, { name: 'group', type: 'string', required: false, description: 'Group ID' },
@@ -450,7 +450,6 @@ export async function registerControlCommands(registry: CliRegistry, configPath?
     { name: 'scope', type: 'string', required: false, description: 'client, server or all' }, { name: 'targets', type: 'string', required: false, description: 'Comma-separated component@version targets' },
     { name: 'enable-components', type: 'string', required: false, description: 'Explicitly reactivate selected server targets' },
     { name: 'components', type: 'string', required: false, description: 'Server component roots for --all-latest, including new features' },
-    { name: 'installed-only', type: 'boolean', required: false, description: 'Candidate client batch: upgrade enabled installed components only' },
     { name: 'all-latest', type: 'boolean', required: false, description: 'Select latest eligible versions' },
     { name: 'auto-confirm-core', type: 'boolean', required: false, description: 'Test only: authorize the frozen Core replacement without local confirmation' },
   ])
@@ -473,6 +472,14 @@ export async function registerControlCommands(registry: CliRegistry, configPath?
     { name: 'id', type: 'string', required: true, description: 'Frozen deployment plan ID' },
     { name: 'target', type: 'string', required: true, description: 'Exact deployment target node ID' },
     { name: 'preparation-id', type: 'string', required: true, description: 'Exact target preparation ID' },
+    { name: 'reason', type: 'string', required: true, description: 'Auditable reconciliation reason' },
+  ])
+  command(['deployments', 'reconcile-legacy-client'], 'Reconcile stuck legacy deployment work on a protocol 1 client', async (values, client) => ({
+    value: await client.request('/api/deployments/reconcile-legacy-client', post({
+      nodeId: text(values, 'client'), reason: text(values, 'reason'),
+    })),
+  }), [
+    { name: 'client', type: 'string', required: true, description: 'Exact protocol 1 client node ID' },
     { name: 'reason', type: 'string', required: true, description: 'Auditable reconciliation reason' },
   ])
   command(['deployments', 'wait'], 'Observe delivery receipts or deployment completion', async (values, client) => {

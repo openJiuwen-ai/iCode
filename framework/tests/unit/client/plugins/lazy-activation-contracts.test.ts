@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { caseTest, checkpoint } from '../../../../../engineering/testing/flow-test.js'
-import { waitFor } from '../../../../../engineering/testing/async.js'
+import { testGate, waitFor } from '../../../../../engineering/testing/async.js'
 import { checkPluginReleaseDependencies, checkPluginReleaseMetadata } from '../../../../../engineering/release/contracts/plugin-release-validation.js'
 import type { TelemetryRecord } from '../../../../../observability/telemetry/contracts/evidence.js'
 import { setupTelemetry } from '../../../../../observability/telemetry/src/telemetry.js'
@@ -233,6 +233,138 @@ caseTest('PluginScheduler enforces manifest immutability, per-plugin cap, pause/
     await scheduler.close(1_000)
     await telemetry.shutdown()
     await context.fiber.dispose()
+  }
+})
+
+caseTest('PluginScheduler keeps one active run across repeated replacements and dispatches the latest interval after it drains', {
+  category: 'unit',
+  reason: 'A waking plugin may renew a running job before dispatch returns. Only overlapping ticks should be skipped, even if that dispatch fails.',
+  timeout: 10_000,
+}, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const gate = testGate(t, 'first dispatch after renewal')
+  const context = new Context()
+  const records: TelemetryRecord[] = []
+  const telemetry = setupTelemetry({ serviceName: 'scheduler-replace', record: record => { records.push(record) } })
+  telemetry.provide(context)
+  const original = { id: 'sync', intervalMs: 80, initialDelayMs: 10, action: 'tick.first' }
+  const latest = { id: 'sync', intervalMs: 60, initialDelayMs: 20, action: 'tick.latest', payload: { revision: 3 } }
+  const calls: unknown[] = []
+  let control = 0
+  const scheduler = new PluginScheduler(context, async (pluginId, input) => {
+    if (pluginId === 'control') {
+      control++
+      return
+    }
+    calls.push(input)
+    if (calls.length === 1) {
+      scheduler.registerDynamic(pluginId, { ...original, intervalMs: 30 })
+      await gate.enter()
+      throw new Error('first dispatch failed after renewal')
+    }
+  })
+  try {
+    scheduler.registerDynamic('control', original)
+    scheduler.registerDynamic('worker', original)
+    t.mock.timers.tick(10)
+    await gate.entered
+    scheduler.registerDynamic('worker', latest)
+    checkpoint.throws(() => scheduler.registerDynamic('worker', { ...latest, intervalMs: 1 }), /invalid plugin schedule intervalMs/)
+    checkpoint.deepEqual(scheduler.list('worker'), [{ ...latest, source: 'dynamic' }])
+    t.mock.timers.tick(20)
+    checkpoint.equal(calls.length, 1)
+    checkpoint.deepEqual(records.filter(r => r.name === 'plugin.schedule.skipped').map(r => r.attributes?.reason), ['reentrant'])
+
+    const draining = scheduler.drainPlugin('worker', 1_000)
+    gate.release()
+    await draining
+    await scheduler.drainPlugin('control', 1_000)
+    t.mock.timers.tick(59)
+    checkpoint.equal(calls.length, 1)
+    t.mock.timers.tick(1)
+    await scheduler.drainPlugin('worker', 1_000)
+    await scheduler.drainPlugin('control', 1_000)
+    t.mock.timers.tick(60)
+    await scheduler.drainPlugin('worker', 1_000)
+    t.mock.timers.tick(20)
+    await scheduler.drainPlugin('control', 1_000)
+    checkpoint.equal(control, 3)
+    checkpoint.deepEqual(calls, [
+      { scheduleId: 'sync', action: 'tick.first' },
+      { scheduleId: 'sync', action: 'tick.latest', payload: { revision: 3 } },
+      { scheduleId: 'sync', action: 'tick.latest', payload: { revision: 3 } },
+    ])
+    checkpoint.deepEqual(records.filter(r => r.name === 'plugin.schedule.trigger' && r.attributes?.componentId === 'worker').map(r => r.status), ['error', 'ok', 'ok'])
+  } finally {
+    gate.release()
+    await scheduler.close(1_000)
+    await telemetry.shutdown()
+    await context.fiber.dispose()
+  }
+})
+
+caseTest('PluginScheduler drains withdrawn runs without rearming them on completion or restart', {
+  category: 'unit',
+  reason: 'Unregistering or clearing a job revokes its timer and persisted declaration, while an unfinished dispatch still excludes same-key work and holds shutdown.',
+  timeout: 10_000,
+}, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const gate = testGate(t, 'withdrawn dispatch')
+  const root = await mkdtemp(join(tmpdir(), 'icode-scheduler-withdraw-'))
+  const storeFile = join(root, 'plugin-schedules.json')
+  const context = new Context()
+  const records: TelemetryRecord[] = []
+  const telemetry = setupTelemetry({ serviceName: 'scheduler-withdraw', record: record => { records.push(record) } })
+  telemetry.provide(context)
+  const spec = { id: 'sync', intervalMs: 30, action: 'tick.run' }
+  let calls = 0
+  const scheduler = new PluginScheduler(context, async () => {
+    if (++calls === 1) await gate.enter()
+  }, undefined, storeFile)
+  try {
+    scheduler.registerDynamic('worker', spec)
+    await scheduler.persistDynamicSchedules()
+    t.mock.timers.tick(30)
+    await gate.entered
+    checkpoint.equal(scheduler.unregisterDynamic('worker', spec.id), true)
+    await scheduler.persistDynamicSchedules()
+    checkpoint.deepEqual(JSON.parse(await readFile(storeFile, 'utf8')).plugins, {})
+    scheduler.restorePluginDynamicSchedules('worker')
+    checkpoint.deepEqual(scheduler.list('worker'), [])
+    const draining = scheduler.drainPlugin('worker', 10)
+    t.mock.timers.tick(10)
+    await checkpoint.rejects(draining, /schedule drain timed out/)
+    scheduler.pausePlugin('worker')
+    scheduler.registerDynamic('worker', spec)
+    await scheduler.persistDynamicSchedules()
+    t.mock.timers.tick(30)
+    scheduler.resumePlugin('worker')
+    t.mock.timers.tick(30)
+    checkpoint.equal(calls, 1)
+    checkpoint.deepEqual(records.filter(r => r.name === 'plugin.schedule.skipped').map(r => r.attributes?.reason), ['paused', 'reentrant'])
+    scheduler.clearPlugin('worker')
+    await scheduler.persistDynamicSchedules()
+    const closing = scheduler.close(10)
+    t.mock.timers.tick(10)
+    await checkpoint.rejects(closing, /plugin scheduler shutdown timed out/)
+    gate.release()
+    await scheduler.close(1_000)
+    const restarted = new PluginScheduler(context, async () => { calls++ }, undefined, storeFile)
+    try {
+      await restarted.loadPersistedDynamicSchedules()
+      restarted.restorePluginDynamicSchedules('worker')
+      checkpoint.deepEqual(restarted.list('worker'), [])
+      t.mock.timers.tick(100)
+      checkpoint.equal(calls, 1)
+    } finally {
+      await restarted.close(1_000)
+    }
+  } finally {
+    gate.release()
+    await scheduler.close(1_000)
+    await telemetry.shutdown()
+    await context.fiber.dispose()
+    await rm(root, { recursive: true, force: true })
   }
 })
 

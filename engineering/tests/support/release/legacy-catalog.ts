@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { create } from 'tar'
+import { createTarArchive as create } from '../../../../framework/shared/archive/safe-tar.js'
 import type { ReleaseCatalogSnapshot } from '../../../release/contracts/catalog.js'
 import type { NpmArtifactRef, NpmArtifactRegistry } from '../../../release/src/npm-artifacts.js'
 import type { CatalogRecordIndex } from '../../../release/registry/plugins/verdaccio-teams-publish-guard/catalog-records.cjs'

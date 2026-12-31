@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import { ConnectorRegistry, isValidVaultKeyId, type ConnectorId, type ConnectorSpiCommand } from '@icode-teams/plugin-sdk/foundation/connection-vault'
+import { isValidVaultKeyId, type ConnectorId, type ConnectorSpiCommand } from '@icode-teams/plugin-sdk/foundation/connection-vault'
+import { ConnectorRegistry } from './connector-registry.js'
 import type {
   BusinessPrincipal,
   CallBusinessPlugin,

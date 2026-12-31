@@ -339,16 +339,19 @@ caseTest('agent-management default policy and reinstall resolve manifest-declare
     { id: 'agent-resources', client: 'agent-resources', service: 'agent-resources-server' },
   ]
   const resolved = resolveEnvironmentPlugins({
-    defaults: ['account-access', 'agent-management'],
     disabled: [],
     config: {},
   }, dynamicCatalog)
-  checkpoint.deepEqual(resolved.policy.defaults, ['account-access', 'agent-management'])
+  checkpoint.deepEqual(resolved.policy.disabled, [])
   checkpoint.ok(resolved.defaultClientComponents.includes('agent-resources'))
   checkpoint.ok(resolved.defaultServiceComponents.includes('agent-resources-server'))
   checkpoint.throws(
-    () => resolveEnvironmentPlugins({ defaults: ['account-access', 'agent-management'], disabled: ['agent-resources'], config: {} }, dynamicCatalog),
+    () => resolveEnvironmentPlugins({ disabled: ['agent-resources'], config: {} }, dynamicCatalog),
     /cannot be disabled/,
+  )
+  checkpoint.throws(
+    () => resolveEnvironmentPlugins({ defaults: ['account-access'], disabled: [], config: {} } as unknown as { disabled: string[]; config: Record<string, never> }, dynamicCatalog),
+    /plugins\.defaults is removed/,
   )
 
   const account = release('account-access', '1.0.0', { clientInstall: { ...policy, platforms: [...policy.platforms], capabilities: ['login'] } })
@@ -389,27 +392,23 @@ caseTest('agent-management default policy and reinstall resolve manifest-declare
   checkpoint.equal(disabledResourcesPlan.artifacts.some(item => item.componentId === 'agent-resources'), false)
 })
 
-caseTest('project-management default policy and reinstall do not force-pull optional project-testing or project-architecture plugins', {
+caseTest('project-management default policy and reinstall allow disabling decoupled optional plugins without companion conflicts', {
   category: 'unit',
-  reason: 'Verifies project-testing, project-architecture and environment-management are decoupled from project-management and can be omitted or explicitly disabled without companion conflicts.',
+  reason: 'Verifies project-testing, project-architecture and environment-management are decoupled from project-management and can be explicitly disabled without companion conflicts.',
 }, async () => {
-  const resolved = resolveEnvironmentPlugins({
-    defaults: ['account-access', 'project-management'],
-    disabled: [],
-    config: {},
-  })
-  checkpoint.deepEqual(resolved.policy.defaults, ['account-access', 'project-management'])
-  checkpoint.equal(resolved.defaultClientComponents.includes('project-testing'), false)
-  checkpoint.equal(resolved.defaultClientComponents.includes('project-architecture'), false)
-  checkpoint.equal(resolved.defaultServiceComponents.includes('project-testing-server'), false)
-  checkpoint.equal(resolved.defaultServiceComponents.includes('project-architecture-server'), false)
-
+  const decoupledCatalog = [
+    { id: 'account-access', client: 'account-access', service: 'account-access-server' },
+    { id: 'project-management', client: 'project-management', service: 'project-management-server' },
+    { id: 'team-collaboration', client: 'team-collaboration', service: 'team-collaboration-server' },
+    { id: 'data-platform', client: 'data-platform', service: 'data-platform-server' },
+    { id: 'project-architecture', client: 'project-architecture', service: 'project-architecture-server', dependencies: ['project-management'] },
+    { id: 'project-testing', client: 'project-testing', service: 'project-testing-server', dependencies: ['project-management'] },
+    { id: 'environment-management', client: 'environment-management', service: 'environment-management-server' },
+  ]
   const decoupled = resolveEnvironmentPlugins({
-    defaults: ['project-management', 'team-collaboration', 'data-platform'],
     disabled: ['project-architecture', 'project-testing', 'environment-management'],
     config: {},
-  })
-  checkpoint.deepEqual(decoupled.policy.defaults, ['project-management', 'team-collaboration', 'data-platform'])
+  }, decoupledCatalog)
   checkpoint.deepEqual(decoupled.policy.disabled, ['project-architecture', 'project-testing', 'environment-management'])
   checkpoint.ok(decoupled.defaultClientComponents.includes('project-management'))
   checkpoint.ok(decoupled.defaultClientComponents.includes('team-collaboration'))
@@ -436,7 +435,8 @@ caseTest('project-management default policy and reinstall do not force-pull opti
   })
   const freshPlan = await createClientInstallPlan({
     ...input([account, projectManagement, projectTesting, projectArchitecture]),
-    defaultComponentIds: resolved.defaultClientComponents,
+    defaultComponentIds: ['account-access', 'project-management'],
+    disabledComponentIds: decoupled.disabledComponents,
   })
   checkpoint.equal(freshPlan.artifacts.some(item => item.componentId === 'project-testing'), false)
   checkpoint.equal(freshPlan.artifacts.some(item => item.componentId === 'project-architecture'), false)
@@ -448,6 +448,7 @@ caseTest('project-management default policy and reinstall do not force-pull opti
   const reinstallPlan = await createClientInstallPlan({
     ...input([account, projectManagement, projectTesting, projectArchitecture]),
     installed: installedWithoutOptional,
+    disabledComponentIds: decoupled.disabledComponents,
   })
   checkpoint.equal(reinstallPlan.artifacts.some(item => item.componentId === 'project-testing'), false)
   checkpoint.equal(reinstallPlan.artifacts.some(item => item.componentId === 'project-architecture'), false)
@@ -598,8 +599,12 @@ caseTest('dynamic plugin catalog derives companion dependencies from latest non-
     ],
   })
   const resolved = resolveEnvironmentPlugins(
-    { defaults: ['agent-management'], disabled: [], config: {} },
+    { disabled: ['legacy-helper'], config: {} },
     [retiredProvider, droppedHelper, activeCompanion, oldConsumer, latestConsumer],
   )
   checkpoint.deepEqual(resolved.defaultClientComponents.sort(), ['active-companion', 'agent-management'])
+  checkpoint.throws(
+    () => resolveEnvironmentPlugins({ disabled: ['active-companion'], config: {} }, [retiredProvider, droppedHelper, activeCompanion, oldConsumer, latestConsumer]),
+    /cannot be disabled/,
+  )
 })

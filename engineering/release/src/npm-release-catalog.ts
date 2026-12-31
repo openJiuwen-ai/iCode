@@ -9,7 +9,7 @@ import type { CatalogCommit, CatalogCommitPointer } from '../registry/plugins/ve
 import { checkedCatalogCommitPointer } from '../registry/plugins/verdaccio-teams-publish-guard/catalog-batches.cjs'
 import { checkedEnvironmentReleases, retainedEnvironmentReleaseView } from './environment-releases.js'
 import { setTimeout as delay } from 'node:timers/promises'
-import { checkNpmArtifactRef, checkedFrozenNpmLock, checkedNpmArtifactRef, npmArtifactName, npmRegistryOptions, type NpmArtifactRef, type NpmArtifactRegistry } from './npm-artifacts.js'
+import { checkNpmArtifactRef, checkedNpmArtifactRef, npmArtifactName, npmRegistryOptions, type NpmArtifactRef, type NpmArtifactRegistry } from './npm-artifacts.js'
 import type { ReleaseCatalogSnapshot } from '../contracts/catalog.js'
 import type { ProductionConfirmation } from '../contracts/production-confirmation.js'
 import { checkedReleaseCombination, releaseMetadataSha256 } from './release-combination.js'
@@ -85,7 +85,6 @@ export function checkedCatalog(value: unknown, options: { strictUiMetadata?: boo
   }
   for (const [id, combination] of Object.entries(catalog.combinations)) {
     if (checkedReleaseCombination(combination).id !== id) throw new Error('npm combination identity mismatch')
-    for (const lock of combination.npmLocks ?? []) checkedFrozenNpmLock(lock)
     for (const member of [...combination.members, ...(combination.product?.materials ?? [])]) {
       if (['platform', 'bootstrap'].includes(member.componentId)) continue
       const release = catalog.releases[member.componentId]?.[member.version] as ReleaseManifest | undefined

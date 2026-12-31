@@ -159,7 +159,6 @@ flowTest('installed Core and Daemon block binding and heartbeats until commit, t
       outdir: join(root, 'app/dist/core'), bundle: true, platform: 'node', format: 'esm', target: 'node22',
       banner: { js: `import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); const __filename = import.meta.filename; const __dirname = import.meta.dirname; process.env.ICODE_BUSINESS_URL = ${JSON.stringify(origin)};` },
     })
-    await writeFile(join(root, 'app/dist/core/pnpm.mjs'), await readFile('node_modules/pnpm/dist/pnpm.mjs'))
     const references: PlatformComponentReference[] = []
     const platformArtifacts: Parameters<typeof installPlanPlugins>[0]['plan']['artifacts'] = []
     for (const componentId of clientPlatformIds) {

@@ -39,7 +39,7 @@ flowTest('Control queries an uncertain Service attempt across restart and fences
   await remote.apply(first.manifest, first.bytes)
   const starts = await readFile(join(root, 'starts'), 'utf8')
   const options = { dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), baselineComponents: [], deploymentPrepareTimeoutMs: 0, ...archive.options }
-  let control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, ...options, businessRuntime: remote })
+  let control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, ...options, businessRuntime: remote })
   const http = controlFlow(flow, () => control)
   const post = (body: unknown, credential = '') => ({ method: 'POST', headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' }, body: JSON.stringify(body) })
   try {
@@ -69,7 +69,7 @@ flowTest('Control queries an uncertain Service attempt across restart and fences
     })
     await control.close()
     remote = client()
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, ...options, businessRuntime: remote })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, ...options, businessRuntime: remote })
     const previousQueries = queries, deadline = Date.now() + 5000
     while (queries === previousQueries) { if (Date.now() > deadline) throw new Error('Control did not query the pending preparation after restart'); await new Promise(resolve => setTimeout(resolve, 20)) }
     await http.request(`/api/deployments/${preview.id}/record`, { headers: { authorization: `Bearer ${session.accessToken}` } }, { status: 200 }, async (assert: Assertions, response) => {
@@ -102,7 +102,7 @@ flowTest('Control queries an uncertain Service attempt across restart and fences
     })
     await control.close(); await service.close()
     service = await createBusinessHost(serviceOptions)
-    remote = client(); control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, ...options, businessRuntime: remote })
+    remote = client(); control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, ...options, businessRuntime: remote })
     await http.request(`/api/deployments/${preview.id}/record`, { headers: { authorization: `Bearer ${session.accessToken}` } }, { status: 200 }, async (assert: Assertions, response) => {
       assert.equal((await response.json() as { execution: StoredDeploymentExecution }).execution.hosts[0]!.phase, 'rolled-back')
       const afterRestore = await readFile(join(root, 'starts'), 'utf8')

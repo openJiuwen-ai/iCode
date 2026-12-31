@@ -4,11 +4,11 @@ import { useState } from 'react';
 import { Form, Modal, Select, Space, Tag, Tooltip, Typography } from 'antd';
 import {
   BLUEPRINT_OTHER_DOMAIN_KEY,
-  BLUEPRINT_OTHER_DOMAIN_LABEL,
   type ProjectBlueprintRead,
 } from '@icode-teams/plugin-sdk/foundation/workspace';
 
-export { BLUEPRINT_OTHER_DOMAIN_KEY, BLUEPRINT_OTHER_DOMAIN_LABEL };
+export const BLUEPRINT_OTHER_DOMAIN_LABEL = '其他' as const;
+export { BLUEPRINT_OTHER_DOMAIN_KEY };
 
 export const UNASSIGNED_DOMAIN_FILTER_KEY = 'unassigned' as const;
 export const UNASSIGNED_DOMAIN_LABEL = '未归属领域' as const;

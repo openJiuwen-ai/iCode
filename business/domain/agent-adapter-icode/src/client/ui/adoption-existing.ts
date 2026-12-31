@@ -2,8 +2,8 @@
 
 import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
 import { ui, uiIconSvg, trackUiDrafts, type ObservedUiMountContext } from '@icode-teams/plugin-sdk/ui'
-import { type AttachmentState } from '@icode-teams/plugin-sdk/ui/agent'
-import type { AgentUiAdapterContext } from '@icode-teams/plugin-sdk/ui/agent'
+import type { AttachmentState } from '@icode-teams/internal-agent-adapter-ui'
+import type { AgentUiAdapterContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/ui-contract'
 import type { ChrysRuntimeStatus } from '../../shared/chrys.js'
 
 export type IcodeInstallation = NonNullable<ChrysRuntimeStatus['discovery']>['installations'][number]

@@ -3,7 +3,7 @@
 import { mountUiOverlay, ui, writeClipboardText } from '@icode-teams/plugin-sdk/ui'
 import { isRevisionConflict, type ConfigurationDocument, type ConfigurationPort, type ManagedCategory } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 import { isConfigurationSaveRejectedError } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-issues'
-import { configurationSaveErrorHint } from '@icode-teams/plugin-sdk/ui/agent'
+import { configurationSaveErrorHint } from './configuration-save-feedback.js'
 
 export const isSaveConflict = (error: unknown) => isRevisionConflict(error) || isConfigurationSaveRejectedError(error) && error.conflict
 

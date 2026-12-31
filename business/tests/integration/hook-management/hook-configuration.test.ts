@@ -113,7 +113,7 @@ caseTest('OpenCode and Pi Hook source inspection stays scoped and non-executing'
 caseTest('Hook browser presentation supports search, event filtering, entry drafts and read-only sources', {category:'unit',reason:'An isolated browser bundle verifies actual shared DOM rendering and native entry edits without loading user plugins or opening the live preview.',timeout:30000},async()=>{
   const {build}=await import('esbuild')
   const built=await build({stdin:{contents:`
-import { mountHookEntries } from './packages/plugin-sdk/src/ui/agent/hook-editor.ts';
+import { mountHookEntries } from './business/foundation/hook-management/src/client/ui/hook-editor.tsx';
 import { mountChrysHookFields } from './business/domain/agent-adapter-icode/src/client/ui/hook-fields.ts';
 import { parseIcodeHooks, patchIcodeHook, hookAction } from '@icode-teams/internal-agent-domain/icode-hooks';
 let content=${JSON.stringify(source)}, selected, readonly=false;const abort=new AbortController();
@@ -378,11 +378,9 @@ caseTest('hook-management CLI executes read and write commands against real Owne
     event() {},
   })
   const gitRepos: string[] = []
+  const icodeWriter = createChrysHookWriter(async () => undefined)
   const peerCall = async (plugin: string, input: any): Promise<any> => {
-    if (plugin === 'agent-adapter-icode') {
-      if (input.action === 'hook-writer.describe') return { tool: 'chrys', label: 'iCode', uiBundleId: 'agent-adapter-icode', capabilities: { list: true, register: true, update: true, setEnabled: true, remove: true, kinds: ['hooks.yaml'], events: ['session_start'], payload: 'json' } }
-      if (input.action === 'hook-writer.targets') return { targets: [] }
-    }
+    if (plugin === 'agent-adapter-icode') return await icodeWriter.call(input)
     if (plugin === 'hook-writer-git') {
       if (input.action === 'hook-writer.describe') return { tool: 'git', label: 'Git', uiBundleId: 'hook-writer-git', capabilities: { list: true, register: true, update: true, setEnabled: true, remove: true, kinds: ['pre-commit'], events: ['pre-commit'], payload: 'git' } }
       if (input.action === 'hook-writer.targets') return { targets: gitRepos.map(repo => ({ tool: 'git', kind: 'pre-commit', label: 'Git', version: '1.0.0', writable: true, binding: { repo } })) }

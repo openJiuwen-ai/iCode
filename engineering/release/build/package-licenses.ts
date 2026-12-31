@@ -41,10 +41,8 @@ async function upstreamTerms(dir: string, id: string): Promise<string> {
   throw new Error(`Missing license text for ${id}`)
 }
 
-export async function bundleNotices(metafiles: Pick<Metafile, 'outputs'>[], workingDir: string, bundledPackages: readonly string[] = []): Promise<string> {
+export function bundleInputs(metafiles: Pick<Metafile, 'outputs'>[], workingDir: string) {
   const packages = new Map<string, Set<string>>()
-  for (const dir of bundledPackages) packages.set(dir, new Set())
-  const notices: string[] = []
   let icons = false
   for (const metafile of metafiles) {
     for (const output of Object.values(metafile.outputs)) {
@@ -60,12 +58,21 @@ export async function bundleNotices(metafiles: Pick<Metafile, 'outputs'>[], work
       }
     }
   }
+  return { packages, icons }
+}
+
+export async function bundleNotices(metafiles: Pick<Metafile, 'outputs'>[], workingDir: string, bundledPackages: readonly string[] = []): Promise<string> {
+  const { packages, icons } = bundleInputs(metafiles, workingDir)
+  for (const dir of bundledPackages) if (!packages.has(dir)) packages.set(dir, new Set())
+  const notices: string[] = []
   if (icons) {
     const notice = await readFile(join(root, 'NOTICE'), 'utf8')
     notices.push(notice.split('\nPart 2.')[0]!.trimEnd())
   }
   const groups = new Map<string, Set<string>>()
-  for (const [dir, files] of [...packages].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+  const directories = new Set([...bundledPackages, ...[...packages.keys()].sort()])
+  for (const dir of directories) {
+    const files = packages.get(dir)!
     const pkg = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'))
     const id = `${pkg.name}@${pkg.version}`
     if (!pkg.name || !pkg.version || typeof pkg.license !== 'string' || !pkg.license) throw new Error(`Invalid license metadata for ${dir}`)

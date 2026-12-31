@@ -3,10 +3,10 @@
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import type { Source } from '@icode-teams/plugin-sdk/node/configuration-files'
+import type { Source } from '@icode-teams/internal-agent-adapter-ui/agent-files-node'
 import { checkedDirectory, readBoundedFile } from '@icode-teams/plugin-sdk/node/configuration-files'
-import { parseConfiguration } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-fields'
-import { unverifiedVersionReadOnlyReason } from '@icode-teams/plugin-sdk/foundation/agent-runtime/verified-versions'
+import { parseConfiguration } from '@icode-teams/internal-agent-adapter-ui/configuration-fields'
+import { unverifiedVersionReadOnlyReason } from '@icode-teams/internal-agent-adapter-ui/configuration-messages'
 import { isVerifiedPiVersion } from '../shared/verified-version.js'
 export const piConfigurationRoot=(environment:NodeJS.ProcessEnv=process.env)=>{const home=(process.platform==='win32'?environment.USERPROFILE:environment.HOME)||homedir(),env=environment.PI_CODING_AGENT_DIR;return env?resolve(env.startsWith('~/')?join(home,env.slice(2)):env):join(home,'.pi','agent')}
 export function validatePiConfiguration(content:string){parseConfiguration(content,'json')}

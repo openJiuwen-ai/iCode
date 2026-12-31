@@ -13,7 +13,8 @@ import { contentUploadReferenceHeader } from '@icode-teams/plugin-sdk/host/conte
 import { AccountContentCache, type ContentDownload, type ContentUpload } from './content-cache.js'
 import { createAccountCliOperationCache, executeAccountCli } from './cli.js'
 import { registerDelegatedAccountAccess } from './delegated.js'
-import { checkedApiTokenCommand, checkedDirectoryCommand, checkedEnterpriseCommand, checkedAccountRequestIdentity, accountRequestIdentityChanged, isApiTokenScope, isValidProfileText, type AccountCommand, type AccountProfile, type AccountServerCommand, type ApiTokenCreated, type ApiTokenScopeMetadata, type ApiTokenSummary, type BusinessSession, type SessionRotation, accountServerUpgradeRequired } from '../contract.js'
+import { checkedApiTokenCommand, checkedDirectoryCommand, checkedEnterpriseCommand, checkedAccountRequestIdentity, accountRequestIdentityChanged, isApiTokenScope, isValidProfileText, type AccountCommand, type AccountProfile, type AccountServerCommand, type ApiTokenCreated, type ApiTokenScopeMetadata, type ApiTokenSummary, type BusinessSession, type SessionRotation } from '../contract.js'
+import { accountServerUpgradeRequired } from './messages.js'
 
 declare const BUNDLE_VERSION: string
 export const version = BUNDLE_VERSION
@@ -628,7 +629,8 @@ export default async function accountAccess(ctx: Context, config: ClientPluginCo
         || row.avatarDigest !== undefined && (typeof row.avatarDigest !== 'string' || !row.avatarDigest || row.avatarDigest.length > 128))) throw new Error('invalid account directory response')
       return result
     }
-    if (context?.expectedIdentity && command.action !== 'invoke' && command.action !== 'invoke-bound') throw new Error('account retry identity is only supported for authenticated business invocation')
+    if (context?.expectedIdentity && command.action !== 'invoke' && command.action !== 'invoke-bound'
+      && command.action !== 'avatar-image' && command.action !== 'avatar-upload') throw new Error('account retry identity is only supported for authenticated business invocation')
     if (command.action === 'market-credential') {
       if (Object.keys(input).join(',') !== 'action' || context?.hostOperation !== 'market-credential' || _caller !== undefined) {
         throw Object.assign(new Error('market credential requires a Core host operation'), { status: 403 })
@@ -692,7 +694,7 @@ export default async function accountAccess(ctx: Context, config: ClientPluginCo
       const serverCommand = (): AccountServerCommand => command.action === 'avatar-upload'
         ? { action: 'avatar-upload', bytesBase64: command.bytesBase64, contentType: command.contentType }
         : { action: command.action }
-      return authenticatedRequest('account-access-server', serverCommand, defaultBusinessCallTimeoutMs, limitBytes)
+      return authenticatedRequest('account-access-server', serverCommand, defaultBusinessCallTimeoutMs, limitBytes, context)
     }
     if (!['register', 'login', 'oauth-complete', 'logout'].includes(String(command.action))) throw new Error('unsupported account command')
     const preceding = writes

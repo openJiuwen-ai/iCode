@@ -21,6 +21,7 @@ import {
 import { sha256 } from '../../../release/src/releases.js'
 import {
   buildProxyEnv,
+  formatAuthorizationHeader,
   isSkippedUpstreamPackage,
   mergeMirroredCatalog,
   rewriteAndRehashCatalog,
@@ -496,7 +497,7 @@ caseTest('catalog rewrite recomputes platform and bootstrap material digests so 
       'win32-x64',
       'https://mirror.example.test',
       telemetry.observe,
-      { defaults: [], disabled: [], config: {} },
+      { disabled: [], config: {} },
       undefined,
       true,
     )
@@ -550,7 +551,7 @@ caseTest('catalog merge realigns platform and bootstrap digests against preserve
       'win32-x64',
       'https://mirror.example.test',
       telemetry.observe,
-      { defaults: [], disabled: [], config: {} },
+      { disabled: [], config: {} },
       undefined,
       true,
     )
@@ -1240,4 +1241,20 @@ caseTest('mirror sync CLI --feed-config and syncMirrorRegistry enforce per-role 
     await new Promise<void>(resolveClose => targetFeedServer.close(() => resolveClose()))
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+caseTest('formatAuthorizationHeader allows printable double quotes while rejecting header-injection control bytes', {
+  category: 'unit',
+  reason: 'Direct HTTP Authorization headers sent by undici must accept Verdaccio tokens containing double quotes (matching libnpmpublish and npm-transfer) while still rejecting empty tokens, CR, LF, and NUL bytes.',
+}, () => {
+  assert.equal(formatAuthorizationHeader(undefined), undefined)
+  assert.equal(formatAuthorizationHeader('tok"en-value'), 'Bearer tok"en-value')
+  assert.equal(formatAuthorizationHeader(' "quoted-token" ', 'Bearer'), 'Bearer "quoted-token"')
+  assert.equal(formatAuthorizationHeader('abc"def', 'Basic'), 'Basic abc"def')
+  assert.throws(() => formatAuthorizationHeader(''), /invalid registry authorization token/)
+  assert.throws(() => formatAuthorizationHeader('   '), /invalid registry authorization token/)
+  assert.throws(() => formatAuthorizationHeader('tok\ren'), /invalid registry authorization token/)
+  assert.throws(() => formatAuthorizationHeader('tok\nen'), /invalid registry authorization token/)
+  assert.throws(() => formatAuthorizationHeader('tok\0en'), /invalid registry authorization token/)
+  assert.throws(() => formatAuthorizationHeader('token', 'Digest' as never), /invalid registry authScheme/)
 })

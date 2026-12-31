@@ -1,14 +1,14 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { lstat, realpath, stat } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 import { CommandAgentToolProvider } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
-import { isPlainObject as object } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
+import { isPlainObject as object } from '@icode-teams/internal-agent-adapter-ui/agent-file-parse'
 import { checkedDirectory } from '@icode-teams/plugin-sdk/node/configuration-files'
 import { isVerifiedOpenCodeVersion } from '../shared/verified-version.js'
 import type { AgentToolState } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
-import type { AgentFilesRuntime } from '@icode-teams/plugin-sdk/node/configuration-files'
+import type { AgentFilesRuntime } from '@icode-teams/internal-agent-adapter-ui/agent-files-node'
 import { openCodeVersionDialect } from './configuration-contract.js'
 import { executeOpenCode, openCodeEnvironmentValue, OpenCodeLaunchError, resolveOpenCodeEntry as resolveEntry, resolveOpenCodeLaunch, type OpenCodeLaunch } from './launch.js'
 
@@ -39,13 +39,84 @@ function launchFailure(entry: string, error: unknown) {
   return `OpenCode 启动入口校验失败：${entry}。`
 }
 
-export async function probeOpenCode(environment: NodeJS.ProcessEnv = process.env): Promise<{provider: AgentToolState; entry?: string; target?: string; launch?: OpenCodeLaunch; configRoot?: string}> {
+async function fileStamp(path: string, optional = false) {
+  try {
+    const { dev, ino, size, mtimeNs, ctimeNs } = await stat(path, { bigint: true })
+    return [path, dev, ino, size, mtimeNs, ctimeNs].join(':')
+  } catch (error) {
+    if (!optional || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+}
+
+async function npmBinaryStamp(bin: string) {
+  const local = await fileStamp(join(bin, '.opencode'), true)
+  if (local) return local
+  const platform = process.platform === 'win32' ? 'windows' : process.platform
+  const name = 'opencode-' + platform + '-' + process.arch
+  const executable = process.platform === 'win32' ? 'opencode.exe' : 'opencode'
+  const variants = process.arch === 'x64' ? ['', '-baseline'] : ['']
+  if (process.platform === 'linux') variants.push(...variants.map(suffix => suffix + '-musl'))
+  for (let root = bin; ; root = dirname(root)) {
+    const stamps = await Promise.all(variants.map(suffix => fileStamp(join(root, 'node_modules', name + suffix, 'bin', executable), true)))
+    if (stamps.some(Boolean)) return stamps
+    if (root === dirname(root)) return
+  }
+}
+
+type VersionFingerprint = { key: string; maxAgeMs?: number }
+const indirectVersionMaxAgeMs = 10 * 60_000
+
+async function versionFingerprint(target: string, launch: OpenCodeLaunch, environment: NodeJS.ProcessEnv): Promise<VersionFingerprint | undefined> {
+  const paths = new Set([target, launch.command, ...launch.args])
+  const files = await Promise.all([...paths].map(path => fileStamp(path)))
+  const script = launch.args.length ? await realpath(launch.args[0]) : target
+  const bin = dirname(script)
+  const standardPackage = basename(bin) === 'bin' && basename(dirname(bin)) === 'opencode-ai'
+  const nativeWindows = process.platform === 'win32' && launch.args.length === 0
+  const override = nativeWindows ? undefined : openCodeEnvironmentValue(environment, 'OPENCODE_BIN_PATH')
+  if (!standardPackage && !override && launch.args.length) return
+  if (override && !isAbsolute(override)) return
+  const overrideStamp = override ? await fileStamp(override, true) : undefined
+  if (override && !overrideStamp) return
+  const packageBinary = standardPackage && !override && !nativeWindows ? await npmBinaryStamp(bin) : undefined
+  const manifest = standardPackage ? await fileStamp(join(bin, '..', 'package.json'), true) : undefined
+  return {
+    key: JSON.stringify([launch.binding, files, manifest, overrideStamp, packageBinary]),
+    maxAgeMs: packageBinary ? undefined : indirectVersionMaxAgeMs,
+  }
+}
+
+export class OpenCodeInstanceProbe {
+  private current?: { key: string; result: Promise<AgentToolState>; expiresAt?: number }
+
+  constructor(private readonly now: () => number = () => performance.now()) {}
+
+  clear() { this.current = undefined }
+
+  async read({ key, maxAgeMs }: VersionFingerprint, probe: () => Promise<AgentToolState>) {
+    if (this.current?.key !== key || (this.current.expiresAt !== undefined && this.now() >= this.current.expiresAt)) {
+      this.current = { key, result: probe() }
+    }
+    const active = this.current
+    let provider: AgentToolState | undefined
+    try {
+      provider = await active.result
+      if (maxAgeMs !== undefined && provider.health === 'healthy') active.expiresAt ??= this.now() + maxAgeMs
+      return structuredClone(provider)
+    } finally {
+      if (this.current === active && provider?.health !== 'healthy') this.clear()
+    }
+  }
+}
+
+export async function probeOpenCode(environment: NodeJS.ProcessEnv = process.env, cache?: OpenCodeInstanceProbe): Promise<{provider: AgentToolState; entry?: string; target?: string; launch?: OpenCodeLaunch; configRoot?: string}> {
   const command = openCodeCommand(environment)
   const base = { id: 'opencode', name: 'OpenCode', icon: 'terminal', capabilities: ['agent.run', 'project.edit'] }
   const failure = (phase: string, error: unknown) => `OpenCode ${phase} failed (${(error as NodeJS.ErrnoException)?.code ?? (error instanceof OpenCodeLaunchError ? error.reason : 'invalid entry')}): ${error instanceof Error ? error.message : String(error)}`
   let resolved: Awaited<ReturnType<typeof resolveOpenCodeEntry>>
   try { resolved = await resolveOpenCodeEntry(command, environment) }
   catch (error) {
+    cache?.clear()
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
       const hint = openCodeEnvironmentValue(environment, 'ICODE_OPENCODE_COMMAND') !== undefined
         ? `未找到 ICODE_OPENCODE_COMMAND 指定的 OpenCode 入口：${command}。请更正入口完整路径，或移除该变量后通过 PATH 查找。`
@@ -55,13 +126,25 @@ export async function probeOpenCode(environment: NodeJS.ProcessEnv = process.env
     return {provider:{...base,detected:true,health:'critical',lastError:`${launchFailure(command, error)}详情：${failure('entry resolution', error)}`}}
   }
   let launch: OpenCodeLaunch
-  try { launch = await resolveOpenCodeLaunch(resolved.entry, resolved.target, environment) }
-  catch (error) { return {...resolved,provider:{...base,detected:true,health:'critical',lastError:`${launchFailure(resolved.entry, error)}详情：${failure('launcher resolution',error)}`}} }
-  const provider = await new CommandAgentToolProvider({ ...base, command: launch.command, args: launch.args, environment, execute: executeOpenCode }).probe()
-  if (provider.health !== 'healthy') return { ...resolved, launch, provider: {...provider, detected: true, health: 'critical', lastError: `OpenCode 启动或版本检测失败：${resolved.entry}。请检查下方错误；若选错了安装，可通过 ICODE_OPENCODE_COMMAND 指定正确入口。详情：OpenCode version probe failed: ${provider.lastError}`} }
-  if (!provider.version || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(provider.version)) return { ...resolved, launch, provider: { ...provider, health: 'critical', lastError: `OpenCode 未返回有效版本：${resolved.entry}。请确认该入口属于 OpenCode 且安装完整。详情：CLI did not report a native version` } }
-  if (isVerifiedOpenCodeVersion(provider.version)) provider.capabilities.push('agent.files')
-  if ((await resolveOpenCodeLaunch(resolved.entry, await realpath(resolved.entry), environment)).binding !== launch.binding) throw new Error('OpenCode installation changed during version probe')
+  let fingerprint: VersionFingerprint | undefined
+  try {
+    launch = await resolveOpenCodeLaunch(resolved.entry, resolved.target, environment)
+    fingerprint = cache && await versionFingerprint(resolved.target, launch, environment)
+  } catch (error) {
+    cache?.clear()
+    return {...resolved,provider:{...base,detected:true,health:'critical',lastError:`${launchFailure(resolved.entry, error)}详情：${failure('launcher resolution',error)}`}}
+  }
+  const probe = async (): Promise<AgentToolState> => {
+    const provider = await new CommandAgentToolProvider({ ...base, command: launch.command, args: launch.args, environment, execute: executeOpenCode }).probe()
+    if (provider.health !== 'healthy') return {...provider, detected: true, health: 'critical', lastError: `OpenCode 启动或版本检测失败：${resolved.entry}。请检查下方错误；若选错了安装，可通过 ICODE_OPENCODE_COMMAND 指定正确入口。详情：OpenCode version probe failed: ${provider.lastError}`}
+    if (!provider.version || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(provider.version)) return { ...provider, health: 'critical', lastError: `OpenCode 未返回有效版本：${resolved.entry}。请确认该入口属于 OpenCode 且安装完整。详情：CLI did not report a native version` }
+    if (isVerifiedOpenCodeVersion(provider.version)) provider.capabilities.push('agent.files')
+    const latest = await resolveOpenCodeLaunch(resolved.entry, await realpath(resolved.entry), environment)
+    if (latest.binding !== launch.binding || (fingerprint && (await versionFingerprint(resolved.target, latest, environment))?.key !== fingerprint.key)) throw new Error('OpenCode installation changed during version probe')
+    return provider
+  }
+  const provider = cache && fingerprint ? await cache.read(fingerprint, probe) : await probe()
+  if (provider.health !== 'healthy') return { ...resolved, launch, provider }
   return { provider, ...resolved, launch, configRoot: openCodeDefaultConfigRoot(environment) }
 }
 export interface OpenCodeFileInspection extends Omit<AgentFilesRuntime, 'target'> {

@@ -6,7 +6,9 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Pool } from 'pg'
+import { DomainSessionBridge, sessionTextStates } from '../../../domain/data-platform/src/client/domain-session-bridge.js'
 import { SharedSessionQueue, sessionInstanceId } from '../../../domain/data-platform/src/client/shared-session/queue.js'
+import { testGate } from '../../../../engineering/testing/async.js'
 import { flowTest, caseTest, checkpoint, type Flow, type Assertions } from '../../../../engineering/testing/flow-test.js'
 import { observedOperation, observedTestContext } from '../../../../engineering/testing/observed-operation-flow.js'
 import { SharedSessionService } from '../../../domain/data-platform/src/service/shared-session/service.js'
@@ -762,6 +764,268 @@ flowTest('project-session.list orders by latest activity with composite cursor, 
     a.ok(Date.parse(String(listed.claimedAt)) > Date.parse(revokedD.revokedAt), 're-claim claimedAt must strictly advance past prior revokedAt')
   })
 })
+
+flowTest('bridge retries a committed archive after project index rollback before advancing its cursor', { category: 'business' }, async (flow, t) => {
+  const s = await setup()
+  t.after(() => s.close())
+  const dataDir = await mkdtemp(join(tmpdir(), 'bridge-index-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const principal = { contractVersion: 1 as const, subject: 'owner', serviceBindingId: 'sha256:' + sessionHash('http://127.0.0.1:45832/') }
+  const sessionId = 'rollback'
+  const state = async () => (await sessionTextStates(dataDir, principal))[sessionId]!
+  const requests: Record<string, unknown>[] = []
+  const report = (size: number) => new DomainSessionBridge({
+    dataDir, consent: () => true, logger: { info() {}, warn() {}, error() {} },
+  }).bridgeExtractedSessions({
+    identity: principal,
+    call: async (_, raw) => {
+      const { input } = raw as { input: Record<string, unknown> }
+      if (input.action === 'shared-session.index.upsert') requests.push(input)
+      return s.call(input)
+    },
+    sessions: [{
+      sessionId, boundProjectId: 'project', tool: 'synthetic', cwd: dataDir, title: 'Session ' + size,
+      watermark: String(size), contentHash: String(size), turns: [],
+      readText: async cursor => ({
+        sessionId, replace: !cursor, cursor: String(size), touchedFiles: ['shared.ts'],
+        turns: Array.from({ length: size }, (_, i) => ({
+          turnId: 'turn-' + i, turnNumber: i, role: i % 2 ? 'assistant' as const : 'user' as const,
+          content: 'Visible message ' + i, createdAt: '2026-01-01T00:00:00Z', touchedFiles: ['turn-' + i + '.ts'],
+        })).slice(Number(cursor ?? 0)),
+      }),
+    }],
+  })
+  const query = async () => (await s.call({
+    action: 'project-session.query', projectId: 'project', visibilityMode: 'all',
+  }, 'member') as { sessions: Record<string, unknown>[] }).sessions
+  const grants = async () => (await s.smDatabase.query('SELECT binding_id FROM sm_snapshot_grants WHERE capture_key=$1', [sessionHash('4')])).rows
+  await report(2)
+  const initial = await state()
+  const [original] = await query()
+  await s.smDatabase.query(`ALTER TABLE sm_snapshot_grants ADD CONSTRAINT fail_append CHECK (capture_key <> '${sessionHash('4')}')`)
+  await s.check(flow, 'shared-session.index.upsert', async (a: Assertions) => {
+    const failed = await report(4)
+    a.equal(failed.failed, 1)
+    a.match(failed.failures[0]!.reason, /fail_append/)
+    const pending = await state()
+    a.equal(pending.outcome, 'retryable')
+    a.equal(pending.version, initial.version)
+    a.equal(pending.cursor, '2')
+    a.equal(pending.hashes?.length, 2)
+    a.deepEqual(await query(), [original])
+    a.deepEqual(await grants(), [])
+  }, 'error')
+  const head = async () => (await s.database.query<{ version: string; revision: string; synced_ms: string }>('SELECT * FROM ss_text_heads')).rows[0]!
+  const committed = await head()
+  const uploads = s.uploadAccessCalls.length
+  await s.check(flow, 'shared-session.index.upsert', async (a: Assertions) => {
+    const failed = await report(4)
+    a.equal(failed.failed, 1)
+    a.match(failed.failures[0]!.reason, /fail_append/)
+    a.equal((await state()).outcome, 'retryable')
+    a.equal((await state()).cursor, '2')
+    a.deepEqual(await head(), committed)
+    a.deepEqual(await query(), [original])
+    a.deepEqual(await grants(), [])
+  }, 'error')
+  await s.smDatabase.query('ALTER TABLE sm_snapshot_grants DROP CONSTRAINT fail_append')
+  await s.check(flow, 'shared-session.index.upsert', async (a: Assertions) => {
+    a.equal(Number(committed.revision), 2)
+    a.notEqual(committed.version, initial.version)
+    const result = await report(4)
+    a.equal(result.bridged, 1, JSON.stringify(result.failures))
+    a.deepEqual(requests.at(-1), requests.at(-2))
+    a.deepEqual(requests.at(-1), requests.at(-3))
+    const saved = await state()
+    a.equal(saved.outcome, 'bridged')
+    a.equal(saved.version, committed.version)
+    a.equal(saved.cursor, '4')
+    a.equal(saved.hashes?.length, 4)
+    const rows = await query()
+    a.equal(rows.length, 1)
+    const entry = rows[0]!
+    a.equal(entry.sessionId, original!.sessionId)
+    a.equal(entry.textVersion, saved.version)
+    a.equal(entry.textSyncedAt, new Date(Number(committed.synced_ms)).toISOString())
+    a.equal(entry.title, 'Session 4')
+    a.equal(entry.turnCount, 4)
+    a.equal(entry.latestPreview, 'Visible message 3')
+    a.equal(entry.meaningful, true)
+    a.deepEqual(entry.touchedFiles, ['shared.ts', 'turn-2.ts', 'turn-3.ts'])
+    a.deepEqual(await grants(), [{ binding_id: entry.sessionId }])
+    a.deepEqual(await head(), committed)
+    a.equal(s.uploadAccessCalls.length, uploads)
+    a.equal((await report(4)).skipped, 1)
+  })
+})
+
+flowTest('only the final batch restores a rolled back project binding and its pending task once', { category: 'business' }, async (flow, t) => {
+  const s = await setup()
+  t.after(() => s.close())
+  await s.source()
+  await s.call({
+    action: 'project-session.pending-task-link.register', projectId: 'project', adapterId: identity.adapterId,
+    nativeSessionId: identity.nativeSessionId, taskId: 'task', linkId: 'link', taskMeta: { primaryDomain: 'billing' },
+  })
+  const action = 'shared-session.index.upsert'
+  const input = {
+    action, streamId: 'stream', tool: 'synthetic', title: 'Archived', cwd: '/work', repoIdentity: 'repo',
+    indexedRevision: 7, touchedFiles: ['one.ts'], projectAttribution: { projectId: 'project' }, captureKey: sessionHash('capture'),
+  }
+  const message = { turnId: 'a', turnNumber: 1, role: 'user' as const, content: 'Prompt', createdAt: '2026-01-01T00:00:00Z' }
+  const first = { ...input, text: { ...sessionText([message]), final: false } }
+  const last = { ...input, text: { ...first.text, offset: 1, final: true, messages: [
+    { ...message, turnId: 'b', role: 'assistant', content: 'Password=hidden-value', touchedFiles: ['two.ts'] },
+  ] } }
+  await s.call(first)
+  await s.smDatabase.query("ALTER TABLE sm_references ADD CONSTRAINT fail_link CHECK (task_id <> 'task')")
+  await s.check(flow, action, async (a: Assertions) => {
+    await a.rejects(s.call(last), /fail_link/)
+  }, 'error')
+  await s.smDatabase.query('ALTER TABLE sm_references DROP CONSTRAINT fail_link')
+  const uploads = s.uploadAccessCalls.length
+  await s.check(flow, action, async (a: Assertions) => {
+    await a.rejects(s.call(last, 'member'), /permission-denied/)
+  }, 'error')
+  await s.check(flow, action, async (a: Assertions) => {
+    await a.rejects(s.call({ ...last, projectAttribution: { projectId: 'other' } }), /revision-conflict/)
+  }, 'error')
+  await s.check(flow, action, async (a: Assertions) => {
+    const replay = await s.call(first) as { replay: boolean }
+    a.equal(replay.replay, true)
+    for (const table of ['sm_session_index', 'sm_bindings', 'sm_references', 'sm_snapshot_grants']) {
+      a.equal((await s.smDatabase.query('SELECT 1 FROM ' + table)).rowCount, 0)
+    }
+    a.equal((await s.smDatabase.query('SELECT 1 FROM sm_pending_task_links')).rowCount, 1)
+  })
+  const versions = async () => (await s.smDatabase.query(`SELECT i.xmin, b.xmin AS binding, g.xmin AS grant_tx, r.xmin AS link
+    FROM sm_session_index i JOIN sm_bindings b USING(stream_id) JOIN sm_snapshot_grants g USING(stream_id,binding_id)
+    JOIN sm_references r ON r.session_id=b.binding_id`)).rows
+  await s.check(flow, action, async (a: Assertions) => {
+    const receipt = await s.call({ ...last, title: 'Wrong', tool: 'wrong', cwd: '/wrong', repoIdentity: 'wrong', indexedRevision: 99, touchedFiles: ['wrong'] }) as Record<string, unknown>
+    a.equal(receipt.published, true)
+    a.equal(receipt.replay, true)
+    a.equal(receipt.reconciledTasks, 1)
+    a.equal(receipt.redactedTurns, 1)
+    const fields = 'indexed_revision,tool,title,cwd,repo_identity,touched_files,turn_count,latest_preview,meaningful'
+    const archive = await s.database.query(`SELECT ${fields},h.version AS text_version,h.revision AS text_revision,h.synced_ms
+      FROM ss_text_index JOIN ss_text_heads h USING(stream_id)`)
+    const index = await s.smDatabase.query(`SELECT ${fields},text_version,text_revision,synced_ms FROM sm_session_index`)
+    a.deepEqual(index.rows, archive.rows)
+    a.equal(index.rows[0]!.latest_preview, 'Password=[REDACTED]')
+    a.equal((await s.smDatabase.query('SELECT 1 FROM sm_pending_task_links')).rowCount, 0)
+    const item = await s.call({ action: 'project-session.get', projectId: 'project', sessionId: receipt.projectSessionId }) as { domainKey: string; taskRefs: unknown[] }
+    a.equal(item.domainKey, 'billing')
+    a.equal(item.taskRefs.length, 1)
+  })
+  await s.call({ ...input, title: 'Renamed' })
+  const before = await versions()
+  await s.check(flow, action, async (a: Assertions) => {
+    const duplicate = await s.call({ ...last, captureKey: sessionHash('different') }) as Record<string, unknown>
+    a.equal(duplicate.replay, true)
+    a.equal(duplicate.reconciledTasks, undefined)
+    a.equal(before.length, 1)
+    a.deepEqual(await versions(), before)
+    a.equal(s.uploadAccessCalls.length, uploads)
+  })
+})
+
+for (const dialect of ['postgres', 'sqlite', ...(process.env.ICODE_TEST_MYSQL_URL ? ['mysql'] : [])]) {
+  flowTest(`${dialect} delayed archive replay rechecks membership, revision and revocation under concurrent updates`, { category: 'business' }, async (flow, t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'delayed-replay-'))
+    const s = await setup(dialect === 'sqlite' ? sqliteFixtureUrl(join(dir, 'store.sqlite')) : dialect === 'mysql' ? process.env.ICODE_TEST_MYSQL_URL! : undefined)
+    t.after(async () => { await s.close(); await rm(dir, { recursive: true, force: true }) })
+    await s.source()
+    const action = 'shared-session.index.upsert'
+    const base = { action, streamId: 'stream', projectAttribution: { projectId: 'project', explicit: true } }
+    const append = (version: string, baseVersion: string | null, offset: number) => ({
+      ...base, captureKey: sessionHash(version), text: { ...sessionText([{
+        turnId: version, turnNumber: offset, role: 'user', content: 'Message ' + version, createdAt: '2026-01-01T00:00:00Z',
+      }], baseVersion, version), offset },
+    })
+    const { projectSessionId: sessionId } = await s.call(append('first', null, 0)) as { projectSessionId: string }
+    const next = append('second', 'first', 1)
+    const transaction = s.smDatabase.transaction
+    const rollback: PluginDatabase['transaction'] = (body, options) => transaction(async tx => {
+      await body(tx)
+      throw new Error('rollback before commit')
+    }, options)
+    s.smDatabase.transaction = rollback
+    await s.check(flow, action, async (a: Assertions) => {
+      await a.rejects(s.call(next), /rollback before commit/)
+    }, 'error')
+    s.smDatabase.transaction = transaction
+    await s.source('other', { bindingId: 'other-binding', identity: { ...identity, instanceId: 'other-device' } })
+    await s.check(flow, action, async (a: Assertions) => {
+      await a.rejects(s.call({ ...next, streamId: 'other' }), /different update/)
+    }, 'error')
+    const delayReplay = (label: string) => {
+      const gate = testGate(t, label)
+      const call = s.service.call.bind(s.service)
+      s.service.call = async (...args) => {
+        const result = await call(...args)
+        if ((result as { replay?: boolean }).replay) {
+          s.service.call = call
+          await gate.enter()
+        }
+        return result
+      }
+      return gate
+    }
+    const denied = delayReplay('membership changed after replay')
+    const lostAccess = s.check(flow, action, async (a: Assertions) => {
+      await a.rejects(s.call(next), /permission-denied/)
+    }, 'error')
+    await denied.entered
+    s.members.delete('owner')
+    denied.release()
+    await lostAccess
+    s.members.add('owner')
+    const advanced = delayReplay('archive advances while project transaction fails again')
+    const superseded = s.check(flow, action, async (a: Assertions) => {
+      await a.rejects(s.call(next), /revision-conflict/)
+    }, 'error')
+    await advanced.entered
+    const third = append('third', 'second', 2)
+    s.smDatabase.transaction = rollback
+    await s.check(flow, action, async (a: Assertions) => {
+      await a.rejects(s.call(third), /rollback before commit/)
+    }, 'error')
+    s.smDatabase.transaction = transaction
+    advanced.release()
+    await superseded
+    const stale = delayReplay('newer publication after replay')
+    const late = s.check(flow, action, async (a: Assertions) => {
+      await a.rejects(s.call(third), /revision-conflict/)
+    }, 'error')
+    await stale.entered
+    const newest = append('fourth', 'third', 3)
+    await s.call(newest)
+    stale.release()
+    await late
+    await s.check(flow, 'project-session.get', async (a: Assertions) => {
+      const item = await s.call({ action: 'project-session.get', projectId: 'project', sessionId }) as Record<string, unknown>
+      a.equal(item.textVersion, 'fourth')
+      a.equal(item.turnCount, 4)
+      a.equal(item.latestPreview, 'Message fourth')
+      a.equal((await s.smDatabase.query(`SELECT 1 FROM ${tableName(s.smDatabase, 'sm_snapshot_grants')}`)).rowCount, 2)
+    })
+    const revoked = delayReplay('revocation after replay')
+    const retry = s.check(flow, action, async (a: Assertions) => {
+      const receipt = await s.call(newest) as { excluded?: boolean }
+      a.equal(receipt.excluded, true)
+    })
+    await revoked.entered
+    await s.call({ action: 'project-session.revoke', projectId: 'project', sessionId })
+    revoked.release()
+    await retry
+    await s.check(flow, 'project-session.query', async (a: Assertions) => {
+      const page = await s.call({ action: 'project-session.query', projectId: 'project', visibilityMode: 'all' }) as { sessions: unknown[] }
+      a.deepEqual(page.sessions, [])
+      a.equal((await s.smDatabase.query(`SELECT 1 FROM ${tableName(s.smDatabase, 'sm_snapshot_grants')}`)).rowCount, 0)
+    })
+  })
+}
 
 for (const dialect of ['postgres', 'sqlite', ...(process.env.ICODE_TEST_MYSQL_URL ? ['mysql'] : [])]) {
   flowTest(`${dialect} project reads require a confirmed capture for each snapshot`, { category: 'business', timeout: 60000 }, async (flow, t) => {

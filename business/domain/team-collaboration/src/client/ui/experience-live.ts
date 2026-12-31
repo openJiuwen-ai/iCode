@@ -186,6 +186,9 @@ function experienceReason(cause: unknown): string {
   if (/an explicit (?:(?:task owner or )?business owner )?applicability decision is required/i.test(detail)) {
     return '当前节点存在条件前置，需先由任务负责人或业务 Owner 完成适用性判断';
   }
+  if (/applicability decision is no longer current/i.test(detail)) {
+    return '节点适用性判断已失效，请重新核对相关节点后再提交';
+  }
   if (/node was explicitly determined not applicable|node is not applicable/i.test(detail)) {
     return '该节点已被判定为不适用';
   }

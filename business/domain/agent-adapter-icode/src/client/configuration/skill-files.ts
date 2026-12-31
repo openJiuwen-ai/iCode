@@ -4,7 +4,7 @@ import { lstat, readdir, realpath } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { checkedDirectory, readBoundedFile } from '@icode-teams/plugin-sdk/node/configuration-files'
 import { skillRelativePath, skillResourceKey } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document'
-import { skillFrontmatter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document'
+import { skillFrontmatter } from '@icode-teams/plugin-sdk/node/skill-source'
 import type { ChrysConfigurationIssue, ChrysResource } from '@icode-teams/internal-agent-domain/chrys-configuration'
 import { supportsTwoLevelSkillDiscovery } from '../version.js'
 

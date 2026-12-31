@@ -11,7 +11,7 @@ import type { ReleaseWithdrawal } from '../../../../engineering/release/contract
 import type { DevicePlatform } from '../../../devices/contracts/device-platform.js'
 import { isolateInstallations } from './delivery/installation-isolation.js'
 import { analyzeDeploymentPlan } from './runtime/deployment-plan.js'
-import { assertEnvironmentDeploymentAllowed, dynamicPluginCatalogFromReleases } from './environment-plugins.js'
+import { assertEnvironmentDeploymentAllowed, dynamicPluginCatalogFromReleases, resolveEnvironmentPlugins } from './environment-plugins.js'
 import { pluginRetirementTargets } from './plugin-retirement.js'
 
 export function mainEnvironmentRetirements(candidate: MainCandidate, policy: EnvironmentPlugins): Pick<MainCandidate, 'retirements' | 'components'> {
@@ -43,7 +43,12 @@ export async function mainEnvironmentTargets(candidate: MainCandidate, policy: E
   for (const retirement of candidate.retirements ?? []) disabled.add(retirement.componentId)
   const required = role === 'server' ? ['control-host', 'business-host'] : releases.filter(item => isClientPlatformId(item.componentId)).map(item => item.componentId)
   if (role === 'client' && !required.includes('client-core')) throw new Error('candidate has no client Core')
-  const defaults = policy.defaults.length ? (await pluginInstallSelection(policy.defaults, releases, policy)).targets : []
+  const enabledPluginIds = catalog
+    .filter(plugin => !policy.disabled.includes(plugin.id) && !(plugin.service !== undefined && policy.disabled.includes(plugin.service)))
+    .filter(plugin => !(plugin.client && disabled.has(plugin.client)) && !(plugin.service && disabled.has(plugin.service)))
+    .map(plugin => plugin.id)
+  const resolvedPolicy = resolveEnvironmentPlugins(policy, releases)
+  const defaults = enabledPluginIds.length ? (await pluginInstallSelection(enabledPluginIds, releases, resolvedPolicy.policy)).targets : []
   const ids = new Set([...required, ...defaults.filter(item => belongs(item.componentId)).map(item => item.componentId)])
   for (const component of installed) {
     if (!component.installation) throw new Error(`environment installation has no identity: ${component.id}`)

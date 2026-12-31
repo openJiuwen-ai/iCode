@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import { checkDeliveryInputs } from '../delivery-check.js'
 import { cp, mkdir, writeFile } from 'node:fs/promises'
 import { build } from 'esbuild'
 import { SUPPORTED_UI_API_VERSIONS } from '../../../../framework/client/ui/src/contracts/ui.js'
@@ -48,6 +49,7 @@ export async function buildClientInstaller(context: PackageBuildContext): Promis
     format: 'esm',
     minify: true,
   })
+  await checkDeliveryInputs([startup.metafile])
   await writeJavascriptNotices(startup.metafile)
   await mkdir('dist/deploy', { recursive: true })
   for (const name of installerScripts) {

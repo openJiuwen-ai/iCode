@@ -125,7 +125,7 @@
         {
           "id": "enterprise-connections.directory",
           "point": {
-            "id": "teams-assistant.capabilities",
+            "id": "host.assistant.capabilities",
             "version": 1
           },
           "state": {
@@ -178,7 +178,7 @@
         {
           "id": "enterprise-connections.connection",
           "point": {
-            "id": "teams-assistant.capabilities",
+            "id": "host.assistant.capabilities",
             "version": 1
           },
           "state": {

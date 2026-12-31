@@ -14,7 +14,7 @@ caseTest('Control restores accumulated preview history within an isolated small 
     const baseline = await prepareControlSmallScale(root, 1)
     checkpoint.equal(baseline.catalogs, 41)
     checkpoint.ok(baseline.stateBytes > 25 * 1024 * 1024)
-    const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir: join(root, 'releases'), observationEnabled: false })
+    const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir: join(root, 'releases'), observationEnabled: false })
     await app.close()
     const saved = await readControlSnapshot(join(root, 'server.json'))
     checkpoint.equal(saved.deploymentReleaseSnapshotFiles.length, 11)

@@ -159,7 +159,7 @@ caseTest('installed Control starts automatic collection and retains the complete
   const test = await fixture(), records: TelemetryRecord[] = []
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(test.root, 'live/control.json'), initialAdmin: { username: 'owner', password: 'owner-password' },
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(test.root, 'live/control.json'), initialAdmin: { username: 'owner', password: 'owner-password' },
       localReleaseSource: { catalog: async () => catalog(), artifact: async () => { throw new Error('collection must not download artifacts') } },
       versionComparison: test.capabilities.options, recordTelemetry: record => records.push(record) })
     await waitFor(() => test.calls() === 1)

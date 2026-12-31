@@ -162,7 +162,7 @@ flowTest('published default plugin artifacts survive Control planning, verified 
       await writeFile(join(root, 'bootstrap', `${item.release.componentId}.release.json`), JSON.stringify(item.release))
     }
     for (const item of await readBootstrapCandidates(root)) await requestJson(`${service.url}/components/apply`, { method: 'POST', headers: { authorization: 'Bearer management', 'content-type': 'application/json' }, body: JSON.stringify({ release: item.release, artifact: item.bytes.toString('base64') }) })
-    control = await createTeamsServer({ environmentPlugins: { defaults: defaultClientPlugins, disabled: [], config: {} }, businessUrl: service.url, businessToken: 'management', dataFile: join(root, 'control.json'), artifactArchiveDir: root, artifactArchiveOrigin: origin, artifactArchiveSigningKey: 'a'.repeat(43), deploymentEnvironment: 'test', localReleaseSource: {
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, businessUrl: service.url, businessToken: 'management', dataFile: join(root, 'control.json'), artifactArchiveDir: root, artifactArchiveOrigin: origin, artifactArchiveSigningKey: 'a'.repeat(43), deploymentEnvironment: 'test', localReleaseSource: {
       catalog: platform => clientInstallCatalog(releases, join(root, 'client-sha256'), platform!),
       artifact: async () => { throw new Error('installer must use public digest downloads') },
     } })

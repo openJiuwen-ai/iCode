@@ -3,7 +3,7 @@
 import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { UiMountContext } from '@icode-teams/plugin-sdk/ui'
-import type { ICodeScope, ProjectExperienceInput } from '@icode-teams/plugin-sdk/ui/workspace'
+import type { WorkSessionScope, ProjectExperienceInput } from '@icode-teams/plugin-sdk/ui/workspace'
 import type {
   ICodeAssociatedSessions,
   ICodeEntryCommand,
@@ -25,7 +25,7 @@ export interface ICodeSessionOpenedDetail {
   result: ICodeEntryResult
   mode: 'default' | 'new'
   instanceName?: string
-  scope: ICodeScope
+  scope: WorkSessionScope
 }
 
 export function formatSessionOpenedNotice(detail: ICodeSessionOpenedDetail): string {
@@ -58,7 +58,7 @@ function ScopedICodeBody({
 }: {
   context: UiMountContext
   input: Pick<ProjectExperienceInput, 'access'> & { project: Pick<ProjectExperienceInput['project'], 'id' | 'name'> }
-  scope: ICodeScope
+  scope: WorkSessionScope
   knownTarget?: { taskKey?: string; taskTitle?: string; nodeTitle?: string }
   mode?: 'default' | 'new'
   recentRequestId?: string
@@ -103,6 +103,7 @@ function ScopedICodeBody({
   const adoptedOperationId = useRef<string | undefined>(undefined)
   const explicitNew = useRef(initialMode === 'new' && !recentRequestId)
   const followups = useRef(0)
+  const followupStart = useRef(0)
   const verifications = useRef(0)
   const identityKey = JSON.stringify(contextIdentity(context))
   const contextSignal = context.signal
@@ -389,7 +390,9 @@ function ScopedICodeBody({
     setRecoverable(true)
     try {
       const action = poll ? 'icode.entry.status' : !restartFresh && check && result?.recovery !== 'retry-open' ? 'icode.entry.check' : 'icode.entry.open'
-      const value = record(await ownerCall(callContext, 'team-collaboration', { ...command, action }, abort.signal))
+      const value = record(await ownerCall(callContext, 'team-collaboration', {
+        ...command, action, ...(poll && target.taskId && result?.status === 'pending' ? { waitForUpdate: true } : {}),
+      }, abort.signal))
       if (!['opened', 'pending', 'attention', 'setup'].includes(String(value.status)) || typeof value.message !== 'string') throw new Error('会话启动响应无效')
       if (!alive.current || abort.signal.aborted || contextSignal.aborted) return
       measure(command.operationId, entryReceipt(value as unknown as ICodeEntryResult))
@@ -454,7 +457,9 @@ function ScopedICodeBody({
   }, [submit])
   useEffect(() => {
     if ((!pending && !verifying) || busy || loading) return
-    if (followups.current >= ICODE_ENTRY_MAX_FOLLOWUPS || (verifying && verifications.current >= 3)) {
+    if (followups.current === 0) followupStart.current = performance.now()
+    if (followups.current >= ICODE_ENTRY_MAX_FOLLOWUPS || (verifying && verifications.current >= 3)
+      || (target.taskId && performance.now() - followupStart.current >= ICODE_ENTRY_MAX_FOLLOWUPS * ICODE_ENTRY_POLL_INTERVAL_MS)) {
       interruptMeasurement.current?.()
       setUncertainExhausted(true)
       setResult({ status: 'attention', recovery: 'retry', message: '暂时无法确认会话状态，请稍后重试。' })
@@ -466,7 +471,7 @@ function ScopedICodeBody({
       void latestSubmit.current(true, true)
     }, pollIntervalMs)
     return () => clearTimeout(timer)
-  }, [pending, verifying, result, busy, loading, pollIntervalMs])
+  }, [pending, verifying, result, busy, loading, pollIntervalMs, target.taskId])
 
   const choose = (value: 'default' | 'new', explicitId?: string) => {
     if (uncertainExhausted || (value === 'new' && mode === 'new' && result?.status === 'attention' && !result.recovery)) return

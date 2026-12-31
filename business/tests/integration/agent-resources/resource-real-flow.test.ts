@@ -100,7 +100,7 @@ async function runResourceBrowser(flow: Flow, scenario: 'library' | 'program' | 
     }
     const created = await callService({ action: 'resource.create', owner: { kind: 'personal', subject: user.userId }, visibility: { kind: 'public' }, name: 'browser-mcp', category: 'mcp', toolType: null })
     await publishResource(created.id as string, '1.0.0', { definition: { category: 'mcp', name: 'browser-mcp', toolType: null, payload: { kind: 'mcp', transport: 'http', url: 'https://example.test/mcp' } }, files: [], dependencies: [] })
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), agentToken: 'resource-agent', businessUrl: business.url, businessToken: 'management' })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), agentToken: 'resource-agent', businessUrl: business.url, businessToken: 'management' })
     const postControl = async <T>(path: string, input: unknown, token?: string): Promise<T> => {
       const response = await fetch(`${control!.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(input) })
       await flow.precondition('Control setup succeeds', (check: Assertions) => { check.equal(response.ok, true, response.statusText) })

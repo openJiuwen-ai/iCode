@@ -14,7 +14,7 @@ import type { PluginObjectStorage } from '../../../../framework/shared/plugin-co
 import { checkedDeliveryCommand, type DeliveryCommand } from '../../../domain/team-collaboration/contracts/commands.js'
 import type { AdoptionRecord, DeliveryArtifact, DeliveryResult, DeliveryTask, OperationReceipt, TaskContext, TaskNodeRecord, TaskWorkflowSnapshot, UploadedArtifact } from '../../../domain/team-collaboration/contracts/contract.js'
 import { registerDeliveryModule, deliveryTraceName } from '../../../domain/team-collaboration/src/service/delivery/module.js'
-import type { ConclusionRecord, FormationRecord, LegacyMigrationRecord, LegacyMigrationSnapshot } from '@icode-teams/plugin-sdk/foundation/intake-collaboration'
+import type { ConclusionRecord, FormationRecord, LegacyMigrationRecord, LegacyMigrationSnapshot } from '../../../domain/team-collaboration/src/shared/external-intake.js'
 import { digestOf } from '../../../domain/team-collaboration/src/service/delivery/model.js'
 import { artifactKey, type DeliveryProviders } from '../../../domain/team-collaboration/src/service/delivery/service.js'
 import { createTeamCollabPool, resetAndSeedTeamCollab, startTeamCollabDatabase, type TeamCollabTestDatabase } from '../../support/team-collaboration/team-collaboration-fixture.js'

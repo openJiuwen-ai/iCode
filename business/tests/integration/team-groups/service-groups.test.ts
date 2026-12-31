@@ -101,7 +101,7 @@ flowTest('Service group ownership and member references survive persistence fail
     checkpoint.equal(open.ownerUserId, other.userId, 'a signed-in subject creates a group without official status')
     checkpoint.equal((await call({ action: 'delete', groupId: open.id }, other.accessToken)).status, 200)
     checkpoint.equal((await call({ action: 'create', name: 'review' }, owner.accessToken)).status, 409)
-    const othersGroup = (await call({ action: 'create', name: 'Review' }, other.accessToken)).body
+    const othersGroup = (await call({ action: 'create', name: 'Review', discoverable: true }, other.accessToken)).body
     await configureGroupAdministrators(app.url, options.token, [owner.userId])
     const denied = await store()
     for (const action of ['update', 'delete', 'members', 'add-member', 'remove-member', 'set-member-role']) checkpoint.equal((await call({ action, groupId: group.id, name: 'stolen', userId: other.userId, role: 'admin', principal: { subject: owner.userId } }, other.accessToken)).status, 403)
@@ -128,7 +128,7 @@ flowTest('Service group ownership and member references survive persistence fail
       [[other.userId, 'member'], [manager.userId, 'admin'], [plain.userId, 'member']], 'the roster carries per-member roles')
     const tokens = { owner: owner.accessToken, manager: manager.accessToken, plain: plain.accessToken, outsider: outsider.accessToken }
     const attempts: Array<[keyof typeof tokens, string, Record<string, unknown>, number]> = [
-      ['owner', 'update', { description: 'owner note' }, 200],
+      ['owner', 'update', { description: 'owner note', discoverable: true }, 200],
       ['owner', 'members', {}, 200],
       ['owner', 'add-member', { userId: spare.userId }, 200],
       ['owner', 'remove-member', { userId: spare.userId }, 200],
@@ -242,9 +242,21 @@ flowTest('Service group ownership and member references survive persistence fail
     }
     checkpoint.equal((await call({ action: 'list', offset: 0, limit: 18 }, owner.accessToken)).body.total, 1)
     checkpoint.deepEqual(await store(), beforeQuery, 'team location does not write the directory')
+    const firstId = discoverPage1.groups[0].id
+    const firstOwner = firstId === group.id ? owner : other
+    checkpoint.equal((await call({ action: 'update', groupId: firstId, discoverable: false }, firstOwner.accessToken)).status, 200)
+    const remaining = (await call({ action: 'discover', query: 'review', offset: 0, limit: 1 }, outsider.accessToken)).body
+    checkpoint.deepEqual(remaining, { groups: discoverPage2.groups, revision: discoverPage1.revision + 1, total: 1, offset: 0, limit: 1, hasMore: false }, 'a hidden first match must not consume a page slot')
+    checkpoint.deepEqual((await call({ action: 'discover', offset: 1, limit: 1 }, outsider.accessToken)).body,
+      { groups: [], revision: remaining.revision, total: 1, offset: 1, limit: 1, hasMore: false })
+    checkpoint.equal((await call({ action: 'update', groupId: firstId, discoverable: true }, firstOwner.accessToken)).status, 200)
     checkpoint.equal((await call({ action: 'request-join', groupId: group.id }, outsider.accessToken)).status, 200)
     const discoverPendingPage = (await call({ action: 'discover', query: 'revoked', offset: 0, limit: 18 }, outsider.accessToken)).body
     checkpoint.equal(discoverPendingPage.total, 1); checkpoint.equal(discoverPendingPage.groups[0].myPending, 'request', 'paged discover carries pending join status')
+    checkpoint.equal((await call({ action: 'update', groupId: group.id, discoverable: false }, manager.accessToken)).status, 200)
+    checkpoint.deepEqual((await discoverOf(outsider.accessToken)).map(entry => entry.id), [othersGroup.id], 'a pending request does not grant directory visibility')
+    checkpoint.equal((await call({ action: 'update', groupId: group.id, discoverable: true }, manager.accessToken)).status, 200)
+    checkpoint.equal((await discoverOf(outsider.accessToken)).find(entry => entry.id === group.id)?.myPending, 'request')
     checkpoint.equal((await call({ action: 'cancel-pending', groupId: group.id }, outsider.accessToken)).status, 200)
     checkpoint.equal((await call({ action: 'discover', query: 'revoked', offset: 0, limit: 18 }, outsider.accessToken)).body.groups[0].myPending, undefined)
     checkpoint.equal((await visible('owner')).find(item => item.id === group.id)!.ownerUsername, 'owner', 'the listing resolves the owner username, never just the raw id')
@@ -262,7 +274,8 @@ flowTest('Service group ownership and member references survive persistence fail
     await sql(`REVOKE INSERT ON team_groups.commits FROM "${fixture.name}"`)
     const committed = await store()
     const updatesBeforeFailure = committed.commits.filter(commit => commit.action === 'update').length
-    checkpoint.equal((await call({ action: 'update', groupId: group.id, name: 'Renamed' }, owner.accessToken)).status, 500)
+    checkpoint.equal((await call({ action: 'update', groupId: group.id, name: 'Renamed', discoverable: false }, owner.accessToken)).status, 500)
+    checkpoint.equal((await discoverOf(outsider.accessToken)).find(entry => entry.id === group.id)?.name, 'Review', 'failed changes do not replace the committed directory snapshot')
     checkpoint.deepEqual(await store(), committed, 'a failed transaction leaves no partial write behind')
     checkpoint.equal((await call({ action: 'add-member', groupId: group.id, userId: spare.userId, role: 'admin' }, owner.accessToken)).status, 500)
     checkpoint.deepEqual(await store(), committed, 'failed addition audit rolls back the membership insert too')
@@ -476,7 +489,7 @@ flowTest('Service group ownership and member references survive persistence fail
     checkpoint.equal(deletedCommit.groupId, group.id)
     checkpoint.equal(deletedCommit.revision, revisionBeforeDelete + 1, 'deletions extend the committed revision sequence')
     checkpoint.ok(deletedHistory.some(commit => commit.id === firstCommit.id), 'deletion preserves historical creation evidence')
-    const control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'isolated-control.json'), agentToken: 'test-agent-token', businessUrl: app.url, businessToken: options.token })
+    const control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'isolated-control.json'), agentToken: 'test-agent-token', businessUrl: app.url, businessToken: options.token })
     try {
       const adminUser = await (await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'reviewer', password: 'review-password' }) })).json()
       const endpoint = `${control.url}/api/agent/operations?source=committed&componentId=team-groups-server`
@@ -562,6 +575,7 @@ flowTest('Service group ownership and member references survive persistence fail
     checkpoint.deepEqual(await executeTeamCli(lostRequest, forward), recovered)
 
     const forwardOther = async (command: unknown) => { const response = await call(command, other.accessToken); if (response.status !== 200) throw Object.assign(new Error('Service rejected request'), { status: response.status }); return response.body }
+    checkpoint.deepEqual(await executeTeamCli({ action: 'team-cli.discover', values: {} }, forwardOther), { status: 'ok', value: [] }, 'CLI discovery respects the default private setting')
     const usersRead = await executeTeamCli({ action: 'team-cli.users', values: { query: 'other' } }, forward) as any
     checkpoint.equal(usersRead.status, 'ok'); checkpoint.ok(usersRead.value.some((u: any) => u.id === other.userId))
     const adminsBefore = await executeTeamCli({ action: 'team-cli.administrators', values: {} }, forward) as any

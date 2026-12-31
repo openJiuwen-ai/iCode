@@ -8,6 +8,7 @@ import { catalogRefsFor, createDependencyGraphRoutes, type DependencyCatalogQuer
 import { createVersionComparisonRoutes } from '../../../operations/applications/src/routes/version-comparison.js'
 import { declaredPluginRetirements } from '../../../engineering/release/src/plugin-retirement.js'
 import { productVersionState } from '../../../engineering/release/contracts/product-release.js'
+import { resolveEnvironmentPlugins } from '../../../operations/applications/deployment/src/environment-plugins.js'
 import { createOverviewRoutes } from '../routes/overview.js'
 import type { ControlContext } from './context.js'
 
@@ -63,8 +64,9 @@ export function createControlOverview(runtime: ControlContext) {
     overview: createOverviewRoutes({
       nodeOtlpIngress: runtime.nodeOtlpIngress,
       serverProductVersion: components => {
-        const current = productVersionState(state.current.serverProductInstallation, components)
-        const previous = productVersionState(state.current.previousServerProductInstallation, components)
+        const disabledComponentIds = options.environmentPlugins ? resolveEnvironmentPlugins(options.environmentPlugins).disabledComponents : []
+        const current = productVersionState(state.current.serverProductInstallation, components, { disabledComponentIds })
+        const previous = productVersionState(state.current.previousServerProductInstallation, components, { disabledComponentIds })
         return current.status === 'modified' && previous.status === 'verified' ? previous : current
       },
       instance: { purpose: deploymentPolicy.purpose, channel: deploymentEnvironment, clientUpdateTwoHop: true, ...(deploymentPolicy.productionArchive ? { productionConfirmationId: new URL(deploymentPolicy.productionArchive).pathname.split('/').at(-2) } : {}), ...(deploymentPolicy.purpose === 'main' ? { validationNodeIds: deploymentPolicy.mainValidationNodeIds ?? [] } : {}) },

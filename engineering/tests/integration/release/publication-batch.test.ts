@@ -339,7 +339,7 @@ flowTest('frozen deployment targets and queued intent survive later publication 
     }
     await publish('0.0.1')
     const revision = await publish('1.0.0')
-    const options = { environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'unused-local-releases'), baselineComponents: [], ...archive.options }
+    const options = { environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'unused-local-releases'), baselineComponents: [], ...archive.options }
     control = await createTeamsServer(options)
     const post = <T>(path: string, body: unknown, token?: string) => { const headers: Record<string, string> = {}; traceHeaders(headers); return requestJson<T>(`${control!.url}${path}`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) }) }
     const http = { 'http.request.method': 'POST', outcome: 'ok' }

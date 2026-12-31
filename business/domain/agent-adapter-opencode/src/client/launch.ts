@@ -3,12 +3,12 @@
 import { recordCandidate } from '@icode-teams/plugin-sdk/node/local-terminal'
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, open, readFile, realpath, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { access, mkdtemp, open, readFile, realpath, rm, stat } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { signalProcessTree } from '@icode-teams/plugin-sdk/node/process-tree'
-import { launchPathIdentity as fileIdentity, launchContextDigest } from '@icode-teams/plugin-sdk/node/local-terminal'
+import { launchPathIdentity as fileIdentity, launchContextDigest, mergeLaunchEnvironment } from '@icode-teams/plugin-sdk/node/local-terminal'
 import { linuxCliSearchDirectories } from '@icode-teams/plugin-sdk/node/local-terminal'
 
 const execute = promisify(execFile)
@@ -149,11 +149,29 @@ export async function terminateOpenCodeProcess(child: ChildProcess, environment:
   catch (error) { if (child.exitCode === null && child.signalCode === null) throw new Error(`OpenCode process tree cleanup failed (${(error as NodeJS.ErrnoException).code ?? 'process error'})`) }
 }
 
-export function executeOpenCode(command: string, args: string[], options: { timeout: number; env?: NodeJS.ProcessEnv; cwd?: string; maxBuffer?: number; windowsHide: boolean; killSignal?: NodeJS.Signals }): Promise<{ stdout: string; stderr: string }> {
+export async function openCodeProcessEnvironment(environment: NodeJS.ProcessEnv) {
+  if (process.platform !== 'win32') return { env: environment }
+  const parent = openCodeEnvironmentValue(environment, 'TMP') || openCodeEnvironmentValue(environment, 'TEMP') || tmpdir()
+  if (!isAbsolute(parent)) throw new Error('OpenCode requires an absolute temporary directory')
+  const directory = await mkdtemp(join(parent, 'icode-opencode-'))
+  return {
+    env: mergeLaunchEnvironment(environment, { TMP: directory, TEMP: directory, TMPDIR: directory }),
+    dispose: () => rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }),
+  }
+}
+
+export async function executeOpenCode(command: string, args: string[], options: { timeout: number; env?: NodeJS.ProcessEnv; cwd?: string; maxBuffer?: number; windowsHide: boolean; killSignal?: NodeJS.Signals }): Promise<{ stdout: string; stderr: string }> {
   if (process.platform !== 'win32') return execute(command, args, options)
+  const execution = await openCodeProcessEnvironment(options.env ?? process.env)
+  let child
+  try {
+    child = spawn(command, args, { env: execution.env, cwd: options.cwd, windowsHide: options.windowsHide, stdio: ['ignore', 'pipe', 'pipe'] })
+  } catch (error) {
+    await execution.dispose?.()
+    throw error
+  }
   return new Promise((resolve, reject) => {
     let termination: Promise<void> | undefined, failure: Error | undefined
-    const child = spawn(command, args, { env: options.env, cwd: options.cwd, windowsHide: options.windowsHide, stdio: ['ignore', 'pipe', 'pipe'] })
     const output = { stdout: [] as Buffer[], stderr: [] as Buffer[] }, sizes = { stdout: 0, stderr: 0 }
     const fail = (error: Error) => {
       if (failure) return
@@ -172,6 +190,7 @@ export function executeOpenCode(command: string, args: string[], options: { time
     child.once('close', (code, signal) => {
       clearTimeout(timer)
       void (async () => {
+        await execution.dispose?.()
         await termination
         if (failure) throw failure
         const stdout = Buffer.concat(output.stdout).toString('utf8'), stderr = Buffer.concat(output.stderr).toString('utf8')

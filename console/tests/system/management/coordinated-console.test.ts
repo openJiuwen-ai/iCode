@@ -30,7 +30,7 @@ flowTest('browser authorizes the frozen server task created from the preview con
         dependencies: componentId === 'client-ui' && version === '1.0.0' ? [{ componentId: 'client-core', range: '>=1.0.0 <2.0.0-0' }] : [] }))
       if (version === '1.0.0') installed.push({ id: componentId, type: 'platform', version, health: 'healthy', installation: { version, digest, artifactSha256: digest, enabled: true } })
     }
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: releases, baselineComponents: [], recordTelemetry: record => records.push(record), controlAssets, ...archive.options })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: releases, baselineComponents: [], recordTelemetry: record => records.push(record), controlAssets, ...archive.options })
     const post = async (path: string, body: unknown, credential = '') => {
       const response = await fetch(control!.url+path, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer '+credential }, body: JSON.stringify(body) })
       if (!response.ok) throw Error(await response.text()); return response.json()
@@ -497,7 +497,7 @@ caseTest('Control server logs preserve cursor, reading position and accessible D
   let releaseDelta: (() => void) | undefined
   let releaseBefore: (() => void) | undefined
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'teams.json'),
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'teams.json'),
       controlAssets, baselineComponents: [] })
     const bootstrap = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ username: 'admin', password: 'fixture-admin-pass' }) })
@@ -809,7 +809,7 @@ caseTest('Control component directory renders before runtime reads and only refr
     archive = await createArtifactArchive(join(root, 'archive'))
     const built = await buildControlBrowserAssets()
     control = await createTeamsServer({
-      environmentPlugins: { defaults: [], disabled: [], config: {} },
+      environmentPlugins: { disabled: [], config: {} },
       dataFile: join(root, 'teams.json'), releaseDir, baselineComponents: [],
       controlAssets: createControlAssets(built.manifest, built.files), ...archive.options,
     })
@@ -956,7 +956,7 @@ caseTest('Control server browser marks current-read failures unknown and restore
   const catalogGate = new Promise<void>(resolve => { releaseCatalog = resolve })
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined, browser: Awaited<ReturnType<typeof launchTestBrowser>> | undefined
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
     const bootstrap = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'fixture-admin-pass' }) })
     assert.equal(bootstrap.status, 201)
     browser = await launchTestBrowser()
@@ -1041,7 +1041,7 @@ caseTest('Control server browser keeps blocked and incomplete previews read-only
   const root = await mkdtemp(join(tmpdir(), 'control-server-preview-browser-'))
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined, browser: Awaited<ReturnType<typeof launchTestBrowser>> | undefined
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
     const bootstrap = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'fixture-admin-pass' }) })
     assert.equal(bootstrap.status, 201)
     browser = await launchTestBrowser(); const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }), errors: string[] = []
@@ -1119,7 +1119,7 @@ caseTest('Control server browser reconciles an accepted start after a disconnect
     const artifact = Buffer.from('fixture service artifact')
     const release = fixtureRelease('service-a', '2.0.0', [], { sha256: sha256(artifact), size: artifact.length })
     const catalog = { schemaVersion: 2 as const, revision: 'f'.repeat(64), releases: { [release.componentId]: { [release.version]: release } }, combinations: {}, bootstrap: {}, platform: {}, features: {} }
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [],
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [],
       businessRuntime: businessRuntimeIdentity('1.0.0', 'b'.repeat(64)), localReleaseSource: { catalog: async () => catalog, artifact: async () => artifact }, deploymentPrepareTimeoutMs: 0, ...archive.options })
     const bootstrap = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'fixture-admin-pass' }) })
     assert.equal(bootstrap.status, 201)
@@ -1192,7 +1192,7 @@ caseTest('Control server browser rejects malformed and conflicting start respons
   const root = await mkdtemp(join(tmpdir(), 'control-server-start-errors-browser-'))
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined, browser: Awaited<ReturnType<typeof launchTestBrowser>> | undefined
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
     const bootstrap = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'fixture-admin-pass' }) })
     assert.equal(bootstrap.status, 201)
     browser = await launchTestBrowser(); const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }), errors: string[] = []
@@ -1298,7 +1298,7 @@ caseTest('Control server browser restores exact component targets and tab histor
   const root = await mkdtemp(join(tmpdir(), 'control-server-navigation-browser-'))
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined, browser: Awaited<ReturnType<typeof launchTestBrowser>> | undefined
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
     const bootstrap = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'fixture-admin-pass' }) })
     assert.equal(bootstrap.status, 201)
     browser = await launchTestBrowser(); const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }), errors: string[] = []
@@ -1347,7 +1347,7 @@ caseTest('Control server browser paginates 45 active tasks and exposes durable e
   const root = await mkdtemp(join(tmpdir(), 'control-server-tasks-browser-'))
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined, browser: Awaited<ReturnType<typeof launchTestBrowser>> | undefined
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
     const bootstrap = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'fixture-admin-pass' }) })
     assert.equal(bootstrap.status, 201)
     browser = await launchTestBrowser(); const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } }), errors: string[] = []
@@ -1400,7 +1400,7 @@ caseTest('Control server browser reopens an unresolved start from its persistent
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined, browser: Awaited<ReturnType<typeof launchTestBrowser>> | undefined
   let releaseOverview: (() => void) | undefined
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
     const bootstrap = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'fixture-admin-pass' }) })
     assert.equal(bootstrap.status, 201)
     browser = await launchTestBrowser(); const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }), errors: string[] = []
@@ -1525,7 +1525,7 @@ caseTest('Control server browser clears a Trace deep link without reusing its pr
   const root = await mkdtemp(join(tmpdir(), 'control-server-trace-clear-browser-'))
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined, browser: Awaited<ReturnType<typeof launchTestBrowser>> | undefined
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
     const bootstrap = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'fixture-admin-pass' }) })
     assert.equal(bootstrap.status, 201)
     browser = await launchTestBrowser(); const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }), errors: string[] = []
@@ -1613,7 +1613,7 @@ caseTest('Control server browser restores an unauthorized preview as read-only a
   const root = await mkdtemp(join(tmpdir(), 'control-server-preview-deep-link-browser-'))
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined, browser: Awaited<ReturnType<typeof launchTestBrowser>> | undefined
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
     const bootstrap = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'fixture-admin-pass' }) })
     assert.equal(bootstrap.status, 201)
     browser = await launchTestBrowser(); const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }), errors: string[] = []
@@ -1668,7 +1668,7 @@ caseTest('Control server browser keeps recent tasks honest during health failure
   const root = await mkdtemp(join(tmpdir(), 'control-server-anomaly-focus-browser-'))
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined, browser: Awaited<ReturnType<typeof launchTestBrowser>> | undefined
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'teams.json'), controlAssets, baselineComponents: [] })
     const bootstrap = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'fixture-admin-pass' }) })
     assert.equal(bootstrap.status, 201)
     browser = await launchTestBrowser(); const page = await browser.newPage({ viewport: { width: 1280, height: 900 } }), errors: string[] = []
@@ -1728,7 +1728,7 @@ caseTest('diagnostic evidence distinguishes an unknown ID from a retained failur
   const root = await mkdtemp(join(tmpdir(), 'control-evidence-'))
   const unexpected = async (): Promise<never> => { throw new Error('Business Host disconnected') }
   const app = await createTeamsServer({
-    dataFile: join(root, 'state.json'), controlAssets, environmentPlugins: { defaults: [], disabled: [], config: {} },
+    dataFile: join(root, 'state.json'), controlAssets, environmentPlugins: { disabled: [], config: {} },
     businessRuntime: {
       identity: async () => ({ componentId: 'business-host', version: '1.0.0', sha256: 'a'.repeat(64) }),
       tools: unexpected, components: () => [], revision: unexpected, operation: unexpected, executeOperation: unexpected,
@@ -1797,7 +1797,7 @@ caseTest('version quality keeps its comparison selectors when the same version i
   const root = await mkdtemp(join(tmpdir(), 'control-version-quality-'))
   const unexpected = async (): Promise<never> => { throw new Error('Business Host disconnected') }
   const app = await createTeamsServer({
-    dataFile: join(root, 'state.json'), controlAssets, environmentPlugins: { defaults: [], disabled: [], config: {} },
+    dataFile: join(root, 'state.json'), controlAssets, environmentPlugins: { disabled: [], config: {} },
     businessRuntime: {
       identity: async () => ({ componentId: 'business-host', version: '1.0.0', sha256: 'a'.repeat(64) }),
       tools: unexpected, components: () => [], revision: unexpected, operation: unexpected, executeOperation: unexpected,
@@ -1865,7 +1865,7 @@ caseTest('diagnostic evidence bounds feature analysis and leaves management avai
   const { tmpdir } = await import('node:os'), { join } = await import('node:path')
   const root = await mkdtemp(join(tmpdir(), 'control-feature-window-'))
   const app = await createTeamsServer({ dataFile: join(root, 'state.json'), controlAssets, businessToken: 'business-evidence',
-    environmentPlugins: { defaults: [], disabled: [], config: {} } })
+    environmentPlugins: { disabled: [], config: {} } })
   try {
     const session = await (await fetch(app.url + '/api/admin/bootstrap', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'window-owner', password: 'correct-horse-password' }),

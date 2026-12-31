@@ -17,6 +17,11 @@ import { checkReleaseClientUpdateProtocol } from '../../../release/contracts/rel
 import { releaseComponentIds, derivedReleaseComponentIds, excludedReleaseComponentIds } from '../../../release/src/release-request.js'
 import inventory from '../../../release/release-components.json' with { type: 'json' }
 import versions from '../../../release/versions.json' with { type: 'json' }
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { goArchive } from '../../../release/build/go-download.js'
 import { existsSync, readdirSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { createProductRelease, sameProductContent } from '../../../release/src/product-release.js'
@@ -73,7 +78,11 @@ caseTest('product versions verify exact installed combinations while optional pl
 
   const actual = releases.map(item => ({ id: item.componentId, version: item.version, installation: { version: item.version, enabled: true, artifactSha256: item.sha256 } }))
   checkpoint.equal(productVersionState(installation, actual).status, 'verified')
-  checkpoint.equal(productVersionState(installation, actual.filter(item => item.id !== 'hook-management')).status, 'verified')
+  checkpoint.equal(productVersionState(installation, actual.filter(item => item.id !== 'hook-management')).status, 'modified')
+  checkpoint.deepEqual(productVersionState(installation, actual.filter(item => item.id !== 'hook-management')).differences, ['hook-management'])
+  checkpoint.equal(productVersionState(installation, actual.filter(item => item.id !== 'hook-management'), { disabledComponentIds: ['hook-management'] }).status, 'verified')
+  checkpoint.equal(productVersionState(installation, actual.map(item => item.id === 'hook-management' ? { ...item, installation: { ...item.installation, enabled: false } } : item)).status, 'modified')
+  checkpoint.equal(productVersionState(installation, actual.map(item => item.id === 'hook-management' ? { ...item, installation: { ...item.installation, enabled: false } } : item), { disabledComponentIds: ['hook-management'] }).status, 'verified')
   checkpoint.equal(productVersionState(installation, [...actual, { ...actual[0]!, id: 'third-party-extension' }]).status, 'verified')
   checkpoint.deepEqual(productVersionState(installation, actual.filter(item => item.id !== 'client-ui')).differences, ['client-ui'])
   checkpoint.deepEqual(productVersionState(installation, actual.map(item => item.id === 'client-ui' ? { ...item, installation: { ...item.installation, artifactSha256: 'b'.repeat(64) } } : item)).differences, ['client-ui'])
@@ -214,6 +223,24 @@ caseTest('restart participant capabilities are explicit frozen metadata without 
     checkpoint.doesNotThrow(() => checkReleaseClientUpdateProtocol({ componentId, hostApi: 'component-v1' }))
     checkpoint.throws(() => checkReleaseClientUpdateProtocol({ componentId, hostApi: 'component-v1', clientUpdateProtocol: 1 }), /invalid client update protocol declaration/)
   }
+})
+
+caseTest('Go toolchain offline reuse verifies pinned bytes before exposing the build input', {
+  category: 'unit', reason: 'Checks digest-keyed cache reuse and explicit corruption failure without contacting an external host.',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'go-download-'))
+  const bytes = Buffer.from('toolchain')
+  const digest = createHash('sha256').update(bytes).digest('hex')
+  const cached = join(root, digest)
+  try {
+    await writeFile(cached, bytes)
+    const file = await goArchive('go.tar.gz', digest, root, root)
+    checkpoint.deepEqual(await readFile(file), bytes)
+    await rm(file)
+    await writeFile(cached, 'damaged')
+    await checkpoint.rejects(goArchive('go.tar.gz', digest, root, root), /checksum mismatch/)
+    checkpoint.deepEqual(await readdir(root), [digest])
+  } finally { await rm(root, { recursive: true, force: true }) }
 })
 
 caseTest('Go process runner toolchain cache resolves outside node_modules across CI and host environments', {

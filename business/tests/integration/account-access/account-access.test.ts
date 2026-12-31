@@ -11,7 +11,7 @@ import { setImmediate } from 'node:timers/promises'
 import type { TestContext } from 'node:test'
 import { businessTest, caseTest, flowTest, type Assertions, type Flow } from '../../../../engineering/testing/flow-test.js'
 import { checkpoint } from '../../../../engineering/testing/flow-test.js'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -1806,7 +1806,6 @@ caseTest('a new account identity cannot enable guarded writes through the actual
 }, async () => {
   const { execFile, spawn } = await import('node:child_process')
   const { promisify } = await import('node:util')
-  const { symlink } = await import('node:fs/promises')
   const { pathToFileURL } = await import('node:url')
   const root = await mkdtemp(join(tmpdir(), 'account-old-host-'))
   let writes = 0
@@ -1825,9 +1824,23 @@ caseTest('a new account identity cannot enable guarded writes through the actual
     const businessUrl = `http://127.0.0.1:${(service.address() as { port: number }).port}`
     const frozen = join(root, 'pre-guard'); await mkdir(frozen)
     const archive = join(root, 'host.tar')
-    await promisify(execFile)('git', ['archive', '--format=tar', '--output', archive, '578f77eed75629b2e489fce08e84805cd7de0bba', 'framework', 'business', 'observability', 'operations', 'engineering', 'package.json', 'tsconfig.json'])
+    await promisify(execFile)('git', ['archive', '--format=tar', '--output', archive, '578f77eed75629b2e489fce08e84805cd7de0bba', 'framework', 'business', 'observability', 'operations', 'engineering', 'package.json', 'package-lock.json', 'tsconfig.json'])
     await promisify(execFile)('tar', ['-xf', archive, '-C', frozen])
-    await symlink(join(process.cwd(), 'node_modules'), join(frozen, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir')
+    const lockPath = join(frozen, 'package-lock.json')
+    const lock = await readFile(lockPath)
+    const npmCli = process.platform === 'win32'
+      ? join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js')
+      : join(dirname(process.execPath), '../lib/node_modules/npm/bin/npm-cli.js')
+    const env = {
+      PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec,
+      HOME: root, USERPROFILE: root, TMPDIR: root, TEMP: root, TMP: root,
+      npm_config_cache: process.env.npm_config_cache,
+    }
+    await promisify(execFile)(process.execPath, [npmCli, 'ci', '--include=dev', '--prefer-offline', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: frozen, env })
+    checkpoint.ok((await lstat(join(frozen, 'node_modules'))).isDirectory())
+    checkpoint.deepEqual(await readFile(lockPath), lock)
+    const published = JSON.parse(await readFile(join(frozen, 'node_modules/libnpmpublish/package.json'), 'utf8'))
+    checkpoint.equal(published.version, JSON.parse(lock.toString()).packages['node_modules/libnpmpublish'].version)
     const packed = await packAccountAccess('1.0.0', join(root, 'account.json'))
     packed.manifest.sourceKind = 'teams'
     const businessOnlyManifest: Partial<typeof packed.manifest> = { ...packed.manifest }
@@ -1847,7 +1860,7 @@ caseTest('a new account identity cannot enable guarded writes through the actual
     await installClientPlatformFixture(options.dataDir, {}, supportedHostApis)
     const program = `import {once} from 'node:events';import {startCore} from ${JSON.stringify(pathToFileURL(join(frozen, 'framework/client/core/src/runtime.ts')).href)};import {startUiServer} from ${JSON.stringify(pathToFileURL(join(frozen, 'framework/client/gateway/src/server.ts')).href)};process.env.ICODE_LOCAL_CREDENTIAL='old-host-local';const core=await startCore(${JSON.stringify(options)});const gateway=startUiServer(0,'http://127.0.0.1:'+core.port);await once(gateway,'listening');process.stdout.write(JSON.stringify({core:core.port,gateway:gateway.address().port})+'\\n');process.on('message',async()=>{gateway.closeAllConnections();await new Promise(r=>gateway.close(r));await gateway.closeTrace();await core.close();process.exit(0)})`
     const programFile = join(frozen, 'historical-host.mjs'); await writeFile(programFile, program)
-    child = spawn(process.execPath, ['--import', 'tsx', programFile], { cwd: frozen, env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
+    child = spawn(process.execPath, ['--import', 'tsx', programFile], { cwd: frozen, env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })
     childClosed = new Promise<void>(resolve => child!.once('close', () => resolve()))
     let stderr = '', stdout = ''
     child.stderr!.on('data', value => { stderr = (stderr + String(value)).slice(-16_384) })

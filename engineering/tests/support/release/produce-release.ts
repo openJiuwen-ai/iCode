@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { proveConsecutivePublications, type PublishedPhase } from './publication-proof.js'
 import { startClientUpdateRegistry, verifyPublicationCatalog, verifyStoredPublication } from '../../../../operations/tests/support/applications/deployment/client-update-publication.js'
 import { githubOidcFixture } from './github-oidc.js'
-import { acceptanceRegistry, consecutiveSources, pinnedCommit, requireDisposableRunner, treeDigests } from './release-input.js'
+import { acceptanceHarnessCommit, acceptanceRegistry, consecutiveSources, pinnedCommit, requireDisposableRunner, treeDigests } from './release-input.js'
 import { packAcceptanceOwnerComponent, type AcceptanceOwnerComponent } from '../../fixtures/release/owner-graph-pack.js'
 import { publishNpmArtifact } from '../../../release/src/npm-artifacts.js'
 import { commitNpmReleaseCatalog, fetchNpmReleaseCatalog } from '../../../release/src/npm-release-catalog.js'
@@ -56,6 +56,7 @@ const npmConfig = {
   noProxy: '127.0.0.1',
   githubOidcToken: async () => oidc.token(),
 }
+const isolatedPublisher = resolve('engineering/tests/support/release/isolated-publication.ts')
 const phases: PublishedPhase[] = []
 const inventories: Record<'baseline' | 'target', string[]> = { baseline: [], target: [] }
 const allowFullRebuild = process.env.ICODE_ALLOW_FULL_REBUILD_TARGET === 'true'
@@ -149,7 +150,7 @@ try {
       await run('docker', ['save', '-o', arm64Archive, arm64ArchiveTag])
       Object.assign(imageInputs, { ICODE_SERVER_IMAGE: reference, ICODE_SERVER_IMAGE_ARCHIVE: archive, ICODE_SERVER_ARM64_IMAGE: arm64Reference, ICODE_SERVER_ARM64_IMAGE_ARCHIVE: arm64Archive })
     }
-    await run(process.execPath, ['--import', 'tsx', 'engineering/release/publish-release.ts', '--plan', plan], checkout,
+    await run(process.execPath, ['--import', 'tsx', isolatedPublisher, plan], checkout,
       { ...env, ...imageInputs, ICODE_RELEASE_PUBLISH: '1' })
     if (imageInputs.ICODE_SERVER_IMAGE_ARCHIVE) await rm(imageInputs.ICODE_SERVER_IMAGE_ARCHIVE, { force: true })
     if (imageInputs.ICODE_SERVER_ARM64_IMAGE_ARCHIVE) await rm(imageInputs.ICODE_SERVER_ARM64_IMAGE_ARCHIVE, { force: true })
@@ -199,7 +200,7 @@ try {
     await run('npm', ['run', 'package', '--', '--quiet'], targetCheckout,
       env)
     await run(process.execPath, ['--import', 'tsx', 'engineering/release/materialize-reused.ts', work, plan], targetCheckout, env)
-    await run(process.execPath, ['--import', 'tsx', 'engineering/release/publish-release.ts', '--plan', plan], targetCheckout,
+    await run(process.execPath, ['--import', 'tsx', isolatedPublisher, plan], targetCheckout,
       { ...env, ICODE_RELEASE_PUBLISH: '1' })
     await run(process.execPath, ['--import', 'tsx', 'engineering/release/release-result.ts', plan, work, join(directory, 'release-result.json')], targetCheckout, env)
     const result = JSON.parse(await readFile(join(directory, 'release-result.json'), 'utf8'))
@@ -226,7 +227,8 @@ try {
   const ownerDirectory = join(output, 'ee04-ee05'), ownerWork = join(ownerDirectory, 'publication-work')
   const ownerReleaseRoot = join(ownerWork, 'releases'), ownerArchiveRoot = join(ownerWork, 'archive')
   await mkdir(ownerDirectory); await mkdir(ownerWork, { recursive: true })
-  const harnessCommit = pinnedCommit(process.env.GITHUB_SHA ?? '')
+  const harnessCommit = await acceptanceHarnessCommit()
+  const workflowCommit = pinnedCommit(process.env.GITHUB_SHA!)
   const telemetry = setupTelemetry({ serviceName: 'acceptance-owner-graph-publication' })
   try {
     const previous = await fetchNpmReleaseCatalog({ ...npmConfig, observe: telemetry.observe })
@@ -266,7 +268,7 @@ try {
     await rename(storage, join(ownerDirectory, 'registry-storage'))
     await writeFile(join(ownerDirectory, 'transport.json'), JSON.stringify({ schema: 1, sourceCommit: harnessCommit,
       productCommit: targetCommit, catalogVersion: committed.reference.version, registry: acceptanceRegistry, catalogRevision: committed.catalog.revision,
-      producer: { run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, harness: harnessCommit },
+      producer: { run: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, harness: workflowCommit },
       scenario: { id: 'ee04-ee05', ref: ownerRef, components: published }, files: await treeDigests(join(ownerDirectory, 'registry-storage')) }, null, 2))
     console.log(`ee04-ee05: ${published.length} owner releases, product ${targetCommit}, harness ${harnessCommit}, catalog ${committed.catalog.revision}`)
   } finally { await telemetry.shutdown() }

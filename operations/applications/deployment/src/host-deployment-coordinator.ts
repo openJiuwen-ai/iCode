@@ -70,7 +70,7 @@ export function createHostDeploymentCoordinator(capabilities: {
       if (!deployment) return 'pending'
       if (deployment.status === 'ready') return 'ready'
       if (deployment.status === 'pending') return 'pending'
-      return 'failed'
+      return deployment.error ? { outcome: 'failed' as const, error: deployment.error } : 'failed'
     },
     async advanceHosts(execution: StoredDeploymentExecution) {
       const deployment = await withStore(async () => {
@@ -85,8 +85,8 @@ export function createHostDeploymentCoordinator(capabilities: {
         return structuredClone(current)
       })
       if (['ready', 'applying'].includes(deployment.status)) return 'pending'
-      if (deployment.status === 'cancelled') return 'cancelled'
-      if (deployment.status !== 'completed') return 'failed'
+      if (deployment.status === 'cancelled') return deployment.error ? { outcome: 'cancelled' as const, error: deployment.error } : 'cancelled'
+      if (deployment.status !== 'completed') return deployment.error ? { outcome: 'failed' as const, error: deployment.error } : 'failed'
       const installed = await currentHostReleases()
       if (deployment.components.some(component => {
         const actual = component.componentId === 'control-host' ? installed.control : installed.business

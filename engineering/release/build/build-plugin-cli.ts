@@ -16,7 +16,7 @@ export async function buildPluginCli(options: BuildPluginCliOptions = {}): Promi
   const outdir = options.outdir ?? join(root, 'dist/plugin-cli')
   const syncPackageDist = options.syncPackageDist ?? (options.outdir === undefined)
   const pkg = JSON.parse(await readFile(join(root, 'packages/plugin-cli/package.json'), 'utf8'))
-  const result = await buildNodeArtifact({ 'teams-plugin': join(import.meta.dirname, 'private-plugin.ts') }, outdir, pkg.version, {}, { sourcemap: false, notices: 'separate' })
+  const result = await buildNodeArtifact({ 'teams-plugin': join(import.meta.dirname, 'private-plugin.ts') }, outdir, pkg.version, {}, { sourcemap: false, notices: 'separate', workspace: 'packages/plugin-cli' })
   await writePackageLicenses(outdir, [result.metafile!])
 
   const bundlePath = join(outdir, 'teams-plugin.js')

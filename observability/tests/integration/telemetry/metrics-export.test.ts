@@ -22,7 +22,7 @@ import { observeHttp } from '../../../telemetry/src/http-observation.js'
 import { ROOT_CONTEXT } from '@opentelemetry/api'
 
 const token = 'metrics-scrape-token-0123456789abcdef'
-const environmentPlugins = { defaults: [], disabled: [], config: {} }
+const environmentPlugins = { disabled: [], config: {} }
 const delay = (milliseconds: number) => new Promise<void>(resolve => setTimeout(resolve, milliseconds))
 
 async function waitFor<T>(read: () => Promise<T | false | undefined>, description: string, timeoutMs = 10_000): Promise<T> {

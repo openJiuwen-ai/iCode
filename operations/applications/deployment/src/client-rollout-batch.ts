@@ -98,7 +98,7 @@ export function createClientRolloutBatch(c: {
     const clientReleases = releases.filter(item => ['core', 'resource'].includes(releaseHost(item.hostApi) ?? ''))
     if (!clientReleases.some(item => item.componentId === 'client-core')) throw new HttpError(409, 'frozen client Core is missing')
     const update = await c.updates.preview({ requestKey: sha256(Buffer.from(`client-rollout:${input.requestKey}`)), requestExpiresAt: input.requestExpiresAt,
-      nodeIds: input.nodeIds, ...(input.productReleaseId ? { productReleaseId: input.productReleaseId } : {}), installedOnly: true, targets: clientReleases.map(({ componentId, version }) => ({ componentId, version })) }, actor)
+      nodeIds: input.nodeIds, ...(input.productReleaseId ? { productReleaseId: input.productReleaseId } : {}), targets: clientReleases.map(({ componentId, version }) => ({ componentId, version })) }, actor)
     for (const ref of update.releases) {
       const frozen = input.releases.find(item => item.componentId === ref.componentId && item.version === ref.version)
       if (!frozen || !isDeepStrictEqual(frozen, ref)) throw new HttpError(409, 'client update escaped its frozen rollout publication set')

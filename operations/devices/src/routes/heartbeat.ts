@@ -27,6 +27,7 @@ import { checkedReleaseCombination } from '../../../../engineering/release/src/r
 
 interface HeartbeatCapabilities {
   productRelease?(id: string): Promise<import('../../../../engineering/release/contracts/product-release.js').ProductRelease | undefined>
+  disabledComponentIds?(): readonly string[]
   clientUpdates?: ReturnType<typeof import('../../../applications/deployment/src/delivery/client-update-delivery.js').createClientUpdateDelivery>
   deployments: ReturnType<typeof createDeploymentController>
   coordinatedServerComponents(query?: import('../../../applications/deployment/contracts/server-component-view.js').ServerComponentQuery): Promise<ComponentState[]>
@@ -152,7 +153,7 @@ export function createHeartbeatRoutes(capabilities: HeartbeatCapabilities) {
     const published = await capabilities.productRelease?.(input.release.id)
     if (!published) return { productVersion: productVersionState(undefined, measured), productDigest: actualDigest }
     if (JSON.stringify(published) !== JSON.stringify(input.release)) throw new HttpError(409, 'reported product release is not an eligible immutable publication')
-    return { productVersion: productVersionState(input, measured), productDigest: actualDigest }
+    return { productVersion: productVersionState(input, measured, { disabledComponentIds: capabilities.disabledComponentIds?.() }), productDigest: actualDigest }
   }
   return async (request: IncomingMessage, response: ServerResponse, url: URL) => {
     if (request.method === 'POST' && url.pathname === '/api/node/repair-preview') {

@@ -2738,7 +2738,7 @@ caseTest('RemoteEndpointManager blocks missing-credential sync before standalone
           assert.ok(error instanceof RemoteEndpointManagerError)
           assert.equal(error.code, 'REMOTE_TUNNEL_FAILED')
           assert.equal(error.status, 502)
-          assert.match(error.message, /underlying transport ended/)
+          assert.match(error.message, /underlying transport ended|SSH process exited unexpectedly|SSH stdin/)
           assert.match(error.message, /REMOTE_RUNTIME_NOT_INSTALLED/)
           return true
         },
@@ -2772,6 +2772,31 @@ caseTest('RemoteEndpointManager blocks missing-credential sync before standalone
           assert.equal(error.code, 'REMOTE_TUNNEL_FAILED')
           assert.equal(error.status, 502)
           assert.match(error.message, /simulated remote core startup failure/)
+          return true
+        },
+      )
+
+      await writeFile(
+        fakeNode,
+        [
+          '#!/bin/sh',
+          'trap \'echo "REMOTE_STDERR_AFTER_STDOUT_CLOSE" >&2; exit 1\' TERM',
+          'exec 1>&-',
+          'sleep 0.05 >/dev/null 2>/dev/null',
+          'echo "REMOTE_STDERR_AFTER_STDOUT_CLOSE" >&2',
+          'exit 1',
+        ].join('\n') + '\n',
+        'utf8',
+      )
+      await chmod(fakeNode, 0o755)
+
+      await assert.rejects(
+        () => manager.connect('ep-sync-guard'),
+        (error: unknown) => {
+          assert.ok(error instanceof RemoteEndpointManagerError)
+          assert.equal(error.code, 'REMOTE_TUNNEL_FAILED')
+          assert.equal(error.status, 502)
+          assert.match(error.message, /REMOTE_STDERR_AFTER_STDOUT_CLOSE/)
           return true
         },
       )

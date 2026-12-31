@@ -8,7 +8,7 @@ import { confirmSkillWriters, withSkillCatalogCommit } from '@icode-teams/plugin
 import { inspectSkillSource, verifySkillSource, type SkillSourceOrigin } from '@icode-teams/plugin-sdk/node/skill-source'
 import { skillOwnership } from '@icode-teams/plugin-sdk/node/skill-source'
 import { skillCredentialRisk, skillNoticeText, skillPrimaryMaximumBytes } from '@icode-teams/plugin-sdk/node/skill-source'
-import { skillFrontmatter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document'
+import { skillFrontmatter } from '@icode-teams/plugin-sdk/node/skill-source'
 import { inspectSkillLocation, readCheckedSkillFile, sameSkillLocation, verifySkillLocation } from '@icode-teams/plugin-sdk/node/skill-source'
 import type { DiscoveryAddition } from '../shared/skill-discovery.js'
 import type { VerifiedDiscoveryCandidate } from './skill-discovery.js'

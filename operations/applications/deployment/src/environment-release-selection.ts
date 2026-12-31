@@ -19,9 +19,7 @@ export function mainReleasePolicy(releases: ReleaseManifest[], input: Environmen
       }
     }
   }
-  const plugins = dynamicPluginCatalogFromReleases(releases)
   return {
-    defaults: plugins.map(plugin => plugin.id),
     disabled: [],
     config: policy.config,
     ...(policy.secrets ? { secrets: policy.secrets } : {}),
@@ -30,12 +28,13 @@ export function mainReleasePolicy(releases: ReleaseManifest[], input: Environmen
 
 export async function selectEnvironmentReleases(releases: ReleaseManifest[], policy: EnvironmentPlugins, all = false): Promise<ReleaseManifest[]> {
   const catalog = dynamicPluginCatalogFromReleases(releases)
-  const { defaultComponents } = resolveEnvironmentPlugins(policy, catalog)
+  const { defaultComponents, disabledComponents } = resolveEnvironmentPlugins(policy, catalog)
   const ids = new Set(defaultComponents)
-  for (const id of ids) if (!releases.some(release => release.componentId === id)) throw new Error(`default plugin has no archived component: ${id}`)
+  const disabled = new Set(disabledComponents)
+  for (const id of ids) if (!releases.some(release => release.componentId === id)) throw new Error(`enabled plugin has no archived component: ${id}`)
   const infrastructure = new Set(['control-host', 'business-host', 'control-cli', 'server-runtime', 'server-install', 'server-deployment'])
-  const roots = all ? releases : releases.filter(release => ids.has(release.componentId) || infrastructure.has(release.componentId)
-    || releaseHost(release.hostApi) === 'core' && release.type === 'platform')
+  const roots = all ? releases : releases.filter(release => !disabled.has(release.componentId) && (ids.has(release.componentId) || infrastructure.has(release.componentId)
+    || releaseHost(release.hostApi) === 'core' && release.type === 'platform'))
   const archive = new Map(releases.map(release => [release.componentId, release]))
   const archived = (componentId: string) => {
     const release = archive.get(componentId)

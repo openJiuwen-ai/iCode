@@ -27,7 +27,7 @@ caseTest('Control initialization failure releases the archive before any Service
   await assert.rejects(coordinatedFixture(new Flow(), {
     async createControl(options) {
       assert.equal(options.port, 0)
-      assert.deepEqual(options.environmentPlugins, { defaults: [], disabled: [], config: {} })
+      assert.deepEqual(options.environmentPlugins, { disabled: [], config: {} })
       root = dirname(options.dataFile!)
       archive = options.artifactArchiveOrigin!
       throw failure

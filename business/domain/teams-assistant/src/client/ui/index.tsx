@@ -9,8 +9,8 @@ import type { SlotContribution } from '@icode-teams/plugin-sdk/ui'
 import type { UiMountContext } from '@icode-teams/plugin-sdk/ui'
 import { requireUiState, type UiPluginConfig } from '@icode-teams/plugin-sdk/ui/state'
 import { accountIdentityState, type AccountIdentitySnapshot } from '@icode-teams/plugin-sdk/foundation/identity'
-import { assistantCapabilities, type AssistantObject, type AssistantRegionInput } from '@icode-teams/plugin-sdk/foundation/assistant'
-import { discoverAssistantObjects, type AssistantBinding } from '@icode-teams/plugin-sdk/foundation/assistant'
+import { assistantCapabilities, type AssistantObject, type AssistantRegionInput } from '@icode-teams/plugin-sdk/host/assistant'
+import { discoverAssistantObjects, type AssistantBinding } from '../discovery.js'
 import { mountReact, Region } from '@icode-teams/plugin-sdk/ui/workspace'
 
 declare const BUNDLE_VERSION: string

@@ -1,6 +1,6 @@
 # Project-stage work
 
-Project work preserves a fixed entry selection before a task or node is selected. A discussion may yield zero, one or several tasks only after an explicit decision. Shared repositories may be empty or multiple; use the selected repository ID. Project and task identities remain distinct; opening iCode only opens a session.
+Project work preserves a fixed entry selection before a task or node is selected. A discussion may yield zero, one or several tasks only after an explicit decision. Shared repositories may be empty or multiple; use the selected repository ID. Project and task identities remain distinct; opening an Agent only opens a session.
 
 The preparation background already contains project scope, fixed selected objects, bounded task panorama and work locator. Do not repeat initialization before a simple query. For stage work, read `business collaboration project-work read --kind get --input '{"projectId":"PROJECT","workId":"WORK"}' --json` when its current saved continuation is needed. Read-only browsing without a saved work uses `--kind context` and `{projectId,selection:{stage,inputs,sourceIds}}`; `--kind list` takes `{projectId,limit:20,after?}`. Read selected sources, discussions, tasks or versions according to the work; denied access is not missing data.
 

@@ -15,6 +15,7 @@ export function checkedAcceptanceDevice(input: ClientUpdateInput, result: Client
   if (input.nodeIds.length !== 1 || result.devices.length !== 1 || device?.nodeId !== input.nodeIds[0]
     || result.id !== sha256(Buffer.from(JSON.stringify({ clientUpdateRequest: input.requestKey })))
     || !isDeepStrictEqual(result.selection, input)) throw new Error('client update request or device differs from selection')
+  if (device.deferredExternalFeeds?.length) throw new Error('client update deferred frozen targets')
   if (device.error || device.staleReport || device.retries?.length || ['failed', 'rolled-back', 'rejected', 'cancelled', 'superseded'].includes(device.status)) {
     throw new Error(`client update ${result.id} ${device.status}: ${device.error ?? 'unexpected replacement or retry'}`)
   }

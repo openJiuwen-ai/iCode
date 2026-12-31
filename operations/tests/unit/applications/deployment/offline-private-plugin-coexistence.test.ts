@@ -338,7 +338,6 @@ caseTest('official v2 to v3 server, client, bootstrap, and npm-market upgrades r
   })
   const mergedReleases = [...v2.allReleases, ...v3.allReleases, corpHelloClient, corpHelloServer]
   const environmentPolicy = {
-    defaults: ['account-access', 'corp-hello'],
     disabled: [],
     config: { 'corp-hello': { endpoint: 'https://corp.example.com/api' } },
     secrets: { 'corp-hello-server': { apiKey: 'corp-secret-value' } },
@@ -690,7 +689,7 @@ caseTest('incompatible private plugins fail explicitly on v3 upgrades for hostAp
         'linux-x64',
         'https://teams.example.com',
         telemetry.observe,
-        { defaults: ['account-access', 'corp-hello'], disabled: [], config: {} },
+        { disabled: [], config: {} },
         undefined,
         false,
         v3.serverReleases.map(installedComponent),

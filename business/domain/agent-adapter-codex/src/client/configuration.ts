@@ -6,7 +6,7 @@ import { stat, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { CodexAppServer, CodexRpcError } from './app-server.js'
 import { semverAtLeast } from '@icode-teams/plugin-sdk/foundation/agent-runtime/verified-versions'
-import type { CodexConfigurationSummary } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import type { CodexConfigurationSummary } from '../shared/protocol-contract.js'
 
 type Category='model'|'skill'|'mcp'|'hook'
 type RecordValue = Record<string, unknown>

@@ -30,7 +30,7 @@ caseTest('Control exposes the Service tool inventory through the management API'
     assert.equal(applied.status, 200, await applied.text())
 
     await mkdir(join(root, 'releases'))
-    const controlServer = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir: join(root, 'releases'), initialAdmin: { username: 'owner', password: 'owner-password' },
+    const controlServer = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir: join(root, 'releases'), initialAdmin: { username: 'owner', password: 'owner-password' },
       businessRuntime: new RemoteBusinessHost(business.url, 'management'), artifactArchiveDir: join(root, 'archive'), artifactArchiveOrigin: 'http://127.0.0.1:18089', artifactArchiveSigningKey: 'a'.repeat(43) })
     control = controlServer
     const login = await fetch(`${controlServer.url}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'owner', password: 'owner-password' }) })

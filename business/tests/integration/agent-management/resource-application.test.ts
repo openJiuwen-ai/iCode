@@ -32,7 +32,8 @@ import { codexConfigurationPort } from '../../../domain/agent-adapter-codex/src/
 import { piConfigurationPort } from '../../../domain/agent-adapter-pi/src/client/ui/configuration-port.js'
 import type { ResourcePackage, PublishedResource } from '@icode-teams/internal-agent-domain/agent-resources'
 import type { ConfigurationCatalog, ConfigurationCollectPlan, ConfigurationCatalogClient, ConfigurationDocument, ConfigurationPort, SharedConfigurationResource } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
-import { checkedResourceApplyView, checkedResourceApplyResult, configurationApplicationKey } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
+import { configurationApplicationKey } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
+import { checkedResourceApplyView, checkedResourceApplyResult } from '../../../domain/agent-resources/src/shared/local-resource-contract.js'
 import { chrysApplicationNativeId, parseChrysApplicationNativeId } from '@icode-teams/internal-agent-domain/chrys-configuration'
 import { canonicalSharedSkillRoot, sharedSkillAddress, withSharedSkillOperation } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { syncWorkSkillToShared, verifySharedWorkSkill } from '../../../domain/agent-resources/src/client/work-skill.js'
@@ -964,7 +965,7 @@ caseTest('retired Gemini allows explicit record removal without inspecting or mu
     }
     const view = checkedResourceApplyView(await env.service.call({ action: 'apply.targets', resourceId: resource.id }, peer))
     assert.equal(view.targets.some(item => item.owner.adapterId === 'gemini'), false)
-    const message = 'Teams 已停止支持 Gemini CLI，不能同步此记录'
+    const message = '所选 Agent 适配器未安装或已不再支持'
     assert.equal(view.relations.find(row => row.target === target)?.syncDisabledReason, message)
     const current = await store.read()
     const address = { resourceId: resource.id, target, nativeId, expectedRevision: current.revision! }

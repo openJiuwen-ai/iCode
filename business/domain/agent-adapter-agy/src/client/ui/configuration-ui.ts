@@ -1,9 +1,9 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
-import { mountHookEntries } from '@icode-teams/plugin-sdk/ui/agent'
+import { mountHookEntries } from '@icode-teams/internal-agent-adapter-ui'
 import { ui } from '@icode-teams/plugin-sdk/ui'
-import type { AgentCategory, AgentConfigurationController, AgentUiAdapterContext } from '@icode-teams/plugin-sdk/ui/agent'
+import type { AgentCategory, AgentConfigurationController, AgentUiAdapterContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/ui-contract'
 import type { AgyCategory, AgyConfiguration, AgyConfigurationDocument } from '../configuration-contract.js'
 
 const previewCategories: Array<'model' | 'mcp' | 'hook' | 'skill'> = ['model', 'mcp', 'hook', 'skill']

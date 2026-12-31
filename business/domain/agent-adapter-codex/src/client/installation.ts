@@ -14,8 +14,8 @@ import { darwinCliSearchDirectories, resolveCodexProcessEnvironment } from './pr
 import { windowsCodexPackages } from './windows-installation.js'
 import { configurationPath } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { launchContextDigest, launchPathIdentity } from '@icode-teams/plugin-sdk/node/local-terminal'
-export type { CodexKind, CodexCandidate, CodexInstallation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
-import type { CodexKind, CodexCandidate, CodexInstallation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+export type { CodexKind, CodexCandidate, CodexInstallation } from '../shared/protocol-contract.js'
+import type { CodexKind, CodexCandidate, CodexInstallation } from '../shared/protocol-contract.js'
 
 const execute = promisify(execFile)
 const configurationInspections=new Map<string,Promise<{entry:string;target:string;version:string;configRoot:string}>>()

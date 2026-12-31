@@ -197,7 +197,7 @@ for (const status of ['pending-confirmation', 'failed', 'missing-receipt', 'quer
 flowTest('Control separates Core management operations from Daemon recovery operations', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-management-routing-'))
   const records: TelemetryRecord[] = []
-  const control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), recordTelemetry: record => { records.push(record) } })
+  const control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), recordTelemetry: record => { records.push(record) } })
   let traced = false
   const post = <T>(path: string, body: unknown, credential?: string) => requestJson<T>(`${control.url}${path}`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...(credential ? { authorization: `Bearer ${credential}` } : {}), ...(traced ? (() => { const headers: Record<string, string> = {}; traceHeaders(headers); traced = false; return headers })() : {}) }, body: JSON.stringify(body),

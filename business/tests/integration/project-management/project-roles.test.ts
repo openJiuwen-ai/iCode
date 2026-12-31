@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Pool } from 'pg'
 import { caseTest, checkpoint, flowTest, type Assertions } from '../../../../engineering/testing/flow-test.js'
-import { bindObservedOperation } from '../../../../engineering/testing/observed-operation-flow.js'
+import { bindObservedOperation, observedOperation } from '../../../../engineering/testing/observed-operation-flow.js'
 import { telemetryReceiver } from '../../../../engineering/testing/telemetry-receiver.js'
 import { configureGroupAdministrators, testPgOptions } from '../../../../engineering/testing/service-pg.js'
 import { traceHeaders } from '../../../../observability/telemetry/src/telemetry.js'
@@ -17,7 +17,7 @@ import { packTeamGroupsService } from '../../../foundation/team-groups/src/servi
 import { packProjectManagementService } from '../../../foundation/project-management/src/service/pack.js'
 import { packCollaborationWorkflowService } from '../../../domain/collaboration-workflow/src/service/pack.js'
 import { packTeamCollaborationService } from '../../../domain/team-collaboration/src/service/pack.js'
-import { hasProjectCapability, isProjectCapabilityKey } from '@icode-teams/plugin-sdk/foundation/workspace'
+import { hasProjectCapability, isProjectCapabilityKey, type ProjectRepository } from '@icode-teams/plugin-sdk/foundation/workspace'
 import { defaultMemberCapabilities, projectCapabilities } from '../../../foundation/project-management/src/shared/built-in-capabilities.js'
 import { projectCliInput } from '../../../foundation/project-management/src/client/cli.js'
 import { command as validateProjectCommand } from '../../../foundation/project-management/src/shared/validation.js'
@@ -352,15 +352,16 @@ flowTest('project Role x Capability matrix enforces anti-escalation, team revoca
   let host: Awaited<ReturnType<typeof createBusinessHost>> | undefined
 
   try {
+    const parentOperations = [
+      { name: 'service.http.request', componentId: 'teams-business-host' },
+      { name: 'business.request', componentId: 'project-management-server' },
+      { name: 'service.business.call', componentId: 'project-management-server' },
+    ]
     const observed = bindObservedOperation(flow, () => receiver.records, {
       name: 'projects.project.roles.create',
       componentId: 'project-management-server',
       terminal: 'ok',
-      parentOperations: [
-        { name: 'service.http.request', componentId: 'teams-business-host' },
-        { name: 'business.request', componentId: 'project-management-server' },
-        { name: 'service.business.call', componentId: 'project-management-server' },
-      ],
+      parentOperations,
       checkpoints: {
         verified: { event: 'project.roles.updated', attributes: { action: 'project.roles.create' } },
       },
@@ -597,7 +598,11 @@ flowTest('project Role x Capability matrix enforces anti-escalation, team revoca
       a.equal(imported.body.roles.length, 4)
 
       const projectC = randomUUID()
-      a.equal((await call('project-management-server', { action: 'project.create', projectId: projectC, teamId: teamA.id, operationId: randomUUID(), definition: baseDef('Project C', owner.userId) }, owner.accessToken)).status, 200)
+      const primary = { repositoryId: 'primary', identity: 'example.invalid/team/core', remoteUrl: 'https://example.invalid/team/core.git' }
+      const secondary = { repositoryId: 'secondary', identity: 'example.invalid/team/tools', remoteUrl: 'https://example.invalid/team/tools.git' }
+      const configured = { ...primary, mainBranch: 'release', defaultBranch: 'develop' }
+      const branchProject = { ...baseDef('Project C', owner.userId), repositories: [configured, secondary] }
+      a.equal((await call('project-management-server', { action: 'project.create', projectId: projectC, teamId: teamA.id, operationId: randomUUID(), definition: branchProject }, owner.accessToken)).status, 200)
       a.equal((await call('project-management-server', {
         action: 'project.roles.create', projectId: projectC, expectedRevision: 0, operationId: randomUUID(),
         roleId: 'mgr', name: '管理员', description: '', capabilities: ['project.manage'],
@@ -610,6 +615,52 @@ flowTest('project Role x Capability matrix enforces anti-escalation, team revoca
         action: 'project.roles.import', projectId: projectC, expectedRevision: 2, operationId: randomUUID(),
         sourceProjectId: projectA,
       }, delegate.accessToken)).status, 403)
+
+      const updateRepositories = (actor: { accessToken: string }, expectedRevision: number, repositories: ProjectRepository[]) =>
+        call('project-management-server', {
+          action: 'project.update', projectId: projectC, expectedRevision, operationId: randomUUID(),
+          definition: { ...branchProject, repositories },
+        }, actor.accessToken)
+      const delegated = { ...configured, defaultBranch: 'dev' }
+      a.equal((await updateRepositories(member, 1, [delegated, secondary])).status, 403)
+      for (const repositories of [
+        [{ ...configured, mainBranch: 'dev' }, secondary],
+        [primary, secondary],
+        [configured, { ...secondary, mainBranch: 'new' }],
+        [secondary],
+        [{ ...configured, identity: 'example.invalid/team/fork', remoteUrl: 'https://example.invalid/team/fork.git' }, secondary],
+      ]) {
+        a.equal((await updateRepositories(delegate, 1, repositories)).status, 403, JSON.stringify(repositories))
+      }
+      await observedOperation(flow, () => receiver.records, {
+        name: 'projects.project.update', componentId: 'project-management-server', terminal: 'ok', parentOperations,
+        event: 'project.committed', attributes: { 'project.id': projectC, revision: 2 },
+      }, async (check: Assertions) => {
+        const saved = await call('project-management-server', projectCliInput({
+          action: 'project.update',
+          values: {
+            project: projectC, 'expected-revision': 1, 'operation-id': randomUUID(),
+            definition: JSON.stringify({ ...branchProject, repositories: [secondary, delegated] }),
+          },
+        }), delegate.accessToken)
+        check.equal(saved.status, 200)
+        check.equal(saved.body.project.businessOwnerId, owner.userId)
+        check.deepEqual(saved.body.project.repositories, [secondary, delegated])
+      })
+      const nextMain = { ...delegated, mainBranch: 'release/next' }
+      const clearedDefault = { ...primary, mainBranch: 'release' }
+      const concurrent = await Promise.all([
+        updateRepositories(owner, 2, [secondary, nextMain]),
+        updateRepositories(delegate, 2, [secondary, clearedDefault]),
+      ])
+      a.deepEqual(concurrent.map(result => result.status).sort(), [200, 409])
+      const latest = (await call('project-management-server', { action: 'project.get', projectId: projectC }, owner.accessToken)).body.project
+      a.equal(latest.revision, 3)
+      a.deepEqual(latest.repositories, [secondary, concurrent[0].status === 200 ? nextMain : clearedDefault])
+      const clearedMain = await updateRepositories(owner, 3, [{ ...primary, defaultBranch: 'dev' }, secondary])
+      a.equal(clearedMain.status, 200)
+      a.deepEqual(clearedMain.body.project.repositories, [{ ...primary, defaultBranch: 'dev' }, secondary])
+      a.equal((await updateRepositories(delegate, 4, [primary])).status, 200)
 
       const wfSource = JSON.stringify({
         schemaVersion: 1,

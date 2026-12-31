@@ -914,7 +914,7 @@ caseTest('Control accepts only authenticated minimal session entry facts and kee
 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'icode-entry-control-'))
   const dataFile = join(root, 'control.json')
-  const options = { dataFile, environmentPlugins: { defaults: [], disabled: [], config: {} }, alertRuleConfig: { evaluateIntervalMs: 0 } }
+  const options = { dataFile, environmentPlugins: { disabled: [], config: {} }, alertRuleConfig: { evaluateIntervalMs: 0 } }
   let server = await createTeamsServer(options)
   t.after(async () => {
     await server.close()
@@ -1108,7 +1108,7 @@ caseTest('real Control server restarts cleanly with persisted observation record
   const dataFile = join(root, 'control.json')
   try {
     const first = await createTeamsServer({
-      environmentPlugins: { defaults: [], disabled: [], config: {} },
+      environmentPlugins: { disabled: [], config: {} },
       dataFile,
       featureCatalog: catalog,
     })
@@ -1171,7 +1171,7 @@ caseTest('real Control server restarts cleanly with persisted observation record
     }
 
     const restarted = await createTeamsServer({
-      environmentPlugins: { defaults: [], disabled: [], config: {} },
+      environmentPlugins: { disabled: [], config: {} },
       dataFile,
       featureCatalog: catalog,
     })
@@ -1205,7 +1205,7 @@ caseTest('real Control server restarts cleanly with persisted observation record
     assert.ok(segFiles.length >= 1)
     await unlink(join(segDir, segFiles[0]!))
     const degradedRestart = await createTeamsServer({
-      environmentPlugins: { defaults: [], disabled: [], config: {} },
+      environmentPlugins: { disabled: [], config: {} },
       dataFile,
       featureCatalog: catalog,
     })
@@ -1767,7 +1767,7 @@ caseTest('periodic alert evaluator reconciles automatically on schedule, isolate
     const invalidDataFile = join(root, 'invalid-control.json')
     await assert.rejects(
       createTeamsServer({
-        environmentPlugins: { defaults: [], disabled: [], config: {} },
+        environmentPlugins: { disabled: [], config: {} },
         dataFile: invalidDataFile,
         alertRuleConfig: { consecutiveWindows: 0 },
       }),
@@ -1776,7 +1776,7 @@ caseTest('periodic alert evaluator reconciles automatically on schedule, isolate
 
     const validDataFile = join(root, 'valid-control.json')
     const server = await createTeamsServer({
-      environmentPlugins: { defaults: [], disabled: [], config: {} },
+      environmentPlugins: { disabled: [], config: {} },
       dataFile: validDataFile,
       featureCatalog: catalog,
       alertRuleConfig: { minSamples: 7, consecutiveWindows: 2, evaluateIntervalMs: 0 },

@@ -17,6 +17,16 @@ export type Assertions = typeof strictAssert
 type Attributes = NonNullable<TelemetryRecord['attributes']>
 interface Checkpoint { event: string; attributes?: Attributes }
 export interface FeatureExpectation { id: string; actor: FeatureActor; trigger: FeatureTrigger; pathScope?: 'instance' | 'attempt' }
+export interface CaseQualityFlowRef { flowKey: string; stepKey: string }
+export interface CaseQualityMetadata {
+  title: string
+  summary: string
+  domainKey: string
+  relatedDomainKeys?: string[]
+  flowRefs?: CaseQualityFlowRef[]
+  actors?: string[]
+  steps: string[]
+}
 export interface FlowReport {
   assertionsComplete: boolean
   operations: Array<{ name: string; componentId: string; terminal: 'ok' | 'error'; checkpoints: Array<{ name: string; event: string; attributes?: Attributes; executed: boolean }> }>
@@ -31,7 +41,41 @@ export interface OperationExpectation {
   parent?: () => { traceId: string; spanId: string } | undefined
   checkpoints: Record<string, Checkpoint>
 }
-const registrations: Array<{ name: string; file: string; line: number; column: number; category: CaseCategory; reason?: string; timeoutMs?: number; status: string; invocation?: string; audit?: unknown; leakedResources?: Record<string, number> }> = []
+const registrations: Array<{ name: string; caseId?: string; file: string; line: number; column: number; category: CaseCategory; reason?: string; timeoutMs?: number; status: string; invocation?: string; audit?: unknown; leakedResources?: Record<string, number> }> = []
+const CASE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
+function checkedCaseId(caseId?: string): string | undefined {
+  if (caseId === undefined) return undefined
+  if (typeof caseId !== 'string' || !CASE_ID_RE.test(caseId)) throw new Error('invalid categorized scenario caseId')
+  return caseId
+}
+function checkedQualityMetadata(quality?: CaseQualityMetadata): void {
+  if (quality === undefined) return
+  if (!quality || typeof quality !== 'object' || Array.isArray(quality)) throw new Error('invalid quality metadata')
+  if (typeof quality.title !== 'string' || !quality.title.trim()) throw new Error('quality metadata requires title')
+  if (typeof quality.summary !== 'string' || !quality.summary.trim()) throw new Error('quality metadata requires summary')
+  if (typeof quality.domainKey !== 'string' || !CASE_ID_RE.test(quality.domainKey)) throw new Error('quality metadata requires valid domainKey')
+  if (!Array.isArray(quality.steps) || !quality.steps.length || quality.steps.some(step => typeof step !== 'string' || !step.trim())) {
+    throw new Error('quality metadata requires non-empty steps')
+  }
+  if (quality.relatedDomainKeys !== undefined) {
+    if (!Array.isArray(quality.relatedDomainKeys) || quality.relatedDomainKeys.some(key => typeof key !== 'string' || !CASE_ID_RE.test(key))) {
+      throw new Error('quality metadata has invalid relatedDomainKeys')
+    }
+    if (new Set(quality.relatedDomainKeys).size !== quality.relatedDomainKeys.length || quality.relatedDomainKeys.includes(quality.domainKey)) {
+      throw new Error('quality metadata relatedDomainKeys must be unique and not repeat domainKey')
+    }
+  }
+  if (quality.flowRefs !== undefined) {
+    if (!Array.isArray(quality.flowRefs) || quality.flowRefs.some(ref => !ref || typeof ref !== 'object' || typeof ref.flowKey !== 'string' || !CASE_ID_RE.test(ref.flowKey) || typeof ref.stepKey !== 'string' || !CASE_ID_RE.test(ref.stepKey))) {
+      throw new Error('quality metadata has invalid flowRefs')
+    }
+    const keys = quality.flowRefs.map(ref => `${ref.flowKey}:${ref.stepKey}`)
+    if (new Set(keys).size !== keys.length) throw new Error('quality metadata has duplicate flowRefs')
+  }
+  if (quality.actors !== undefined && (!Array.isArray(quality.actors) || quality.actors.some(actor => typeof actor !== 'string' || !actor.trim()))) {
+    throw new Error('quality metadata has invalid actors')
+  }
+}
 let persisting: Promise<void> = Promise.resolve()
 const TRACKED_LEAK_RESOURCES = new Set([
   'ProcessWrap',
@@ -90,12 +134,14 @@ function attachLeakCheck(
     if (leaked) await recordLeaks(leaked)
   })
 }
-function register(name: string, category: CaseCategory, reason?: string, initialStatus = 'registered', timeoutMs?: number) {
+function register(name: string, category: CaseCategory, reason?: string, initialStatus = 'registered', timeoutMs?: number, caseId?: string) {
+  const validatedCaseId = checkedCaseId(caseId)
   const caller = getCallSites(20, { sourceMap: true }).find(site => site.scriptName.endsWith('.test.ts'))
   if (!caller) throw new Error('categorized cases must be registered from a .test.ts file')
-  const record: (typeof registrations)[number] = { name, category, reason, ...(typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}), file: caller.scriptName.startsWith('file:') ? fileURLToPath(caller.scriptName) : caller.scriptName,
+  const record: (typeof registrations)[number] = { name, ...(validatedCaseId ? { caseId: validatedCaseId } : {}), category, reason, ...(typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeoutMs } : {}), file: caller.scriptName.startsWith('file:') ? fileURLToPath(caller.scriptName) : caller.scriptName,
     line: caller.lineNumber, column: caller.columnNumber, status: initialStatus, invocation: process.env.ICODE_TEST_INVOCATION }
   if (registrations.some(row => row.name === name && row.file === record.file)) throw new Error('duplicate categorized scenario name')
+  if (validatedCaseId && registrations.some(row => row.caseId === validatedCaseId)) throw new Error(`duplicate categorized scenario caseId: ${validatedCaseId}`)
   registrations.push(record)
   const save = () => {
     persisting = persisting.then(() => {
@@ -309,12 +355,13 @@ export class Flow {
   }
 }
 
-export function flowTest(name: string, options: { category: 'business'; feature?: FeatureExpectation } & import('node:test').TestOptions, body: (flow: Flow, t: Pick<TestContext, 'after' | 'mock' | 'signal'>) => Promise<void>) {
+export function flowTest(name: string, options: { category: 'business'; feature?: FeatureExpectation; caseId?: string; quality?: CaseQualityMetadata } & import('node:test').TestOptions, body: (flow: Flow, t: Pick<TestContext, 'after' | 'mock' | 'signal'>) => Promise<void>) {
   if (options.category !== 'business') throw new Error('flowTest requires business category')
   if (options.feature && (!/^[a-z0-9][a-z0-9.-]{0,127}$/.test(options.feature.id)
     || !['user', 'admin', 'system'].includes(options.feature.actor) || !['interactive', 'automatic', 'recovery'].includes(options.feature.trigger)
     || options.feature.pathScope !== undefined && !['instance', 'attempt'].includes(options.feature.pathScope))) throw new Error('invalid feature expectation')
-  const completed = register(name, 'business', undefined, options.skip ? 'skipped' : 'registered', options.timeout)
+  checkedQualityMetadata(options.quality)
+  const completed = register(name, 'business', undefined, options.skip ? 'skipped' : 'registered', options.timeout, options.caseId)
   return test(name, options, async t => {
     const resourcesBefore = countTrackedResources()
     const flow = new Flow()
@@ -334,9 +381,10 @@ export function flowTest(name: string, options: { category: 'business'; feature?
   })
 }
 
-export function caseTest(name: string, options: { category: Exclude<CaseCategory, 'business'>; reason: string } & import('node:test').TestOptions, body: (t: TestContext) => void | Promise<void>) {
+export function caseTest(name: string, options: { category: Exclude<CaseCategory, 'business'>; reason: string; caseId?: string; quality?: CaseQualityMetadata } & import('node:test').TestOptions, body: (t: TestContext) => void | Promise<void>) {
   if (!['unit', 'trace-contract', 'harness'].includes(options.category) || !options.reason.trim()) throw new Error('non-business case requires category and reason')
-  const completed = register(name, options.category, options.reason, options.skip ? 'skipped' : options.todo ? 'todo' : 'registered', options.timeout)
+  checkedQualityMetadata(options.quality)
+  const completed = register(name, options.category, options.reason, options.skip ? 'skipped' : options.todo ? 'todo' : 'registered', options.timeout, options.caseId)
   return test(name, options, async t => {
     const resourcesBefore = countTrackedResources()
     const owner: Audit = { category: options.category, active: true, points: new Map(), failures: [], pending: new Set() }

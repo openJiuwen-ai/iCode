@@ -18,7 +18,7 @@ import type { Store } from '../../../../../console/src/types.js'
 flowTest('Control retires every legacy upgrade authority while retaining history and device maintenance', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'retired-upgrade-'))
   const archive = await createArtifactArchive(join(root, 'archive'))
-  const options = { environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), baselineComponents: ['missing-baseline'], ...archive.options }
+  const options = { environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), baselineComponents: ['missing-baseline'], ...archive.options }
   let control = await createTeamsServer(options)
   const http = controlFlow(flow, () => control)
   const post = (body: unknown, credential = '') => ({ method: 'POST', headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' }, body: JSON.stringify(body) })

@@ -3,22 +3,30 @@
 import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
 import { skillResourceGroups, skillResourceSources, skillInventoryCounts, preferredSkillResource } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-skills'
 import { configurationLibrary, type CollectionPlan } from '../configuration-library.js'
-import { myResourcesLink } from '@icode-teams/plugin-sdk/ui/agent'
 import { mountConfigurationCollection } from './configuration-collection.js'
 import { confirmConfigurationRemoval } from './configuration-remove-dialog.js'
 import { mountCollectionControl, mountInvalidConfigurationField } from './configuration-controls.js'
-import { configurationErrorMessage, configurationFieldError, normalizeConfigurationIssue, isConfigurationSaveRejectedError, isConfigurationFollowupError, isConfigurationSaveUnconfirmedError } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-issues'
+import { normalizeConfigurationIssue, isConfigurationSaveRejectedError, isConfigurationFollowupError, isConfigurationSaveUnconfirmedError } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-issues'
+import { configurationChangeDetails, configurationErrorMessage, configurationFieldError, configurationSaveLabel, legacyLibraryUpgradeError, legacyLibraryUpgradeMessage, unsupportedConfigurationCategoryMessage } from './configuration-messages.js'
 import { compareConfiguration, isSaveConflict, type ConflictDraft } from './configuration-conflict.js'
 import { confirmAction, ui, triggerUiDownload, type ObservedUiMountContext } from '@icode-teams/plugin-sdk/ui'
-import { agentCategories, type AgentCategory, type AgentConfigurationController, type AgentDraftCounts } from '@icode-teams/plugin-sdk/ui/agent'
-import { pathTooltip } from '@icode-teams/plugin-sdk/ui/agent'
-import { mountConfigurationSaveFeedback } from '@icode-teams/plugin-sdk/ui/agent'
-import { createFeedback } from '@icode-teams/plugin-sdk/ui/agent'
-import { checkedConfigurationLibraryStatus, ConfigurationLibraryUpgradeRequired, isManagedCategory, type ConfigurationLibraryStatus, type ConfigurationDocument, type ConfigurationPort, type ConfigurationResource, type ManagedCategory, type ConfigurationCatalogClient, type SharedConfigurationResource, type ConfigurationObservation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
+import { agentCategories, type AgentCategory, type AgentConfigurationController, type AgentDraftCounts } from '../../../contracts/ui-contract.js'
+import { pathTooltip } from './path-tooltip.js'
+import { mountConfigurationSaveFeedback } from './configuration-save-feedback.js'
+import { createFeedback } from '../../../contracts/feedback.js'
+import { CONFIGURATION_SAVE_NOT_WRITTEN_REASON } from '../../../contracts/configuration-transport.js'
+import { checkedConfigurationLibraryStatus, isManagedCategory, type ConfigurationLibraryStatus, type ConfigurationDocument, type ConfigurationPort, type ConfigurationResource, type ManagedCategory, type ConfigurationCatalogClient, type SharedConfigurationResource, type ConfigurationObservation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 import { routeConfiguration } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-routing'
-import { configurationSaveLabel, configurationChangeDetails, loadingResult, savedConfiguration, type ConfigurationChange } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
+import { loadingResult, savedConfiguration, type ConfigurationChange } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 
-const displayConfigurationError = (error: unknown) => failureMessage(error, configurationErrorMessage(error))
+const myResourcesLink = (category: string, name: string) => `#subscriptions?${new URLSearchParams({ category, keyword: name })}`
+const displayConfigurationError = (error: unknown) => {
+  const cause = error && typeof error === 'object' && 'cause' in error ? error.cause : undefined
+  if (cause && typeof cause === 'object' && 'reason' in cause && cause.reason === CONFIGURATION_SAVE_NOT_WRITTEN_REASON) {
+    return failureMessage(error, '已确认本次保存未写入文件，草稿已保留。请重新读取配置后重试。')
+  }
+  return failureMessage(error, configurationErrorMessage(error))
+}
 
 export function mountConfigurationEditor(container: HTMLElement, context: ObservedUiMountContext, port: ConfigurationPort, mountNative: (container: HTMLElement, context: ObservedUiMountContext) => AgentConfigurationController, catalog?: {client: ConfigurationCatalogClient; target: string; status(): Promise<ConfigurationLibraryStatus>}): AgentConfigurationController {
   const doc = container.ownerDocument, abort = new AbortController()
@@ -306,7 +314,7 @@ export function mountConfigurationEditor(container: HTMLElement, context: Observ
     libraryStatus=status
     libraryNotice.hidden=status.state!=='legacy'
     libraryNotice.textContent=status.state==='legacy'?'我的资源需要升级':''
-    libraryNotice.title=status.state==='legacy'?new ConfigurationLibraryUpgradeRequired(status).message:''
+    libraryNotice.title=status.state==='legacy'?legacyLibraryUpgradeMessage(status):''
     if(status.state==='legacy'){
       library=undefined
       for(const selector of ['[data-library]','[data-library-picker]','[data-native-choose]','[data-native-choices]','[data-collection-control]','[data-native-collection-control]'])get(selector).hidden=true
@@ -315,7 +323,7 @@ export function mountConfigurationEditor(container: HTMLElement, context: Observ
   }
   const requireLibrary = async () => {
     await checkLibrary()
-    if(libraryStatus?.state==='legacy')throw new ConfigurationLibraryUpgradeRequired(libraryStatus)
+    if(libraryStatus?.state==='legacy')throw legacyLibraryUpgradeError(libraryStatus)
     if(!library)throw new Error('当前工具未接入资源库')
     if(!libraryAvailable)throw new Error('公共资源信息尚未读取，请重新读取后操作。')
     return library
@@ -675,7 +683,7 @@ export function mountConfigurationEditor(container: HTMLElement, context: Observ
       readQueued=false
       if(abort.signal.aborted||busy)return
       const route=routeConfiguration(port,category)
-      if(route.kind==='empty'){clearLoading();unsupported(route.reason);return}
+      if(route.kind==='empty'){clearLoading();unsupported(route.reason??unsupportedConfigurationCategoryMessage);return}
       if(route.kind==='shared'){if(!reading&&(needsReload||freshRequested))void load();return}
       clearLoading()
       const fresh=freshRequested;freshRequested=false
@@ -719,7 +727,7 @@ export function mountConfigurationEditor(container: HTMLElement, context: Observ
     category=next;get('[data-common]').hidden=route.kind==='native';get('[data-native]').hidden=route.kind!=='native'
     for(const b of get('[data-tabs]').querySelectorAll<HTMLButtonElement>('button'))b.setAttribute('aria-pressed',String(b.dataset.category===next))
     clearLoading();paintSaved();++queryEpoch;needsReload=true;enrichment?.abort();inventoryEnrichment?.abort();reading=false;resources=[];current=undefined;listReadAt=undefined;extrasAbort?.abort();get('[data-editor]').hidden=true;get('[data-empty]').hidden=false;get('[data-empty]').textContent='读取中…';get('[data-list]').replaceChildren();drawObservation()
-    if(route.kind==='empty'){get('[data-common]').dataset.queryState='unsupported';unsupported(route.reason);return}
+    if(route.kind==='empty'){get('[data-common]').dataset.queryState='unsupported';unsupported(route.reason??unsupportedConfigurationCategoryMessage);return}
     scheduleRead()}
   get('[data-tabs]').append(...agentCategories.map(item=>{const label=item==='mcp'?'MCP':item[0].toUpperCase()+item.slice(1),b=button(label,()=>selectCategory(item));b.dataset.category=item;b.setAttribute('aria-label',label);b.append(badge());return b}));get('[data-target]').textContent=port.target
   const nativeApplied=new Map<string,SharedConfigurationResource>()
@@ -800,7 +808,7 @@ export function mountConfigurationEditor(container: HTMLElement, context: Observ
     await checkLibrary()
     if(catalog&&!libraryAvailable)throw new Error('公共资源信息尚未读取，暂时不能保存。修改已保留，请重试读取。')
     if(staleRead)throw new Error('当前显示的是上次读取的内容，请重新读取后保存。')
-    if(applied&&libraryStatus?.state==='legacy')throw new ConfigurationLibraryUpgradeRequired(libraryStatus)
+    if(applied&&libraryStatus?.state==='legacy')throw legacyLibraryUpgradeError(libraryStatus)
     const keptSnapshot = !applied && library?.linked(owner, original.resource.id)?.via === 'provenance'
     const recoveryId=savedKey(owner,original.resource.id,directory)
     if (binding !== port || pendingBinding || directory !== cwd || owner !== category || current?.resource.id !== original.resource.id || abort.signal.aborted)

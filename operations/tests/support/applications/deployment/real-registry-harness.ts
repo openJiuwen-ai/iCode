@@ -5,6 +5,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { request as httpRequest, type Server as HttpServer } from 'node:http'
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https'
+import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { runServer } from 'verdaccio'
@@ -33,15 +34,25 @@ async function listenVerdaccio(config: object, selfPath: string): Promise<{ serv
   return { server, baseUrl: `http://127.0.0.1:${address.port}/`, port: address.port }
 }
 
-export async function createVerdaccioUser(baseUrl: string, username: string, password: string): Promise<string> {
+async function seedBcryptUsers(path: string, users: Record<string, string>): Promise<void> {
+  const requirePlugin = createRequire(createRequire(import.meta.url).resolve('verdaccio-htpasswd'))
+  const { generateHtpasswdLine } = requirePlugin('./utils')
+  let body = ''
+  for (const [username, password] of Object.entries(users)) {
+    body += await generateHtpasswdLine(username, password, { algorithm: 'bcrypt' })
+  }
+  await writeFile(path, body, { mode: 0o600, flag: 'wx' })
+}
+
+async function loginVerdaccioUser(baseUrl: string, username: string, password: string): Promise<string> {
   const response = await fetch(`${baseUrl}-/user/org.couchdb.user:${username}`, {
     method: 'PUT',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', authorization: basicAuthHeader(username, password) },
     body: JSON.stringify({ name: username, password, email: `${username}@example.test` }),
   })
   const body = await response.json() as { token?: string }
   if (!response.ok || !body.token) {
-    throw new Error(`verdaccio user creation failed for ${username} (${response.status})`)
+    throw new Error(`verdaccio login failed for ${username} (${response.status})`)
   }
   return body.token
 }
@@ -108,29 +119,32 @@ export async function startRealOfflineVerdaccio(
   const dataDir = join(workDir, 'data')
   await mkdir(join(dataDir, 'storage'), { recursive: true })
   const htpasswdPath = join(dataDir, 'htpasswd')
-  await writeFile(htpasswdPath, '', { mode: 0o600 })
+  const username = options.username ?? 'offline-publisher'
+  const password = options.password ?? 'offline-pass-123'
+  await seedBcryptUsers(htpasswdPath, { [username]: password })
   const built = buildOfflineRegistryConfig({
     dataDir,
     pluginsDir: resolve(repoRoot, 'engineering/release/registry/plugins'),
     htpasswdPath,
     listen: '127.0.0.1:4873',
     publicUrl: 'http://127.0.0.1:4873/',
-    maxUsers: 5,
     logLevel: 'error',
   })
   if (options.allowAnonymousPrivateRead) {
     built.config.packages['@teams-private-*/*'] = { access: '$all', publish: '$authenticated', unpublish: [] }
   }
   const { server, baseUrl } = await listenVerdaccio(built.config, join(dataDir, 'config.yaml'))
-  const token = await createVerdaccioUser(baseUrl, options.username ?? 'offline-publisher', options.password ?? 'offline-pass-123')
-  const tokenFile = join(dataDir, 'publisher.token')
-  await writeFile(tokenFile, token, { mode: 0o600 })
-  return {
-    server,
-    baseUrl,
-    token,
-    tokenFile,
-    close: () => new Promise<void>(resolveClose => server.close(() => resolveClose())),
+  try {
+    const token = await loginVerdaccioUser(baseUrl, username, password)
+    const tokenFile = join(dataDir, 'publisher.token')
+    await writeFile(tokenFile, token, { mode: 0o600 })
+    return {
+      server, baseUrl, token, tokenFile,
+      close: () => new Promise<void>(resolveClose => server.close(() => resolveClose())),
+    }
+  } catch (error) {
+    server.close()
+    throw error
   }
 }
 
@@ -151,6 +165,7 @@ export async function startRealEnterpriseVerdaccio(
   workDir: string,
   options: {
     repoRoot?: string
+    controlUrl?: string
     serviceName?: string
     scope?: string
   } = {},
@@ -162,7 +177,13 @@ export async function startRealEnterpriseVerdaccio(
   const programDir = join(workDir, 'prog')
   await mkdir(join(dataDir, 'storage'), { recursive: true })
   const htpasswdPath = join(dataDir, 'htpasswd')
-  await writeFile(htpasswdPath, '', { mode: 0o600 })
+  const users = {
+    'main-publisher': 'main-pass-123',
+    'ext-publisher': 'ext-pub-123',
+    'ext-promoter': 'ext-prom-123',
+    'ext-reader': 'ext-read-123',
+  }
+  await seedBcryptUsers(htpasswdPath, users)
   const spec = {
     name: options.serviceName ?? 'icode-enterprise',
     version: '6.10.3',
@@ -177,6 +198,7 @@ export async function startRealEnterpriseVerdaccio(
     publication_environment: 'main',
     trusted_github_ids: ['1001'],
     promotion_github_ids: ['1001'],
+    plugin_market_control_url: options.controlUrl,
     registry_publishers: ['main-publisher'],
     private_plugin_publishers: {
       [scope]: {
@@ -199,25 +221,26 @@ export async function startRealEnterpriseVerdaccio(
   config.plugins = resolve(repoRoot, 'engineering/release/registry/plugins')
   config.teams_disable_oidc_guard = true
   config.log = { type: 'stdout', format: 'json', level: 'error' }
-  config.auth = { htpasswd: { file: htpasswdPath, max_users: 10 } }
   const { server, baseUrl } = await listenVerdaccio(config, join(dataDir, 'config.yaml'))
 
-  const mainToken = await createVerdaccioUser(baseUrl, 'main-publisher', 'main-pass-123')
-  const extPubToken = await createVerdaccioUser(baseUrl, 'ext-publisher', 'ext-pub-123')
-  const extPromToken = await createVerdaccioUser(baseUrl, 'ext-promoter', 'ext-prom-123')
-  const extReaderToken = await createVerdaccioUser(baseUrl, 'ext-reader', 'ext-read-123')
-
-  return {
-    server,
-    baseUrl,
-    mainToken,
-    credentials: {
-      mainPublisher: { username: 'main-publisher', password: 'main-pass-123', token: mainToken },
-      extPublisher: { username: 'ext-publisher', password: 'ext-pub-123', token: extPubToken },
-      extPromoter: { username: 'ext-promoter', password: 'ext-prom-123', token: extPromToken },
-      extReader: { username: 'ext-reader', password: 'ext-read-123', token: extReaderToken },
-    },
-    close: () => new Promise<void>(resolveClose => server.close(() => resolveClose())),
+  const login = async (username: keyof typeof users) => {
+    const password = users[username]
+    return { username, password, token: await loginVerdaccioUser(baseUrl, username, password) }
+  }
+  try {
+    const credentials = {
+      mainPublisher: await login('main-publisher'),
+      extPublisher: await login('ext-publisher'),
+      extPromoter: await login('ext-promoter'),
+      extReader: await login('ext-reader'),
+    }
+    return {
+      server, baseUrl, mainToken: credentials.mainPublisher.token, credentials,
+      close: () => new Promise<void>(resolveClose => server.close(() => resolveClose())),
+    }
+  } catch (error) {
+    server.close()
+    throw error
   }
 }
 

@@ -2,11 +2,18 @@
 
 import { createHash } from 'node:crypto'
 import type { ConfigurationDefinition } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
-import { checkedMcpDistribution, mcpDistributionRequirement } from '@icode-teams/plugin-sdk/foundation/agent-runtime/mcp-distribution'
 import type { McpDistribution } from '@icode-teams/plugin-sdk/foundation/agent-runtime/mcp-distribution-contract'
-import { mcpContentDigest, type McpContentFile } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
+import { checkedMcpDistribution, mcpContentDigest, type McpContentFile } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import type { McpImportForm } from '../shared/mcp-import-contract.js'
 import { checkedPackage } from '../shared/validation.js'
+
+export function mcpDistributionRequirement(value: McpDistribution): string {
+  if (value.type === 'npm') return '需要本机 Node.js / npx；Agent 首次运行时可能联网下载 npm 包及其依赖'
+  if (value.type === 'pypi') return '需要本机 uv / uvx；Agent 首次运行时可能联网下载 PyPI 包及其依赖'
+  const version = value.runtimeVersion ? ' ' + value.runtimeVersion : ''
+  const platforms = value.platforms ? '；适用系统：' + value.platforms.join(' / ') : value.platform ? '；适用系统：' + value.platform : ''
+  return (value.runtime === 'node' ? `需要本机 Node.js${version}；程序依赖须已包含在包中` : value.runtime === 'python' ? `需要本机 Python${version}；程序依赖须已包含在包中或由管理员准备` : `需要 ${value.platform} / ${value.arch}`) + platforms
+}
 
 const digestText = (value: string) => createHash('sha256').update(value).digest('hex')
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)

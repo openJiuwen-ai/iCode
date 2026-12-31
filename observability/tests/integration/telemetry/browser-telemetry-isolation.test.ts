@@ -110,7 +110,7 @@ caseTest('browser SDK exports bounded standard OTLP trace and log batches to sam
     assert.match(rawExport, /browser\.stage/)
     assert.match(rawExport, /private\.fetch/)
     const controlRoot = await mkdtemp(join(tmpdir(), 'icode-browser-redaction-'))
-    const control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(controlRoot, 'control.json') })
+    const control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(controlRoot, 'control.json') })
     try {
       const post = async <T>(path: string, body: unknown, credential?: string): Promise<T> => {
         const response = await fetch(`${control.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...(credential ? { authorization: `Bearer ${credential}` } : {}) }, body: JSON.stringify(body) })
@@ -148,7 +148,7 @@ caseTest('browser SDK exports bounded standard OTLP trace and log batches to sam
     const original = { accepted: true }
     assert.equal(await observeBrowserOperation('browser.contract.transport-down', {}, async () => original), original)
     await assert.rejects(forceFlushBrowserTelemetry())
-    for (let index = 0; index < 40 && browserTelemetryState().failed === failedBefore; index++) await delay(50)
+    assert.equal(browserTelemetryState().inFlight, 0, JSON.stringify(browserTelemetryState()))
     assert.ok(browserTelemetryState().failed > failedBefore, JSON.stringify(browserTelemetryState()))
     assert.match(browserTelemetryState().lastError ?? '', /retryable status|timeout|deadline/i)
     reject = false
@@ -158,7 +158,7 @@ caseTest('browser SDK exports bounded standard OTLP trace and log batches to sam
     const started = Date.now()
     await assert.rejects(forceFlushBrowserTelemetry())
     assert.ok(Date.now() - started < 2_500, 'hung export must respect the SDK deadline')
-    for (let index = 0; index < 20 && browserTelemetryState().inFlight; index++) await delay(50)
+    assert.equal(browserTelemetryState().inFlight, 0, JSON.stringify(browserTelemetryState()))
     assert.ok(browserTelemetryState().timedOut > timedOutBefore, JSON.stringify(browserTelemetryState()))
   } finally {
     receiver.closeAllConnections()

@@ -10,7 +10,7 @@ import type { CallClientPlugin } from '@icode-teams/plugin-sdk/host'
 import { checkedPluginCliBinding } from '@icode-teams/plugin-sdk/host'
 import { TEAMS_ENV_VAR_PATTERN, type AuthCommand, type ResolveEnvResult } from '@icode-teams/plugin-sdk/foundation/auth'
 import { checkedBusinessInvocationContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/cli-scope'
-import { isPlainObject as object } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
+import { isPlainObject as object } from '@icode-teams/internal-agent-adapter-ui/agent-file-parse'
 import { claudeCodeAdapterId } from '../contract.js'
 import type { ClaudeCodeRuntimeInspection } from './runtime.js'
 

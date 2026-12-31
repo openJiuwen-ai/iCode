@@ -1,7 +1,9 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { displayBudget, projectPath, qualityConfig, type CatalogBudget } from './quality-config.js'
 import { distribution, linearSlope } from '../performance-shared/stats.js'
@@ -338,7 +340,10 @@ export interface UpgradeMatrixEntry {
   status: string
   stage?: string
   error?: string
+  captureError?: string
+  cleanupErrors?: unknown[]
   containers?: string[]
+  resourceIdentity?: string
   startedAt?: string
   finishedAt?: string
   dataLossCount?: number
@@ -346,6 +351,7 @@ export interface UpgradeMatrixEntry {
 }
 
 export interface UpgradeMatrixEvidence {
+  pending?: UpgradeLabReport['notRun']
   notRun?: number
   rollbackDataLoss?: number
   convergenceFailedNodes?: number
@@ -359,10 +365,122 @@ export interface UpgradeLabReport {
   convergenceFailedNodes?: number
 }
 
+export interface UpgradeScenarioSpec {
+  id: string
+  code: string
+  name?: string
+  requiresClientContainers: boolean
+}
+
+export interface UpgradeOutcomeOptions {
+  expectedScenarios?: readonly UpgradeScenarioSpec[]
+  expectedCount?: number
+}
+
+const UPGRADE_SCENARIO_CODE_RE = /^U\d{2,}$/
+
+export function loadUpgradeScenarioSpecs(root?: string): UpgradeScenarioSpec[] {
+  const repoRoot = root ?? fileURLToPath(new URL('../../../', import.meta.url))
+  const labScript = join(repoRoot, 'operations/tests/system/applications/deployment/container_upgrade_lab.py')
+  const stdout = execFileSync('python3', [labScript, 'list'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    timeout: 30_000,
+  })
+  const parsed = JSON.parse(stdout) as unknown
+  if (!Array.isArray(parsed) || !parsed.length) {
+    throw new Error('Upgrade lab scenario list returned no scenarios')
+  }
+  const seen = new Set<string>()
+  const specs: UpgradeScenarioSpec[] = []
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error('Invalid upgrade lab scenario metadata entry')
+    }
+    const row = item as Record<string, unknown>
+    if (typeof row.id !== 'string' || !row.id.trim()) {
+      throw new Error('Upgrade lab scenario metadata missing id')
+    }
+    const code = row.id.split('-')[0]!
+    if (!UPGRADE_SCENARIO_CODE_RE.test(code) || seen.has(code)) {
+      throw new Error(`Invalid or duplicate upgrade lab scenario code: ${row.id}`)
+    }
+    if (typeof row.clients !== 'number' || !Number.isSafeInteger(row.clients) || row.clients < 0) {
+      throw new Error(`Upgrade lab scenario "${row.id}" missing non-negative integer clients count`)
+    }
+    seen.add(code)
+    specs.push({
+      id: row.id,
+      code,
+      ...(typeof row.name === 'string' && row.name.trim() ? { name: row.name } : {}),
+      requiresClientContainers: row.clients > 0,
+    })
+  }
+  return specs
+}
+
+function checkedUpgradeCode(id: string): string {
+  const code = typeof id === 'string' && /^(U[0-9]{2,})(?:-[A-Za-z0-9_-]+)?$/.exec(id)?.[1]
+  if (!code || !Number.isSafeInteger(Number(code.slice(1))) || Number(code.slice(1)) < 1) {
+    throw new Error(`Invalid upgrade matrix entry: ${id}`)
+  }
+  return code
+}
+
+function upgradeContainerGroup(clientless: boolean, { containers, resourceIdentity }: UpgradeMatrixEntry): string | undefined {
+  if (!Array.isArray(containers) || !containers.length || new Set(containers).size !== containers.length) return
+  const group = typeof containers[0] === 'string' && /^(teams-ul-[a-f0-9]{12})-/.exec(containers[0])?.[1]
+  if (!group || (resourceIdentity !== undefined && resourceIdentity !== group)) return
+  if (!containers.every(name => typeof name === 'string' && name.startsWith(group + '-'))) return
+  const roles = containers.map(name => name.slice(group.length + 1))
+  if (clientless) {
+    const required = ['pg', 'server', 'exporter', 'airgap-importer']
+    return roles.length === required.length && required.every(role => roles.includes(role)) ? group : undefined
+  }
+  const clients = roles.filter(role => /^client[1-9]\d*$/.test(role))
+  if (clients.length && (clients.length === roles.length
+    || (clients.length + 2 === roles.length && roles.includes('pg') && roles.includes('server')))) return group
+}
+
 export function upgradeOutcome(
   results: UpgradeMatrixEntry[],
   evidence?: UpgradeMatrixEvidence,
+  options?: UpgradeOutcomeOptions,
 ): DfxOutcome | undefined {
+  if (!Array.isArray(results) || (evidence !== undefined && (!evidence || typeof evidence !== 'object' || Array.isArray(evidence)))) {
+    throw new Error('Invalid upgrade matrix input')
+  }
+  if (
+    options?.expectedCount !== undefined
+    && (!Number.isSafeInteger(options.expectedCount) || options.expectedCount < 1)
+  ) {
+    throw new Error('Invalid upgrade expectedCount: expected positive integer')
+  }
+  let expectedByCode: Map<string, UpgradeScenarioSpec> | undefined
+  let denominator: number
+  if (options?.expectedScenarios !== undefined) {
+    if (!options.expectedScenarios.length) {
+      throw new Error('Upgrade expectedScenarios must be non-empty')
+    }
+    if (options.expectedCount !== undefined && options.expectedScenarios.length !== options.expectedCount) {
+      throw new Error('Upgrade expectedScenarios length conflicts with expectedCount')
+    }
+    expectedByCode = new Map<string, UpgradeScenarioSpec>()
+    for (const spec of options.expectedScenarios) {
+      if (!UPGRADE_SCENARIO_CODE_RE.test(spec.code) || expectedByCode.has(spec.code)) {
+        throw new Error(`Invalid or duplicate expected upgrade scenario: ${spec.id || spec.code}`)
+      }
+      expectedByCode.set(spec.code, spec)
+    }
+    denominator = expectedByCode.size
+  } else if (options?.expectedCount !== undefined) {
+    denominator = options.expectedCount
+  } else {
+    const specs = loadUpgradeScenarioSpecs()
+    expectedByCode = new Map(specs.map(spec => [spec.code, spec]))
+    denominator = expectedByCode.size
+  }
+
   const seen = new Set<string>()
   let passed = 0
   let explicitLossRows = 0
@@ -371,7 +489,17 @@ export function upgradeOutcome(
   let explicitUnconvergedTotal = 0
   const violations: RunDfxViolation[] = []
 
-  const notRunCount = evidence?.notRun === undefined ? undefined : assertNonNegativeInteger(evidence.notRun, 'upgradeEvidence.notRun')
+  const pending = new Set<string>()
+  if (evidence?.pending !== undefined && !Array.isArray(evidence.pending)) throw new Error('Invalid upgrade matrix pending list')
+  for (const entry of evidence?.pending ?? []) {
+    const code = checkedUpgradeCode(entry?.id ?? '')
+    if (pending.has(code) || entry.status !== 'not-run' || (expectedByCode && !expectedByCode.has(code))) {
+      throw new Error('Invalid upgrade matrix pending entry')
+    }
+    pending.add(code)
+  }
+  const notRunCount = evidence?.notRun === undefined ? pending.size : assertNonNegativeInteger(evidence.notRun, 'upgradeEvidence.notRun')
+  if (evidence?.pending && pending.size !== notRunCount) throw new Error('Invalid upgrade matrix pending count')
   const explicitSummaryLoss = evidence?.rollbackDataLoss === undefined
     ? undefined
     : assertNonNegativeInteger(evidence.rollbackDataLoss, 'upgradeEvidence.rollbackDataLoss')
@@ -379,18 +507,34 @@ export function upgradeOutcome(
     ? undefined
     : assertNonNegativeInteger(evidence.convergenceFailedNodes, 'upgradeEvidence.convergenceFailedNodes')
 
-  let allHaveClientContainers = results.length > 0
+  const groups = new Set<string>()
   let inferredDataLossFailures = 0
   let inferredConvergenceFailures = 0
 
   for (const entry of results) {
+    const code = checkedUpgradeCode(entry?.id)
+    if (pending.has(code)) throw new Error('Invalid upgrade matrix: repeated pending scenario')
     const { id, status } = entry
-    const code = id.split('-')[0]!
-    if (!/^U(0[1-9]|1[0-5])$/.test(code) || seen.has(code) || !status) {
+    if (seen.has(code) || typeof status !== 'string' || !status.trim()
+      || (entry.error !== undefined && typeof entry.error !== 'string')
+      || (entry.captureError !== undefined && typeof entry.captureError !== 'string')
+      || (entry.cleanupErrors !== undefined && !Array.isArray(entry.cleanupErrors))
+      || (status === 'passed' && (entry.error || entry.captureError || entry.cleanupErrors?.length))) {
       throw new Error(`Invalid upgrade matrix entry: ${id}`)
     }
+    if (expectedByCode && !expectedByCode.has(code)) {
+      throw new Error(`Invalid upgrade matrix entry: Unexpected upgrade matrix scenario not in authoritative list: ${id}`)
+    }
     seen.add(code)
-    if (status === 'passed') passed++
+    if (status === 'passed') {
+      const group = upgradeContainerGroup(expectedByCode?.get(code)?.requiresClientContainers === false || (!expectedByCode && code === 'U18'), entry)
+      if (group && !groups.has(group)) {
+        groups.add(group)
+        passed++
+      } else {
+        violations.push({ label: `${id} missing, invalid or duplicate container evidence` })
+      }
+    }
 
     if (entry.dataLossCount !== undefined) {
       const loss = assertNonNegativeInteger(entry.dataLossCount, `${id}.dataLossCount`)
@@ -405,43 +549,49 @@ export function upgradeOutcome(
       if (unconverged > 0) violations.push({ label: `${id} unconvergedNodes=${unconverged}`, ...(entry.error ? { detail: entry.error.slice(0, 500) } : {}) })
     }
 
-    const hasClientContainer = Array.isArray(entry.containers)
-      && entry.containers.some(name => typeof name === 'string' && /-client\d+$/.test(name))
-    if (!hasClientContainer) allHaveClientContainers = false
-
     if (status === 'failed' && typeof entry.error === 'string' && entry.error.trim()) {
       if (DATA_LOSS_ERROR_RE.test(entry.error)) {
+        if (entry.dataLossCount === 0) throw new Error('Invalid upgrade matrix: conflicting evidence counters')
         inferredDataLossFailures++
         violations.push({ label: `${id} data loss`, detail: entry.error.slice(0, 500) })
       }
       if (CONVERGENCE_ERROR_RE.test(entry.error)) {
+        if (entry.unconvergedNodes === 0) throw new Error('Invalid upgrade matrix: conflicting evidence counters')
         inferredConvergenceFailures++
         violations.push({ label: `${id} convergence failure`, detail: entry.error.slice(0, 500) })
       }
     }
   }
 
+  if (seen.size + notRunCount > denominator) throw new Error('Invalid upgrade matrix: excess scenario count')
+  if ((explicitSummaryLoss !== undefined && (explicitSummaryLoss < explicitLossTotal
+      || (explicitLossRows === seen.size && seen.size > 0 && explicitSummaryLoss !== explicitLossTotal)))
+    || (explicitSummaryUnconverged !== undefined && (explicitSummaryUnconverged < explicitUnconvergedTotal
+      || (explicitUnconvergedRows === seen.size && seen.size > 0 && explicitSummaryUnconverged !== explicitUnconvergedTotal)))
+    || (explicitSummaryLoss === 0 && inferredDataLossFailures > 0)
+    || (explicitSummaryUnconverged === 0 && inferredConvergenceFailures > 0)) {
+    throw new Error('Invalid upgrade matrix: conflicting evidence counters')
+  }
   if (!seen.size) return
   const item = definition('dfx-rel-01-container-upgrade-matrix')
   const passSpec = specOf(item, 'matrixPassRate')
+  const allExpectedPassed = seen.size === denominator && passed === denominator && notRunCount === 0
   const metrics: RunDfxMetricOutcome[] = [{
     key: passSpec.key,
     label: passSpec.label,
-    budget: displayBudget(passSpec).budget,
-    actual: `${Number((passed * 100 / 15).toFixed(2))}%（${passed}/15）`,
-    status: passed === 15 ? 'passed' : 'failed',
+    budget: `100%（${denominator}/${denominator}）`,
+    actual: `${Number((passed * 100 / denominator).toFixed(2))}%（${passed}/${denominator}）`,
+    status: allExpectedPassed ? 'passed' : 'failed',
   }]
-
-  const completePassingLabEvidence = allHaveClientContainers && seen.size === 15 && passed === 15 && (notRunCount ?? 0) === 0
 
   let rollbackDataLoss: number | undefined
   if (explicitSummaryLoss !== undefined) {
     rollbackDataLoss = explicitSummaryLoss
-  } else if (explicitLossTotal > 0 || (explicitLossRows === 15 && (notRunCount ?? 0) === 0)) {
+  } else if (explicitLossTotal > 0 || (explicitLossRows === denominator && notRunCount === 0)) {
     rollbackDataLoss = explicitLossTotal
   } else if (inferredDataLossFailures > 0) {
     rollbackDataLoss = inferredDataLossFailures
-  } else if (completePassingLabEvidence) {
+  } else if (allExpectedPassed) {
     rollbackDataLoss = 0
   }
 
@@ -452,11 +602,11 @@ export function upgradeOutcome(
   let convergenceFailedNodes: number | undefined
   if (explicitSummaryUnconverged !== undefined) {
     convergenceFailedNodes = explicitSummaryUnconverged
-  } else if (explicitUnconvergedTotal > 0 || (explicitUnconvergedRows === 15 && (notRunCount ?? 0) === 0)) {
+  } else if (explicitUnconvergedTotal > 0 || (explicitUnconvergedRows === denominator && notRunCount === 0)) {
     convergenceFailedNodes = explicitUnconvergedTotal
   } else if (inferredConvergenceFailures > 0) {
     convergenceFailedNodes = inferredConvergenceFailures
-  } else if (completePassingLabEvidence) {
+  } else if (allExpectedPassed) {
     convergenceFailedNodes = 0
   }
 
@@ -467,16 +617,17 @@ export function upgradeOutcome(
   return outcome(item, metrics, violations.length ? violations : undefined)
 }
 
-export function upgradeSummary(report: UpgradeLabReport, meta?: DfxReportMeta): DfxSummary {
-  if (!report || typeof report !== 'object' || report.schema !== 1 || !Array.isArray(report.results)) {
+export function upgradeSummary(report: UpgradeLabReport, meta?: DfxReportMeta, options?: UpgradeOutcomeOptions): DfxSummary {
+  if (!report || typeof report !== 'object' || report.schema !== 1 || !Array.isArray(report.results)
+    || (report.notRun !== undefined && !Array.isArray(report.notRun))) {
     throw new Error('Unsupported container upgrade lab report')
   }
   const evidence: UpgradeMatrixEvidence = {
-    ...(Array.isArray(report.notRun) ? { notRun: report.notRun.length } : {}),
-    ...(report.rollbackDataLoss !== undefined ? { rollbackDataLoss: report.rollbackDataLoss } : {}),
-    ...(report.convergenceFailedNodes !== undefined ? { convergenceFailedNodes: report.convergenceFailedNodes } : {}),
+    pending: report.notRun,
+    rollbackDataLoss: report.rollbackDataLoss,
+    convergenceFailedNodes: report.convergenceFailedNodes,
   }
-  const row = upgradeOutcome(report.results, evidence)
+  const row = upgradeOutcome(report.results, evidence, options)
   if (!row) throw new Error('Container upgrade lab report contains no scenario results')
   const startTimes = report.results.map(r => r.startedAt).filter((v): v is string => typeof v === 'string' && Number.isFinite(Date.parse(v)))
   const endTimes = report.results.map(r => r.finishedAt).filter((v): v is string => typeof v === 'string' && Number.isFinite(Date.parse(v)))

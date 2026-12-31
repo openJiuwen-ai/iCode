@@ -142,19 +142,18 @@ function versionUpgradePlan(input: Parameters<typeof analyzeDeploymentPlan>[0]):
       assertDeployableReleaseMetadata(release)
       if (roleOf(release) !== 'client') throw new Error(`eligible client upgrade release missing: ${id}`)
       if (baseline.platform && !clientReleaseSupportsPlatform(release, baseline.platform)) throw new Error(`client release does not support device platform: ${baseline.nodeId}/${id}`)
-      if (input.installedOnly && !installed.has(id)) throw new Error(`installed-only client batch cannot install new members: ${baseline.nodeId}/${id}`)
       const previous = installed.get(id)?.installation
-      if (input.mainRollout && previous && compareReleaseVersions(release.version, previous.version) < 0) throw new Error(`installed-only client batch cannot downgrade: ${baseline.nodeId}/${id} ${previous.version} -> ${release.version}`)
+      if (input.mainRollout && previous && compareReleaseVersions(release.version, previous.version) < 0) throw new Error(`MAIN client batch cannot downgrade: ${baseline.nodeId}/${id} ${previous.version} -> ${release.version}`)
       if (input.candidate) assertDeploymentCandidateRelease(input.candidate, release)
       targets.set(id, release)
     }
     if (input.allLatest) {
-      const ids = input.mainRolloutComponentIds ?? [...installed].filter(([, item]) => !input.installedOnly || item.installation.enabled).map(([id]) => id)
+      const ids = input.mainRolloutComponentIds ?? [...installed].filter(([, item]) => item.installation.enabled).map(([id]) => id)
       for (const id of ids) if (!input.candidate?.retirements?.some(item => item.componentId === id) && latest.has(id)) add(latest.get(id), id)
     }
     for (const target of [...input.targets, ...(input.hostTargets?.find(host => host.nodeId === baseline.nodeId)?.targets ?? [])]) add(exact.get(referenceKey(target)), target.componentId)
     for (const [id, release] of [...targets]) for (const dependency of release.dependencies ?? []) {
-      if (dependency.host === 'service' || targets.has(dependency.componentId) || installed.has(dependency.componentId)) continue
+      if (dependency.optional || dependency.host === 'service' || targets.has(dependency.componentId) || installed.has(dependency.componentId)) continue
       const eligible = input.releases.filter(candidate => candidate.componentId === dependency.componentId
         && roleOf(candidate) === 'client' && (!baseline.platform || clientReleaseSupportsPlatform(candidate, baseline.platform))
         && dependencySatisfied(candidate.version, dependency.range))
@@ -215,7 +214,6 @@ export function analyzeDeploymentPlan(input: {
   nodeIds: string[]
   targets: ReleaseReference[]
   allLatest?: boolean
-  installedOnly?: boolean
   action?: 'rollback'
   mainRollout?: boolean
   latestTargets?: string[]
@@ -234,11 +232,10 @@ export function analyzeDeploymentPlan(input: {
   if (!/^[a-f0-9]{64}$/.test(input.catalogRevision) || !input.createdBy || !Number.isFinite(Date.parse(input.createdAt))
     || !Number.isSafeInteger(input.prepareTimeoutMs) || input.prepareTimeoutMs < 0 || input.prepareTimeoutMs > 86_400_000) throw new Error('invalid deployment plan identity or deadline')
   if (input.action !== undefined && (input.action !== 'rollback' || input.scope !== 'server' || input.targets.length !== 1
-    || input.nodeIds.length || input.allLatest || input.installedOnly || input.pluginIds?.length || input.disableTargets?.length
+    || input.nodeIds.length || input.allLatest || input.pluginIds?.length || input.disableTargets?.length
     || input.hostTargets?.length || input.retirementTargets?.length)) throw new Error('invalid rollback deployment plan')
   if (input.scope !== undefined && !['client', 'server', 'all'].includes(input.scope)) throw new Error('invalid deployment scope')
   if (input.autoConfirmCore !== undefined && typeof input.autoConfirmCore !== 'boolean') throw new Error('invalid automatic Core confirmation')
-  if (input.installedOnly && ((!input.allLatest && !input.hostTargets?.length) || input.scope !== 'client' || !input.candidate)) throw new Error('installed-only requires a candidate-bound client batch')
   input = { ...input, baselines: structuredClone(input.baselines) }
   for (const target of input.retirementTargets ?? []) {
     if (input.retirementTargets!.filter(item => item.nodeId === target.nodeId).length !== 1 || !target.retirement || !input.candidate && !input.disableTargets?.length || target.nodeId !== 'server' && !input.nodeIds.includes(target.nodeId)) throw new Error('invalid retirement host')
@@ -249,12 +246,12 @@ export function analyzeDeploymentPlan(input: {
       const expected = target.retirement.installations[declaration.componentId]
       checkInstallation(expected ?? null)
       const recorded = baseline.components.find(item => item.release.componentId === declaration.componentId)
-      const measured = baseline.role === 'client' && (input.clientValidationMode === 'version' || input.disableTargets?.includes(declaration.componentId))
+      const measured = (baseline.role === 'client' && input.clientValidationMode === 'version' || input.disableTargets?.includes(declaration.componentId))
         ? baseline.isolated?.find(item => item.componentId === declaration.componentId)?.installed : undefined
       const actual = recorded?.installation ?? measured?.installation
       if (!expected?.enabled || !actual || actual.enabled !== expected.enabled || actual.version !== expected.version || actual.digest !== expected.digest || actual.artifactSha256 !== expected.artifactSha256
         || !recorded && (measured?.id !== declaration.componentId || measured.version !== actual.version)) throw new Error('retirement installation changed')
-      if (baseline.role === 'server') baseline.components = baseline.components.filter(item => item.release.componentId !== declaration.componentId)
+      if (baseline.role === 'server' && recorded) baseline.components = baseline.components.filter(item => item.release.componentId !== declaration.componentId)
       else if (recorded) actual.enabled = false
       else baseline.isolated = baseline.isolated!.filter(item => item.componentId !== declaration.componentId)
     }
@@ -271,7 +268,7 @@ export function analyzeDeploymentPlan(input: {
   const explicit = new Map(input.targets.map(ref => [ref.componentId, ref]))
   if (explicit.size !== input.targets.length || input.allLatest && input.targets.length) throw new Error('invalid or duplicate deployment targets')
   if (!input.allLatest && !input.targets.length && !input.retirementTargets?.length && !input.hostTargets?.some(host => host.targets.length) && !(input.pluginIds?.length && input.scope === 'server')) throw new Error('deployment targets are empty')
-  if (input.mainRolloutComponentIds !== undefined && (!input.allLatest || !input.installedOnly || input.scope !== 'client' || !input.mainRolloutComponentIds.length || new Set(input.mainRolloutComponentIds).size !== input.mainRolloutComponentIds.length)) throw new Error('invalid frozen MAIN installed roots')
+  if (input.mainRolloutComponentIds !== undefined && (!input.allLatest || input.scope !== 'client' || !input.mainRolloutComponentIds.length || new Set(input.mainRolloutComponentIds).size !== input.mainRolloutComponentIds.length)) throw new Error('invalid frozen MAIN installed roots')
   if (input.latestTargets !== undefined && (!input.allLatest || input.scope !== 'server' || !input.latestTargets.length || new Set(input.latestTargets).size !== input.latestTargets.length || input.latestTargets.some(id => !/^[a-z][a-z0-9-]{0,127}$/.test(id)))) throw new Error('invalid latest deployment roots')
   if (input.enableTargets !== undefined && (input.allLatest || input.scope !== 'server' && !input.pluginIds?.length || !input.enableTargets.length || new Set(input.enableTargets).size !== input.enableTargets.length || input.enableTargets.some(id => !explicit.has(id)))) throw new Error('invalid explicit activation targets')
   const perHost = new Map((input.hostTargets ?? []).map(host => [host.nodeId, new Map(host.targets.map(target => [target.componentId, target]))]))
@@ -339,7 +336,7 @@ export function analyzeDeploymentPlan(input: {
   if (input.allLatest) {
     for (const host of hosts.values()) if (host.role === 'server' ? input.scope !== 'client' : input.scope !== 'server' && input.nodeIds.includes(host.nodeId)) {
       if (skippedClients.has(host.nodeId)) continue
-      const targetIds = input.mainRolloutComponentIds ?? input.latestTargets ?? [...host.components.filter(item => !input.installedOnly || item.enabled).map(item => item.release.componentId), ...(baselines.get(host.nodeId)!.unrecorded ?? []).map(item => item.componentId)]
+      const targetIds = input.mainRolloutComponentIds ?? input.latestTargets ?? [...host.components.filter(item => (!input.mainRollout && !input.candidate) || item.enabled).map(item => item.release.componentId), ...(baselines.get(host.nodeId)!.unrecorded ?? []).map(item => item.componentId)]
       for (const id of targetIds) if (!input.candidate?.retirements?.some(item => item.componentId === id)) select(host.nodeId, chosen(id, host.nodeId))
     }
   } else for (const target of input.targets) {
@@ -583,10 +580,9 @@ export function analyzeDeploymentPlan(input: {
     }
     if (compatibilityWarnings.length) throw new Error('main candidate has incompatible clients')
   }
-  if (input.installedOnly && result.some(host => host.role === 'server' && host.components.some(item => item.change))) throw new Error('installed-only client batch cannot change shared services')
-  if (input.installedOnly) for (const host of result.filter(host => host.role === 'client')) for (const item of host.components) {
-    if (item.change && !item.baseline) throw new Error(`installed-only client batch cannot install new members: ${host.nodeId}/${item.release.componentId}`)
-    if (input.mainRollout && item.change && item.baseline && compareReleaseVersions(item.release.version, item.baseline.version) < 0) throw new Error(`installed-only client batch cannot downgrade: ${host.nodeId}/${item.release.componentId} ${item.baseline.version} -> ${item.release.version}`)
+  if (input.mainRollout && result.some(host => host.role === 'server' && host.components.some(item => item.change))) throw new Error('MAIN client batch cannot change shared services')
+  if (input.mainRollout) for (const host of result.filter(host => host.role === 'client')) for (const item of host.components) {
+    if (item.change && item.baseline && compareReleaseVersions(item.release.version, item.baseline.version) < 0) throw new Error(`MAIN client batch cannot downgrade: ${host.nodeId}/${item.release.componentId} ${item.baseline.version} -> ${item.release.version}`)
   }
   const content: Omit<FrozenDeploymentPlan, 'id'> = { schemaVersion: 2, ...(input.action ? { action: input.action } : {}), ...(input.candidate ? { candidateId: input.candidate.id } : {}), catalogRevision: input.catalogRevision, createdBy: input.createdBy, createdAt: input.createdAt,
     prepareDeadline: new Date(Date.parse(input.createdAt) + input.prepareTimeoutMs).toISOString(), hosts: result }

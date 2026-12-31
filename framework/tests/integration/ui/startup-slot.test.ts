@@ -1,12 +1,13 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { caseTest, checkpoint as assert } from '../../../../engineering/testing/flow-test.js'
-import { launchTestBrowser, assertLocatorText } from '../../../../engineering/testing/browser.js'
+import { launchTestBrowser, assertLocatorCount, assertLocatorText } from '../../../../engineering/testing/browser.js'
 import { once } from 'node:events'
 import { createServer, type ServerResponse } from 'node:http'
 import { startUiServer } from '../../../client/gateway/src/server.js'
 import { validateUiContribution } from '../../../client/ui/src/contracts/ui-contributions.js'
 import { isCurrentUiContribution, syncUiBundles } from '../../../client/ui/src/extension-runtime.js'
+import { CLIENT_TIMEOUT_MESSAGE, formatClientServiceError } from '../../../client/ui/src/client-service-error.js'
 import type { SlotContribution } from '../../../client/ui/src/contracts/slot-contribution.js'
 
 interface StartupPlugin { id: string; version: string; slots: SlotContribution[]; broken?: boolean; preemptive?: boolean; tracedFailure?: boolean }
@@ -436,4 +437,86 @@ caseTest('the startup gate suppresses client event banners while preserving real
     await f.page.getByRole('button', { name: '前置完成' }).click()
     await f.page.locator('.application-bar').waitFor()
   } finally { await f.close() }
+})
+
+caseTest('client service timeout errors localize into friendly Chinese guidance and recover automatically once Core responds', {
+  category: 'unit',
+  reason: 'Verifies timeout error formatting and a real Chromium recovery notice that never exposes raw signal timed out and clears automatically without manual reload.',
+  timeout: 30_000,
+}, async () => {
+  assert.equal(formatClientServiceError(new DOMException('signal timed out', 'TimeoutError')), CLIENT_TIMEOUT_MESSAGE)
+  assert.equal(formatClientServiceError(new Error('wrapper', { cause: new DOMException('The operation timed out.', 'TimeoutError') })), CLIENT_TIMEOUT_MESSAGE)
+  assert.equal(formatClientServiceError(new Error('Core request failed (503)')), 'Core request failed (503)')
+
+  const previousCredential = process.env.ICODE_LOCAL_CREDENTIAL
+  process.env.ICODE_LOCAL_CREDENTIAL = 'startup-timeout-ux-fixture'
+  let stallLocalState = true
+  const pendingLocalStateResponses = new Set<ServerResponse>()
+  const streams = new Set<ServerResponse>()
+  const core = createServer((request, response) => {
+    const url = new URL(request.url!, 'http://localhost')
+    if (url.pathname === '/api/bundles/events') {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.write('event: ready\ndata: {}\n\n')
+      streams.add(response)
+      response.once('close', () => streams.delete(response))
+      return
+    }
+    if (url.pathname === '/api/bundles/account-access/ui.js') {
+      response.writeHead(200, { 'content-type': 'text/javascript' })
+      response.end(`export const version='1'; export const uiApi='5';
+        export default function(_ctx, config) { config.register({ id: 'gate', slot: 'startup', title: '登录门' }); }
+        export function mount(container, context) { setTimeout(() => context.continue(), 0); return () => container.replaceChildren(); }`)
+      return
+    }
+    if (url.pathname === '/api/local-state') {
+      if (stallLocalState) {
+        pendingLocalStateResponses.add(response)
+        response.once('close', () => pendingLocalStateResponses.delete(response))
+        return
+      }
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ connected: true, components: [], updates: { items: [], requiresConfirmation: false } }))
+      return
+    }
+    const value = url.pathname === '/api/bundles/contributions'
+      ? { bundles: [{ id: 'account-access', version: '1', uiApi: '5', contributions: [{ id: 'gate', slot: 'startup', title: '登录门' }], module: '/api/bundles/account-access/ui.js?v=1' }] }
+      : url.pathname === '/api/extensions' ? { extensions: [] } : {}
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(value))
+  }).listen(0, '127.0.0.1')
+  await once(core, 'listening')
+  const daemon = createServer((request, response) => {
+    if (request.url === '/api/events') { response.writeHead(200, { 'content-type': 'text/event-stream' }); response.write(': ready\n\n'); return }
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ platform: { currentVersion: '1.0.0' }, status: 'running', liveness: { state: 'running' } }))
+  }).listen(0, '127.0.0.1')
+  await once(daemon, 'listening')
+  const gateway = startUiServer(0, `http://127.0.0.1:${(core.address() as { port: number }).port}`, {
+    daemonUrl: `http://127.0.0.1:${(daemon.address() as { port: number }).port}`,
+  })
+  await once(gateway, 'listening')
+  const browser = await launchTestBrowser()
+  try {
+    const context = await browser.newContext()
+    const page = await context.newPage()
+    page.setDefaultTimeout(15_000)
+    await page.addInitScript(() => {
+      const originalTimeout = AbortSignal.timeout.bind(AbortSignal)
+      AbortSignal.timeout = (ms: number) => originalTimeout(ms === 8_000 ? 250 : ms)
+    })
+    await page.goto(`http://127.0.0.1:${(gateway.address() as { port: number }).port}/`)
+    await page.locator('.application-bar').waitFor()
+    const notice = page.getByRole('alert').filter({ hasText: CLIENT_TIMEOUT_MESSAGE })
+    await notice.waitFor({ timeout: 10_000 })
+    await assertLocatorCount(page.getByText(/signal timed out/i), 0)
+    stallLocalState = false
+    for (const stalled of pendingLocalStateResponses) stalled.destroy()
+    await notice.waitFor({ state: 'hidden', timeout: 10_000 })
+    await context.close()
+  } finally {
+    for (const stalled of pendingLocalStateResponses) stalled.destroy()
+    for (const stream of streams) stream.end()
+    await browser.close()
+    await Promise.all([gateway, core, daemon].map(server => new Promise<void>(resolve => { server.close(() => resolve()); server.closeAllConnections() })))
+    if (previousCredential === undefined) delete process.env.ICODE_LOCAL_CREDENTIAL
+    else process.env.ICODE_LOCAL_CREDENTIAL = previousCredential
+  }
 })

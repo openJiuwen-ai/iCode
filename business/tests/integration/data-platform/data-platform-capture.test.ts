@@ -28,7 +28,7 @@ import { LocalSessionsCache } from '../../../../business/domain/data-platform/sr
 import { remoteEndpoint } from '../../../../business/domain/data-platform/src/client/status.js'
 import { matchSession, paginateSessions, storageWarning } from '../../../../business/domain/data-platform/src/client/session-filter.js'
 import { caseTest, checkpoint } from '../../../../engineering/testing/flow-test.js'
-import type { SessionImportProvenance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-provenance'
+import type { SessionImportProvenance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-baseline'
 import { receiverReportNativeFixture } from '../../support/data-platform/receiver-report-native.fixture.js'
 import { SharedSessionClient } from '../../../domain/data-platform/src/client/shared-session/client.js'
 import { sourceReadStats } from '../../../domain/data-platform/src/client/shared-session/file-export.js'

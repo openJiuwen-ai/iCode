@@ -122,7 +122,7 @@ export async function runMainClientPush(input: {
     const assertResult = (result: ClientRolloutResult) => {
       if (result?.productRelease?.id !== evidence.products.client?.id || !result || !/^[a-f0-9]{64}$/.test(result.deploymentId) || result.selectionId !== verified.selectionId || !sameIds(result.nodeIds, intent!.nodeIds)
         || !sameIds(result.validationNodeIds, intent!.membership.validationNodeIds) || !Array.isArray(result.devices) || !sameIds(result.devices.map(device => device.nodeId), intent!.nodeIds)
-        || !result.selection || !sameIds(result.selection.nodeIds, intent!.nodeIds) || result.selection.installedOnly !== true || result.selection.validation !== undefined
+        || !result.selection || !sameIds(result.selection.nodeIds, intent!.nodeIds) || result.selection.validation !== undefined
         || !/^[a-f0-9]{64}$/.test(result.selection.requestKey) || result.selection.requestExpiresAt !== intent!.request.expiresAt
         || !/^[a-f0-9]{64}$/.test(result.id) || result.started !== Boolean(result.authorizedAt)
         || !/^[a-f0-9]{64}$/.test(result.catalogRevision) || !/^[a-f0-9]{64}$/.test(result.releaseSnapshotId)

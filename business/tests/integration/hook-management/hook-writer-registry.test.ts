@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { caseTest, checkpoint as assert } from '../../../../engineering/testing/flow-test.js'
 import { checkedHookWriterEntries, checkedHookWriterEntriesRequest, checkedHookWriterPatch, checkedHookWriterReading, checkedHookWriterTarget, checkedHookWriterTargets, type HookWriterDescription, type HookWriterTarget } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-contract'
-import { HookWriterRegistry, remoteHookWriter, type HookWriter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-registry'
+import { HookWriterRegistry, remoteHookWriter, type HookWriter } from '../../../foundation/hook-management/src/client/native/hook-writer-registry.js'
 import { builtInWriters } from '../../../foundation/hook-management/src/client/native/writers.js'
 import { compositeIcodeWriter } from '../../../foundation/hook-management/src/client/native/declared-icode.js'
 import { bindingTarget, toNativeView } from '../../../foundation/hook-management/src/client/native/targets.js'
@@ -193,7 +193,7 @@ caseTest('the composite iCode writer serves probed bindings through the adapter 
     assert.equal(withDeclaration.length, 2)
     assert.equal(withDeclaration[0]!.version, '0.28.0', '探测绑定在前（消费方取第一个 iCode 目标时优先验证安装）')
     assert.deepEqual(withDeclaration[1], { tool: 'chrys', kind: 'hooks', label: 'iCode', version: 'declared', writable: true, binding: { entry: declaredRoot, target: declaredRoot, configRoot: declaredRoot } })
-    assert.equal((await writer.describe(declaredWritable)).uiBundleId, 'hook-management', '声明根的描述来自 hook-management 自己')
+    assert.equal((await writer.describe(declaredWritable)).uiBundleId, 'agent-adapter-icode', '声明根的描述经由 agent-adapter-icode 提供')
     const declaredReading = await writer.read(declaredWritable)
     assert.equal(declaredReading.path, join(declaredRoot, 'hooks/hooks.yaml'))
     assert.deepEqual(declaredReading.entries.map(item => item.id), ['user-hook'])

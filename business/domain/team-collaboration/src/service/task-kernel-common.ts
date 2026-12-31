@@ -2,7 +2,9 @@
 
 import { runSql, returnWrite, tableName, rowLock, jsonField } from './portable.js'
 import type { PluginDatabaseTransaction } from '@icode-teams/plugin-sdk/host'
-import { BLUEPRINT_OTHER_DOMAIN_KEY, BLUEPRINT_OTHER_DOMAIN_LABEL, hasProjectCapability, isProjectCapabilityKey, type ProjectAccess, type ProjectBlueprintRead } from '@icode-teams/plugin-sdk/foundation/workspace'
+import { BLUEPRINT_OTHER_DOMAIN_KEY, hasProjectCapability, isProjectCapabilityKey, type ProjectAccess, type ProjectBlueprintRead } from '@icode-teams/plugin-sdk/foundation/workspace'
+
+const BLUEPRINT_OTHER_DOMAIN_LABEL = '其他' as const
 import type { CallBusinessPlugin } from '@icode-teams/plugin-sdk/host'
 import { fail } from './store.js'
 import type { DeliverableWaiver, NodeDeliverableSpec, SourceMappingHints, TaskDefaultTemplateChange, TaskDeliveryDateState, TaskExternalSourceProjection, TaskListView, TaskPriority, TaskSortBy, TaskTemplateRef, TaskTrialBasis, TaskTypeConfiguration, TaskTypeConfigurationBasis } from '../../contracts/task-kernel.js'

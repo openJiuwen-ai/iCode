@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -237,7 +238,10 @@ def schedule(plan):
             if len(runners) != 1:
                 raise ValueError('Execution lane has inconsistent runners')
             runner = next(iter(runners))
-            functional_shards = PR_FUNCTIONAL_SHARDS if plan.get('gateScope') == 'pr' and not plan.get('full') else FUNCTIONAL_SHARDS
+            functional_shards = FUNCTIONAL_SHARDS
+            if platform == 'linux' and lane == 'functional' and plan.get('gateScope') == 'pr' and not plan.get('full'):
+                seconds = math.fsum(FUNCTIONAL_SECONDS.get(unit['key'], 10) for unit in units)
+                functional_shards = min(FUNCTIONAL_SHARDS, max(PR_FUNCTIONAL_SHARDS, math.ceil(seconds / 600)))
             groups = execution_groups(units, platform, lane, functional_shards=functional_shards)
             regular_count = (sum(1 for g in groups if g[0]['key'] not in PUBLIC_SELFTESTS)
                              if platform == 'linux' and lane == 'public'

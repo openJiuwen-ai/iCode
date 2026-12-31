@@ -64,7 +64,7 @@ async function fixture(server: ComponentState[], releases: ReleaseManifest[], op
     events.push(`apply-tool:${tool.platform}`)
     pushed.set(tool.platform, bytes)
   }
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state, dataDir, prepareTimeoutMs: 60_000,
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state, dataDir, prepareTimeoutMs: 60_000,
     offlineAfterMs: 60_000, now: () => Date.parse('2026-09-23T00:00:00.000Z'),
     observe: { event(name: string, attributes: typeof resources[number]) { if (name === 'resource.window') resources.push(attributes) } }, runAdvance: async () => {},
     allowAutoConfirmCore: false, catalog: async () => ({ revision: 'f'.repeat(64), releases, baselineReleases: releases }),

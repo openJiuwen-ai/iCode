@@ -3895,6 +3895,37 @@ caseTest('history projection matches full-history oracle across randomized out-o
   } finally { await rm(root, { recursive: true, force: true }) }
 })
 
+caseTest('dense history reads subdivide the source without changing the five minute ownership boundary', {
+  category: 'unit', reason: 'A raw query can exceed capacity even when the compacted history fits the pass.',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'history-dense-'))
+  const width = historyBucketMs['5m']
+  const nowMs = baseMs + 2 * width
+  const raw = [0, 1, 2].flatMap(i => businessRecords({
+    plan: 'dense-' + i, offsetMs: width / 2 + (i - 1) * 1000, trace: String(i + 1), span: String(i + 4), outcome: 'completed',
+  }))
+  const reads: number[] = []
+  const observation = windowedObservation({ raw }, { onReadWindow: window => {
+    const size = Date.parse(window.until!) - Date.parse(window.since!)
+    reads.push(size)
+    if (size > 90_000) throw new HttpError(422, 'dense source')
+  } })
+  const projection = await openFeatureHistoryProjection({
+    file: join(root, 'history.json'), observation, catalog, now: () => nowMs, visibleNodeIds: () => ['node-1'],
+    rawCoverage: () => ({ oldestAt: iso(baseMs), newestAt: iso(nowMs) }),
+    liveWindowMs: 2 * width, marginMs: 0, minRefreshIntervalMs: 0, observe: { event() {} },
+  })
+  try {
+    const result = await projection.query({ resolution: '5m', sinceMs: baseMs, untilMs: nowMs, nowMs })
+    assert.deepEqual(result.completeness.gaps, [])
+    assert.equal(result.rows.reduce((n, row) => n + row.outcomes.completed, 0), 3)
+    assert.ok(reads.includes(width) && reads.some(size => size <= 90_000))
+  } finally {
+    await projection.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 caseTest('history projection bounds retained records per pass, persists incremental progress and drains deferred backfill', {
   category: 'unit', reason: 'Bisecting over-budget chunks must not accumulate unbounded records in one pass; hitting the pass budget must persist closed buckets and defer the remaining range.',
 }, async () => {
@@ -3911,8 +3942,12 @@ caseTest('history projection bounds retained records per pass, persists incremen
       }))
     }
   }
+  const reads: Array<{ start: number; end: number }> = []
+  const observation = windowedObservation(rawRef, { onReadWindow: window => {
+    reads.push({ start: Date.parse(window.since!), end: Date.parse(window.until!) })
+  } })
   const options = {
-    file, observation: windowedObservation(rawRef), catalog, now: () => nowMs, visibleNodeIds: () => ['node-1'],
+    file, observation, catalog, now: () => nowMs, visibleNodeIds: () => ['node-1'],
     rawCoverage: () => ({ oldestAt: iso(baseMs), newestAt: iso(nowMs) }),
     liveWindowMs: 30 * 60 * 1000, marginMs: 5 * 60 * 1000, backfillSliceMs: 2 * 60 * 60 * 1000,
     minRefreshIntervalMs: 0, maxPassRecords: 24, observe: { event() {} },
@@ -3922,6 +3957,10 @@ caseTest('history projection bounds retained records per pass, persists incremen
     await projection.refresh({ force: true })
     const saved = checkedHistoryState(JSON.parse(await readFile(file, 'utf8')))
     const firstObserved = saved.tiers['5m'].reduce((sum, row) => sum + row.observed, 0)
+    assert.ok(reads.length > 0)
+    assert.equal(reads.some((range, i) => reads.slice(0, i).some(parent =>
+      parent.start <= range.start && parent.end >= range.end && parent.end - parent.start > range.end - range.start
+    )), false, 'pass pressure must not re-read subsets of an already loaded chunk')
     assert.ok(firstObserved > 0 && firstObserved < 32, `first pass persists incremental subset (observed=${firstObserved})`)
     assert.ok(saved.coverage.gaps.some(gap => gap.reason === 'backfill-pending'), 'deferred tail stays explicit as backfill-pending')
     assert.equal(saved.coverage.gaps.some(gap => gap.reason === 'read-budget'), false, 'deferral does not mark a permanent read-budget gap')

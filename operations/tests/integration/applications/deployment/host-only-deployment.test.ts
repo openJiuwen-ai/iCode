@@ -56,7 +56,7 @@ for (const selected of [['control-host'], ['business-host'], ['control-host', 'b
     observeService()
     const keys = ['ICODE_COMPONENT_VERSION', 'ICODE_COMPONENT_SHA256'] as const
     const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]))
-    const options = () => ({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), hostToken: 'host-token',
+    const options = () => ({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), hostToken: 'host-token',
       deploymentPrepareTimeoutMs: 0, businessRuntime: remote, ...archive.options })
     const setControlIdentity = () => Object.assign(process.env, { ICODE_COMPONENT_VERSION: installed.releases.control.version,
       ICODE_COMPONENT_SHA256: installed.releases.control.sha256 })

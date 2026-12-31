@@ -1,27 +1,24 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { showRemoteDiagnostics } from '@icode-teams/plugin-sdk/ui/agent'
+import { showRemoteDiagnostics } from '@icode-teams/internal-agent-adapter-ui'
 import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
-import { createFeedback } from '@icode-teams/plugin-sdk/ui/agent'
-import { attachConfigurationOperations } from '@icode-teams/plugin-sdk/ui/agent'
-import { shareConfigurationRequests } from '@icode-teams/plugin-sdk/ui/agent'
-import { pathTooltip } from '@icode-teams/plugin-sdk/ui/agent'
-import { readAttachments, isAttached, mountAttachmentChoices, confirmAttachment } from '@icode-teams/plugin-sdk/ui/agent'
+import { createFeedback, attachConfigurationOperations, pathTooltip, mountHookEntries } from '@icode-teams/internal-agent-adapter-ui'
+import { shareConfigurationRequests } from '@icode-teams/internal-agent-adapter-ui'
+import { readAttachments, isAttached, mountAttachmentChoices, confirmAttachment } from '@icode-teams/internal-agent-adapter-ui'
 import { codexConfigurationPort } from './configuration-port.js'
-import { mountHookEntries } from '@icode-teams/plugin-sdk/ui/agent'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SlotContribution } from '@icode-teams/plugin-sdk/ui'
 import { UI_API_VERSION, ui, uiIconSvg, confirmAction } from '@icode-teams/plugin-sdk/ui'
-import { AGENT_UI_API, type AgentUiAdapterContext, type AgentUiAdapter, type AgentCategory, type AgentCategorySummary } from '@icode-teams/plugin-sdk/ui/agent'
-import { mountAgentFiles, type NativeAgentEditorOptions } from '@icode-teams/plugin-sdk/ui/agent'
-import { nativeStartup, mountNativeSummary } from '@icode-teams/plugin-sdk/ui/agent'
+import { AGENT_UI_API, type AgentUiAdapterContext, type AgentUiAdapter, type AgentCategory, type AgentCategorySummary } from '@icode-teams/plugin-sdk/foundation/agent-runtime/ui-contract'
+import { mountAgentFiles, type NativeAgentEditorOptions } from '@icode-teams/internal-agent-adapter-ui'
+import { nativeStartup, mountNativeSummary } from '@icode-teams/internal-agent-adapter-ui'
 import { skillInventoryCounts } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-skills'
 import { codexCanConfigure, codexEngine } from '../../shared/codex-capabilities.js'
 import { routeConfiguration } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-routing'
-import { unverifiedVersionReadOnlyReason } from '@icode-teams/plugin-sdk/foundation/agent-runtime/verified-versions'
+import { unsupportedConfigurationCategoryMessage, unverifiedVersionReadOnlyReason } from '@icode-teams/internal-agent-adapter-ui/configuration-messages'
 import { isVerifiedCodexVersion } from '../../shared/verified-version.js'
-import { isPlainObject as object, parseAgentFile, patchAgentFile, validateAgentFile } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
-import type { CodexInstallation, CodexConfigurationSummary } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import { isPlainObject as object, parseAgentFile, patchAgentFile, validateAgentFile } from '@icode-teams/internal-agent-adapter-ui/agent-file-parse'
+import type { CodexInstallation, CodexConfigurationSummary } from '../../shared/protocol-contract.js'
 declare const BUNDLE_VERSION: string
 export const version=BUNDLE_VERSION
 export const uiApi=UI_API_VERSION
@@ -52,7 +49,7 @@ export function createAgentUi(context:AgentUiAdapterContext):AgentUiAdapter {
         if(port)attachConfigurationOperations(port,context.call)
         if(port&&item.configurationBinding?.state==='teams-only')port.target='Teams 配置目标 · 原生 App 目录未确认'
         const summaryPort=port?codexConfigurationPort(item.id,request,{...port.context!}):undefined
-        const categories:AgentCategorySummary[]=(['agent','model','skill','mcp','hook','plugin'] as AgentCategory[]).map(category=>{const route=port?routeConfiguration(port,category):undefined;const reason=route?route.kind==='empty'?route.reason:undefined:!codexCanConfigure(item)?item.capabilityLimit??'此安装未取得已核验引擎':!item.version?'未能核对 CLI 版本，请在实例管理中复核安装':category==='plugin'?'当前适配器没有已验证的原生配置接口':undefined
+        const categories:AgentCategorySummary[]=(['agent','model','skill','mcp','hook','plugin'] as AgentCategory[]).map(category=>{const route=port?routeConfiguration(port,category):undefined;const reason=route?route.kind==='empty'?route.reason??unsupportedConfigurationCategoryMessage:undefined:!codexCanConfigure(item)?item.capabilityLimit??'此安装未取得已核验引擎':!item.version?'未能核对 CLI 版本，请在实例管理中复核安装':category==='plugin'?'当前适配器没有已验证的原生配置接口':undefined
           return {category,label:category==='mcp'?'MCP':category[0].toUpperCase()+category.slice(1),description:category==='agent'?'角色与子智能体配置':category==='hook'?'原生事件、动作与信任状态 · 只读':['model','skill','mcp'].includes(category)?'正在读取原生配置…':'当前适配器不提供此原生配置',...(port&&route?.kind==='shared'&&!isVerifiedCodexVersion(codexEngine(item)?.version)?{readOnlyReason:unverifiedVersionReadOnlyReason}:{}),...(reason?{unavailableReason:reason}:{})}})
         const startup=await nativeStartup(context,'codex',item.id,'启动 Codex')
         let workingDirectory=startup.cwd,summaryEpoch=0

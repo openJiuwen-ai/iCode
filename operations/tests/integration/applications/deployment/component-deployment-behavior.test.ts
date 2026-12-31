@@ -403,7 +403,7 @@ caseTest('MAIN original client preview recovery permits unrelated publications w
     catalog.baselineReleases, undefined, undefined, { mainInstance: true, executionReleases: async () => catalog.releases,
       mainClientAdmission: async () => ({ candidate, accepted: true, validationNodeIds: [] }), catalog: async () => structuredClone(catalog) })
   try {
-    const preview = await controller.preview({ scope: 'client', nodeIds: ['ordinary'], targets: [], allLatest: true, installedOnly: true, mainRollout: true }, 'owner')
+    const preview = await controller.preview({ scope: 'client', nodeIds: ['ordinary'], targets: [], allLatest: true, mainRollout: true }, 'owner')
     checkpoint.ok(preview.plan)
     const stored = state.current.deploymentPreviews[0] as StoredDeploymentPreview
     delete stored.plan

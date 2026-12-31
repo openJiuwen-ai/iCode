@@ -33,7 +33,7 @@ export async function releaseControlFixture(flow: Flow) {
       version: release.version, hostApi: release.hostApi!, dependencies: [], publication: { source: release.source!, metadataSha256: sha256(description) } } })
     const catalog = await commitNpmReleaseCatalog(registry.config, { catalog: { schemaVersion: 2, revision: '0'.repeat(64),
       releases: { 'control-cli': { [release.version]: release } }, platform: {}, bootstrap: {}, features: {}, combinations: {} } })
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, host: '127.0.0.1', port: 0, dataFile: join(registry.root, 'control-state.json'), offlineAfterMs: 180_000 })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, host: '127.0.0.1', port: 0, dataFile: join(registry.root, 'control-state.json'), offlineAfterMs: 180_000 })
     const app = control
     const request = controlFlow(flow, () => app)
     const post = (value: unknown, token?: string): RequestInit => ({ method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(value) })

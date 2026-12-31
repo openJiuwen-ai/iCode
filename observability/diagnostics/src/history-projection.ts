@@ -1639,6 +1639,7 @@ export class FeatureHistoryProjection {
     const coverage: Interval[] = []
     const outcomes: IntervalReadOutcome[] = []
     let passBudgetExhausted = false
+    let subdivisionsLeft = 32
 
     for (const interval of pass) {
       if (this.closed) break
@@ -1659,10 +1660,10 @@ export class FeatureHistoryProjection {
         } else chunks.push(current)
       }
       walk({ start: rangeStart, end: rangeEnd })
-      const readChunk = async (chunk: Interval): Promise<void> => {
+      const readChunk = async (chunk: Interval, loaded?: readonly TelemetryRecord[]): Promise<void> => {
         if (this.closed || passBudgetExhausted) return
         try {
-          const found = await this.readRaw(chunk.start, chunk.end, visible, rootsByIdentity)
+          const found = loaded ?? await this.readRaw(chunk.start, chunk.end, visible, rootsByIdentity)
           const additions: Array<{ key: string; record: TelemetryRecord }> = []
           const chunkSeen = new Set<string>()
           let addedBytes = 0
@@ -1677,8 +1678,16 @@ export class FeatureHistoryProjection {
             if (chunk.end - chunk.start > baseWidthMs) {
               const split = chunk.start + Math.max(baseWidthMs, Math.floor((chunk.end - chunk.start) / 2 / baseWidthMs) * baseWidthMs)
               if (split > chunk.start && split < chunk.end) {
-                await readChunk({ start: chunk.start, end: split })
-                if (!this.closed && !passBudgetExhausted) await readChunk({ start: split, end: chunk.end })
+                const left: TelemetryRecord[] = []
+                const right: TelemetryRecord[] = []
+                for (const item of found) {
+                  const at = Date.parse(item.startedAt)
+                  if (!Number.isFinite(at)) throw new Error('Invalid history record start time')
+                  const target = at < split ? left : right
+                  target.push(item)
+                }
+                await readChunk({ start: chunk.start, end: split }, left)
+                if (!this.closed && !passBudgetExhausted) await readChunk({ start: split, end: chunk.end }, right)
                 return
               }
             }
@@ -1695,11 +1704,18 @@ export class FeatureHistoryProjection {
           if (chunk.end > maxCoveredEnd) maxCoveredEnd = chunk.end
         } catch (caught) {
           const reason = classifyReadFailure(caught)
-          if (reason === 'read-budget' && chunk.end - chunk.start > baseWidthMs) {
-            const split = chunk.start + Math.max(baseWidthMs, Math.floor((chunk.end - chunk.start) / 2 / baseWidthMs) * baseWidthMs)
+          const width = chunk.end - chunk.start
+          const dense = width <= baseWidthMs
+          if (!loaded && reason === 'read-budget' && (!dense || width >= 60_000 && subdivisionsLeft > 0)) {
+            if (dense) subdivisionsLeft--
+            const split = chunk.start + (dense ? Math.floor(width / 2) : Math.max(baseWidthMs, Math.floor(width / 2 / baseWidthMs) * baseWidthMs))
             if (split > chunk.start && split < chunk.end) {
+              const before = failed.length
               await readChunk({ start: chunk.start, end: split })
-              if (!this.closed && !passBudgetExhausted) await readChunk({ start: split, end: chunk.end })
+              if (!this.closed && !passBudgetExhausted && (!dense || failed.length === before)) {
+                await yieldEventLoop()
+                await readChunk({ start: split, end: chunk.end })
+              }
               return
             }
           }

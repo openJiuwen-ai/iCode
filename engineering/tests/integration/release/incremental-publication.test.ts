@@ -94,9 +94,11 @@ caseTest('first full release prepares and commits its complete publication batch
     for (const platform of clientBootstrapPlatforms) {
       const directory = join(bootstrapDirectory, platform)
       await mkdir(directory, { recursive: true })
-      for (const name of [platform === 'linux-x64' || platform === 'linux-arm64' ? 'app.tar.gz' : 'app.zip', platform === 'win32-x64' ? 'runtime.zip' : 'runtime.tar.gz', 'SHA256SUMS.txt']) {
-        await writeFile(join(directory, name), `${platform}/${name}`)
-      }
+      const runtime = join(directory, `node-v22.22.3-${platform.replace('win32', 'win')}`)
+      await mkdir(join(runtime, 'bin'), { recursive: true })
+      await writeFile(join(runtime, 'LICENSE'), 'Node.js license fixture')
+      await writeFile(join(runtime, platform === 'win32-x64' ? 'node.exe' : 'bin/node'), `${platform}/node`)
+      await writeFile(join(directory, platform.startsWith('linux-') ? 'app.tar.gz' : 'app.zip'), `${platform}/app`)
     }
     execFileSync('node', ['--import', 'tsx', 'engineering/release/bootstrap-manifest.ts', plan.deliveryVersion,
       bootstrapDirectory, 'dist/platform/bom.json'], { env: { ...env, ICODE_NODE_VERSION: '22.22.3' } })

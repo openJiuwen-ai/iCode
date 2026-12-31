@@ -130,7 +130,7 @@ flowTest('real Control, Business Host, Core, Gateway, CLI and browser complete a
 
   await controlReservation.release()
   const control = await createTeamsServer({
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     port: controlPort,
     dataFile: join(root, 'control.json'),
     releaseDir: join(root, 'releases'),

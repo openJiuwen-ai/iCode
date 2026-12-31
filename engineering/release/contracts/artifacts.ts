@@ -10,7 +10,7 @@ export interface NpmArtifactRef {
   description?: { sha256: string; size: number }
 }
 
-export interface FrozenNpmLock {
+export interface LegacyNpmLock {
   schemaVersion: 1
   host: 'core' | 'service'
   pnpmVersion: '11.19.0'

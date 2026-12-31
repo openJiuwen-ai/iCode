@@ -44,9 +44,7 @@ export function testDeploymentYaml(source: string, scope?: TestEditionScope, env
     try { input = load(source, { schema: JSON_SCHEMA }) as BusinessYaml } catch { throw new Error('invalid TEST deployment YAML') }
     const extensions = new Set(scope.components.flatMap(item => [item.pluginId, item.componentId]))
     if (input?.artifacts) delete input.artifacts.feeds
-    for (const key of ['defaults', 'disabled'] as const) {
-      if (Array.isArray(input?.plugins?.[key])) input.plugins[key] = input.plugins[key].filter(id => !extensions.has(id))
-    }
+    if (Array.isArray(input?.plugins?.disabled)) input.plugins.disabled = input.plugins.disabled.filter(id => !extensions.has(id))
     for (const values of [input?.plugins?.config, input?.plugins?.secrets, input?.storage?.bindings, input?.deployment?.targets]) {
       if (values && typeof values === 'object') for (const id of extensions) delete values[id]
     }

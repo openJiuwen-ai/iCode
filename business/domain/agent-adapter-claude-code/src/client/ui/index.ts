@@ -4,20 +4,13 @@ import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SlotContribution } from '@icode-teams/plugin-sdk/ui'
 import { UI_API_VERSION, ui } from '@icode-teams/plugin-sdk/ui'
-import { isAttached, mountAttachmentChoices, mountRemoval, readAttachments } from '@icode-teams/plugin-sdk/ui/agent'
-import { shareConfigurationRequests } from '@icode-teams/plugin-sdk/ui/agent'
+import { isAttached, mountAttachmentChoices, mountRemoval, readAttachments } from '@icode-teams/internal-agent-adapter-ui'
+import { shareConfigurationRequests } from '@icode-teams/internal-agent-adapter-ui'
 import type { AgentToolState } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
-import { unverifiedVersionReadOnlyReason } from '@icode-teams/plugin-sdk/foundation/agent-runtime/verified-versions'
+import { unverifiedVersionReadOnlyReason } from '@icode-teams/internal-agent-adapter-ui/configuration-messages'
 import { isVerifiedClaudeCodeVersion } from '../../shared/verified-version.js'
-import {
-  AGENT_UI_API,
-  agentCategories,
-  type AgentCategorySummary,
-  type AgentUiAdapter,
-  type AgentUiAdapterContext,
-  type AgentUiInstance,
-} from '@icode-teams/plugin-sdk/ui/agent'
-import { nativeStartup } from '@icode-teams/plugin-sdk/ui/agent'
+import { AGENT_UI_API, agentCategories, type AgentCategorySummary, type AgentUiAdapter, type AgentUiAdapterContext, type AgentUiInstance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/ui-contract'
+import { nativeStartup } from '@icode-teams/internal-agent-adapter-ui'
 import { claudeCodeAdapterId, claudeCodeToolType } from '../../contract.js'
 import type { ClaudeCodeConfiguration } from '../configuration-contract.js'
 import { claudeCodeConfigurationPort } from './configuration-port.js'

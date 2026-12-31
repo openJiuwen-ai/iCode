@@ -129,6 +129,7 @@
     "engineering/tests/integration/testing/test-resources.test.ts",
     "engineering/tests/unit/architecture/architecture-boundaries.test.ts",
     "engineering/tests/unit/architecture/layered-architecture.test.ts",
+    "engineering/tests/unit/architecture/sdk-contract-guards.test.ts",
     "engineering/tests/unit/architecture/stage2-guards.test.ts",
     "engineering/tests/unit/architecture/fallback-behavior.test.ts",
     "engineering/tests/unit/architecture/fallback-policy.test.ts",

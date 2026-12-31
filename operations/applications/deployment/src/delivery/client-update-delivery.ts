@@ -71,9 +71,21 @@ const targetIdentity = (row: Pick<StoredClientUpdate, 'id' | 'releaseSnapshotId'
   ...(row.executor ? { executor: row.executor } : {}),
   ...('productRelease' in row ? { productReleaseId: (row as StoredClientUpdate).productRelease?.id } : {}),
 })))
+function checkedStoredClientUpdateInput(raw: unknown): ClientUpdateInput {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && Object.hasOwn(raw, 'installedOnly')) {
+    const record = raw as Record<string, unknown>
+    if (typeof record.installedOnly !== 'boolean') throw new HttpError(400, 'invalid client update selection')
+    const { installedOnly: _legacyInstalledOnly, ...rest } = record
+    return checkedClientUpdateInput(rest)
+  }
+  return checkedClientUpdateInput(raw)
+}
 function checkedStoredUpdate(row: StoredClientUpdate): StoredClientUpdate {
   const hash = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
-  const input = checkedClientUpdateInput(row?.input)
+  const input = checkedStoredClientUpdateInput(row?.input)
+  if (row?.input && Object.hasOwn(row.input, 'installedOnly')) {
+    delete (row.input as unknown as Record<string, unknown>).installedOnly
+  }
   if (row.productRelease && (checkedReleaseCombination(row.productRelease).product?.role !== 'client' || row.productRelease.id !== input.productReleaseId)
     || input.productReleaseId && !row.productRelease) throw new Error('stored client product baseline differs from request')
   if (row.id !== sha256(Buffer.from(JSON.stringify({ clientUpdateRequest: input.requestKey }))) || !hash(row.releaseSnapshotId) || !hash(row.catalogRevision)
@@ -110,10 +122,10 @@ function checkedStoredUpdate(row: StoredClientUpdate): StoredClientUpdate {
 }
 export function checkedClientUpdateInput(raw: unknown): ClientUpdateInput {
   const input = raw as ClientUpdateInput
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['requestKey', 'requestExpiresAt', 'nodeIds', 'targets', 'validation', 'installedOnly', 'productReleaseId', 'testRetirements'].includes(key))
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !['requestKey', 'requestExpiresAt', 'nodeIds', 'targets', 'validation', 'productReleaseId', 'testRetirements'].includes(key))
     || input.productReleaseId !== undefined && !/^[a-f0-9]{64}$/.test(input.productReleaseId)
     || typeof input.requestKey !== 'string' || !/^[a-f0-9]{64}$/.test(input.requestKey) || typeof input.requestExpiresAt !== 'string' || !Number.isFinite(Date.parse(input.requestExpiresAt))
-    || input.validation !== undefined && input.validation !== true || input.installedOnly !== undefined && input.installedOnly !== true || !Array.isArray(input.nodeIds) || !input.nodeIds.length || input.nodeIds.length > 4096
+    || input.validation !== undefined && input.validation !== true || !Array.isArray(input.nodeIds) || !input.nodeIds.length || input.nodeIds.length > 4096
     || new Set(input.nodeIds).size !== input.nodeIds.length || input.nodeIds.some(id => typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id))
     || !Array.isArray(input.targets) || !input.targets.length || input.targets.length > 256 || new Set(input.targets.map(item => item?.componentId)).size !== input.targets.length
     || input.targets.some(item => !item || Object.keys(item).sort().join() !== 'componentId,version' || typeof item.componentId !== 'string' || !/^[a-z][a-z0-9-]{0,127}$/.test(item.componentId)
@@ -122,7 +134,7 @@ export function checkedClientUpdateInput(raw: unknown): ClientUpdateInput {
     let declarations: NonNullable<ClientUpdateInput['testRetirements']>
     try { declarations = checkedPluginRetirements(input.testRetirements, new Set(input.targets.map(target => target.componentId))) }
     catch (error) { throw new HttpError(400, error instanceof Error ? error.message : 'invalid TEST client retirements') }
-    if (!input.validation || input.installedOnly || !declarations.length || declarations.some(item => item.host !== 'core')) throw new HttpError(400, 'invalid dedicated TEST client retirements')
+    if (!input.validation || !declarations.length || declarations.some(item => item.host !== 'core')) throw new HttpError(400, 'invalid dedicated TEST client retirements')
   }
   return structuredClone(input)
 }
@@ -185,6 +197,7 @@ export function createClientUpdateDelivery(c: {
   publishArtifacts?(releases: ReleaseManifest[]): Promise<void>
   resolveArtifactUrls?(releases: ReleaseManifest[]): Promise<Record<string, string>>
   productRelease?(id: string): Promise<ProductRelease>
+  disabledComponentIds?(): readonly string[]
   archive: { read(id: string): Promise<StoredClientUpdate | undefined>; readTarget(targetId: string): Promise<StoredClientUpdate | undefined>; write(row: StoredClientUpdate): Promise<void> }
 }) {
   if (c.state.current.clientUpdates !== undefined && !Array.isArray(c.state.current.clientUpdates)
@@ -334,7 +347,7 @@ export function createClientUpdateDelivery(c: {
             return release ? { ...component, version: release.version, installation: { version: release.version, artifactSha256: release.sha256, enabled: true } } : component
           })
           for (const release of delivered.values()) if (!projected.some(component => component.id === release.componentId)) projected.push({ id: release.componentId, version: release.version, installation: { version: release.version, artifactSha256: release.sha256, enabled: true } })
-          const membership = productVersionState({ release: productRelease, deploymentId: id }, projected)
+          const membership = productVersionState({ release: productRelease, deploymentId: id }, projected, { disabledComponentIds: c.disabledComponentIds?.() })
           if (membership.status !== 'verified') host.error = `product baseline is incomplete: ${membership.differences.join(', ')}`
         }
       }
@@ -402,7 +415,7 @@ export function createClientUpdateDelivery(c: {
         if (!device.componentIds.length && !device.retirement) {
           if (!row.productRelease) continue
           const actual = c.state.current.nodes.find(node => node.id === device.nodeId)?.components ?? []
-          const membership = productVersionState({ release: row.productRelease, deploymentId: row.id }, actual)
+          const membership = productVersionState({ release: row.productRelease, deploymentId: row.id }, actual, { disabledComponentIds: c.disabledComponentIds?.() })
           if (membership.status !== 'verified') {
             device.rejected = `refusing empty target while device is not at target product baseline: ${membership.differences.join(', ')}`
             continue

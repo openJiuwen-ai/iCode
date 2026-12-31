@@ -6,7 +6,13 @@ import { join } from 'node:path'
 import { createHash, randomUUID, type Hash } from 'node:crypto'
 import { SessionJson } from './session-json.js'
 import { openSessionExportFile } from './session-export-file.js'
-import { sessionExportCapabilities as limits, type SessionExportPage, type SessionExportMetadata } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-export'
+import { SESSION_EXPORT_LIMITS, type SessionExportPage, type SessionExportMetadata } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-export'
+
+const limits = {
+  ...SESSION_EXPORT_LIMITS,
+  nativeImport: false,
+  format: 'icode-session-json',
+} as const
 
 interface Reading {
   owner: string; sessionId: string; expectedCheckpoint?: string; file?: FileHandle

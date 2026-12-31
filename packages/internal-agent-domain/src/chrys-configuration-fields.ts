@@ -2,7 +2,7 @@
 
 import { parseDocument, type ScalarTag } from 'yaml'
 import { loadChrysYaml } from './chrys-yaml.js'
-import { parseConfiguration, patchConfiguration, type NativeFormat } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-fields'
+import { parseConfiguration, patchConfiguration, type NativeFormat } from '@icode-teams/internal-agent-adapter-ui/configuration-fields'
 
 const scalarTags: ScalarTag[] = [
   { tag: 'tag:yaml.org,2002:bool', default: true, identify: value => typeof value === 'boolean', stringify: item => String(item.value), test: /^(?:yes|Yes|YES|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF)$/, resolve: value => loadChrysYaml(value) },

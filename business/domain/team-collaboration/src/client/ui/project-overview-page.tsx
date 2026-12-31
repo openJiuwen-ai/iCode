@@ -5,13 +5,13 @@ import { ExclamationCircleOutlined, FolderOutlined, InfoCircleOutlined } from '@
 import { Alert, Button, Empty, Tooltip } from 'antd'
 import type { UiMountContext } from '@icode-teams/plugin-sdk/ui'
 import {
-  projectOverviewCardCatalog,
-  resolveProjectOverviewCards,
+  isProjectOverviewCardId,
   type ProjectOverviewCardId,
   type ProjectOverviewConfig,
   type ProjectOverviewRegionInput,
   type ProjectOverviewRegionIntent,
 } from '@icode-teams/plugin-sdk/foundation/workspace'
+import { projectOverviewCardCatalog, resolveProjectOverviewCards } from './project-overview-catalog.js'
 import { Region } from '@icode-teams/plugin-sdk/ui/workspace'
 import type {
   ExperienceAiReadinessItem,
@@ -272,13 +272,24 @@ export function ProjectOverviewPage({
   const hasIncompleteChecklist = readinessItems.length > 0 && readinessItems.some(item => item.status !== 'ready')
   const showChecklist = input.access !== 'public' && hasIncompleteChecklist && !input.overviewConfig?.checklistDismissed
 
+  const overviewConfig = useMemo<ProjectOverviewConfig | undefined>(() => {
+    if (!input.overviewConfig) return undefined
+    const cards = input.overviewConfig.cards?.filter(
+      (entry): entry is { id: ProjectOverviewCardId; enabled: boolean } => isProjectOverviewCardId(entry.id),
+    )
+    return {
+      ...(input.overviewConfig.checklistDismissed !== undefined ? { checklistDismissed: input.overviewConfig.checklistDismissed } : {}),
+      ...(cards !== undefined ? { cards } : {}),
+    }
+  }, [input.overviewConfig])
+
   const resolvedCards = useMemo(
-    () => resolveProjectOverviewCards(input.overviewConfig, {
+    () => resolveProjectOverviewCards(overviewConfig, {
       access: input.access,
       hasBlueprint,
       availableRegions,
     }),
-    [input.overviewConfig, input.access, hasBlueprint, availableRegions],
+    [overviewConfig, input.access, hasBlueprint, availableRegions],
   )
 
   const summaryRead = useOverviewTaskSummary({
@@ -374,7 +385,7 @@ export function ProjectOverviewPage({
           items={readinessItems}
           canDismiss={input.access === 'owner'}
           onNavigate={page => navigate(page)}
-          onDismiss={() => saveConfig({ ...input.overviewConfig, checklistDismissed: true })}
+          onDismiss={() => saveConfig({ ...overviewConfig, checklistDismissed: true })}
         />
       )}
 
@@ -466,7 +477,7 @@ export function ProjectOverviewPage({
       {input.access === 'owner' && (
         <OverviewCustomizeDrawer
           open={customizeOpen}
-          config={input.overviewConfig}
+          config={overviewConfig}
           hasBlueprint={hasBlueprint}
           availableRegions={availableRegions}
           hasIncompleteChecklist={hasIncompleteChecklist}

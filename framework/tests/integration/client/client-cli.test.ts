@@ -388,6 +388,34 @@ caseTest('plugin CLI metadata fixes owner/action and validates write identity an
   checkpoint.throws(() => checkedCliContributions([{ ...contribution, effect: 'write', requiresRevision: true }]), /operation-id/)
   checkpoint.doesNotThrow(() => checkedCliContributions([{ ...contribution, effect: 'write' }]))
   checkpoint.throws(() => checkedCliContributions([{ ...contribution, definition: { ...contribution.definition, path: ['start'] } }]), /Reserved/)
+
+  const { pluginCliInventory } = await import('../../../client/plugins/src/cli-commands.js')
+  const secondManifest = {
+    id: 'other-owner',
+    version: '2.0.0',
+    business: 'business.js',
+    hostApi: '5',
+    cliCommands: [contribution],
+  }
+  checkpoint.throws(
+    () => pluginCliInventory([manifest, secondManifest]),
+    /conflicting CLI command: collaboration context get \(sample-owner@1\.0\.0 vs other-owner@2\.0\.0\)/,
+  )
+  const prefixManifest = {
+    id: 'prefix-owner',
+    version: '3.0.0',
+    business: 'business.js',
+    hostApi: '5',
+    cliCommands: [{
+      ...contribution,
+      id: 'context-parent',
+      definition: { ...contribution.definition, path: ['collaboration', 'context'] },
+    }],
+  }
+  checkpoint.throws(
+    () => pluginCliInventory([manifest, prefixManifest]),
+    /conflicting CLI command: collaboration context \(conflicts with collaboration context get: sample-owner@1\.0\.0 vs prefix-owner@3\.0\.0\)/,
+  )
 })
 
 caseTest('real Core routes only declared plugin CLI commands behind the local credential', { category: 'unit', reason: 'Exercises native plugin loading and the actual bound CLI subprocess/public HTTP transport with production-scale scoped action documentation; business authorization remains in its owner.', timeout: 60_000 }, async () => {

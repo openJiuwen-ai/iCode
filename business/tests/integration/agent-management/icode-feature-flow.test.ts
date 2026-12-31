@@ -164,7 +164,7 @@ flowTest('user-triggered iCode upgrade crosses real client, Control and service 
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined
   let core: Awaited<ReturnType<typeof startCore>> | undefined
   try {
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), businessToken: 'business-token' })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), businessToken: 'business-token' })
     const post = <T>(path: string, body: unknown, credential?: string) => requestJson<T>(`${control!.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...(credential ? { authorization: `Bearer ${credential}` } : {}) }, body: JSON.stringify(body) })
     const session = await post<Session>('/api/admin/bootstrap', { username: 'chrys-flow-owner', password: 'correct-horse-password' })
     const node = await post<NodeRegistration>('/api/nodes/register', { hostname: 'chrys-flow-node', platform: process.platform }, session.accessToken)
@@ -173,7 +173,7 @@ flowTest('user-triggered iCode upgrade crosses real client, Control and service 
     business = await createBusinessHost({ dataDir: join(root, 'business'), token: 'business-token', callToken: 'business-call-token', authorizerComponentId: 'account-access-server', pg: testPgOptions(), controlUrl: control.url })
     const controlPort = Number(new URL(control.url).port)
     await control.close()
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, port: controlPort, dataFile: join(root, 'control.json'), businessUrl: business.url, businessToken: 'business-token' })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, port: controlPort, dataFile: join(root, 'control.json'), businessUrl: business.url, businessToken: 'business-token' })
     const applyServer = async (componentId: string, artifactFile: string) => {
       const bytes = await readFile(artifactFile)
       const parsed = JSON.parse(bytes.toString()) as { version: string; hostApi: string }
@@ -377,7 +377,7 @@ flowTest('user-triggered iCode upgrade works end-to-end against an intranet stat
     let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined
     let core: Awaited<ReturnType<typeof startCore>> | undefined
     try {
-      control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), businessToken: 'business-token' })
+      control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), businessToken: 'business-token' })
       const post = <T>(path: string, body: unknown, credential?: string) => requestJson<T>(`${control!.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...(credential ? { authorization: `Bearer ${credential}` } : {}) }, body: JSON.stringify(body) })
       const session = await post<Session>('/api/admin/bootstrap', { username: 'static-flow-owner', password: 'correct-horse-password' })
       const node = await post<NodeRegistration>('/api/nodes/register', { hostname: 'static-flow-node', platform: process.platform }, session.accessToken)
@@ -386,7 +386,7 @@ flowTest('user-triggered iCode upgrade works end-to-end against an intranet stat
       business = await createBusinessHost({ dataDir: join(root, 'business'), token: 'business-token', callToken: 'business-call-token', authorizerComponentId: 'account-access-server', pg: testPgOptions(), controlUrl: control.url })
       const controlPort = Number(new URL(control.url).port)
       await control.close()
-      control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, port: controlPort, dataFile: join(root, 'control.json'), businessUrl: business.url, businessToken: 'business-token' })
+      control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, port: controlPort, dataFile: join(root, 'control.json'), businessUrl: business.url, businessToken: 'business-token' })
       const applyServer = async (componentId: string, artifactFile: string) => {
         const bytes = await readFile(artifactFile)
         const parsed = JSON.parse(bytes.toString()) as { version: string; hostApi: string }

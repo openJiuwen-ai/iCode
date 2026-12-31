@@ -22,7 +22,7 @@ caseTest('Control keeps queryable evidence for failed and disconnected managemen
   const records: TelemetryRecord[] = []
   const unexpected = async (): Promise<never> => { throw new Error('unexpected Business Host operation') }
   const app = await createTeamsServer({
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     dataFile: join(root, 'state.json'),
     recordTelemetry: record => records.push(record),
     businessRuntime: {
@@ -103,7 +103,7 @@ caseTest('Control keeps queryable evidence for failed and disconnected managemen
 flowTest('server queries trace evidence and audits allowlisted node operations', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-observe-'))
   const dataFile = join(root, 'state.json')
-  let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+  let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
   const post = <T>(path: string, body: unknown, credential?: string) => requestJson<T>(`${app.url}${path}`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...(credential ? { authorization: `Bearer ${credential}` } : {}) }, body: JSON.stringify(body),
   })
@@ -369,7 +369,7 @@ flowTest('server queries trace evidence and audits allowlisted node operations',
     })
     await app.close()
     await rm(join(root, 'logs'), { recursive: true, force: true })
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
     const restored = await requestJson<OperationState[]>(`${app.url}/api/operations`, { headers: { authorization: `Bearer ${session.accessToken}` } })
     await http.request('/api/evidence/operations?operationId=unfinished', { headers: { authorization: `Bearer ${session.accessToken}` } }, { status: 200 }, async (checkpoint: Assertions, response) => {
       checkpoint.equal(restored.find(value => value.id === operation.id)?.status, 'succeeded', 'audit state must survive ordinary log loss')

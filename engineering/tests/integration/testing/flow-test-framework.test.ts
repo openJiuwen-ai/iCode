@@ -656,3 +656,75 @@ test('static port TOCTOU guard blocks new probe-and-close freePort helpers while
   assert.deepEqual(inspectFlowSource('business/tests/unit/new-port.test.ts', wrap(refusedPortFixture)), [])
   assert.ok(inspectFlowSource('observability/tests/integration/telemetry/trace-flow.test.ts', wrap(naiveFreePort)).some(e => e.includes('avoid probe-and-close ephemeral port helpers')))
 })
+
+test('Runner propagates stable caseId into ICODE_TEST_RESULTS and rejects duplicate or invalid caseId and quality metadata', {
+  category: 'harness',
+  reason: 'Verifies end-to-end caseId persistence through flow-test registration and test-reporter into ICODE_TEST_RESULTS JSON while failing fast on duplicate caseIds or invalid quality descriptors.',
+}, () => {
+  const directory = mkdtempSync(join(root, 'engineering/tests/.case-id-contract-'))
+  const api = pathToFileURL(join(root, 'engineering/testing/flow-test.ts')).href
+  try {
+    const validFile = join(directory, 'valid.test.ts')
+    const validOutput = join(directory, 'valid-result.json')
+    const records = fixture().records
+    writeFileSync(validFile, [
+      `import { caseTest, flowTest } from ${JSON.stringify(api)};`,
+      `caseTest('tagged unit case', {`,
+      `  category: 'unit',`,
+      `  reason: 'fixture',`,
+      `  caseId: 'dlv-fixture-unit-case',`,
+      `  quality: { title: 'Unit fixture', summary: 'Verifies caseId propagation', domainKey: 'eng-testing', relatedDomainKeys: ['eng-release'], flowRefs: [{ flowKey: 'product-release-delivery', stepKey: 'package-prepare' }], actors: ['system'], steps: ['run fixture'] },`,
+      `}, () => {});`,
+      `caseTest('untagged unit case', { category: 'unit', reason: 'fixture' }, () => {});`,
+      `flowTest('tagged business flow', {`,
+      `  category: 'business',`,
+      `  caseId: 'dlv-fixture-flow-case',`,
+      `  quality: { title: 'Flow fixture', summary: 'Verifies flow caseId propagation', domainKey: 'eng-testing', steps: ['verify flow'] },`,
+      `}, async flow => {`,
+      `  const op = flow.operation({ name: 'work', componentId: 'test', terminal: 'ok', operationId: () => 'op-1', read: () => ${JSON.stringify(records)}, checkpoints: { done: { event: 'phase.done' } } });`,
+      `  await op.checkpoint('done', check => { check.equal(1, 1) });`,
+      `});`,
+    ].join('\n'))
+    const validRun = spawnSync(process.execPath, [join(root, 'engineering/testing/run-tests.mjs'), validFile], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, ICODE_TEST_RESULTS: validOutput },
+    })
+    assert.equal(validRun.status, 0, validRun.stdout + validRun.stderr)
+    const report = JSON.parse(readFileSync(validOutput, 'utf8'))
+    assert.equal(report.files.length, 1)
+    const byName = new Map<string, any>(report.files[0].scenarios.map((row: any) => [row.name, row]))
+    assert.equal(byName.get('tagged unit case')?.caseId, 'dlv-fixture-unit-case')
+    assert.equal(byName.get('tagged business flow')?.caseId, 'dlv-fixture-flow-case')
+    assert.equal(Object.hasOwn(byName.get('untagged unit case'), 'caseId'), false)
+
+    for (const [label, snippet, pattern] of [
+      [
+        'duplicate-case-id',
+        `import { caseTest } from ${JSON.stringify(api)}; caseTest('a', { category: 'unit', reason: 'r', caseId: 'dup-id' }, () => {}); caseTest('b', { category: 'unit', reason: 'r', caseId: 'dup-id' }, () => {});`,
+        /duplicate categorized scenario caseId/,
+      ],
+      [
+        'invalid-case-id',
+        `import { caseTest } from ${JSON.stringify(api)}; caseTest('bad', { category: 'unit', reason: 'r', caseId: '  ' }, () => {});`,
+        /invalid categorized scenario caseId/,
+      ],
+      [
+        'repeat-related-domain',
+        `import { caseTest } from ${JSON.stringify(api)}; caseTest('bad-q', { category: 'unit', reason: 'r', caseId: 'q-id', quality: { title: 't', summary: 's', domainKey: 'eng-testing', relatedDomainKeys: ['eng-testing'], steps: ['s'] } }, () => {});`,
+        /relatedDomainKeys must be unique and not repeat domainKey/,
+      ],
+    ] as const) {
+      const badFile = join(directory, `${label}.test.ts`)
+      writeFileSync(badFile, snippet)
+      const badRun = spawnSync(process.execPath, [join(root, 'engineering/testing/run-tests.mjs'), badFile], {
+        cwd: root,
+        encoding: 'utf8',
+      })
+      assert.notEqual(badRun.status, 0, label)
+      assert.match(badRun.stdout + badRun.stderr, pattern, label)
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})

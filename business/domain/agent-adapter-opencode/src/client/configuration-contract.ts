@@ -1,10 +1,10 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import type { CodeHook } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-code'
+import type { CodeHook } from '@icode-teams/internal-agent-adapter-ui/hook-code'
 import { parse as jsonc, type ParseError } from 'jsonc-parser'
 import { load } from 'js-yaml'
-import { isPlainObject as object } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
-import type { AgentFileDocument } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-file-contract'
+import { isPlainObject as object } from '@icode-teams/internal-agent-adapter-ui/agent-file-parse'
+import type { AgentFileDocument } from '@icode-teams/internal-agent-adapter-ui/agent-file-contract'
 import { isOpenCodeV1Version, isVerifiedOpenCodeVersion } from '../shared/verified-version.js'
 export type OpenCodeCategory = 'model' | 'skill' | 'mcp' | 'plugin'
 export const openCodeCategories: OpenCodeCategory[] = ['model', 'skill', 'mcp', 'plugin']

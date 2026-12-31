@@ -392,7 +392,6 @@ export function createSshStdioTransport(
       }
       if (!child.stdin.destroyed) child.stdin.destroy()
       if (!child.stdout.destroyed) child.stdout.destroy()
-      if (!child.stderr.destroyed) child.stderr.destroy()
       callback(error)
     },
   })
@@ -472,6 +471,9 @@ export function createSshStdioTransport(
       } finally {
         if (killTimer) clearTimeout(killTimer)
         if (hardKillTimer) clearTimeout(hardKillTimer)
+      }
+      if (!child.stderr.destroyed) {
+        child.stderr.destroy()
       }
       if (!stream.destroyed) {
         stream.destroy()

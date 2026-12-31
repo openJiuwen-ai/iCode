@@ -11,7 +11,11 @@ export function pluginCliInventory(manifests: Iterable<FeatureBundleManifest>): 
   const registry = new CliRegistry()
   const commands: PluginCliCommand[] = []
   for (const manifest of manifests) for (const contribution of checkedCliContributions(manifest.cliCommands)) {
-    registry.register({ definition: contribution.definition, execute: async () => ({ exitCode: 0, value: null }) })
+    registry.register({
+      definition: contribution.definition,
+      owner: { componentId: manifest.id, version: manifest.version, effect: contribution.effect },
+      execute: async () => ({ exitCode: 0, value: null }),
+    })
     commands.push({ ...contribution, componentId: manifest.id, componentVersion: manifest.version })
   }
   return commands

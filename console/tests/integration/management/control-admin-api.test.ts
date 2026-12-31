@@ -147,10 +147,10 @@ caseTest('Control product previews pass the real HTTP selection contract with ex
   checkpoint.deepEqual(serverResult.value, { id: 'a'.repeat(64), selection: serverSelection })
   checkpoint.deepEqual(serverSelections, [serverSelection])
   await checkpoint.rejects(requestJson(new URL('/api/deployments/preview', origin).href, json({ ...serverSelection, installedOnly: true })), error => error instanceof HttpResponseError && error.responseStatus === 400)
-  checkpoint.equal(serverSelections.length, 1, 'invalid installed-only server selection must still be rejected before application dispatch')
+  checkpoint.equal(serverSelections.length, 1, 'removed installedOnly field must still be rejected before application dispatch')
   const clientResult = await cli.run(['deployments', 'product-client-preview', '--version', '1.1.34', '--clients', 'n1,n2', ...identity], 'icode-teams-control')
   const clientSelection = { nodeIds: ['n1', 'n2'], targets: products.client.members.map(({ componentId, version }) => ({ componentId, version })),
-    productReleaseId: products.client.id, installedOnly: true, requestKey, requestExpiresAt }
+    productReleaseId: products.client.id, requestKey, requestExpiresAt }
   checkpoint.equal(clientResult.exitCode, 0)
   checkpoint.deepEqual(clientResult.value, { id: 'b'.repeat(64), selection: clientSelection })
   checkpoint.deepEqual(clientSelections, [clientSelection])
@@ -180,6 +180,7 @@ caseTest('Control CLI keeps passwords out of argv and reports partial and timeou
     if (request.url === '/api/deployments/preview') return response.end(JSON.stringify({ id: 'preview' }))
     if (request.url === `/api/deployments/${'a'.repeat(64)}/start`) return response.end(JSON.stringify({ id: 'started' }))
     if (request.url?.endsWith('/reconcile-error')) return response.end(body)
+    if (request.url === '/api/deployments/reconcile-legacy-client') return response.end(body)
     response.writeHead(404).end(JSON.stringify({ error: 'not found' }))
   }).listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -224,6 +225,8 @@ caseTest('Control CLI keeps passwords out of argv and reports partial and timeou
   const reconciled = await run(['deployments', 'reconcile-error', '--id', 'a'.repeat(64), '--target', 'server', '--preparation-id', 'b'.repeat(64),
     '--reason', 'verified receipt and healthy current versions', '--json'])
   checkpoint.deepEqual(JSON.parse(reconciled.stdout), { targetNodeId: 'server', preparationId: 'b'.repeat(64), reason: 'verified receipt and healthy current versions' })
+  const legacyReconciled = await run(['deployments', 'reconcile-legacy-client', '--client', 'node-1', '--reason', 'client migrated to protocol 1', '--json'])
+  checkpoint.deepEqual(JSON.parse(legacyReconciled.stdout), { nodeId: 'node-1', reason: 'client migrated to protocol 1' })
   await checkpoint.rejects(run(['deployments', 'wait', '--id', 'missing', '--timeout', '0', '--json']), error => {
     const value = error as { code: number; stdout: string }
     checkpoint.equal(value.code, 4)
@@ -272,7 +275,7 @@ flowTest('production Control rejects unattended Core confirmation before creatin
   addCleanup(() => rm(root, { recursive: true, force: true }))
   const promoted = await promotedCatalog(root, { schemaVersion: 2, revision: '0'.repeat(64), releases: { 'client-core': { '1.0.0': { componentId: 'client-core', version: '1.0.0', hostApi: 'component-v1', type: 'platform', artifact: 'artifact.json', sha256: 'a'.repeat(64) } } }, platform: {}, bootstrap: {}, features: {}, combinations: {} }, { 'client-core': '1.0.0' })
   addCleanup(() => promoted.close())
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), deploymentEnvironment: 'prod', ...promoted.options })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), deploymentEnvironment: 'prod', ...promoted.options })
   addCleanup(() => app.close())
   const request = controlFlow(flow, () => app)
   const session = await request.request('/api/admin/bootstrap', json({ username: 'prod-owner', password: 'correct-horse-password' }), { status: 201 }, async (assert: Assertions, response) => {
@@ -321,7 +324,7 @@ flowTest('administrator automation tokens drive idempotent best-effort operation
   const addCleanup = registerCleanup(test)
   const root = await mkdtemp(join(tmpdir(), 'icode-control-admin-api-'))
   addCleanup(() => rm(root, { recursive: true, force: true }))
-  let app: TeamsServer | undefined = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json') })
+  let app: TeamsServer | undefined = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json') })
   addCleanup(() => app?.close())
   const request = controlFlow(flow, () => app!)
 
@@ -392,7 +395,7 @@ flowTest('administrator automation tokens drive idempotent best-effort operation
   const snapshot = JSON.parse(persisted)
   snapshot.users[0].role = 'user'
   await writeFile(join(root, 'control.json'), JSON.stringify(snapshot))
-  app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json') })
+  app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json') })
   const restarted = controlFlow(flow, () => app!)
   await restarted.request('/api/operations', { headers: { authorization: `Bearer ${linked.token}` } }, { status: 401 }, async (assert: Assertions, response) => {
     assert.match(String((await response.json() as { error: string }).error), /unauthorized/)
@@ -547,7 +550,7 @@ caseTest('MAIN publication queries preserve explicit candidate admission and all
       const dataFile = join(root, candidateFile ? 'bound.json' : 'unbound.json')
       const app = await createTeamsServer({ ...promoted.options, deploymentEnvironment: 'test',
         deploymentPolicy: { purpose: 'main', ...(candidateFile ? { candidateFile } : {}) },
-        dataFile, environmentPlugins: { defaults: [], disabled: [], config: {} },
+        dataFile, environmentPlugins: { disabled: [], config: {} },
         initialAdmin: { username: 'owner', password: 'fixture-owner-password' }, observationEnabled: true, recordTelemetry: record => records.push(record),
         artifactArchiveDir: join(root, 'archive'), artifactArchiveOrigin: 'http://127.0.0.1:45912', artifactArchiveSigningKey: 'a'.repeat(43),
         businessRuntime: { ...businessRuntimeIdentity('1.0.0', businessSha), health: async () => ({ ok: true, pg: { reachable: true } }) },
@@ -627,7 +630,7 @@ caseTest('Control CLI telemetry list routes windowed/status queries to /api/tele
   checkpoint.equal(requests[0], 'GET /api/telemetry?nodeId=node-1')
   checkpoint.equal(requests[1], 'GET /api/telemetry/query?since=2026-10-08T00%3A00%3A00Z&until=2026-10-10T00%3A00%3A00Z&status=error&limit=50')
 
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json') })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json') })
   try {
     const health = await (await fetch(`${app.url}/health`)).json() as { ok: boolean; observationArchive?: { enabled: boolean; maxBytes: number; retentionHours: number; errorsRetentionHours: number } }
     checkpoint.equal(health.ok, true)
@@ -645,7 +648,7 @@ caseTest('Control /api/server-diagnostics reports unconfigured vs proxied Busine
   const addCleanup = registerCleanup(test)
   const root = await mkdtemp(join(tmpdir(), 'control-server-diag-'))
   addCleanup(() => rm(root, { recursive: true, force: true }))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json') })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json') })
   try {
     const session = await (await fetch(`${app.url}/api/admin/bootstrap`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -671,7 +674,7 @@ caseTest('Control /api/server-diagnostics reports unconfigured vs proxied Busine
   addCleanup(() => new Promise<void>(resolve => mockBiz.close(() => resolve())))
   const bizPort = (mockBiz.address() as { port: number }).port
   const appWithBiz = await createTeamsServer({
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     dataFile: join(root, 'control-biz.json'),
     businessUrl: `http://127.0.0.1:${bizPort}`,
     businessToken: 'biz-token',
@@ -747,7 +750,7 @@ caseTest('Control P1 CLI diagnostics commands, runtime health, and operation-id 
   addCleanup(() => new Promise<void>(resolve => mockBiz.close(() => resolve())))
   const bizPort = (mockBiz.address() as { port: number }).port
   const app = await createTeamsServer({
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     dataFile: join(root, 'control-p1.json'),
     businessUrl: `http://127.0.0.1:${bizPort}`,
     businessToken: 'biz-token',
@@ -786,7 +789,7 @@ caseTest('scoped automation tokens enforce permissions/environments/groups/expir
   addCleanup(() => rm(root, { recursive: true, force: true }))
   const dataFile = join(root, 'control.json')
   let app: TeamsServer | undefined = await createTeamsServer({
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     deploymentEnvironment: 'test',
     dataFile,
   })
@@ -923,7 +926,7 @@ caseTest('scoped automation tokens enforce permissions/environments/groups/expir
   persisted.automationTokens[0]!.scope = { permissions: [] }
   await writeFile(dataFile, JSON.stringify(persisted))
   await checkpoint.rejects(
-    createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, deploymentEnvironment: 'test', dataFile }),
+    createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, deploymentEnvironment: 'test', dataFile }),
     /automation token scope permissions/,
   )
 

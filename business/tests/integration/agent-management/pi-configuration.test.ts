@@ -7,7 +7,7 @@ import { caseTest, checkpoint as assert } from '../../../../engineering/testing/
 import { waitFor } from '../../../../engineering/testing/async.js'
 import { readPiConfiguration } from '../../../domain/agent-adapter-pi/src/client/configuration.js'
 import { piConfigurationSources } from '../../../domain/agent-adapter-pi/src/client/configuration-files.js'
-import { checkedCommand } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import { checkedPiCommand as checkedCommand } from '../../../domain/agent-adapter-pi/src/shared/protocol-contract.js'
 import { AgentEnvironment, AgentEnvironmentBusyError } from '@icode-teams/plugin-sdk/node/local-terminal'
 import type { WindowsAgentEnvironment } from '@icode-teams/plugin-sdk/node/process-environment'
 

@@ -490,17 +490,22 @@ export function snapshotNodesIdentity(nodes: StoredNode[], plan?: FrozenDeployme
   })
 }
 
-export function validateFrozenBaselines(plan: FrozenDeploymentPlan, actual: DeploymentBaseline[]): void {
+export function validateFrozenBaselines(plan: FrozenDeploymentPlan, actual: DeploymentBaseline[], disableTargets?: readonly string[]): void {
   for (const host of plan.hosts) {
     if (host.validationMode === 'version') continue
     const current = structuredClone(actual.find(item => item.nodeId === host.nodeId))
     if (!current) throw new HttpError(409, 'deployment device disappeared after preview')
     for (const [id, expected] of Object.entries(host.retirement?.installations ?? {})) {
-      const installation = current.components.find(item => item.release.componentId === id)?.installation
-      if (!installation || installation.version !== expected.version || installation.digest !== expected.digest || installation.artifactSha256 !== expected.artifactSha256) {
+      const recorded = current.components.find(item => item.release.componentId === id)
+      const explicitDisable = disableTargets?.includes(id)
+      const measured = recorded || !explicitDisable ? undefined : current.isolated?.find(item => item.componentId === id)?.installed
+      const installation = recorded?.installation ?? measured?.installation
+      if (!installation || installation.version !== expected.version || installation.digest !== expected.digest || installation.artifactSha256 !== expected.artifactSha256
+        || !recorded && (measured?.id !== id || measured.version !== installation.version)) {
         throw new HttpError(409, `retirement installation changed: ${host.nodeId}/${id}`)
       }
-      installation.enabled = false
+      if (recorded) installation.enabled = false
+      else current.isolated = current.isolated!.filter(item => item.componentId !== id)
     }
     const retainedPlatforms = (host.isolated ?? []).filter(item => item.installed?.type === 'platform')
     for (const item of retainedPlatforms) {

@@ -162,7 +162,7 @@ async function loadSnapshot(db: Pick<PluginDatabase, 'query' | 'schema' | 'diale
     ...(Array.isArray(row.capabilities) && row.capabilities.length ? { capabilities: row.capabilities as string[] } : {}),
     ...(row.color === null || row.color === undefined ? {} : { color: row.color as GroupColor }),
     joinPolicy: row.join_policy as GroupJoinPolicy,
-    discoverable: Boolean(row.discoverable),
+    discoverable: row.discoverable,
     createdAt: iso(row.created_at, 'invalid group store'),
   })) as GroupRecord[]
   if (groups.some(group => !group || !validId(group.id) || !validId(group.ownerUserId) || typeof group.name !== 'string' || !group.name.trim() || group.name.length > 80
@@ -170,7 +170,7 @@ async function loadSnapshot(db: Pick<PluginDatabase, 'query' | 'schema' | 'diale
     || group.capabilities !== undefined && !validCapabilities(group.capabilities)
     || group.color !== undefined && (typeof group.color !== 'string' || !GROUP_COLORS.has(group.color))
     || group.joinPolicy !== undefined && (typeof group.joinPolicy !== 'string' || !GROUP_JOIN_POLICY_SET.has(group.joinPolicy))
-    || group.discoverable !== undefined && typeof group.discoverable !== 'boolean'
+    || typeof group.discoverable !== 'boolean'
     || typeof group.createdAt !== 'string' || !Number.isFinite(Date.parse(group.createdAt)))
     || new Set(groups.map(group => group.id)).size !== groups.length
     || new Set(groups.map(group => `${group.ownerUserId}:${group.name.toLowerCase()}`)).size !== groups.length) throw new Error('invalid group store')
@@ -459,7 +459,10 @@ export default async function teamGroups(ctx: Context, config: ServerPluginConfi
             const matchesQuery = (group: GroupRecord): boolean =>
               query === undefined || group.name.toLowerCase().includes(query) || Boolean(group.description?.toLowerCase().includes(query))
             const isList = input.action === 'list'
-            const matching = snapshot.groups.filter(group => (isList ? roleFor(group) !== undefined : roleFor(group) === undefined) && matchesQuery(group))
+            const matching = snapshot.groups.filter(group => {
+              const visible = isList ? roleFor(group) !== undefined : group.discoverable === true && roleFor(group) === undefined
+              return visible && matchesQuery(group)
+            })
             const total = matching.length
             const selected = paged ? matching.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0).slice(offset, offset + limit) : matching
             const hasMore = offset + limit < total

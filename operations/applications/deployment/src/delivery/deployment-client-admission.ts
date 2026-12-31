@@ -64,14 +64,17 @@ export interface ClientAdmissionDependencies extends BaselineReader {
 }
 
 export async function selectClientUpdateTargets(
-  deps: Pick<ClientAdmissionDependencies, 'catalog'>,
+  deps: Pick<ClientAdmissionDependencies, 'catalog'> & Partial<Pick<ClientAdmissionDependencies, 'environmentPlugins'>>,
   nodeIds: string[],
   targets: ClientUpdateInput['targets'],
   allLatest: boolean,
 ) {
   const catalog = await deps.catalog(allLatest ? undefined : targets, 'current')
+  const disabledComponents = deps.environmentPlugins
+    ? new Set(resolveEnvironmentPlugins(deps.environmentPlugins(), catalog.releases).disabledComponents)
+    : new Set<string>()
   const releases = allLatest
-    ? latestComponentReleases(catalog.releases.filter(release => !isServerRelease(release)), compareReleaseVersions)
+    ? latestComponentReleases(catalog.releases.filter(release => !isServerRelease(release) && !disabledComponents.has(release.componentId)), compareReleaseVersions)
     : targets.map(target => {
       const release = catalog.releases.find(item => item.componentId === target.componentId && item.version === target.version)
       if (!release || isServerRelease(release)) throw new HttpError(409, 'client update selection requires eligible client releases')
@@ -81,7 +84,6 @@ export async function selectClientUpdateTargets(
   return {
     nodeIds: [...nodeIds],
     targets: releases.map(({ componentId, version }) => ({ componentId, version })),
-    ...(allLatest ? { installedOnly: true as const } : {}),
   }
 }
 
@@ -110,9 +112,25 @@ function resolveDeviceTargets(
   candidate: MainCandidate | undefined,
   environmentPlugins: EnvironmentPlugins,
 ): { targets: CatalogReleaseReference[]; deferredExternalFeeds?: string[]; deferredTargets?: CatalogReleaseReference[]; missingProviderError?: string } {
-  const targets = input.installedOnly
-    ? selection.targets.filter(target => node.components.some(item => item.id === target.componentId && item.installation?.enabled && !isLocalPluginComponent(item)))
-    : [...selection.targets]
+  const policy = resolveEnvironmentPlugins(environmentPlugins, admittedReleases)
+  const disabledComponents = new Set(policy.disabledComponents)
+  const retiredCoreIds = new Set([
+    ...(candidate?.retirements ?? []),
+    ...(input.testRetirements ?? []),
+  ].filter(item => item.host === 'core').map(item => item.componentId))
+  const disabledInstalledIds = new Set(
+    node.components
+      .filter(component => component.installation?.enabled === false)
+      .map(component => component.id),
+  )
+  const bulkSelection = selection.targets.length > 1 || input.productReleaseId !== undefined
+  const targets = selection.targets.filter(target => {
+    if (disabledComponents.has(target.componentId) || retiredCoreIds.has(target.componentId)) return false
+    if (bulkSelection && disabledInstalledIds.has(target.componentId)) return false
+    if (!bulkSelection) return true
+    const matched = admittedReleases.find(release => release.componentId === target.componentId && release.version === target.version)
+    return !matched || clientReleaseSupportsPlatform(matched, node.platform)
+  })
   const applyCapabilityGate = (resolved: CatalogReleaseReference[]): { targets: CatalogReleaseReference[]; deferredExternalFeeds?: string[]; deferredTargets?: CatalogReleaseReference[]; missingProviderError?: string } => {
     if (!resolved.length || hasClientUpdateCapability(node, 'external-feeds')) return { targets: resolved }
     const resolvedById = new Map<string, { target: CatalogReleaseReference; release: ReleaseManifest }>()
@@ -172,26 +190,10 @@ function resolveDeviceTargets(
     }
     return { targets: nonExternal, deferredExternalFeeds, deferredTargets }
   }
-  if (!targets.length || !input.installedOnly) return applyCapabilityGate(targets)
-  const policy = resolveEnvironmentPlugins(environmentPlugins)
-  const disabledComponents = new Set(policy.disabledComponents)
-  const retiredCoreIds = new Set([
-    ...(candidate?.retirements ?? []),
-    ...(input.testRetirements ?? []),
-  ].filter(item => item.host === 'core').map(item => item.componentId))
-  for (const defaultId of policy.defaultClientComponents) {
-    if (disabledComponents.has(defaultId) || retiredCoreIds.has(defaultId)) continue
-    if (targets.some(target => target.componentId === defaultId) || node.components.some(component => component.id === defaultId && component.installation)) continue
-    const requested = selection.targets.find(target => target.componentId === defaultId)
-    if (!requested) continue
-    const matched = admittedReleases.find(release =>
-      release.componentId === requested.componentId && release.version === requested.version
-      && !isServerRelease(release) && clientReleaseSupportsPlatform(release, node.platform))
-    if (!matched) continue
-    targets.push({ componentId: matched.componentId, version: matched.version })
-  }
+  if (!targets.length) return applyCapabilityGate(targets)
   for (let index = 0; index < targets.length; index++) {
-    const consumer = admittedReleases.find(release => release.componentId === targets[index]!.componentId && release.version === targets[index]!.version)!
+    const consumer = admittedReleases.find(release => release.componentId === targets[index]!.componentId && release.version === targets[index]!.version)
+    if (!consumer) continue
     for (const dependency of checkedCatalogDependencyDeclarations(consumer.dependencies, consumer.componentId)) {
       if (dependency.optional || dependency.host === 'service' || targets.some(target => target.componentId === dependency.componentId) || node.components.some(component => component.id === dependency.componentId && component.installation)) continue
       const host = dependency.host ?? releaseHost(consumer.hostApi)
@@ -203,7 +205,7 @@ function resolveDeviceTargets(
       targets.push({ componentId: provider.componentId, version: provider.version })
     }
     for (const companionId of expandRequiredCompanionPlugins([consumer.componentId], admittedReleases)) {
-      if (companionId === consumer.componentId || disabledComponents.has(companionId)) continue
+      if (companionId === consumer.componentId || disabledComponents.has(companionId) || retiredCoreIds.has(companionId)) continue
       if (targets.some(target => target.componentId === companionId) || node.components.some(component => component.id === companionId && component.installation)) continue
       const requested = selection.targets.find(target => target.componentId === companionId)
       if (!requested) continue
@@ -251,14 +253,14 @@ export async function admitProtocolOneClientUpdate(deps: ClientAdmissionDependen
   const initialCatalogStartedAt = performance.now()
   let catalog = await deps.catalog(selection.targets, 'immutable')
   const initialCatalogMs = Math.round(performance.now() - initialCatalogStartedAt)
-  assertEnvironmentComponentsAllowed(selection.targets.map(item => item.componentId), deps.environmentPlugins())
+  if (selection.targets.length === 1 && input.productReleaseId === undefined) {
+    assertEnvironmentComponentsAllowed(selection.targets.map(item => item.componentId), deps.environmentPlugins())
+  }
   for (const target of selection.targets) {
     const release = catalog.releases.find(item => item.componentId === target.componentId && item.version === target.version)
     if (!release || isServerRelease(release)) throw new HttpError(409, `eligible client publication is missing: ${target.componentId}@${target.version}`)
-    if (!input.installedOnly) {
-      if (!releaseHost(release.hostApi)) throw new HttpError(422, `unsupported host API: ${release.componentId}/${release.hostApi}`)
-      try { checkReleaseUiMetadata(release); checkReleaseClientHostContracts(release) } catch (error) { throw new HttpError(422, errorMessage(error)) }
-    }
+    if (!releaseHost(release.hostApi)) throw new HttpError(422, `unsupported host API: ${release.componentId}/${release.hostApi}`)
+    try { checkReleaseUiMetadata(release); checkReleaseClientHostContracts(release) } catch (error) { throw new HttpError(422, errorMessage(error)) }
     if (catalog.candidate && !catalog.candidate.components.some(item => item.release.componentId === target.componentId && item.release.version === target.version)) {
       throw new HttpError(409, 'client target is outside the admitted candidate')
     }
@@ -268,7 +270,7 @@ export async function admitProtocolOneClientUpdate(deps: ClientAdmissionDependen
   const eligibleNodes = relevantNodes.filter(node => !nodeError(node.id))
   const serviceQuery = () => {
     const releases = [...catalog.baselineReleases, ...catalog.releases]
-    return catalog.candidate || input.installedOnly
+    return catalog.candidate
       ? buildServerComponentQuery(eligibleNodes, releases, candidateReleaseIds(selection, catalog.releases))
       : buildClientUpdateServerQuery(eligibleNodes, releases, input.targets)
   }

@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { ui } from '@icode-teams/plugin-sdk/ui'
-import type { PiConfigurationSummary } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import type { PiConfigurationSummary } from '../../shared/protocol-contract.js'
 
 export interface PiPluginViewState { selected: string; query: string }
 interface ExtensionEntry { id: string; name: string; path: string; configured: boolean; discovered: boolean }

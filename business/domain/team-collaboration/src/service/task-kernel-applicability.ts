@@ -9,17 +9,36 @@ export interface SourceFact { nodeId:string; roundId:string; nodeRevision:number
 export interface ApplicabilitySource { edgeId:string; kind:'dependency'|'conditional'; predecessor:SourceFact; conditionSource?:SourceFact; output?:string; declaredValue?:unknown; matches?:boolean; state:'met'|'inactive'|'pending' }
 export interface ApplicabilityBody { verdict:'applicable'|'not-applicable'; verification:'owner-attested'; reason:string; requirementRevision:number; flowRevision:number; policyRevision:number; sources:ApplicabilitySource[]; dependencyChecks:DependencyCheck[] }
 
+export function currentApplicability(task: TaskRow, body: ApplicabilityBody): boolean {
+  return body.verification === 'owner-attested' && body.requirementRevision === task.requirement_revision
+    && body.flowRevision === task.flow_revision && body.policyRevision === task.policy_revision && Array.isArray(body.sources)
+}
+
+async function readApplicability(tx: Tx, task: TaskRow, node: NodeRow): Promise<{ id: string; body: ApplicabilityBody }> {
+  const id = node.applicability_decision_id
+  if (!id) return bad(422,'confirmation-required','an explicit business owner applicability decision is required')
+  const row = (await runSql<{active:boolean;body:ApplicabilityBody}>(tx, `SELECT active,body FROM ${tableName(tx,'task_kernel_decisions')} WHERE task_id=$1 AND id=$2 AND node_id=$3 AND round_id=$4 AND kind='node-applicability'`, [task.id,id,node.node_id,node.round_id])).rows[0]
+  if (!row?.active || !currentApplicability(task, row.body)) return bad(409,'basis-changed','applicability decision is no longer current')
+  return { id, body: row.body }
+}
+
+export async function requireDecidedApplicability(tx: Tx, task: TaskRow, node: NodeRow): Promise<void> {
+  if (node.state === 'not-applicable') {
+    if (!node.decision_id || node.decision_id !== node.applicability_decision_id) return bad(409,'basis-changed','source inapplicability decision is no longer current')
+  } else if (!node.applicability_decision_id) return
+  const { body } = await readApplicability(tx, task, node)
+  const expected = node.state === 'not-applicable' ? 'not-applicable' : 'applicable'
+  if (body.verdict !== expected) return bad(409,'basis-changed','applicability verdict does not match the node state')
+}
+
 async function sourceFact(tx:Tx,task:TaskRow,source:NodeRow):Promise<SourceFact> {
   const base={nodeId:source.node_id,roundId:source.round_id,nodeRevision:source.revision}
   if (source.state!=='completed' && source.state!=='not-applicable') return {...base,state:'pending',decisionId:null,resultRefs:[]}
   if (!source.decision_id) return bad(409,'basis-changed','source has no active decision')
-  const expected=source.state==='completed'?'node-complete':'node-applicability'
-  const row=(await runSql<{active:boolean;body:{resultRefs?:ResultRef[];verdict?:string;verification?:string;flowRevision?:number;requirementRevision?:number;policyRevision?:number}}>(tx, `SELECT active,body FROM ${tableName(tx,'task_kernel_decisions')} WHERE task_id=$1 AND id=$2 AND node_id=$3 AND round_id=$4 AND kind=$5`, [task.id,source.decision_id,source.node_id,source.round_id,expected])).rows[0]
+  await requireDecidedApplicability(tx,task,source)
+  if (source.state==='not-applicable') return {...base,state:'not-applicable',decisionId:source.decision_id,resultRefs:[]}
+  const row=(await runSql<{active:boolean;body:{resultRefs?:ResultRef[]}}>(tx, `SELECT active,body FROM ${tableName(tx,'task_kernel_decisions')} WHERE task_id=$1 AND id=$2 AND node_id=$3 AND round_id=$4 AND kind='node-complete'`, [task.id,source.decision_id,source.node_id,source.round_id])).rows[0]
   if (!row?.active) return bad(409,'basis-changed','source decision is not active')
-  if (source.state==='not-applicable') {
-    if (row.body.verdict!=='not-applicable' || row.body.verification!=='owner-attested' || row.body.flowRevision!==task.flow_revision || row.body.requirementRevision!==task.requirement_revision || row.body.policyRevision!==1) return bad(409,'basis-changed','source inapplicability decision is no longer current')
-    return {...base,state:'not-applicable',decisionId:source.decision_id,resultRefs:[]}
-  }
   if (!Array.isArray(row.body.resultRefs) || !row.body.resultRefs.length) throw new Error('invalid source completion evidence')
   return {...base,state:'completed',decisionId:source.decision_id,resultRefs:row.body.resultRefs}
 }
@@ -75,17 +94,15 @@ export async function assessApplicability(tx:Tx,task:TaskRow,node:NodeRow,input:
 }
 
 export async function validateApplicability(tx:Tx,task:TaskRow,node:NodeRow):Promise<{id:string;body:ApplicabilityBody}> {
-  if (!node.applicability_decision_id) return bad(422,'confirmation-required','an explicit business owner applicability decision is required')
-  const row=(await runSql<{active:boolean;body:ApplicabilityBody}>(tx, `SELECT active,body FROM ${tableName(tx,'task_kernel_decisions')} WHERE task_id=$1 AND id=$2 AND node_id=$3 AND round_id=$4 AND kind='node-applicability'`, [task.id,node.applicability_decision_id,node.node_id,node.round_id])).rows[0]
-  if (!row?.active || row.body.verification!=='owner-attested' || row.body.flowRevision!==task.flow_revision || row.body.requirementRevision!==task.requirement_revision || row.body.policyRevision!==1 || !Array.isArray(row.body.sources)) return bad(409,'basis-changed','applicability decision is no longer current')
+  const decision = await readApplicability(tx, task, node)
   const nodes=await currentNodes(tx,task.id), byId=new Map(nodes.map(item=>[item.node_id,item]))
-  for (const source of row.body.sources) for (const fact of [source.predecessor,source.conditionSource].filter((item):item is SourceFact=>!!item)) {
+  for (const source of decision.body.sources) for (const fact of [source.predecessor,source.conditionSource].filter((item):item is SourceFact=>!!item)) {
     if (fact.state==='pending') continue
     const current=byId.get(fact.nodeId)
     if (!current || current.round_id!==fact.roundId || current.revision!==fact.nodeRevision || current.state!==fact.state || current.decision_id!==fact.decisionId) return bad(409,'basis-changed','applicability source has changed')
     await sourceFact(tx,task,current)
   }
-  return {id:node.applicability_decision_id,body:row.body}
+  return decision
 }
 
 export async function readyProof(tx:Tx,task:TaskRow,node:NodeRow):Promise<{dependencyChecks:DependencyCheck[];applicabilityDecisionId:string|null}> {
@@ -97,5 +114,7 @@ export async function readyProof(tx:Tx,task:TaskRow,node:NodeRow):Promise<{depen
     if (decision.body.verdict!=='applicable') return bad(422,'conditions-unmet','node was explicitly determined not applicable')
     return {dependencyChecks:decision.body.dependencyChecks,applicabilityDecisionId:decision.id}
   }
-  return {dependencyChecks:await requireReady(tx,task.id,task.flow_revision,node.node_id),applicabilityDecisionId:null}
+  const dependencyChecks = await requireReady(tx,task.id,task.flow_revision,node.node_id)
+  for (const check of dependencyChecks) await requireDecidedApplicability(tx,task,byId.get(check.sourceNodeId)!)
+  return {dependencyChecks,applicabilityDecisionId:null}
 }

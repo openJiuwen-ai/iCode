@@ -1,8 +1,9 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import type { UiStateRef } from '@icode-teams/plugin-sdk/ui/state'
-import type { AssistantPage, AssistantPageAction } from '@icode-teams/plugin-sdk/foundation/assistant'
-import { assistantContribution, assistantCliScopeResolver, collaborationAssistantPage } from '@icode-teams/plugin-sdk/foundation/assistant'
+import type { AssistantPage, AssistantPageAction } from '@icode-teams/plugin-sdk/host/assistant'
+import { assistantContribution, assistantCliScopeResolver } from '@icode-teams/plugin-sdk/host/assistant'
+import { collaborationAssistantPage } from '@icode-teams/internal-collab-ui/assistant-pages'
 
 export const taskConfigurationAssistantPage: UiStateRef<AssistantPage | null, AssistantPageAction> = { id: 'team-collaboration.configuration-assistant-page', version: 1 }
 export const taskAssistantContributions = [assistantContribution('team-collaboration.task-work', collaborationAssistantPage, {

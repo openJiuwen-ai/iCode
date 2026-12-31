@@ -2,7 +2,7 @@
 
 import { Button, Select, Spin, Tag, Typography } from 'antd'
 import type { UiMountContext } from '@icode-teams/plugin-sdk/ui'
-import type { ICodeScope } from '@icode-teams/plugin-sdk/ui/workspace'
+import type { WorkSessionScope } from '@icode-teams/plugin-sdk/ui/workspace'
 import type {
   ICodeAssociatedSessions,
   ICodeEntryOption,
@@ -92,7 +92,7 @@ export function ScopedICodeView({
   context: UiMountContext
   projectName: string
   access: string
-  scope: ICodeScope
+  scope: WorkSessionScope
   target: { projectId: string; taskId?: string; nodeId?: string }
   knownTarget?: { taskKey?: string; taskTitle?: string; nodeTitle?: string }
   recentRequestId?: string

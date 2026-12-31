@@ -10,7 +10,7 @@ import {mkdtemp, rm, writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {openCodeCategorySources} from '../../../domain/agent-adapter-opencode/src/client/categories.js'
-import type {AgentCategorySummary, AgentConfigurationController} from '@icode-teams/plugin-sdk/ui/agent'
+import type { AgentCategorySummary, AgentConfigurationController } from '@icode-teams/plugin-sdk/foundation/agent-runtime/ui-contract'
 import {probeOpenCode} from '../../../domain/agent-adapter-opencode/src/client/runtime.js'
 
 caseTest('OpenCode adoption shows probe-specific errors and exposes only healthy installations after environment refresh', {

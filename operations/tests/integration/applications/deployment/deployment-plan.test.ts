@@ -181,7 +181,7 @@ const argument = name => args[args.indexOf(name) + 1]; state.calls.push(args); l
 switch (args.slice(0, 2).join(' ')) {
   case 'server identity': value = { purpose: 'dev', channel: 'test', origin: 'https://validation.example' }; break;
   case 'server overview': value = { components: state.server }; break;
-  case 'plugins policy': value = { defaults: [], disabled: [], config: {} }; break;
+  case 'plugins policy': value = { disabled: [], config: {} }; break;
   case 'clients list': state.node.lastSeenAt = new Date().toISOString(); value = [state.node]; break;
   case 'deployments show': value = { execution: state.execution }; break;
   case 'deployments client-update-preview':
@@ -1299,7 +1299,7 @@ for (const { changesBusiness, serviceMissing, scenario } of [
   const execution = { ...startDeployment(plan, 'independent'), requestId: plan.id, serverOperations: [] }
   const state = { current: { nodes: [node], deployments: [execution], deploymentPreviews: [], deploymentReleaseSnapshots: [], deploymentAuditRecords: [], hostDeployments: [] },
     withStore: async (run: () => Promise<unknown>) => run(), save: async () => {} }
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state, now: () => Date.now(), observe: { event() {} }, runAdvance: async () => {},
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state, now: () => Date.now(), observe: { event() {} }, runAdvance: async () => {},
     artifactUrl: (item: ReleaseManifest) => item.artifact,
     serverComponents: async () => serviceMissing ? [] : [installed(service)] } as unknown as Parameters<typeof createDeploymentController>[0])
   try {
@@ -1343,6 +1343,27 @@ caseTest('ordinary client version plans install exact targets without old public
   assert.equal(execution.hosts.find(item => item.nodeId === 'local')!.phase, 'completed')
   assert.throws(() => createDeploymentPlan({ ...input, clientValidationMode: 'version', targets: [{ componentId: 'consumer', version: '99.0.0' }] }), /eligible client upgrade release missing/)
   assert.throws(() => createDeploymentPlan({ ...input, clientValidationMode: 'version', scope: 'server' }), /limited to client upgrades/)
+})
+
+caseTest('version plans leave absent optional providers out unless explicitly selected', {
+  category: 'unit', reason: 'A split publication can omit an optional plugin, or carry it with resources not selected for this device.',
+}, () => {
+  const core = release('client-core', '2.0.0')
+  const plugin = release('separate-plugin', '1.0.0')
+  const consumer = release('consumer', '2.0.0', [{ componentId: plugin.componentId, range: '>=1.0.0-0 <2.0.0-0', optional: true }])
+  const before = release('client-core', '1.0.0')
+  const changed = (available: ReleaseManifest[], targets: ReleaseManifest[]) => {
+    const plan = createDeploymentPlan({
+      catalogRevision: 'c'.repeat(64), createdBy: 'owner', createdAt: at, prepareTimeoutMs: 60_000, scope: 'client',
+      clientValidationMode: 'version', nodeIds: ['local'], releases: [core, consumer, ...available], targets: [core, consumer, ...targets],
+      baselines: [{ nodeId: 'server', role: 'server', components: [] }, { nodeId: 'local', role: 'client', platform: 'linux',
+        components: [{ release: before, installation: { version: before.version, digest: before.sha256, artifactSha256: before.sha256, enabled: true } }] }],
+    })
+    return plan.hosts.find(host => host.nodeId === 'local')!.components.filter(item => item.change).map(item => item.release.componentId).sort()
+  }
+  assert.deepEqual(changed([], []), ['client-core', 'consumer'])
+  assert.deepEqual(changed([plugin], []), ['client-core', 'consumer'])
+  assert.deepEqual(changed([plugin], [plugin]), ['client-core', 'consumer', 'separate-plugin'])
 })
 
 caseTest('version plans fail the preview when a declared provider has no release for the device platform', {
@@ -1571,7 +1592,7 @@ caseTest('MAIN protocol batch requires accepted evidence and freezes ordinary in
   assert.deepEqual(selected.validationNodeIds, ['validation'])
   assert.equal(selected.started, false)
   assert.deepEqual(test.inputs[0]!.targets, [{ componentId: test.core.componentId, version: test.core.version }], 'client selection cannot authorize the shared server member')
-  assert.equal(test.inputs[0]!.installedOnly, true)
+  assert.equal('installedOnly' in test.inputs[0]!, false)
   test.current.nodes.push(test.node('newly-registered'))
   const restarted = await test.batch(test.candidate.id, true, test.actor)
   assert.deepEqual(restarted.nodeIds, ['ordinary'], 'a later registration cannot expand the persisted fleet')
@@ -1796,7 +1817,7 @@ caseTest('catalog with future client UI metadata allows control-host listing and
       currentNodes: () => [structuredClone(node)],
       executions: () => [],
       previews: () => [],
-      environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }),
+      environmentPlugins: () => ({ disabled: [], config: {} }),
       prepareTimeoutMs: 60_000,
       timestamp: () => at,
       serverComponents: async () => [],

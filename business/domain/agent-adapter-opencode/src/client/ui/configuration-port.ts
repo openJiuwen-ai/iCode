@@ -1,13 +1,13 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { requestConfigurationSave } from '@icode-teams/plugin-sdk/ui/agent'
-import { shareConfigurationQueries } from '@icode-teams/plugin-sdk/ui/agent'
-import { nativeRolePort } from '@icode-teams/plugin-sdk/ui/agent'
-import { mcpTargetPolicy } from '@icode-teams/plugin-sdk/foundation/agent-runtime/mcp-ownership-policy'
+import { requestConfigurationSave } from '@icode-teams/internal-agent-adapter-ui'
+import { shareConfigurationQueries } from '@icode-teams/internal-agent-adapter-ui'
+import { nativeRolePort } from '@icode-teams/internal-agent-adapter-ui'
+import { mcpTargetPolicy } from '@icode-teams/internal-agent-adapter-ui/mcp-ownership-policy'
 import type { ConfigurationPort, ConfigurationDocument, ConfigurationResource, ConfigurationQueryContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
-import { field, group, recordGroups, at, patchConfiguration, decodedField, jsonValue } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-fields'
-import type { AgentFileDocument } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-file-contract'
-import { unverifiedVersionReadOnlyReason } from '@icode-teams/plugin-sdk/foundation/agent-runtime/verified-versions'
+import { field, group, recordGroups, at, patchConfiguration, decodedField, jsonValue } from '@icode-teams/internal-agent-adapter-ui/configuration-fields'
+import type { AgentFileDocument } from '@icode-teams/internal-agent-adapter-ui/agent-file-contract'
+import { unverifiedVersionReadOnlyReason } from '@icode-teams/internal-agent-adapter-ui/configuration-messages'
 import { isVerifiedOpenCodeVersion } from '../../shared/verified-version.js'
 import { parseOpenCodeConfiguration, validateOpenCodeConfiguration, type OpenCodeConfiguration, type OpenCodeCategory } from '../configuration-contract.js'
 

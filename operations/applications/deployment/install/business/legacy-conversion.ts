@@ -111,14 +111,12 @@ export function convertLegacyBusinessYaml(
 ): string {
   const checked = parseConfigurationForMigration(source, environment, true)
   const raw = load(source, { schema: JSON_SCHEMA }) as Record<string, unknown>
-  let defaults: string[]
   let disabled: string[]
   let config: Record<string, Record<string, unknown>>
   let secrets: Record<string, Record<string, string>>
 
   if (raw.domains !== undefined) {
     const input = raw.domains as Record<string, { features?: Record<string, boolean>; config?: Record<string, unknown> }>
-    defaults = []
     disabled = []
     config = {}
     secrets = {}
@@ -127,7 +125,7 @@ export function convertLegacyBusinessYaml(
       const plugin = pluginCatalog.find(plugin => plugin.service === componentId)
       const pluginId = plugin?.id ?? (Object.values(LEGACY_ENV_MAP).some(target => `${target.pluginId}-server` === componentId) ? componentId.slice(0, -'-server'.length) : undefined)
       if (!pluginId) throw new Error(`legacy domain has no declared plugin mapping: ${name}/${componentId}`)
-      ;(settings.enabled ? defaults : disabled).push(pluginId)
+      if (!settings.enabled) disabled.push(pluginId)
       if (settings.managedConfig) {
         config[pluginId] = {
           ...input[name].config,
@@ -137,12 +135,10 @@ export function convertLegacyBusinessYaml(
     }
   } else {
     const rawPlugins = (raw.plugins ?? {}) as {
-      defaults?: string[]
       disabled?: string[]
       config?: Record<string, Record<string, unknown>>
       secrets?: Record<string, Record<string, string>>
     }
-    defaults = [...(rawPlugins.defaults ?? [])]
     disabled = [...(rawPlugins.disabled ?? [])]
     config = structuredClone(rawPlugins.config ?? {})
     secrets = structuredClone(rawPlugins.secrets ?? {})
@@ -224,7 +220,6 @@ export function convertLegacyBusinessYaml(
   }
 
   const plugins: Record<string, unknown> = {
-    defaults,
     disabled,
     config,
     ...(Object.keys(secrets).length ? { secrets } : {}),

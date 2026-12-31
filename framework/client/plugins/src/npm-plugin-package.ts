@@ -1,14 +1,16 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve, sep } from 'node:path'
-import { promisify } from 'node:util'
-import { atomicRemoveIfPresent, cleanupStagingPath } from '../../../shared/atomic-file/atomic-file.js'
+import { createHash } from 'node:crypto'
+import { createWriteStream } from 'node:fs'
+import { mkdtemp } from 'node:fs/promises'
+import { join, posix, resolve } from 'node:path'
+import { pipeline } from 'node:stream/promises'
+import { valid } from 'semver'
+import { cleanupStagingPath, ensureRealDirectoryChain } from '../../../shared/atomic-file/atomic-file.js'
 import type { FeatureBundleManifest } from '../../../shared/plugin-contracts/declarations.js'
+import { checkedManifest } from './bundle-host.js'
+import { checkPluginFiles, extractPluginArchive, readPluginJson } from './npm-plugin-archive.js'
 
-const run = promisify(execFile)
 const packageName = /^@(?:teams-user|teams-group)-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/[a-z0-9][a-z0-9._-]*$/
 const versionPattern = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$/
 
@@ -34,18 +36,48 @@ export interface NpmPluginInstallation {
   version: string
 }
 
+function pluginRegistry(registry: string): URL {
+  const source = new URL(registry)
+  if (!['https:', 'http:'].includes(source.protocol) || source.username || source.password || !/^https?:\/\/[^/]+(?:\/|$)/.test(registry)
+    || /\/(?:\.{1,2})(?:\/|$)/.test(registry) || /[%?#\\\s]/.test(registry)
+    || !/^\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._~-]*$/.test(source.pathname)
+    || source.protocol === 'http:' && !['127.0.0.1', 'localhost', '[::1]'].includes(source.hostname)) throw new Error('invalid npm plugin registry')
+  if (!source.pathname.endsWith('/')) source.pathname += '/'
+  return source
+}
+
+async function registryBody(url: URL, token: string, signal: AbortSignal, metadata: boolean) {
+  const response = await fetch(url, {
+    headers: { authorization: 'Bearer ' + token, accept: metadata ? 'application/json' : 'application/octet-stream', 'accept-encoding': 'identity' },
+    signal, redirect: 'error',
+  })
+  if (response.status !== 200 || !response.body || (response.headers.get('content-encoding') ?? 'identity') !== 'identity') {
+    await response.body?.cancel()
+    throw new Error('npm plugin registry request failed (' + response.status + ')')
+  }
+  return response.body
+}
+
+async function registryMetadata(url: URL, token: string) {
+  const body = await registryBody(url, token, AbortSignal.timeout(10_000), true)
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of body) {
+    if ((size += chunk.length) > 2 * 1024 * 1024) throw new Error('npm plugin metadata exceeds 2 MiB')
+    chunks.push(Buffer.from(chunk))
+  }
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size)))
+}
+
 export async function publishNpmPlugin(bytes: Buffer, registry: string, token: string): Promise<{ name: string; version: string }> {
   if (!bytes.length || bytes.length > 200 * 1024 * 1024 || !/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error('invalid npm plugin publication')
-  const source = new URL(registry)
-  if (!['https:', 'http:'].includes(source.protocol) || source.username || source.password || source.search || source.hash
-    || source.protocol === 'http:' && !['127.0.0.1', 'localhost', '[::1]'].includes(source.hostname)) throw new Error('invalid npm plugin registry')
+  const source = pluginRegistry(registry)
   const { readTarTextFile } = await import('../../../shared/archive/safe-tar.js')
-  const { publish } = await import('libnpmpublish')
   const metadata = JSON.parse(await readTarTextFile(bytes, 'package', 'package.json', 2 * 1024 * 1024))
   if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) throw new Error('invalid npm plugin package')
   checkedNpmPluginPackage(metadata, metadata.name, metadata.version)
-  const authKey = `${source.href.replace(/^https?:/, '').replace(/\/?$/, '/')}:_authToken`
-  await publish(metadata, bytes, { registry: source.href, [authKey]: token, access: 'public' })
+  const { publishNpmPackage } = await import('../../../shared/http/npm-publish.js')
+  await publishNpmPackage(metadata, bytes, { registry: source.href, token, timeout: 300_000 })
   return { name: metadata.name, version: metadata.version }
 }
 
@@ -53,21 +85,7 @@ export async function npmPluginVersions(name: string, registry: string, token: s
   version: string; description: string; releaseNotes: string; engines?: Record<string, string>; os?: string[]; cpu?: string[]
 }>> {
   if (!packageName.test(name) || !/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error('invalid npm plugin metadata request')
-  const source = new URL(registry)
-  if (!['https:', 'http:'].includes(source.protocol) || source.username || source.password || source.search || source.hash
-    || source.protocol === 'http:' && !['127.0.0.1', 'localhost', '[::1]'].includes(source.hostname)) throw new Error('invalid npm plugin registry')
-  const response = await fetch(new URL(name.replace('/', '%2f'), source.href.endsWith('/') ? source.href : source.href + '/'), {
-    headers: { authorization: `Bearer ${token}`, accept: 'application/json' }, signal: AbortSignal.timeout(10_000), redirect: 'error',
-  })
-  if (!response.ok || !response.body) throw new Error(`npm plugin metadata request failed (${response.status})`)
-  const chunks: Buffer[] = []
-  let size = 0
-  for await (const chunk of response.body) {
-    size += chunk.length
-    if (size > 2 * 1024 * 1024) throw new Error('npm plugin metadata exceeds 2 MiB')
-    chunks.push(Buffer.from(chunk))
-  }
-  const metadata = JSON.parse(Buffer.concat(chunks, size).toString('utf8')) as { name?: string; versions?: Record<string, Record<string, unknown>> }
+  const metadata = await registryMetadata(new URL(name.replace('/', '%2f'), pluginRegistry(registry)), token) as { name?: string; versions?: Record<string, Record<string, unknown>> }
   if (metadata.name !== name || !metadata.versions || typeof metadata.versions !== 'object') throw new Error('npm plugin metadata has a different identity')
   return Object.entries(metadata.versions).filter(([version, info]) => versionPattern.test(version) && info?.version === version && info?.name === name)
     .map(([version, info]) => {
@@ -80,38 +98,45 @@ export async function npmPluginVersions(name: string, registry: string, token: s
 }
 
 export async function prepareNpmPlugin(input: {
-  name: string; version: string; registry: string; root: string; pnpm: string; token: string
+  name: string; version: string; registry: string; root: string; token: string
 }): Promise<NpmPluginInstallation> {
-  if (!packageName.test(input.name) || !versionPattern.test(input.version)) throw new Error('invalid npm plugin identity')
-  if (!/^[A-Za-z0-9_-]{43}$/.test(input.token)) throw new Error('business account token is required for plugin acquisition')
-  const source = new URL(input.registry)
-  if (!['https:', 'http:'].includes(source.protocol) || source.username || source.password || source.hash || source.search) throw new Error('invalid npm plugin registry')
-  if (source.protocol === 'http:' && !['127.0.0.1', 'localhost', '[::1]'].includes(source.hostname)) throw new Error('npm plugin registry must use HTTPS')
-  const directory = resolve(input.root, 'npm-plugins', input.name.slice(1).replace('/', sep), input.version, randomUUID())
-  await mkdir(directory, { recursive: true, mode: 0o700 })
-  let primaryError: unknown
+  const { name, version, token } = input
+  if (typeof name !== 'string' || !packageName.test(name) || typeof version !== 'string' || !versionPattern.test(version) || valid(version) !== version) throw new Error('invalid npm plugin identity')
+  if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error('business account token is required for plugin acquisition')
+  const source = pluginRegistry(input.registry)
+  const metadata = await registryMetadata(new URL(name.replace('/', '%2f') + '/' + version, source), token)
+  const pointer = checkedNpmPluginPackage(metadata, name, version)
+  const integrity = metadata.dist?.integrity
+  if (typeof integrity !== 'string' || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity)) throw new Error('invalid npm plugin integrity')
+  const tarball = new URL(name + '/-/' + name.split('/')[1] + '-' + version + '.tgz', source)
+  if (metadata.dist.tarball !== tarball.href) throw new Error('npm plugin tarball must match the authorized registry and package')
+  const staging = resolve(input.root, 'npm-plugins')
+  await ensureRealDirectoryChain(input.root, staging, 'npm plugin staging directory')
+  const workspace = await mkdtemp(join(staging, 'prepare-'))
   try {
-    await writeFile(join(directory, 'package.json'), JSON.stringify({ name: 'teams-plugin-installation', version: '0.0.0', private: true }), { mode: 0o600, flag: 'wx' })
-    await writeFile(join(directory, '.npmrc'), `${source.href.replace(/^https?:/, '')}:_authToken=${input.token}\n`, { mode: 0o600, flag: 'wx' })
-    await run(/\.[cm]js$/.test(input.pnpm) ? process.execPath : input.pnpm, [...(/\.[cm]js$/.test(input.pnpm) ? [input.pnpm] : []),
-      'add', `${input.name}@${input.version}`, '--dir', directory, '--save-exact', '--ignore-scripts', '--registry', source.href], {
-      timeout: 180_000, maxBuffer: 1024 * 1024, env: { ...process.env, npm_config_fund: 'false', npm_config_audit: 'false' },
-    })
-    const installed = resolve(directory, 'node_modules', ...input.name.split('/'))
-    const installedRoot = await realpath(installed)
-    const metadata = JSON.parse(await readFile(join(installedRoot, 'package.json'), 'utf8'))
-    const pointer = checkedNpmPluginPackage(metadata, input.name, input.version)
-    const manifestPath = await realpath(join(installedRoot, pointer))
-    if (!manifestPath.startsWith(installedRoot + sep)) throw new Error('npm plugin manifest escapes its package')
-    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as FeatureBundleManifest
-    if (manifest.version !== input.version || manifest.sourceKind !== 'third-party' || manifest.hostApi !== '6') throw new Error('npm plugin Native manifest does not match package identity')
-    await atomicRemoveIfPresent(join(directory, '.npmrc'))
-    const packageDirectory = resolve(directory, 'node_modules', ...input.name.split('/'))
-    return { workspace: directory, directory: packageDirectory, bundleDirectory: resolve(packageDirectory, dirname(pointer)), manifest, packageName: input.name, version: input.version }
+    const signal = AbortSignal.timeout(180_000)
+    const archive = join(workspace, 'archive.tgz')
+    const hash = createHash('sha512')
+    const body = await registryBody(tarball, token, signal, false)
+    await pipeline(body, async function* (chunks) {
+      let bytes = 0
+      for await (const chunk of chunks) {
+        if ((bytes += chunk.length) > 200 * 1024 * 1024) throw new Error('npm plugin tarball exceeds 200 MiB')
+        hash.update(chunk)
+        yield chunk
+      }
+    }, createWriteStream(archive, { mode: 0o600, flags: 'wx' }), { signal })
+    if ('sha512-' + hash.digest('base64') !== integrity) throw new Error('npm plugin integrity mismatch')
+    const files = await extractPluginArchive(archive, workspace, signal)
+    const installed = await readPluginJson(workspace, files, 'package/package.json')
+    if (checkedNpmPluginPackage(installed, name, version) !== pointer) throw new Error('npm plugin manifest pointer mismatch')
+    const path = 'package/' + pointer
+    const manifest = checkedManifest(await readPluginJson(workspace, files, path))
+    if (manifest.version !== version || manifest.sourceKind !== 'third-party' || manifest.hostApi !== '6') throw new Error('npm plugin Native manifest does not match package identity')
+    await checkPluginFiles(workspace, files, posix.dirname(path), manifest, signal)
+    return { workspace, directory: join(workspace, 'package'), bundleDirectory: join(workspace, posix.dirname(path)), manifest, packageName: name, version }
   } catch (error) {
-    primaryError = error
+    await cleanupStagingPath(workspace, error)
     throw error
-  } finally {
-    if (primaryError !== undefined) await cleanupStagingPath(directory, primaryError)
   }
 }

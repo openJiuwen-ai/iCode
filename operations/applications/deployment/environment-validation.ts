@@ -331,11 +331,11 @@ export async function waitForValidationClient(nodeId: string, control: Reader,
 }
 
 function assertValidationReleases(releases: ReleaseManifest[], policy: EnvironmentPlugins) {
-  if (!Array.isArray(policy.defaults)) throw new Error('actual environment plugin policy is unavailable')
+  if (!Array.isArray(policy.disabled)) throw new Error('actual environment plugin policy is unavailable')
   const catalog = dynamicPluginCatalogFromReleases(releases)
-  const required = ['client-core', ...policy.defaults.flatMap(id => {
-    const plugin = catalog.find(item => item.id === id)
-    if (!plugin) throw new Error(`dedicated validation component is absent from the frozen selection: ${id}`)
+  const disabled = new Set(policy.disabled)
+  const required = ['client-core', ...catalog.flatMap(plugin => {
+    if (disabled.has(plugin.id) || (plugin.service !== undefined && disabled.has(plugin.service))) return []
     return plugin.client ? [plugin.client] : []
   })]
   for (const id of required) if (!releases.some(item => item.componentId === id)) throw new Error(`dedicated validation component is absent from the frozen selection: ${id}`)

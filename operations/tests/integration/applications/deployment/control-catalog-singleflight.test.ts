@@ -83,7 +83,7 @@ flowTest('public installation and reinstall verify archived running services aft
       return services.map(item => ({ ...item, featureId: 'shared-account' }))
     }
     control = await createTeamsServer({ dataFile: join(registry.root, 'control.json'), businessRuntime: runtime,
-      environmentPlugins: { defaults: ['hook-management'], disabled: [], config: {} }, deploymentEnvironment: 'test',
+      environmentPlugins: { disabled: [], config: {} }, deploymentEnvironment: 'test',
       artifactArchiveDir: join(registry.root, 'archive'), artifactArchiveOrigin: 'http://127.0.0.1:18089', artifactArchiveSigningKey: 'a'.repeat(43),
       npmRegistry: { registry: registry.config.registry, cache: join(registry.root, 'control-cache'), noProxy: '127.0.0.1' } })
     const http = controlFlow(flow, () => control!)
@@ -262,7 +262,7 @@ async function archivedTargetFixture(flow: Flow, local = false) {
   const archive = await createArtifactArchive(join(registry.root, 'archive'))
   let publication = await commitNpmReleaseCatalog(registry.config, { catalog })
   let localCatalog = structuredClone(publication.catalog)
-  const options = { dataFile: join(registry.root, 'control.json'), baselineComponents: [], environmentPlugins: { defaults: [], disabled: [], config: {} },
+  const options = { dataFile: join(registry.root, 'control.json'), baselineComponents: [], environmentPlugins: { disabled: [], config: {} },
     deploymentPrepareTimeoutMs: 0, offlineAfterMs: 300_000, ...archive.options,
     ...(local ? { localReleaseSource: { catalog: async () => structuredClone(localCatalog), artifact: async (digest: string) => {
         const release = releases.find(item => item.sha256 === digest)

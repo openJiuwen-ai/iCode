@@ -9,7 +9,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { setTimeout as delay } from 'node:timers/promises'
+import { brotliDecompressSync, gunzipSync, gzipSync } from 'node:zlib'
 import { caseTest } from '../../../../engineering/testing/flow-test.js'
+import { installClientPlatformFixture } from '../../../../engineering/testing/client-platform-fixture.js'
+import { activePlatformComponent } from '../../../client/installation/src/platform-component-store.js'
 import type { TelemetryRecord } from '../../../../observability/telemetry/contracts/evidence.js'
 import { startUiServer } from '../../../client/gateway/src/server.js'
 import { uploadLimit } from '../../../client/gateway/src/upload.js'
@@ -258,4 +261,214 @@ caseTest('Gateway relays the remote browser presentation hint without granting b
     }
     assert.deepEqual(received, [null, 'remote', null])
   } finally { await f.close() }
+})
+
+function rawHttpGet(url: string, headers: Record<string, string> = {}, method = 'GET') {
+  return new Promise<{ status: number; headers: IncomingMessage['headers']; body: Buffer }>((resolve, reject) => {
+    const req = httpRequest(url, { method, headers }, response => {
+      const chunks: Buffer[] = []
+      response.on('data', item => chunks.push(Buffer.isBuffer(item) ? item : Buffer.from(item)))
+      response.once('end', () => resolve({ status: response.statusCode ?? 0, headers: response.headers, body: Buffer.concat(chunks) }))
+      response.once('error', reject)
+    })
+    req.once('error', reject)
+    req.end()
+  })
+}
+
+caseTest('Gateway negotiates br/gzip/identity compression with Vary and caches immutable UI and bundle assets', {
+  category: 'harness',
+  reason: 'Real HTTP wire requests verify Accept-Encoding negotiation, Vary headers, threshold gating, and immutable compressed caching across dev, installed, bundle, and JSON endpoints.',
+  timeout: 30_000,
+}, async () => {
+  const bundleSource = `export const version = '1.0.0';\nexport const payload = ${JSON.stringify('bundle-entry-'.repeat(400))};\n`
+  const largeJson = JSON.stringify({ items: Array.from({ length: 80 }, (_, index) => ({ index, label: `entry-${index}` })) })
+  const smallJson = JSON.stringify({ ok: true })
+  const f = await fixture((request, response) => {
+    if (request.url?.startsWith('/api/bundles/demo/ui.js')) {
+      response.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'public, max-age=31536000, immutable' })
+      response.end(bundleSource)
+      return
+    }
+    if (request.url === '/api/local-state?large=1') {
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      response.end(largeJson)
+      return
+    }
+    response.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': String(Buffer.byteLength(smallJson)),
+    })
+    response.end(smallJson)
+  })
+  try {
+    const devBr = await rawHttpGet(`${f.base}/app.js`, { 'accept-encoding': 'gzip, br' })
+    assert.equal(devBr.status, 200)
+    assert.equal(devBr.headers['content-encoding'], 'br')
+    assert.match(String(devBr.headers.vary), /Accept-Encoding/i)
+    const devPlain = await rawHttpGet(`${f.base}/app.js`, { 'accept-encoding': 'identity' })
+    assert.equal(devPlain.headers['content-encoding'], undefined)
+    assert.match(String(devPlain.headers.vary), /Accept-Encoding/i)
+    assert.ok(devBr.body.length < devPlain.body.length)
+    assert.deepEqual(brotliDecompressSync(devBr.body), devPlain.body)
+
+    const devGzip = await rawHttpGet(`${f.base}/style.css`, { 'accept-encoding': 'br;q=0, gzip;q=0.8' })
+    assert.equal(devGzip.status, 200)
+    assert.equal(devGzip.headers['content-encoding'], 'gzip')
+    assert.match(String(devGzip.headers.vary), /Accept-Encoding/i)
+    const cssPlain = await rawHttpGet(`${f.base}/style.css`, { 'accept-encoding': 'identity' })
+    assert.deepEqual(gunzipSync(devGzip.body), cssPlain.body)
+
+    const bundleBr1 = await rawHttpGet(`${f.base}/api/bundles/demo/ui.js?d=abc123`, { 'accept-encoding': 'br, gzip' })
+    const bundleBr2 = await rawHttpGet(`${f.base}/api/bundles/demo/ui.js?d=abc123`, { 'accept-encoding': 'br, gzip' })
+    assert.equal(bundleBr1.status, 200)
+    assert.equal(bundleBr1.headers['content-encoding'], 'br')
+    assert.equal(bundleBr1.headers['cache-control'], 'public, max-age=31536000, immutable')
+    assert.match(String(bundleBr1.headers.vary), /Accept-Encoding/i)
+    assert.equal(brotliDecompressSync(bundleBr1.body).toString('utf8'), bundleSource)
+    assert.deepEqual(bundleBr2.body, bundleBr1.body)
+
+    const jsonBr = await rawHttpGet(`${f.base}/api/local-state?large=1`, { 'accept-encoding': 'br' })
+    assert.equal(jsonBr.status, 200)
+    assert.equal(jsonBr.headers['content-encoding'], 'br')
+    assert.match(String(jsonBr.headers.vary), /Accept-Encoding/i)
+    assert.equal(brotliDecompressSync(jsonBr.body).toString('utf8'), largeJson)
+
+    const jsonSmall = await rawHttpGet(`${f.base}/api/local-state`, { 'accept-encoding': 'br, gzip' })
+    assert.equal(jsonSmall.status, 200)
+    assert.equal(jsonSmall.headers['content-encoding'], undefined)
+    assert.equal(jsonSmall.body.toString('utf8'), smallJson)
+  } finally {
+    await f.close()
+  }
+
+  const installRoot = await mkdtemp(join(tmpdir(), 'icode-gateway-installed-compress-'))
+  const dataDir = join(installRoot, 'state')
+  const installedAppBody = `export const installed = ${JSON.stringify('client-ui-bundle-'.repeat(400))};\n`
+  const installedCssBody = `:root { --probe: 1; }\n${'.panel { color: var(--ui-color-text); }\n'.repeat(120)}`
+  let installedServer: ReturnType<typeof startUiServer> | undefined
+  try {
+    await installClientPlatformFixture(dataDir, { 'ui/app.js': installedAppBody, 'ui/style.css': installedCssBody })
+    const activeUi = await activePlatformComponent(dataDir, 'client-ui')
+    installedServer = startUiServer(0, 'http://127.0.0.1:1', { installedUiRoot: installRoot, installedUiDataDir: dataDir })
+    const base = await address(installedServer)
+    const appBr = await rawHttpGet(`${base}/ui/${activeUi.sha256}/app.js`, { 'accept-encoding': 'br, gzip' })
+    const appBrCached = await rawHttpGet(`${base}/ui/${activeUi.sha256}/app.js`, { 'accept-encoding': 'br, gzip' })
+    const cssGzip = await rawHttpGet(`${base}/ui/${activeUi.sha256}/style.css`, { 'accept-encoding': 'gzip' })
+    const appRaw = await rawHttpGet(`${base}/ui/${activeUi.sha256}/app.js`, { 'accept-encoding': 'identity' })
+    assert.equal(appBr.status, 200)
+    assert.equal(appBr.headers['content-encoding'], 'br')
+    assert.equal(appBr.headers['cache-control'], 'public, max-age=31536000, immutable')
+    assert.match(String(appBr.headers.vary), /Accept-Encoding/i)
+    assert.equal(brotliDecompressSync(appBr.body).toString('utf8'), installedAppBody)
+    assert.deepEqual(appBrCached.body, appBr.body)
+    assert.equal(cssGzip.headers['content-encoding'], 'gzip')
+    assert.equal(gunzipSync(cssGzip.body).toString('utf8'), installedCssBody)
+    assert.equal(appRaw.headers['content-encoding'], undefined)
+    assert.equal(appRaw.body.toString('utf8'), installedAppBody)
+  } finally {
+    if (installedServer) {
+      installedServer.closeAllConnections()
+      await new Promise<void>((resolve, reject) => installedServer!.close(error => error ? reject(error) : resolve()))
+      await installedServer.closeTrace()
+    }
+    await rm(installRoot, { recursive: true, force: true })
+  }
+})
+
+caseTest('Gateway skips compression and buffering for SSE, binary streams, non-200, and pre-encoded upstream responses', {
+  category: 'harness',
+  reason: 'Real wire responses prove streaming event feeds, binary payloads, error statuses, and already-encoded upstream replies are never double-compressed or buffered.',
+  timeout: 30_000,
+}, async () => {
+  const preEncodedPlain = JSON.stringify({ data: 'pre-encoded-'.repeat(250) })
+  const preEncodedGzip = gzipSync(Buffer.from(preEncodedPlain, 'utf8'))
+  const errorPayload = JSON.stringify({ error: 'service-error-'.repeat(200) })
+  let releaseBinary!: () => void
+  const binaryGate = new Promise<void>(resolve => { releaseBinary = resolve })
+  const f = await fixture(async (request, response) => {
+    if (request.url === '/api/bundles/events') {
+      response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      response.write('event: ready\ndata: {"ok":true}\n\n')
+      return
+    }
+    if (request.url === '/api/local-state?binary=1') {
+      response.writeHead(200, { 'content-type': 'application/octet-stream' })
+      response.write(Buffer.alloc(2048, 0x42))
+      await binaryGate
+      response.end(Buffer.alloc(2048, 0x43))
+      return
+    }
+    if (request.url === '/api/local-state?error=1') {
+      response.writeHead(503, { 'content-type': 'application/json; charset=utf-8' })
+      response.end(errorPayload)
+      return
+    }
+    if (request.url === '/api/local-state?encoded=1') {
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-encoding': 'gzip' })
+      response.end(preEncodedGzip)
+      return
+    }
+    response.writeHead(200, { 'content-type': 'application/json' }).end('{}')
+  })
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const req = httpRequest(`${f.base}/api/bundles/events`, { headers: { accept: 'text/event-stream', 'accept-encoding': 'br, gzip' } }, res => {
+        try {
+          assert.equal(res.statusCode, 200)
+          assert.equal(res.headers['content-encoding'], undefined)
+          assert.match(String(res.headers['content-type']), /^text\/event-stream/i)
+        } catch (error) { req.destroy(); reject(error); return }
+        res.once('data', chunk => {
+          try {
+            assert.match(chunk.toString('utf8'), /event: ready/)
+            req.destroy()
+            resolve()
+          } catch (error) { req.destroy(); reject(error) }
+        })
+      })
+      req.once('error', () => {})
+      req.end()
+    })
+
+    await new Promise<void>((resolve, reject) => {
+      const req = httpRequest(`${f.base}/api/local-state?binary=1`, { headers: { 'accept-encoding': 'br, gzip' } }, res => {
+        try {
+          assert.equal(res.statusCode, 200)
+          assert.equal(res.headers['content-encoding'], undefined)
+        } catch (error) { releaseBinary(); req.destroy(); reject(error); return }
+        let bytes = 0
+        let sawEarlyChunk = false
+        res.on('data', chunk => {
+          bytes += chunk.length
+          if (!sawEarlyChunk) {
+            sawEarlyChunk = true
+            releaseBinary()
+          }
+        })
+        res.once('end', () => {
+          try {
+            assert.equal(sawEarlyChunk, true)
+            assert.equal(bytes, 4096)
+            resolve()
+          } catch (error) { reject(error) }
+        })
+      })
+      req.once('error', reject)
+      req.end()
+    })
+
+    const errorResp = await rawHttpGet(`${f.base}/api/local-state?error=1`, { 'accept-encoding': 'br, gzip' })
+    assert.equal(errorResp.status, 503)
+    assert.equal(errorResp.headers['content-encoding'], undefined)
+    assert.equal(errorResp.body.toString('utf8'), errorPayload)
+
+    const encodedResp = await rawHttpGet(`${f.base}/api/local-state?encoded=1`, { 'accept-encoding': 'br, gzip' })
+    assert.equal(encodedResp.status, 200)
+    assert.equal(encodedResp.headers['content-encoding'], undefined)
+    assert.equal(encodedResp.body.toString('utf8'), preEncodedPlain)
+  } finally {
+    releaseBinary()
+    await f.close()
+  }
 })

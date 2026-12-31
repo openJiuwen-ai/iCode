@@ -20,6 +20,7 @@ cp operations/applications/deployment/install/server/Dockerfile.prebuilt "$conte
 DOCKER_BUILDKIT=1 docker build --platform "$IMAGE_PLATFORM" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
   --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" --label "org.opencontainers.image.version=$VERSION" \
   -f "$context/Dockerfile" -t "$image:$tag" "$context"
+node --import tsx engineering/release/build/check-image.ts "$image:$tag"
 docker push "$image:$tag"
 [[ "$(docker image inspect "$image:$tag" --format '{{.Os}}/{{.Architecture}}')" = "$IMAGE_PLATFORM" ]] || { echo 'Server image architecture mismatch'; exit 2; }
 digest="$(docker buildx imagetools inspect "$image:$tag" --format '{{.Manifest.Digest}}')"

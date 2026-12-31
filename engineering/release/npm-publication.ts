@@ -4,6 +4,7 @@ import { assertServerDeploymentSet } from './src/server-deployment.js'
 import { releaseSource } from './release-source.js'
 import { recoverComponentCandidates } from './recover-component-candidates.js'
 import { checkedFrozenRelease } from './src/release-format.js'
+import { load, JSON_SCHEMA } from 'js-yaml'
 import { execFile } from 'node:child_process'
 import { promisify, isDeepStrictEqual } from 'node:util'
 import { runPublicationCommand } from './publication-command.js'
@@ -13,7 +14,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { ReleaseManifest } from './contracts/releases.js'
 import { checkedDependencyDeclarations } from '../../framework/shared/plugin-validation/declarations.js'
-import { createFrozenNpmLock, verifyFrozenNpmLock, fetchNpmArtifact, readNpmArtifactReference, publishNpmArtifact, resumeNpmCandidate, type NpmArtifactRef, type NpmArtifactRegistry, type FrozenNpmLock } from './src/npm-artifacts.js'
+import { fetchNpmArtifact, readNpmArtifactReference, publishNpmArtifact, resumeNpmCandidate, type NpmArtifactRef, type NpmArtifactRegistry } from './src/npm-artifacts.js'
 import { commitNpmReleaseCatalog, fetchNpmReleaseCatalog, eligibleCatalogReleases } from './src/npm-release-catalog.js'
 import type { ReleaseCatalogSnapshot } from './contracts/catalog.js'
 import { assertFrozenReleaseMember, combinationId, checkedReleaseCombination, releaseMetadataSha256, releaseSnapshotBytes } from './src/release-combination.js'
@@ -33,6 +34,26 @@ const run = promisify(execFile)
 type NpmRelease = ReleaseManifest & { npmArtifact: NpmArtifactRef }
 const empty = (): ReleaseCatalogSnapshot => ({ schemaVersion: 2, revision: '0'.repeat(64), releases: {}, platform: {}, bootstrap: {}, features: {}, combinations: {} })
 
+export function verifyHistoricalNpmEvidence(combination: ReleaseCombination) {
+  for (const lock of combination.npmLocks ?? []) {
+    const document = load(lock.lockfile, { schema: JSON_SCHEMA, maxAliases: 0, maxDepth: 32 }) as {
+      importers?: Record<string, { dependencies?: Record<string, { specifier: string; version: string }> }>
+      packages?: Record<string, { resolution?: { integrity?: string; tarball?: string } }>
+    }
+    const roots = document?.importers?.['.']?.dependencies
+    if (!roots || Object.keys(roots).length !== lock.roots.length || !document.packages || Object.keys(document.packages).length !== lock.roots.length) {
+      throw new Error('historical npm resolution differs from frozen roots')
+    }
+    for (const ref of lock.roots) {
+      const root = roots[ref.name], resolution = document.packages[ref.name + '@' + ref.version]?.resolution
+      if (root?.specifier !== ref.version || typeof root.version !== 'string' || root.version.split('(')[0] !== ref.version
+        || resolution?.integrity !== ref.integrity || resolution.tarball !== undefined && resolution.tarball !== ref.tarball) {
+        throw new Error('historical npm resolution differs from frozen reference')
+      }
+    }
+  }
+}
+
 async function completedPublication(config: NpmArtifactRegistry, plan: IncrementalPlan,
   current: NonNullable<Awaited<ReturnType<typeof fetchNpmReleaseCatalog>>>) {
   const catalog = current.catalog, combined = ['all', 'catalog', 'client-full', 'server-full'].includes(plan.request.scope)
@@ -42,6 +63,7 @@ async function completedPublication(config: NpmArtifactRegistry, plan: Increment
   if (combined && !matches.length) return undefined
   if (!combined && (!plan.new.length || !plan.new.every(item => catalog.releases[item.componentId]?.[item.version]))) return undefined
   const combination = combined ? archivedCombination(plan, matches[0]!, catalog.withdrawn) : undefined
+  if (combination) verifyHistoricalNpmEvidence(combination)
   const selected = plan.existingCombinationId ? plan.verificationMembers ?? plan.reuse.map(item => item.reuse!) : [...plan.new, ...plan.reuse]
   if (combination && !plan.existingCombinationId && (combination.version !== plan.deliveryVersion || combination.baselineId !== plan.baselineId
     || combination.createdAt !== plan.createdAt || combination.projectDefault !== plan.projectDefault || !isDeepStrictEqual(combination.runtimes, plan.runtimes)
@@ -90,10 +112,20 @@ async function completedPublication(config: NpmArtifactRegistry, plan: Increment
         })
       }
     }
-    if (combination) for (const lock of combination.npmLocks ?? []) await verifyFrozenNpmLock(config, lock, scratch)
     return { ok: true, registry: config.registry, generation: current.generation, revision: catalog.revision,
       ...(combination ? { combinationId: combination.id } : {}), components: selected.map(item => ({ componentId: item.componentId, version: item.version })) }
   } finally { await rm(scratch, { recursive: true, force: true }) }
+}
+
+export async function verifyNpmCombination(config: NpmArtifactRegistry, combination: ReleaseCombination, catalog: ReleaseCatalogSnapshot, directory: string) {
+  const { members } = checkedReleaseCombination(combination)
+  verifyHistoricalNpmEvidence(combination)
+  await forEachReleaseItem(members.filter(member => !['platform', 'bootstrap'].includes(member.componentId)), async member => {
+    const release = catalog.releases[member.componentId]?.[member.version] as NpmRelease | undefined
+    if (!release || !member.npmArtifact) throw new Error('missing frozen npm combination member')
+    assertFrozenReleaseMember(release, member)
+    await materializeNpmRelease(config, release, join(directory, member.componentId, release.artifact))
+  })
 }
 
 export async function materializeNpmRelease(config: NpmArtifactRegistry, release: NpmRelease, target: string): Promise<void> {
@@ -308,16 +340,6 @@ export async function publishNpmRelease(config: NpmArtifactRegistry, args: strin
         return { ok: true, registry: config.registry, generation: committed.generation, revision: committed.catalog.revision,
           components: latest.map(item => ({ componentId: item.componentId, version: item.version })) }
       }
-      if (plan?.request.scope === 'catalog') await forEachReleaseItem(latest, async release => {
-        await materializeNpmRelease(config, release, join(scratch, 'verified', release.componentId, release.artifact))
-      })
-      const locks: Partial<Record<'core' | 'service', FrozenNpmLock>> = {}
-      await forEachReleaseItem(['core', 'service'] as const, async host => {
-        const roots = latest.filter(item => releaseHost(item.hostApi) === host).map(item => item.npmArtifact)
-        if (roots.some(ref => !ref)) throw new Error('latest release is missing its immutable npm reference')
-        if (roots.length) locks[host] = await createFrozenNpmLock(config, host, roots, config.cache)
-      })
-      const npmLocks = [locks.core, locks.service].filter((lock): lock is FrozenNpmLock => lock !== undefined)
       const members: CombinationMember[] = latest.map(release => ({ componentId: release.componentId, version: release.version, sha256: release.sha256,
         metadataSha256: releaseMetadataSha256(release), source: release.source!, builtAt: release.builtAt!, hostApi: release.hostApi!, dependencies: release.dependencies ?? [], npmArtifact: release.npmArtifact }))
       for (const item of assembled.filter(item => ['platform', 'bootstrap'].includes(item.id))) {
@@ -337,16 +359,17 @@ export async function publishNpmRelease(config: NpmArtifactRegistry, args: strin
       if (!members.length || !assembled.length && !plan?.reuse.length) throw new Error('publication produced no components')
       const publicationSource = assembled.find(item => item.value.source)?.value.source ?? { ref: process.env.ICODE_GIT_REF ?? (await run('git', ['rev-parse', '--abbrev-ref', 'HEAD'])).stdout.trim(), commit: process.env.ICODE_GIT_COMMIT ?? (await run('git', ['rev-parse', 'HEAD'])).stdout.trim() }
       const versionedPublication = combinationPublication
-      const content: Omit<ReleaseCombination, 'id'> & { npmLocks: FrozenNpmLock[] } = {
+      const content: Omit<ReleaseCombination, 'id'> = {
         schemaVersion: 2, source: plan ? releaseSource(plan.request.ref, plan.sourceCommit) : publicationSource,
         ...(versionedPublication && plan?.baselineId ? { baselineId: plan.baselineId } : {}), ...(versionedPublication ? { version: plan?.deliveryVersion ?? assembled[0]!.version } : {}),
         scope: plan?.request.scope ?? (args[0]?.startsWith('--') ? args[0].slice(2) : assembled.map(item => item.id).join(',')),
         operationKey: plan?.operationKey ?? sha256(Buffer.from(JSON.stringify({ args, before: previous?.catalog.revision, members }))),
         projectDefault: plan?.projectDefault ?? ((publicationSource.ref === 'main' || publicationSource.ref === 'refs/heads/main')
           && fullPublication && assembled.some(item => item.id === 'bootstrap')), createdAt: plan?.createdAt ?? new Date().toISOString(),
-        members: members.sort((a, b) => a.componentId.localeCompare(b.componentId)), runtimes: [], npmLocks,
+        members: members.sort((a, b) => a.componentId.localeCompare(b.componentId)), runtimes: [],
       }
-      const combination = checkedReleaseCombination({ ...content, id: combinationId(content) })
+      const combination = { ...content, id: combinationId(content) }
+      await verifyNpmCombination(config, combination, catalog, join(scratch, 'verified'))
       catalog.combinations[combination.id] = combination
       let committed: Awaited<ReturnType<typeof commitNpmReleaseCatalog>> | undefined
       for (let attempt = 0; attempt < 5; attempt++) {

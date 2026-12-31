@@ -21,6 +21,14 @@
     "./assistant": {
       "types": "./src/assistant/index.ts",
       "default": "./src/assistant/index.ts"
+    },
+    "./assistant-pages": {
+      "types": "./src/assistant-pages.ts",
+      "default": "./src/assistant-pages.ts"
+    },
+    "./experience-trial-contract": {
+      "types": "./src/experience-trial-contract.ts",
+      "default": "./src/experience-trial-contract.ts"
     }
   }
 }

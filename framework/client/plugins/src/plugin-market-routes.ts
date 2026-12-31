@@ -40,11 +40,10 @@ export async function handlePluginMarketRoute(request: IncomingMessage, response
   bundles: MarketBundlePort
   nodeId?: string
   dataDir?: string
-  pnpm: string
   onChanged(): void
   allComponents(): ComponentState[]
 }): Promise<boolean> {
-  const { device, account, bundles, nodeId, dataDir, pnpm, onChanged, allComponents } = options
+  const { device, account, bundles, nodeId, dataDir, onChanged, allComponents } = options
   const respond = (status: number, value: unknown) => { json(response, status, value); return true }
           if (request.method === 'GET' && url.pathname === '/api/plugin-market') {
             if (!device?.pluginMarket) return respond( 503, { error: 'verified plugin market is unavailable' })
@@ -138,14 +137,15 @@ export async function handlePluginMarketRoute(request: IncomingMessage, response
               || Object.keys(input).some(key => !['name', 'version', 'registry'].includes(key))) throw new Error('invalid npm plugin installation request')
             const market = await device.pluginMarket() as { nodeId?: unknown; accountUserId?: unknown; registry?: unknown; entries?: Array<{ name?: string }> }
             const session = await account.marketCredential() as { userId?: string; accessToken?: string }
-            if (market.nodeId !== nodeId || session.userId !== market.accountUserId || typeof session.accessToken !== 'string'
+            if (!nodeId || market.nodeId !== nodeId || typeof session.userId !== 'string' || !session.userId || session.userId !== market.accountUserId || typeof session.accessToken !== 'string'
               || market.registry !== input.registry || !market.entries?.some(entry => entry.name === input.name)) throw new Error('npm plugin is not available to the current device account')
             const prepared = await prepareNpmPlugin({ name: input.name, version: input.version, registry: input.registry,
-              token: session.accessToken, root: dataDir, pnpm })
+              token: session.accessToken, root: dataDir })
             let component: ComponentState
             try {
               const latest = await device.pluginMarket() as { nodeId?: unknown; accountUserId?: unknown; registry?: unknown; entries?: Array<{ name?: string }> }
-              if (latest.nodeId !== market.nodeId || latest.accountUserId !== market.accountUserId || latest.registry !== input.registry
+              const status = await account.status() as { account?: { userId?: string } | null }
+              if (status.account?.userId !== session.userId || latest.nodeId !== nodeId || latest.accountUserId !== session.userId || latest.registry !== input.registry
                 || !latest.entries?.some(entry => entry.name === input.name)) throw new Error('npm plugin market audience changed during installation')
               component = await bundles.applyMarket(prepared.manifest, prepared.bundleDirectory, { name: prepared.packageName, registry: input.registry })
             } finally { await rm(prepared.workspace, { recursive: true, force: true }) }

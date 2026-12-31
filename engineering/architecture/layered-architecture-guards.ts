@@ -425,7 +425,10 @@ export function pluginSdkPurityViolations(sdkSources: ReadonlyMap<string, string
   return violations
 }
 
-export function antiReworkSeamViolations(sdkSources: ReadonlyMap<string, string>): string[] {
+export function antiReworkSeamViolations(
+  sdkSources: ReadonlyMap<string, string>,
+  allSources?: ReadonlyMap<string, string>,
+): string[] {
   const violations: string[] = []
   const foundationFiles = [...sdkSources.entries()].filter(
     ([file]) => file.startsWith('packages/plugin-sdk/src/foundation/') && /\.[cm]?tsx?$/.test(file),
@@ -435,11 +438,36 @@ export function antiReworkSeamViolations(sdkSources: ReadonlyMap<string, string>
     return violations
   }
 
+  const filesToInspect = new Map<string, string>(foundationFiles)
+  if (allSources) {
+    const queue = foundationFiles.map(([file]) => file)
+    const seen = new Set(queue)
+    while (queue.length > 0) {
+      const file = queue.shift()!
+      const source = filesToInspect.get(file)
+      if (!source) continue
+      const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true)
+      for (const stmt of sf.statements) {
+        if (!ts.isExportDeclaration(stmt) || !stmt.moduleSpecifier || !ts.isStringLiteral(stmt.moduleSpecifier)) continue
+        const spec = stmt.moduleSpecifier.text
+        if (!spec.startsWith('.')) continue
+        const resolved = posix.normalize(posix.join(posix.dirname(file), spec)).replace(/\.js$/, '.ts')
+        if (seen.has(resolved)) continue
+        const targetSource = sdkSources.get(resolved) ?? allSources.get(resolved)
+        if (targetSource !== undefined) {
+          seen.add(resolved)
+          filesToInspect.set(resolved, targetSource)
+          queue.push(resolved)
+        }
+      }
+    }
+  }
+
   let foundWorkInvocation = false
   let workInvocationHasExecutionTarget = false
   let foundWorkspaceContainerCore = false
 
-  for (const [file, source] of foundationFiles) {
+  for (const [file, source] of filesToInspect) {
     const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true)
     const visit = (node: ts.Node): void => {
       if (ts.isInterfaceDeclaration(node)) {

@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { checkWorkflowPreparationPlan } from '@icode-teams/plugin-sdk/foundation/agent-runtime/context-package'
+import { checkPreparationPresentationPlan } from '@icode-teams/plugin-sdk/foundation/agent-runtime/context-package'
 import { checkedPreparationPresentation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/preparation-presentation'
 import type { WorkHistoryEntry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/work-history'
 import { constants } from 'node:fs'
@@ -211,7 +211,7 @@ export class ContextPackages {
     const authorityFor = (plan: ContextPackagePlan) => {
       const authorityId = planAuthorityId(plan, businessComponentId)
       checkedManifest(plan.manifest)
-      checkWorkflowPreparationPlan(plan, businessComponentId)
+      checkPreparationPresentationPlan(plan, businessComponentId)
       if (plan.manifest.cliCapability && !plan.manifest.cliCapability.capability.startsWith(`${businessComponentId}.`)) throw new Error('Context CLI capability belongs to another Owner')
       return async () => {
         if (canonical(await this.ports.authorize(authorityId, businessComponentId, plan)) !== canonical(authority)) throw new Error('Context package authority changed')

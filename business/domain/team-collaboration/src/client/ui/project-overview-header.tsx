@@ -15,13 +15,12 @@ import {
 } from '@ant-design/icons'
 import { Alert, Button, Drawer, Input, Popover, Space, Switch, Tag, Tooltip, Typography } from 'antd'
 import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
-import {
-  editableOverviewCardSettings,
-  projectOverviewCardCatalog,
-  type ProjectOverviewCardId,
-  type ProjectOverviewCardSetting,
-  type ProjectOverviewConfig,
+import type {
+  ProjectOverviewCardId,
+  ProjectOverviewCardSetting,
+  ProjectOverviewConfig,
 } from '@icode-teams/plugin-sdk/foundation/workspace'
+import { editableOverviewCardSettings, projectOverviewCardCatalog } from './project-overview-catalog.js'
 import type { ProjectExperienceInput } from '@icode-teams/plugin-sdk/ui/workspace'
 import { experienceMemberName } from './experience-model.js'
 import { ux } from './experience-style.js'

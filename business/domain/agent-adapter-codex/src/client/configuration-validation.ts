@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { parseConfiguration } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-fields'
+import { parseConfiguration } from '@icode-teams/internal-agent-adapter-ui/configuration-fields'
 type SkillRule = {path?:string;name?:string;enabled?:boolean}
 const skillRules=(content:string):SkillRule[]=>((parseConfiguration(content,'toml').skills as {config?:SkillRule[]}|undefined)?.config??[])
 export function codexSkillEnabled(content:string,path:string,name:string,initial:boolean){

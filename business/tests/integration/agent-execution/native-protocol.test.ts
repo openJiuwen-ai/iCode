@@ -33,10 +33,10 @@ import { checkedSessionImportCommand, type SessionImportPlan } from '@icode-team
 import { SessionImportCoordinator } from '../../../foundation/agent-execution/src/client/session-import.js'
 import { SessionImportBaselineCoordinator } from '../../../foundation/agent-execution/src/client/session-import-baseline.js'
 import { sessionImportBaselineExportOwner } from '../../../domain/agent-adapter-icode/src/client/session-import.js'
-import { AgentAdapterRegistry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
+import { AgentAdapterRegistry } from '../../../foundation/agent-execution/contracts/adapter-registry.js'
 import { importDigest, readImportRecord, saveImportRecord } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { readSessionImportProvenance } from '../../../domain/agent-adapter-icode/src/client/import-provenance.js'
-import { checkedSessionImportProvenance, sessionImportProvenanceFile, type SessionImportProvenance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-provenance'
+import { checkedSessionImportProvenance, sessionImportProvenanceFile, type SessionImportProvenance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-baseline'
 import { nativeImportProbe, runImportProbe } from '../../../domain/agent-adapter-icode/src/client/import-native-probe.js'
 import { resumeChrysTerminal } from '../../../domain/agent-adapter-icode/src/client/session-terminal.js'
 import { savedPreparationHistory } from '../../../domain/agent-adapter-icode/src/client/preparation-history.js'
@@ -355,9 +355,10 @@ caseTest('iCode approval retains the complete ACP tool input on its original req
   t.after(async () => { await native.dispose(); await rm(root, { recursive: true, force: true }) })
   await native.call({ action: 'native.create', cwd: root })
   await native.call({ action: 'native.send', sessionId, message: 'request a controlled command' })
-  let request: import('@icode-teams/plugin-sdk/foundation/agent-runtime/native-session').SessionRequest | undefined
   const deadline = Date.now() + 3000
-  while (!request && Date.now() < deadline) { const state = await native.call({ action: 'native.read', sessionId }) as import('@icode-teams/plugin-sdk/foundation/agent-runtime/native-session').SessionSnapshot; request = state.requests[0]; if (!request) await new Promise(resolve => setTimeout(resolve, 10)) }
+  await native.waitForPreparationChange(sessionId, deadline)
+  const state = await native.call({ action: 'native.read', sessionId }) as import('@icode-teams/plugin-sdk/foundation/agent-runtime/native-session').SessionSnapshot
+  const request = state.requests[0]
   assert.ok(request)
   assert.equal(request.title.endsWith('…'), true)
   assert.deepEqual(request.toolCall, { id: toolCall.toolCallId, kind: 'execute', name: 'zsh', rawInput: { command } })
@@ -379,8 +380,8 @@ caseTest('background native restore skips history display and completes only fro
     const restored = await connection.call({ action: 'native.resume', sessionId, cwd: root })
     assert.equal(restored.itemsScope, 'current-preparation'); assert.deepEqual(restored.items, [])
     await connection.call({ action: 'native.send', sessionId, message: 'Current prompt' })
-    let observed: any
-    for (let i = 0; i < 200; i++) { observed = await connection.call({ action: 'native.read', sessionId }); if (observed.session.status !== 'active') break; await new Promise(r => setTimeout(r, 10)) }
+    await connection.waitForPreparationChange(sessionId, Date.now() + 3000)
+    const observed = await connection.call({ action: 'native.read', sessionId })
     assert.equal(observed.session.status, 'idle'); assert.equal(observed.itemsScope, 'current-preparation')
     assert.deepEqual(observed.items.map((item: any) => item.text), ['Current prompt', 'Saved current reply'])
     assert.deepEqual((await readFile(calls, 'utf8')).trim().split('\n'), ['initialize', 'session/list', 'session/load', 'session/prompt'])
@@ -2081,7 +2082,7 @@ caseTest('explicit invocation rebuild adopts four original business sessions and
   const { root: bundleRoot, plugin } = await fixture(), ctx = new Context()
   const telemetry = setupTelemetry({ serviceName: 'invocation-rebuild-contract', nodeId: 'device', emit: () => undefined }); telemetry.provide(ctx)
   const { ContextPackageCoordinator } = await import('../../../foundation/agent-execution/src/client/context-coordinator.js')
-  const { AgentAdapterRegistry } = await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
+  const { AgentAdapterRegistry } = await import('../../../foundation/agent-execution/contracts/adapter-registry.js')
   const { rebuildInvocations, selectOriginalInvocations } = await import('../../../foundation/agent-execution/src/client/invocation-rebuild.js')
   const { adoptOriginalInvocation } = await import('../../../domain/agent-adapter-icode/src/client/invocation-adoption.js')
   const root = await realpath(await mkdtemp(join(tmpdir(), 'receipt-invocation-'))), data = join(root, 'execution'), adapterData = join(root, 'adapter')
@@ -2197,7 +2198,7 @@ caseTest('prepared baseline expiry actively closes real descriptors and restores
   category: 'unit', reason: 'A controlled scheduler advances the existing five-minute lease while real private FileHandles prove active cleanup without another provider call, capacity recovery and timer disposal. No receipt or native execution is synthesized.',
 }, async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'baseline-active-expiry-'))), clock = exportExpiryClock(), service = new ChrysSessionExports(clock), files: Awaited<ReturnType<typeof open>>[] = []
-  const { handleLifetimeMs, maxOpenExports } = (await import('@icode-teams/plugin-sdk/foundation/agent-runtime')).sessionExportCapabilities
+  const { handleLifetimeMs, maxOpenExports } = (await import('@icode-teams/plugin-sdk/foundation/agent-runtime')).SESSION_EXPORT_LIMITS
   try {
     const { path, metadata } = await expiryPreparedSnapshot(root)
     for (let i = 0; i < maxOpenExports; i++) { const fd = await open(path, 'r'); files.push(fd); await service.admitPrepared('recipient', fd, metadata, path) }
@@ -2222,7 +2223,7 @@ caseTest('prepared baseline expiry actively closes real descriptors and restores
 caseTest('a busy baseline read cannot renew an expired lease or return body after retirement', {
   category: 'unit', reason: 'Real fd reads pause only their promise delivery; active expiry, a delayed timer and an explicit close must retire the fd and reject the in-flight body. This checks provider ownership rather than a native/model workflow.',
 }, async () => {
-  const { handleLifetimeMs } = (await import('@icode-teams/plugin-sdk/foundation/agent-runtime')).sessionExportCapabilities
+  const { handleLifetimeMs } = (await import('@icode-teams/plugin-sdk/foundation/agent-runtime')).SESSION_EXPORT_LIMITS
   for (const mode of ['active-expiry', 'delayed-expiry', 'explicit-close']) {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'baseline-busy-expiry-'))), clock = exportExpiryClock(), service = new ChrysSessionExports(clock)
     let fd: Awaited<ReturnType<typeof open>> | undefined, releaseRead!: () => void
@@ -2254,7 +2255,7 @@ caseTest('baseline expiry cleanup failure is explicit and never reports released
   category: 'unit', reason: 'A close failure injected on a real private fd verifies the background error is retained for subsequent calls and lifecycle disposal; the test restores and closes its own fd explicitly.',
 }, async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'baseline-expiry-failure-'))), clock = exportExpiryClock(), service = new ChrysSessionExports(clock)
-  const { handleLifetimeMs } = (await import('@icode-teams/plugin-sdk/foundation/agent-runtime')).sessionExportCapabilities
+  const { handleLifetimeMs } = (await import('@icode-teams/plugin-sdk/foundation/agent-runtime')).SESSION_EXPORT_LIMITS
   let fd: Awaited<ReturnType<typeof open>> | undefined, originalClose: (() => Promise<void>) | undefined
   try {
     const { path, metadata } = await expiryPreparedSnapshot(root); fd = await open(path, 'r'); originalClose = fd.close.bind(fd)

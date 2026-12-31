@@ -12,7 +12,7 @@ import { telemetryRecordIdentity } from '../contracts/evidence.js'
 interface Entry { key: string; bytes: number; important: boolean }
 interface Segment { sha256: string; entries: Entry[] }
 export interface ObservationEvidenceGapRecord { firstAt: string; lastAt: string; acknowledgedAt?: string }
-interface Manifest { schemaVersion: 2; importantPolicy?: 2; segments: Segment[]; evidenceGap?: ObservationEvidenceGapRecord }
+interface Manifest { schemaVersion: 2; importantPolicy?: 2; redactionPolicy?: 2; segments: Segment[]; evidenceGap?: ObservationEvidenceGapRecord }
 const MAX_RETAINED_RECORDS = 10_000
 const MAX_RETAINED_BYTES = 32 * 1024 * 1024
 const MAX_SEGMENT_CACHE_BYTES = 16 * 1024 * 1024
@@ -144,6 +144,28 @@ export async function openObservationFiles(file: string, version: 1 | 2 | undefi
     if (verifyImportant) cacheSegment(segment.sha256, fingerprint, records, info.size)
     return selected
   }
+  const migrateSegment = async (segment: Segment): Promise<TelemetryRecord[]> => {
+    const filePath = path(segment.sha256)
+    const info = await stat(filePath)
+    if (info.size > 1024 * 1024) throw new Error('observation segment exceeds budget')
+    const bytes = await readFile(filePath, { signal: AbortSignal.timeout(1000) })
+    if (hash(bytes) !== segment.sha256) throw new Error('observation segment integrity check failed')
+    const value = JSON.parse(bytes.toString('utf8'))
+    if (!Array.isArray(value) || value.length > 256) throw new Error('invalid observation segment')
+    const wanted = new Map(segment.entries.map(item => [item.key, item]))
+    const matchedRaw: Array<Record<string, unknown>> = []
+    for (const raw of value) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid observation segment')
+      const candidate = raw as TelemetryRecord
+      const key = hash(telemetryRecordIdentity(candidate))
+      const expected = wanted.get(key)
+      if (!expected) continue
+      if (telemetryRecordBytes(candidate) !== expected.bytes) throw new Error('observation segment index differs from records')
+      matchedRaw.push(raw as Record<string, unknown>)
+    }
+    if (matchedRaw.length !== wanted.size) throw new Error('observation segment index differs from records')
+    return matchedRaw.map(record => telemetryRecords([record], String(record.nodeId), 'any-instant')[0]!)
+  }
   const writeSegment = async (records: TelemetryRecord[]): Promise<Segment> => {
     const bytes = Buffer.from(JSON.stringify(records)), sha256 = hash(bytes)
     try { await stat(path(sha256)); await checkHash({ sha256, entries: [] }) }
@@ -170,8 +192,8 @@ export async function openObservationFiles(file: string, version: 1 | 2 | undefi
       return bytes
     })
     const gap = evidenceGap === undefined ? '' : `,"evidenceGap":${JSON.stringify(evidenceGap)}`
-    await atomic(indexFile, `{"schemaVersion":2,"importantPolicy":2${gap},"segments":[${encoded.join(',')}]}`)
-    return { schemaVersion: 2, importantPolicy: 2, ...(evidenceGap === undefined ? {} : { evidenceGap }), segments }
+    await atomic(indexFile, `{"schemaVersion":2,"importantPolicy":2,"redactionPolicy":2${gap},"segments":[${encoded.join(',')}]}`)
+    return { schemaVersion: 2, importantPolicy: 2, redactionPolicy: 2, ...(evidenceGap === undefined ? {} : { evidenceGap }), segments }
   }
   try {
     if ((await stat(indexFile)).size > 4 * 1024 * 1024) throw new Error('observation index exceeds budget')
@@ -191,7 +213,26 @@ export async function openObservationFiles(file: string, version: 1 | 2 | undefi
       await checkHash(segment)
     }
     if (keys.size > MAX_RETAINED_RECORDS || total + 1 > MAX_RETAINED_BYTES) throw new Error('observation index exceeds retention budget')
-    if (parsed.importantPolicy !== 2) {
+    if (parsed.redactionPolicy !== 2) {
+      const upgraded: Segment[] = []
+      const upgradedKeys = new Set<string>()
+      let upgradedTotal = 0
+      for (const segment of parsed.segments) {
+        const redacted: TelemetryRecord[] = []
+        for (const record of await migrateSegment(segment)) {
+          const meta = entry(record)
+          if (upgradedKeys.has(meta.key)) continue
+          upgradedKeys.add(meta.key)
+          upgradedTotal += meta.bytes + 1
+          redacted.push(record)
+        }
+        if (!redacted.length) continue
+        for (const chunk of splitRecords(redacted)) upgraded.push(await writeSegment(chunk))
+      }
+      if (upgradedKeys.size > MAX_RETAINED_RECORDS || upgradedTotal + 1 > MAX_RETAINED_BYTES) throw new Error('observation index exceeds retention budget')
+      manifest = await writeManifest(upgraded, evidenceGap)
+      recordKeys = upgradedKeys
+    } else if (parsed.importantPolicy !== 2) {
       const upgraded: Segment[] = []
       for (const segment of parsed.segments) {
         const records = await decode(segment, false)

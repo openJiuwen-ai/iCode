@@ -249,7 +249,8 @@ class HealthExporter<T> {
   private readonly pending = new Set<Promise<void>>()
   private readonly stop = new AbortController()
   constructor(private readonly delegate: { export(items: T[], done: (result: ExportResult) => void): void; forceFlush?(): Promise<void>; shutdown(): Promise<void> }, private readonly health: TelemetryHealth,
-    private readonly timeoutMs: number, private readonly retryDisconnects: boolean, private readonly budget?: ReturnType<typeof createNodeOtlpBudget>) {}
+    private readonly timeoutMs: number, private readonly retryDisconnects: boolean, private readonly budget?: ReturnType<typeof createNodeOtlpBudget>,
+    private readonly entrySpan?: (item: T) => boolean) {}
   export(items: T[], done: (result: ExportResult) => void): void {
     if (this.health.closed) {
       this.health.dropped += items.length
@@ -282,7 +283,7 @@ class HealthExporter<T> {
     const send = () => {
       if (completed) return
       try {
-        const refusal = this.budget?.admit()
+        const refusal = this.budget?.admit(this.entrySpan && items.some(this.entrySpan))
         if (refusal) return finish({ code: ExportResultCode.FAILED, error: new Error(refusal) })
         this.delegate.export(items, result => {
           if (completed) return
@@ -389,14 +390,47 @@ export function setupTelemetry(options: {
   const spanProcessors: SpanProcessor[] = []
   if (options.record) spanProcessors.push(new RecordProcessor(new RecordExporter(value => options.record!(value), defaults)))
   if (enabled && !options.otlp && options.emit) spanProcessors.push(new RecordProcessor(new RecordExporter(sink.emit, defaults)))
+  const otlpAgents = new Set<{ destroy(): void }>()
+  const registerOtlpAgent = <A extends { destroy(): void }>(agent: A): A => {
+    if (otlpHealth.closed) agent.destroy()
+    else otlpAgents.add(agent)
+    return agent
+  }
+  const createOtlpAgent = async (protocol: string) => {
+    const observeDetachedError = <S extends import('node:stream').Duplex>(socket: S): S => {
+      socket?.on('error', error => {
+        if (socket.listenerCount('error') === 1) {
+          otlpHealth.lastError = safeText(error instanceof Error ? error.message : String(error), 512)
+        }
+      })
+      return socket
+    }
+    if (protocol === 'http:') {
+      const { Agent } = await import('node:http')
+      class OtlpHttpAgent extends Agent {
+        override createConnection(...args: Parameters<InstanceType<typeof Agent>['createConnection']>) {
+          return observeDetachedError(super.createConnection(...args))
+        }
+      }
+      return registerOtlpAgent(new OtlpHttpAgent({ keepAlive: true }))
+    }
+    const { Agent } = await import('node:https')
+    class OtlpHttpsAgent extends Agent {
+      override createConnection(...args: Parameters<InstanceType<typeof Agent>['createConnection']>) {
+        return observeDetachedError(super.createConnection(...args))
+      }
+    }
+    return registerOtlpAgent(new OtlpHttpsAgent({ keepAlive: true }))
+  }
   const retryDisconnects = http?.retryDisconnects === true
   const batchDeadline = retryDisconnects ? 7_500 + timeoutMs : timeoutMs
   const traceDelegate = enabled && options.otlp
     ? 'sendTraces' in options.otlp ? transportExporter(options.otlp.sendTraces, timeoutMs)
-      : new OTLPTraceExporter({ url: options.otlp.tracesUrl, headers: options.otlp.headers, timeoutMillis: timeoutMs, compression })
+      : new OTLPTraceExporter({ url: options.otlp.tracesUrl, headers: options.otlp.headers, timeoutMillis: timeoutMs, compression, httpAgentOptions: createOtlpAgent })
     : undefined
-  const traceExporter = traceDelegate ? new HealthExporter(traceDelegate, otlpHealth, batchDeadline, retryDisconnects, options.otlp?.budget) : undefined
-  const logExporter = enabled && http ? new HealthExporter(new OTLPLogExporter({ url: http.logsUrl, headers: http.headers, timeoutMillis: timeoutMs, compression }), otlpHealth, batchDeadline, retryDisconnects, http.budget) : undefined
+  const traceExporter = traceDelegate ? new HealthExporter<ReadableSpan>(traceDelegate, otlpHealth, batchDeadline, retryDisconnects,
+    options.otlp?.budget, span => span.attributes['entry.scope'] === 'task') : undefined
+  const logExporter = enabled && http ? new HealthExporter(new OTLPLogExporter({ url: http.logsUrl, headers: http.headers, timeoutMillis: timeoutMs, compression, httpAgentOptions: createOtlpAgent }), otlpHealth, batchDeadline, retryDisconnects, http.budget) : undefined
   if (traceExporter) spanProcessors.push(new HealthSpanProcessor(traceExporter, otlpHealth, batchDeadline, scheduledDelayMillis))
   const provider = new TracerProvider({ resource, forceFlushTimeoutMillis: timeoutMs, sampler: enabled ? new OperationBoundarySampler(traceRatio) : new AlwaysOffSampler(), spanProcessors })
   const loggerProvider = logExporter ? new LoggerProvider({ resource,
@@ -607,6 +641,8 @@ export function setupTelemetry(options: {
     otlpHealth.closed = true
     traceExporter?.cancelRetries()
     logExporter?.cancelRetries()
+    for (const agent of otlpAgents) agent.destroy()
+    otlpAgents.clear()
   } }
 }
 

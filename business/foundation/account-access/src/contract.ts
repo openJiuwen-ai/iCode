@@ -23,7 +23,6 @@ export type AccountCommand = { action: 'status' | 'request-identity' | 'login-me
 
 export type AccountRequestIdentity = ClientRequestIdentity
 export const accountRequestIdentityChanged = 'account-request-identity-changed'
-export const accountServerUpgradeRequired = '当前服务端不支持成员信息确认，请先将服务端升级到匹配版本'
 export {
   BUSINESS_CALL_TIMEOUT_CODE,
   BUSINESS_TRANSPORT_UNREACHABLE_CODE,
@@ -193,15 +192,15 @@ export async function accountBoundUiCall(observation: import('@icode-teams/plugi
     const status = typeof value.status === 'number' && Number.isSafeInteger(value.status) && value.status >= 400 && value.status < 600 ? value.status : response.status
     const code = typeof value.code === 'string' && value.code ? value.code : undefined
     if (status === 401 && typeof window !== 'undefined') window.dispatchEvent(new Event(accountSessionRefreshRequested))
-    throw new AccountBoundUiError(value.error ?? `业务请求失败 (${status})`, status, code, { cause: response })
+    throw new AccountBoundUiError(value.error ?? `Business request failed (${status})`, status, code, { cause: response })
   }
-  if (!Object.hasOwn(value, 'result')) throw new Error('业务响应缺少结果')
+  if (!Object.hasOwn(value, 'result')) throw new Error('Business response is missing result')
   return value.result
 }
 
 
 export interface HisDirectoryConfig {
-  provider: 'his'
+  provider: string
   tokenUrl: string
   personUrl: string
   appId: string
@@ -244,7 +243,7 @@ export type EnterpriseEmployeeCommand = { action: 'employee.search'; employeeNum
   | { action: 'employee.ensure'; employeeNumber: string; expectedSubject: string; directoryRevision: number }
   | { action: 'enterprise-account.ensure'; domainAccount: string; expectedRevision: number }
 
-const invalid = (): never => { throw Object.assign(new Error('企业身份配置格式无效'), { status: 400 }) }
+const invalid = (): never => { throw Object.assign(new Error('Invalid enterprise identity configuration'), { status: 400 }) }
 const record = (value: unknown): Record<string, unknown> => !value || typeof value !== 'object' || Array.isArray(value) ? invalid() : value as Record<string, unknown>
 const exact = (row: Record<string, unknown>, fields: string[]) => { if (Object.keys(row).some(key => !fields.includes(key))) invalid() }
 const text = (value: unknown, max = 128): string => typeof value !== 'string' || !value.trim() || value !== value.trim() || value.length > max || [...value].some(char => char.charCodeAt(0) < 32) ? invalid() : value

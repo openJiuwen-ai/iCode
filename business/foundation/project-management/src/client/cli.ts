@@ -13,7 +13,7 @@ interface Registration {
   execute(values: CliValues): Promise<{ exitCode: number; value: unknown }>
 }
 
-const projectDefinitionDescription = 'JSON object with name (nonblank, max 120), description (max 4096), businessOwnerId, visibility (team or public), repositories (0–100) and resources (max 200). Each repository contains repositoryId, credential-free HTTPS/SSH remoteUrl, normalized identity and optional external {provider: github|codehub|gitcode, instance, repositoryId}. Resources have unique resourceId, title and kind: document/system with HTTPS url; agents/repository-skill with repositoryId and relative path; shared-skill with resource {resourceId, version, sha256}. The example is a valid minimal definition.'
+const projectDefinitionDescription = 'JSON object with name (nonblank, max 120), description (max 4096), businessOwnerId, visibility (team or public), repositories (0–100) and resources (max 200). Each repository contains repositoryId, credential-free HTTPS/SSH remoteUrl, normalized identity, independent optional mainBranch and defaultBranch, and optional external {provider: github|codehub|gitcode, instance, repositoryId}. Resources have unique resourceId, title and kind: document/system with HTTPS url; agents/repository-skill with repositoryId and relative path; shared-skill with resource {resourceId, version, sha256}. The example is a valid minimal definition.'
 
 const exampleDefinition = JSON.stringify({
   name: 'Example',
@@ -265,7 +265,7 @@ const rawContributions: PluginCliContribution[] = [
     outputContract: 'project-management.result.v1',
     definition: {
       path: ['projects', 'update'],
-      description: 'Update a project definition with optimistic revision check',
+      description: 'Replace the full project definition at the expected revision. Preserve unchanged repositories and branch fields. Only the current business owner can change mainBranch.',
       options: [
         { name: 'project', type: 'string', required: true, description: 'Project ID' },
         { name: 'definition', type: 'string', required: false, description: 'JSON ProjectDefinition v1 (provide either --definition or --input / --input-file)' },

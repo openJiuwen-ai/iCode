@@ -1,11 +1,11 @@
 ---
 name: teams-domain-sharing
-description: "Query cross-domain project progress, contract changes, recent commits/PRs/tasks and shared Codex sessions progressively, or manage domain progress, goals and ownership in Teams."
+description: "Query cross-domain project progress, contract changes, recent commits/PRs/tasks and shared Agent sessions progressively, or manage domain progress, goals and ownership in Teams."
 ---
 
 **插件归属与按需下发**：本 Skill 归属于可选业务插件 `project-blueprint`（`project-blueprint` / `project-blueprint-server`），随 `project-blueprint` 按需下发。对应 CLI 命令均由 `project-blueprint` 插件提供（`business projects domain ...` 与 `business projects blueprint ...`）。
 
-**何时触发**：当用户在 Codex 对话中询问上游、下游或相关业务领域的当前进展、契约变更、近期改动、排查结论或共享会话记录，或要求上报、同步、刷新本领域进展，管理领域目标（新增/更新/删除）或领域负责人、成员与通知渠道（以及同步本地 `.agents/teams/blueprint.yaml` 蓝图）时启用本 Skill。
+**何时触发**：当用户在 Agent 对话中询问上游、下游或相关业务领域的当前进展、契约变更、近期改动、排查结论或共享会话记录，或要求上报、同步、刷新本领域进展，管理领域目标（新增/更新/删除）或领域负责人、成员与通知渠道（以及同步本地 `.agents/teams/blueprint.yaml` 蓝图）时启用本 Skill。
 
 **CLI 调用入口**：
 - 顺序使用 `ICODE_TEAMS_CLI`（或用户指定入口）→ `ICODE_TEAMS_STANDALONE_CLI` → PATH 中的 `icode-teams`（保持当前已配置连接与焦点；失败须显式报错，禁止切换环境、猜测 URL 或扫描私有状态文件）。

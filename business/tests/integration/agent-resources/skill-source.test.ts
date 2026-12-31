@@ -23,8 +23,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { caseTest, checkpoint as assert } from '../../../../engineering/testing/flow-test.js'
 import { createStreamingSecretScanner, scanTextForSecrets } from '../../../../framework/shared/security/secret-scanner.js'
-import { checkSkillPathsV2, portableSkillPath, skillDirectoryPartV2, skillFilePartV2, skillPathV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
-import { inspectSkillDocument, skillCredentialRisk, skillDocumentReferences } from '@icode-teams/plugin-sdk/node/skill-source'
+import { portableSkillPath, skillDirectoryPartV2, skillFilePartV2, skillPathV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
+import { checkSkillPathsV2, inspectSkillDocument, skillCredentialRisk, skillDocumentReferences } from '@icode-teams/plugin-sdk/node/skill-source'
 import { digestSkillSource, inspectSkillSource, serializeSkillSourceManifest, verifySkillSource, type SkillSourceInput } from '@icode-teams/plugin-sdk/node/skill-source'
 
 caseTest('本机字节、发布清单和服务端分块检查共用规则，跨块命中也仅返回风险类型', { category: 'unit', reason: '用临时目录和固定文本独立验证只读文件检查与链接证据，不执行资源业务操作' }, () => {

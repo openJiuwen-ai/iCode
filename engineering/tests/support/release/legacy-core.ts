@@ -24,18 +24,17 @@ export async function buildLegacyCoreArtifact(source: string): Promise<Buffer> {
     ? join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js')
     : join(dirname(process.execPath), '../lib/node_modules/npm/bin/npm-cli.js')
   await exec(process.execPath, [npmCli, 'ci', '--include=dev', '--no-audit', '--no-fund'], { cwd: source, maxBuffer: 1024 * 1024 })
-  const script = join(source, 'build-legacy.mjs')
-  await writeFile(script, `
-    import { buildNodeArtifact } from './engineering/release/build/node-artifact.ts';
-    import { clientPlatformFiles } from './engineering/release/contracts/client-platform.ts';
-    import { SUPPORTED_UI_API_VERSIONS } from './framework/client/ui/src/contracts/ui.ts';
-    import { readFile, writeFile, cp } from 'node:fs/promises';
-    const versions = JSON.parse(await readFile('engineering/release/versions.json','utf8'));
-    if (versions.components['client-core'] !== '${legacyCoreVersion}' || SUPPORTED_UI_API_VERSIONS.includes('6')) throw Error('legacy source does not establish the real UI API capability boundary');
-    await buildNodeArtifact({'core/index':'framework/client/core/src/entry/client-core.ts','core/plugin-worker':'framework/shared/plugin-isolation/plugin-worker.ts'},'dist','${legacyCoreVersion}');
-    await cp('node_modules/pnpm/dist/pnpm.mjs','dist/core/pnpm.mjs');
-    await writeFile('legacy-core.json',JSON.stringify({componentId:'client-core',version:'${legacyCoreVersion}',supportedUiApis:[...SUPPORTED_UI_API_VERSIONS],files:Object.fromEntries(await Promise.all(clientPlatformFiles['client-core'].map(async name=>[name,(await readFile('dist/'+name)).toString('base64')])))}));
-  `)
-  await exec(process.execPath, ['--import', 'tsx', script], { cwd: source, maxBuffer: 1024 * 1024 })
-  return readFile(join(source, 'legacy-core.json'))
+  const versions = JSON.parse(await readFile(join(source, 'engineering/release/versions.json'), 'utf8'))
+  if (versions.components['client-core'] !== legacyCoreVersion) throw new Error('legacy source version differs')
+  const plan = join(source, 'legacy-plan.json')
+  await writeFile(plan, JSON.stringify({ deliveryVersion: legacyCoreVersion, new: [{ componentId: 'client-core', version: legacyCoreVersion }], reuse: [] }))
+  await exec(process.execPath, ['--import', 'tsx', 'engineering/release/build/package.ts', '--quiet'], {
+    cwd: source, env: { ...process.env, ICODE_RELEASE_PLAN_FILE: plan }, maxBuffer: 1024 * 1024,
+  })
+  const artifact = await readFile(join(source, 'dist/components/client-core/artifact.json'))
+  const { componentId, version, supportedUiApis } = JSON.parse(artifact.toString())
+  if (componentId !== 'client-core' || version !== legacyCoreVersion || !supportedUiApis.includes('5') || supportedUiApis.includes('6')) {
+    throw new Error('legacy source does not establish the real UI API capability boundary')
+  }
+  return artifact
 }

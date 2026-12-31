@@ -4,7 +4,8 @@ import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
 import { useMemo, useState, type ReactNode } from 'react'
 import { Alert, Input, Tag, Tooltip, Typography } from 'antd'
 import { CheckCircleOutlined, FileDoneOutlined, InboxOutlined, ProfileOutlined } from '@ant-design/icons'
-import type { ExperienceWorkflow, WorkflowNodeStandard } from '@icode-teams/plugin-sdk/ui/workspace'
+import type { ExperienceWorkflow } from '@icode-teams/plugin-sdk/ui/workspace'
+import type { WorkflowNodeStandard } from '../experience-trial-contract.js'
 
 type Node = ExperienceWorkflow['nodes'][number]
 

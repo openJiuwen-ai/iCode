@@ -48,6 +48,7 @@
         "componentId": "agent-management",
         "range": ">=2.0.41-0 <3.0.0-0",
         "actions": [
+          "adapter.list",
           "resource.list",
           "resource.mcp.capability",
           "resource.mcp.reconcile",

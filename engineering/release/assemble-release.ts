@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import { deliveryPolicy } from '../security/delivery-dependencies.js'
 import { builtArtifactSources } from './build/artifact-sources.js'
 import { checkedBuiltinSkill } from '../../framework/shared/plugin-validation/builtin-skills.js'
 import { assembleServerDeploymentArchive } from './src/server-deployment.js'
@@ -326,6 +327,9 @@ if (!environment.ICODE_RELEASE_HOST_API) {
     if (environment.ICODE_RELEASE_STRICT_IDENTITY === '1' && packed!.version !== version) throw new Error('component publication identity must match its built artifact')
     if (environment.ICODE_RELEASE_STRICT_IDENTITY !== '1') artifact = Buffer.from(JSON.stringify({ ...packed, version }))
   }
+}
+if (packed?.files && !packed.manifest && (!packed.hostApi || ['component-v1', 'server-host-v1'].includes(packed.hostApi))) {
+  deliveryPolicy(resolve(import.meta.dirname, '../..')).checkArtifact(packed.files)
 }
 if (packed?.hostApi === 'skill-v1') {
   const skill = checkedBuiltinSkill(packed)

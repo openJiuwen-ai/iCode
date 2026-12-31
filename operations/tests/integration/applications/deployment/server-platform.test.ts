@@ -68,7 +68,7 @@ flowTest('Control resolves bootstrap from an explicit catalog source and never s
   await writeFile(join(localReleaseRoot, 'bootstrap', version, 'manifest.json'), await readFile(join(releaseRoot, 'bootstrap', version, 'manifest.json')))
   let catalogAvailable = true
   const source = archive.options.localReleaseSource!
-  const control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir: localReleaseRoot, baselineComponents: [], deploymentEnvironment: 'test', ...archive.options,
+  const control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir: localReleaseRoot, baselineComponents: [], deploymentEnvironment: 'test', ...archive.options,
     localReleaseSource: { ...source, catalog: async () => { if (!catalogAvailable) throw new Error('catalog unavailable'); return source.catalog() } } })
   const http = controlFlow(flow, () => control)
   let archiveOpen = true
@@ -98,7 +98,7 @@ flowTest('Control resolves bootstrap from an explicit catalog source and never s
 flowTest('legacy Host updater and version-only upgrade requests cannot enter the coordinated queue', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-host-contract-gate-'))
   const archive = await createArtifactArchive(join(root, 'archive'))
-  const server = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir: join(root, 'releases'), hostToken: 'host-test-token', baselineComponents: [], ...archive.options })
+  const server = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir: join(root, 'releases'), hostToken: 'host-test-token', baselineComponents: [], ...archive.options })
   const http = controlFlow(flow, () => server)
   try {
     const session = await http.request('/api/admin/bootstrap', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'owner', password: 'owner-password' }) }, { status: 201 }, async (assert: Assertions, response) => {

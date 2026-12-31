@@ -1,19 +1,18 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { attachConfigurationOperations } from '@icode-teams/plugin-sdk/ui/agent'
-import { readAttachments, isAttached, mountRemoval, mountAttachmentChoices } from '@icode-teams/plugin-sdk/ui/agent'
+import { attachConfigurationOperations, mountHookEntries } from '@icode-teams/internal-agent-adapter-ui'
+import { readAttachments, isAttached, mountRemoval, mountAttachmentChoices } from '@icode-teams/internal-agent-adapter-ui'
 import { piConfigurationPort } from './configuration-port.js'
 import { mountPiPlugins, type PiPluginViewState } from './plugin-view.js'
-import { mountHookEntries } from '@icode-teams/plugin-sdk/ui/agent'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SlotContribution } from '@icode-teams/plugin-sdk/ui'
 import { UI_API_VERSION, ui } from '@icode-teams/plugin-sdk/ui'
-import { AGENT_UI_API, type AgentUiAdapterContext, type AgentUiAdapter, type AgentCategory } from '@icode-teams/plugin-sdk/ui/agent'
-import { nativeStartup, mountNativeSummary, type SummarySection } from '@icode-teams/plugin-sdk/ui/agent'
+import { AGENT_UI_API, type AgentUiAdapterContext, type AgentUiAdapter, type AgentCategory } from '@icode-teams/plugin-sdk/foundation/agent-runtime/ui-contract'
+import { nativeStartup, mountNativeSummary, type SummarySection } from '@icode-teams/internal-agent-adapter-ui'
 import { routeConfiguration } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-routing'
-import { unverifiedVersionReadOnlyReason } from '@icode-teams/plugin-sdk/foundation/agent-runtime/verified-versions'
+import { unsupportedConfigurationCategoryMessage, unverifiedVersionReadOnlyReason } from '@icode-teams/internal-agent-adapter-ui/configuration-messages'
 import { isVerifiedPiVersion } from '../../shared/verified-version.js'
-import type { AgentToolState, PiConfigurationSummary } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import type { AgentToolState, PiConfigurationSummary } from '../../shared/protocol-contract.js'
 declare const BUNDLE_VERSION: string
 export const version=BUNDLE_VERSION
 export const uiApi=UI_API_VERSION
@@ -32,7 +31,7 @@ export function createAgentUi(context:AgentUiAdapterContext):AgentUiAdapter {
       const categories=(['agent','model','skill','mcp','hook','plugin'] as AgentCategory[]).map(category=>{
         const route=configurationPort?routeConfiguration(configurationPort,category):undefined
         const description=category==='agent'?'Pi 内置会话行为':category==='model'?'默认模型与离线模型目录':category==='skill'?'原生 Skill 路径':category==='mcp'?'当前适配器不提供 MCP 配置':category==='hook'?'Extension 中的静态回调线索 · 只读':'原生 Extension 与主题'
-        const reason=route?route.kind==='empty'?route.reason:undefined:category==='agent'?'当前适配器没有可编辑的原生 Agent 角色配置':category==='mcp'?'Pi 原生不提供此配置能力':undefined
+        const reason=route?route.kind==='empty'?route.reason??unsupportedConfigurationCategoryMessage:undefined:category==='agent'?'当前适配器没有可编辑的原生 Agent 角色配置':category==='mcp'?'Pi 原生不提供此配置能力':undefined
         return {category,label:category==='mcp'?'MCP':category[0].toUpperCase()+category.slice(1),description,...((route?.kind==='shared'||category==='plugin')&&provider.version&&!isVerifiedPiVersion(provider.version)?{readOnlyReason:unverifiedVersionReadOnlyReason}:{}),...(reason?{unavailableReason:reason}:{})}
       })
       return [{id:'pi',name:'Pi',kind:'cli',state:provider.probe?.status==='timeout'?'版本检查超时':provider.health,version:provider.version,path:entry,identity:'当前系统用户 · Pi',facts:provider.lastError?[{label:'探测结果',value:provider.lastError}]:[],categories,startup:{...await nativeStartup(context,'pi',undefined,'启动 Pi'),...(provider.health!=='healthy'?{disabledReason:provider.lastError??'Pi 当前不可用'}:{})},

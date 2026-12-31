@@ -91,21 +91,23 @@ if (suiteIndex >= 0) {
   arguments_.push(...supported);
 }
 
-let testFile = process.env.ICODE_TEST_FILE;
-if (focused && !testFile) testFile = arguments_.find((value) => !value.startsWith('-'));
-if (focused && testFile) testFile = relative(process.cwd(), resolve(testFile)).replaceAll('\\', '/');
-if (focused && (!testFile || !/^(?:business|framework|operations|observability|engineering|console)\/tests\//.test(testFile) || testFile.includes('/../') ||
-  !testFile.endsWith('.test.ts') || !existsSync(testFile))) {
-  console.error('Focused retry requires one existing *.test.ts file.');
-  process.exit(2);
-}
+const options = arguments_.filter((value) => value.startsWith('-'));
+const files = arguments_.filter((value) => !value.startsWith('-'));
+let testFile;
 if (focused) {
-  const index = arguments_.findIndex((value) => !value.startsWith('-'));
-  if (index >= 0) arguments_[index] = testFile;
-  else arguments_.push(testFile);
+  const requested = process.env.ICODE_TEST_FILE || files[0];
+  if (requested) testFile = relative(process.cwd(), resolve(requested)).replaceAll('\\', '/');
+  if (!testFile || files.length > 1 || (files.length && resolve(files[0]) !== resolve(requested)) ||
+      !/^(?:business|framework|operations|observability|engineering|console)\/tests\//.test(testFile) ||
+      testFile.includes('/../') || !testFile.endsWith('.test.ts') || !existsSync(testFile)) {
+    console.error('Focused retry requires one existing *.test.ts file.');
+    process.exit(2);
+  }
+  files[0] = testFile;
+  if (process.env.ICODE_TEST_NAME) options.push(`--test-name-pattern=${process.env.ICODE_TEST_NAME}`);
 }
 
-const target = focused ? targets[testFile.replaceAll('\\', '/')] : undefined;
+const target = focused ? targets[testFile] : undefined;
 if (focused && target && ((target.platform && target.platform !== process.platform) || (target.remote && process.env.CI !== 'true'))) {
   console.error(`[ICODE_FOCUSED_RETRY_REMOTE_REQUIRED] file=${testFile}; runner=${target.runner}; workflow=targeted-test.yml; reason=clean-host-required`);
   process.exit(2);
@@ -121,12 +123,6 @@ if (focused && target?.package) {
   process.env.ICODE_RUN_PLATFORM_INSTALL_TESTS = 'true';
 }
 
-if (focused && process.env.ICODE_TEST_NAME) {
-  arguments_.push(`--test-name-pattern=${process.env.ICODE_TEST_NAME}`);
-}
-
-const options = arguments_.filter((value) => value.startsWith('-'));
-const files = arguments_.filter((value) => !value.startsWith('-'));
 const output = process.env.ICODE_TEST_RESULTS;
 const startedAt = new Date().toISOString();
 const invocation = randomUUID();
@@ -148,10 +144,17 @@ if (fileTimeoutMs !== undefined && (!Number.isInteger(fileTimeoutMs) || fileTime
   console.error('ICODE_TEST_FILE_TIMEOUT_MS must be a positive integer.');
   process.exit(2);
 }
-function save(value) {
-  mkdirSync(dirname(output), { recursive: true });
-  writeFileSync(`${output}.tmp`, JSON.stringify(value, null, 2));
-  renameSync(`${output}.tmp`, output);
+function save(path, value) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(`${path}.tmp`, JSON.stringify(value, null, 2), { flush: true });
+  renameSync(`${path}.tmp`, path);
+}
+function focusedPassCount(evidence, iteration) {
+  if (evidence?.invocation !== invocation || evidence.iteration !== iteration || evidence.focusedFile !== testFile ||
+      evidence.streamComplete !== true || !Number.isSafeInteger(evidence.focusedPassed) || evidence.focusedPassed < 0) {
+    throw new Error('Missing or invalid focused test summary');
+  }
+  return evidence.focusedPassed;
 }
 const initial = { schema: 1, invocation, startedAt, platform: process.platform,
   runtime: process.version, selected, options, filtered: options.length > 0,
@@ -159,14 +162,16 @@ const initial = { schema: 1, invocation, startedAt, platform: process.platform,
     sha: process.env.ICODE_TEST_SOURCE_SHA ?? null, base: process.env.ICODE_TEST_BASE_SHA ?? null, run: process.env.GITHUB_RUN_ID ?? null,
     attempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
   } };
-if (output) save(initial);
 const childEnvironmentBase = { ...process.env };
 delete childEnvironmentBase.ICODE_TEST_RESULTS;
 delete childEnvironmentBase.ICODE_REPORTER_OUTPUT;
 delete childEnvironmentBase.ICODE_TEST_PG_URLS;
 delete childEnvironmentBase.PGPASSWORD;
 delete childEnvironmentBase.POSTGRES_PASSWORD;
-if (output) childEnvironmentBase.ICODE_REPORTER_OUTPUT = resolve(output);
+if (focused) {
+  delete childEnvironmentBase.ICODE_TEST_FILE;
+  delete childEnvironmentBase.ICODE_TEST_NAME;
+}
 childEnvironmentBase.ICODE_TEST_INVOCATION = invocation;
 delete childEnvironmentBase.NODE_TEST_CONTEXT;
 let result;
@@ -176,7 +181,12 @@ try {
     const caseDirectory = mkdtempSync(join(tmpdir(), 'icode-test-cases-'));
     const childEnvironment = { ...childEnvironmentBase, ICODE_TEST_CASES_DIR: caseDirectory };
     let database;
+    let evidence;
     try {
+      if (output || focused) {
+        childEnvironment.ICODE_REPORTER_OUTPUT = output ? resolve(output) : join(caseDirectory, 'focused-results');
+        save(childEnvironment.ICODE_REPORTER_OUTPUT, focused ? { ...initial, focusedFile: testFile, iteration } : initial);
+      }
       if (childEnvironment.ICODE_TEST_PG_URL && !childEnvironment.ICODE_TEST_PG_RUN) {
         const { tsImport } = await import('tsx/esm/api');
         const { createTestDatabase } = await tsImport('./service-pg.ts', import.meta.url);
@@ -196,6 +206,23 @@ try {
         console.error(`[ICODE_TEST_RUNNER_ERROR] ${result.error.message}`);
       }
 
+      let passedTests;
+      if (output || (focused && result.status === 0)) {
+        try {
+          evidence = JSON.parse(readFileSync(childEnvironment.ICODE_REPORTER_OUTPUT, 'utf8'));
+          if (focused && result.status === 0) passedTests = focusedPassCount(evidence, iteration);
+        } catch (error) {
+          if (!focused) throw error;
+          const reason = error instanceof SyntaxError ? 'Invalid reporter JSON' : error.message;
+          console.error(`[ICODE_FOCUSED_RETRY_MISSING_EVIDENCE] file=${testFile}; iteration=${iteration}/${repeat}; ${reason}`);
+          if (result.status === 0) result.status = 1;
+        }
+      }
+      if (passedTests === 0) {
+        console.error(`[ICODE_FOCUSED_RETRY_NO_MATCH] file=${testFile}; iteration=${iteration}/${repeat}; no test passed`);
+        result.status = 1;
+      }
+
       if (repeat > 1) {
         const status = result.status === 0 ? 'passed' : 'failed';
         const detail = result.status === 0
@@ -203,7 +230,8 @@ try {
           : result.signal
             ? `; exitCode=${result.status ?? 1}; signal=${result.signal}`
             : `; exitCode=${result.status ?? 1}`;
-        console.log(`[ICODE_TEST_REPEAT] iteration=${iteration}/${repeat}; status=${status}${detail}`);
+        const count = passedTests === undefined ? '' : `; passedTests=${passedTests}`;
+        console.log(`[ICODE_TEST_REPEAT] iteration=${iteration}/${repeat}; status=${status}${detail}${count}`);
       }
     } finally {
       await database?.close();
@@ -212,15 +240,13 @@ try {
       rmSync(caseDirectory, { recursive: true, force: true });
     }
 
+    if (output && (!focused || evidence)) {
+      save(output, { ...evidence, exitCode: result.status, signal: result.signal,
+        finishedAt: new Date().toISOString(),
+        complete: evidence.streamComplete === true && result.signal === null,
+      });
+    }
     if (result.status !== 0) break;
-  }
-
-  if (output) {
-    const evidence = JSON.parse(readFileSync(output, 'utf8'));
-    save({ ...evidence, exitCode: result.status, signal: result.signal,
-      finishedAt: new Date().toISOString(),
-      complete: evidence.streamComplete === true && result.signal === null,
-    });
   }
 } finally {
   if (collectedCases.length) {

@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import type { DemoWorkTarget } from "@icode-teams/plugin-sdk/ui/workspace";
+import type { DemoWorkTarget } from "./demo-contract.js";
 import { releaseVersions } from "./project-release-data.js";
 import { chrysReleaseVersions } from "./project-chrys-release-data.js";
 import type { DemoState } from "./project-demo-state.js";

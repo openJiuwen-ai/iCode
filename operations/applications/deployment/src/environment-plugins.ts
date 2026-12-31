@@ -77,22 +77,23 @@ function checkedPluginSecrets(value: unknown, disabled: readonly string[]): Reco
 export function checkedEnvironmentPlugins(value: unknown): EnvironmentPlugins {
   if (value === undefined) throw new Error('explicit plugins configuration is required; convert legacy domains before deploying')
   const input = record(value, 'plugins configuration')
-  const keys = Object.keys(input)
-  const requiredKeys = ['defaults', 'disabled', 'config']
-  const allowedKeys = new Set(['defaults', 'disabled', 'config', 'secrets'])
-  if (requiredKeys.some(key => !Object.hasOwn(input, key)) || keys.some(key => !allowedKeys.has(key))) {
-    throw new Error('plugins requires exactly defaults, disabled and config (with optional secrets)')
+  if (Object.hasOwn(input, 'defaults')) {
+    throw new Error('plugins.defaults is removed; all published plugins are enabled unless listed in plugins.disabled')
   }
-  const defaults = ids(input.defaults, 'defaults'), disabled = ids(input.disabled, 'disabled')
-  const conflict = defaults.find(id => disabled.includes(id))
-  if (conflict) throw new Error(`plugin cannot be both default and disabled: ${conflict}`)
+  const keys = Object.keys(input)
+  const requiredKeys = ['disabled', 'config']
+  const allowedKeys = new Set(['disabled', 'config', 'secrets'])
+  if (requiredKeys.some(key => !Object.hasOwn(input, key)) || keys.some(key => !allowedKeys.has(key))) {
+    throw new Error('plugins requires exactly disabled and config (with optional secrets)')
+  }
+  const disabled = ids(input.disabled, 'disabled')
   const config = Object.fromEntries(Object.entries(record(input.config, 'plugins.config')).map(([id, raw]) => {
     if (!pluginId.test(id)) throw new Error(`invalid plugin configuration ID: ${id}`)
     if (disabled.includes(id)) throw new Error(`disabled plugin cannot declare active configuration: ${id}`)
     return [id, configuration(raw)]
   }))
   const secrets = input.secrets === undefined ? undefined : checkedPluginSecrets(input.secrets, disabled)
-  return { defaults, disabled, config, ...(secrets !== undefined ? { secrets } : {}) }
+  return { disabled, config, ...(secrets !== undefined ? { secrets } : {}) }
 }
 
 function isReleaseManifestList(catalog: readonly DynamicPluginEntry[] | readonly ReleaseManifest[]): catalog is readonly ReleaseManifest[] {
@@ -215,13 +216,13 @@ export function resolveEnvironmentPlugins(
 ) {
   const policy = checkedEnvironmentPlugins(value)
   const retired = new Set(declaredPluginRetirements().map(item => item.componentId))
-  const declaredIds = [...policy.defaults, ...policy.disabled, ...Object.keys(policy.config), ...Object.keys(policy.secrets ?? {})]
+  const declaredIds = [...policy.disabled, ...Object.keys(policy.config), ...Object.keys(policy.secrets ?? {})]
   for (const id of declaredIds) {
     if (retired.has(id) || retired.has(`${id}-server`)) throw new Error(`unknown environment plugin: ${id}`)
   }
   if (catalog !== undefined) {
     const entries = normalizeCatalog(catalog)
-    for (const id of [...policy.defaults, ...Object.keys(policy.config)]) {
+    for (const id of Object.keys(policy.config)) {
       if (!entries.some(plugin => plugin.id === id)) throw new Error(`unknown environment plugin: ${id}`)
     }
     for (const id of Object.keys(policy.secrets ?? {})) {
@@ -231,12 +232,16 @@ export function resolveEnvironmentPlugins(
         throw new Error(`disabled plugin cannot declare active secrets: ${id}`)
       }
     }
-    const effectiveDefaults = expandRequiredCompanionPlugins(policy.defaults, entries)
+    const disabledSet = new Set(policy.disabled)
+    const enabledIds = entries
+      .filter(plugin => !disabledSet.has(plugin.id) && !(plugin.service !== undefined && disabledSet.has(plugin.service)))
+      .map(plugin => plugin.id)
+    const effectiveDefaults = expandRequiredCompanionPlugins(enabledIds, entries)
     const companionConflict = effectiveDefaults.find(id => {
       const entry = entries.find(plugin => plugin.id === id)
       return policy.disabled.includes(id) || Boolean(entry?.service && policy.disabled.includes(entry.service))
     })
-    if (companionConflict) throw new Error(`plugin cannot be disabled while required by a default plugin (disabled by environment plugin policy): ${companionConflict}`)
+    if (companionConflict) throw new Error(`plugin cannot be disabled while required by an enabled plugin (disabled by environment plugin policy): ${companionConflict}`)
     const components = (list: string[]) => entries.filter(plugin => list.includes(plugin.id))
       .flatMap(plugin => [plugin.client, plugin.service].filter((id): id is string => id !== undefined))
     const disabledComponents = [...new Set(policy.disabled.flatMap(id => {
@@ -278,13 +283,11 @@ export function resolveEnvironmentPlugins(
     ]), new Set())
   const required = disabledComponents.find(id => (bootstrapComponentIds as readonly string[]).includes(id))
   if (required) throw new Error(`required server foundation cannot be disabled: ${required}`)
-  const defaultClientComponents = policy.defaults.filter(id => !id.endsWith('-server'))
-  const defaultServiceComponents = policy.defaults.filter(id => id.endsWith('-server'))
   return {
     policy,
-    defaultComponents: [...new Set([...defaultClientComponents, ...defaultServiceComponents])],
-    defaultClientComponents,
-    defaultServiceComponents,
+    defaultComponents: [],
+    defaultClientComponents: [],
+    defaultServiceComponents: [],
     disabledComponents,
   }
 }
@@ -295,10 +298,9 @@ export function resolveRuntimeEnvironmentPlugins(
 ) {
   const declared = checkedEnvironmentPlugins(value)
   const retired = new Set(declaredPluginRetirements().map(item => item.componentId))
-  const retiredPluginIds = [...new Set([...declared.defaults, ...declared.disabled, ...Object.keys(declared.config), ...Object.keys(declared.secrets ?? {})])]
+  const retiredPluginIds = [...new Set([...declared.disabled, ...Object.keys(declared.config), ...Object.keys(declared.secrets ?? {})])]
     .filter(id => retired.has(id) || retired.has(`${id}-server`)).sort()
   const policy: EnvironmentPlugins = retiredPluginIds.length ? {
-    defaults: declared.defaults.filter(id => !retired.has(id) && !retired.has(`${id}-server`)),
     disabled: declared.disabled.filter(id => !retired.has(id) && !retired.has(`${id}-server`)),
     config: Object.fromEntries(Object.entries(declared.config).filter(([id]) => !retired.has(id) && !retired.has(`${id}-server`))),
     ...(declared.secrets !== undefined ? { secrets: Object.fromEntries(Object.entries(declared.secrets).filter(([id]) => !retired.has(id) && !retired.has(`${id}-server`))) } : {}),

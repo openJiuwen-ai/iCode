@@ -392,6 +392,7 @@ FUNCTIONAL_SECONDS = {
     'engineering/tests/integration/testing/windows-dependencies.test.ts': 15.6,
     'engineering/tests/unit/architecture/architecture-boundaries.test.ts': 31.0,
     'engineering/tests/unit/architecture/layered-architecture.test.ts': 5.0,
+    'engineering/tests/unit/architecture/sdk-contract-guards.test.ts': 3.0,
     'engineering/tests/unit/architecture/stage2-guards.test.ts': 2.0,
     'engineering/tests/unit/architecture/fallback-behavior.test.ts': 4.3,
     'engineering/tests/unit/architecture/fallback-policy.test.ts': 3.8,

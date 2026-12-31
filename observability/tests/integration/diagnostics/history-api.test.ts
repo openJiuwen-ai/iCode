@@ -42,7 +42,7 @@ const recordsFor = (base: number, plan: string, outcome: 'completed' | 'failed',
 
 flowTest('Control projects feature history, compares versions and reports unified observation health', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-history-api-'))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), featureCatalog: catalog })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), featureCatalog: catalog })
   const http = controlFlow(flow, () => app)
   try {
     const base = Math.floor(Date.now() / bucketMs) * bucketMs

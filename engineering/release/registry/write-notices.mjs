@@ -1,12 +1,15 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { globSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { deliveryPolicy } from '../../security/delivery-dependencies.ts'
+import { createHash } from 'node:crypto'
+import { globSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 
-const [registry, runtime] = process.argv.slice(2)
+const [registry, runtime, version] = process.argv.slice(2)
 const project = resolve(import.meta.dirname, '../../..')
 const source = name => join(import.meta.dirname, 'licenses', name)
-const shared = name => join(project, 'engineering/release/build/licenses', name)
+const components = []
 
 function text(file) {
   const value = readFileSync(file, 'utf8')
@@ -33,57 +36,95 @@ function terms(dir, id, license) {
     }
     case 'browserify-zlib@0.1.4':
       return text(join(dir, 'src/index.js')).split(/\r?\n\r?\n/)[0]
-    case 'unix-crypt-td-js@1.1.4': {
-      const section = text(join(dir, 'README.markdown')).match(/^BSD License:[\s\S]+/m)?.[0]
-      if (!section?.includes('Caldera International')) throw new Error(`Missing Caldera notice for ${id}`)
-      return section
-    }
     case 'truncate-utf8-bytes@1.0.2':
       return [text(join(dir, 'AUTHORS')), text(source('WTFPL.txt'))].join('\n')
     case 'is-gzip@1.0.0':
       return 'Copyright (c) Kevin Mårtensson <kevinmartensson@gmail.com> (github.com/kevva)\n' + text(source('MIT.txt'))
     case 'tr46@0.0.3':
       return 'Copyright (c) Sebastian Mayr\n' + text(source('MIT.txt'))
-    case 'eastasianwidth@0.2.0':
-      return 'Copyright komagata\nCopyright (c) 2011 takenspc\n' + text(source('MIT.txt'))
-    case 'imurmurhash@0.1.4':
-      return 'Copyright (c) 2013 Gary Court, Jens Taylor\n' + text(source('MIT.txt'))
-    case 'err-code@2.0.3':
-      return text(source('MIT.txt'))
-    case '@npmcli/agent@3.0.0':
-      return text(shared('ISC.txt'))
-    case '@npmcli/redact@3.2.2':
-      files.push('The package declares ISC and ships a MIT license file.', text(shared('ISC.txt')))
-      break
-    case '@pkgjs/parseargs@0.11.0':
-      files.push('The package declares MIT and ships an Apache-2.0 license file.', text(join(dir, 'internal/primordials.js')).split('*/')[0].slice(2))
-      break
-    case '@sigstore/verify@2.1.1':
-      return 'Copyright 2023 The Sigstore Authors.\n' + text(join(project, 'LICENSE'))
-    case 'spdx-exceptions@2.5.0':
-      return ['https://spdx.org', 'https://creativecommons.org/licenses/by/3.0/', text(source('spdx-exceptions.txt')), text(shared('CC-BY-3.0.txt'))].join('\n')
-    case 'spdx-license-ids@3.0.23':
-      return 'https://creativecommons.org/publicdomain/zero/1.0/\n' + text(shared('CC0-1.0.txt'))
   }
   if (!names.some(name => /^(?:licen[cs]e|copying)/i.test(name))) throw new Error(`Missing ${license} text for ${id}`)
   return files.join('\n\n')
 }
 
+function verifyMatcher(base, lock) {
+  const core = 'node_modules/@verdaccio/core'
+  const alias = lock['node_modules/minimatch']
+  const root = realpathSync(base)
+  const dir = join(root, 'matcher')
+  const fromCore = createRequire(join(root, core, 'build/auth-utils.js'))
+  if (lock[core].version !== '8.4.3' || lock[core].dependencies.minimatch !== '11.0.10'
+    || !alias?.link || alias.resolved !== 'matcher' || realpathSync(join(base, 'node_modules/minimatch')) !== dir
+    || fromCore.resolve('minimatch') !== join(dir, 'index.cjs')
+    || lock.matcher.name !== '@icode-teams/verdaccio-matcher' || lock.matcher.dependencies.picomatch !== '4.0.5'
+    || createRequire(join(dir, 'index.cjs')).resolve('picomatch/posix') !== join(dir, 'node_modules/picomatch/posix.js')
+    || lock['matcher/node_modules/picomatch'].version !== lock.matcher.dependencies.picomatch) {
+    throw new Error('Invalid Verdaccio permission matcher installation')
+  }
+  for (const file of ['index.cjs', 'package.json']) {
+    if (text(join(dir, file)) !== text(join(import.meta.dirname, 'matcher', file))) throw new Error(`Registry matcher source differs: ${file}`)
+  }
+}
+
+function checkAuthentication(base, lock) {
+  const expected = realpathSync(join(base, 'htpasswd'))
+  const link = lock['node_modules/verdaccio-htpasswd']
+  if (!link?.link || link.resolved !== 'htpasswd' || lock.htpasswd?.name !== 'verdaccio-htpasswd' || lock.htpasswd.license !== 'MIT') {
+    throw new Error('Missing local registry authentication package')
+  }
+  const requireRegistry = createRequire(resolve(base, 'package.json'))
+  const fromVerdaccio = createRequire(requireRegistry.resolve('verdaccio'))
+  const fromAuth = createRequire(fromVerdaccio.resolve('@verdaccio/auth'))
+  for (const consumer of [fromVerdaccio, fromAuth]) {
+    if (dirname(consumer.resolve('verdaccio-htpasswd')) !== expected) throw new Error('Unexpected registry authentication implementation')
+  }
+  for (const name of ['LICENSE', 'NOTICE', 'package.json', 'htpasswd.js', 'index.js', 'index.mjs', 'utils.js']) {
+    if (text(join(expected, name)) !== text(join(import.meta.dirname, 'htpasswd', name))) throw new Error('Registry authentication source or terms changed')
+  }
+}
+
+function checkSources(dir) {
+  for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    const path = join(entry.parentPath, entry.name)
+    if (/^(?:unix-crypt-td-js|crypt3)(?:\.|$)/i.test(entry.name) ||
+      entry.isFile() && /\.(?:[cm]?js|ts|map|json)$/i.test(entry.name) &&
+      /unix-crypt-td-js|\bcrypt3\b/i.test(readFileSync(path, 'utf8'))) {
+      throw new Error(`Unexpected legacy authentication code in ${path}`)
+    }
+  }
+}
+
 function packages(base, lock) {
-  const paths = globSync('node_modules/**/package.json', { cwd: base })
+  const hasMatcher = !!lock['node_modules/@verdaccio/core']
+  if (hasMatcher) verifyMatcher(base, lock)
+  const patterns = ['node_modules/**/package.json']
+  if (hasMatcher) patterns.push('matcher/node_modules/**/package.json')
+  const paths = globSync(patterns, { cwd: base })
     .map(path => path.replaceAll('\\', '/'))
-    .filter(path => /^(?:node_modules\/(?:@[^/]+\/)?[^/]+\/)+package.json$/.test(path)).sort()
-  if (!paths.length || lock && paths.length !== Object.keys(lock).length - 1) throw new Error('Incomplete registry package tree')
+    .filter(path => /^(?:matcher\/)?(?:node_modules\/(?:@[^/]+\/)?[^/]+\/)+package.json$/.test(path)).sort()
+  const links = Object.keys(lock).filter(path => lock[path].link)
+  for (const dir of links) {
+    const path = join(base, dir)
+    const target = lock[dir].resolved
+    if (!/^[a-z0-9_-]+$/.test(target) || isAbsolute(readlinkSync(path)) || realpathSync(path) !== join(realpathSync(base), target)) {
+      throw new Error(`Invalid registry package link: ${dir}`)
+    }
+    if (!paths.includes(dir + '/package.json')) paths.push(dir + '/package.json')
+  }
+  if (!paths.length || paths.length !== Object.keys(lock).length - 1 - links.length) throw new Error('Incomplete registry package tree')
   return paths.map(path => {
-    const { name, version, author, license, licenses } = JSON.parse(text(join(base, path)))
+    const { name, version, author, license } = JSON.parse(text(join(base, path)))
     const id = `${name}@${version}`
     const dir = dirname(path)
-    const declared = id === 'qrcode-terminal@0.12.0' && licenses?.[0]?.type === 'Apache 2.0' ? 'Apache-2.0' : license
-    if (!name || !version || !declared) throw new Error(`Missing registry package declaration in ${path}`)
-    if (lock && (!dir.endsWith('node_modules/' + name) || lock[dir]?.version !== version || lock[dir].license !== declared)) throw new Error(`Registry package differs from lock: ${id}`)
-    const details = [`${id}   ${declared}`, dir]
+    if (!name || !version || !license) throw new Error(`Missing registry package declaration in ${path}`)
+    const entry = lock[dir]?.link ? lock[lock[dir].resolved] : lock[dir]
+    const matchesName = entry?.name ? name === entry.name : dir.endsWith('node_modules/' + name)
+    if (!matchesName || entry?.version !== version || entry.license !== license) throw new Error(`Registry package differs from lock: ${id}`)
+    components.push({ type: 'library', 'bom-ref': dir, name, version, licenses: [{ expression: license }] })
+    if (dir === 'node_modules/minimatch') return `${id}   ${license}\nmatcher (local package permission adapter for @verdaccio/core)\nCopyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.\nSee LICENSE`
+    const details = [`${id}   ${license}`, dir]
     if (author) details.push(`Author: ${typeof author === 'string' ? author : author.name}`)
-    details.push(terms(join(base, dir), id, declared))
+    details.push(terms(join(base, dir), id, license))
     return details.join('\n')
   })
 }
@@ -95,19 +136,41 @@ function write(name, content) {
   renameSync(pending, file)
 }
 
-const header = text(join(runtime, 'include/node/node_version.h'))
-const version = ['MAJOR', 'MINOR', 'PATCH'].map(part => {
-  const value = header.match(new RegExp(`^#define NODE_${part}_VERSION (\\d+)$`, 'm'))
-  if (!value) throw new Error('Invalid Node version header')
-  return value[1]
-}).join('.')
+function sha256(file) {
+  return createHash('sha256').update(readFileSync(file)).digest('hex')
+}
+
+const binary = join(runtime, 'bin/node')
+const license = join(runtime, 'LICENSE')
+if (readdirSync(runtime).sort().join() !== 'LICENSE,bin' || !lstatSync(join(runtime, 'bin')).isDirectory()
+    || readdirSync(join(runtime, 'bin')).join() !== 'node' || !lstatSync(binary).isFile() || !lstatSync(license).isFile()) {
+  throw new Error('Unexpected Node runtime contents')
+}
+const nodeHash = sha256(binary)
+if (process.versions.node !== version || nodeHash !== sha256(process.execPath)) throw new Error('Node runtime version mismatch')
+components.push({ type: 'application', name: 'node', version, hashes: [{ alg: 'SHA-256', content: nodeHash }] },
+  { type: 'file', name: 'Node.js LICENSE', hashes: [{ alg: 'SHA-256', content: sha256(license) }] })
+const plugins = readdirSync(join(registry, 'plugins')).sort().map(dir => {
+  const { name, version, license } = JSON.parse(text(join(registry, 'plugins', dir, 'package.json')))
+  if (name !== dir || !version || license !== 'Apache-2.0') throw new Error(`Invalid registry plugin declaration: ${dir}`)
+  components.push({ type: 'library', name, version, licenses: [{ expression: license }] })
+  return `${name}@${version}`
+})
+const lock = deliveryPolicy(project).checkRegistry(registry)
+if (lock['node_modules/verdaccio']) {
+  checkAuthentication(registry, lock)
+  checkSources(join(registry, 'htpasswd'))
+  checkSources(join(registry, 'matcher'))
+  checkSources(join(registry, 'plugins'))
+}
+checkSources(join(registry, 'node_modules'))
 const notices = [
   'iCode Teams registry plugins\nCopyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.\nApache License 2.0 (see LICENSE)',
-  '1. Verdaccio and its installed dependencies\nThe license labels below reproduce package declarations. The accompanying upstream terms apply, including the advertising clause for unix-crypt-td-js.',
-  ...packages(registry, JSON.parse(text(join(registry, 'package-lock.json'))).packages),
-  `2. Node.js ${version} and its bundled libraries\n${text(join(runtime, 'LICENSE'))}`,
-  '3. Package managers shipped under the Node.js lib directory and their dependencies',
-  ...packages(join(runtime, 'lib')),
+  ...plugins,
+  '1. Verdaccio and its installed dependencies\nThe license labels below reproduce package declarations. The accompanying upstream terms apply.',
+  ...packages(registry, lock),
+  `2. Node.js ${version} and its bundled libraries\n${text(license)}`,
 ]
 write('LICENSE', text(join(project, 'LICENSE')))
 write('NOTICE', notices.join('\n\n') + '\n')
+write('sbom.cdx.json', JSON.stringify({ bomFormat: 'CycloneDX', specVersion: '1.5', version: 1, components }) + '\n')

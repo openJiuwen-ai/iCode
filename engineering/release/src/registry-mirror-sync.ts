@@ -7,8 +7,10 @@ import { lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { gunzipSync } from 'node:zlib'
-import { Parser as TarParser } from 'tar'
+import { tarFile } from '../registry/plugins/verdaccio-teams-publish-guard/catalog-tar.cjs'
+import { artifactRequest, boundedResponse } from '../../../framework/shared/http/artifact-request.js'
+import { maxRegistryMetadataBytes } from './npm-transfer.js'
+import { formatAuthorizationHeader, putNpmVersion, type RegistryAuthScheme } from '../../../framework/shared/http/npm-publish.js'
 import { atomicWrite } from '../../../framework/shared/atomic-file/atomic-file.js'
 import { setupTelemetry } from '../../../observability/telemetry/src/telemetry.js'
 import {
@@ -55,7 +57,7 @@ export interface MirrorCatalogMergeResult {
   preservedLocalComponents: string[]
 }
 
-export type RegistryAuthScheme = 'Basic' | 'Bearer'
+export { formatAuthorizationHeader, type RegistryAuthScheme }
 
 export interface ResolvedRegistryCredential {
   token: string
@@ -524,21 +526,6 @@ export async function curlGetJson(
   return JSON.parse(bytes.toString('utf8'))
 }
 
-export function formatAuthorizationHeader(
-  token: string | undefined,
-  authScheme: RegistryAuthScheme = 'Bearer',
-): string | undefined {
-  if (authScheme !== 'Basic' && authScheme !== 'Bearer') {
-    throw new Error(`invalid registry authScheme: ${String(authScheme)}`)
-  }
-  if (token === undefined) return undefined
-  const trimmed = token.trim()
-  if (!trimmed || /[\r\n\0"]/.test(trimmed)) {
-    throw new Error('invalid registry authorization token')
-  }
-  return `${authScheme} ${trimmed}`
-}
-
 export async function resolveRegistryCredential(input: {
   token?: string
   tokenFile?: string
@@ -574,61 +561,25 @@ export async function resolveRegistryCredential(input: {
   return undefined
 }
 
-export async function targetJson(
-  url: string,
-  token: string | undefined,
-  method: 'GET' | 'PUT',
-  body?: unknown,
-  timeoutMs = 180_000,
-  githubOidcToken?: () => Promise<string>,
-  authScheme: RegistryAuthScheme = 'Bearer',
-): Promise<{ status: number; body: unknown }> {
-  const reqUrl = method === 'GET' ? `${url}${url.includes('?') ? '&' : '?'}syncbust=${Date.now()}` : url
-  const oidcToken = method === 'PUT' && githubOidcToken ? await githubOidcToken() : undefined
-  if (method === 'PUT' && githubOidcToken && !oidcToken) {
-    throw new Error('empty GitHub Actions OIDC token')
-  }
-  const authorization = formatAuthorizationHeader(token, authScheme)
-  const resp = await fetch(reqUrl, {
-    method,
-    redirect: 'error',
-    cache: 'no-store',
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: {
-      'content-type': 'application/json',
-      ...(authorization ? { authorization } : {}),
-      ...(oidcToken ? { 'x-teams-github-oidc': oidcToken } : {}),
-    },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-  })
-  const text = await resp.text()
-  const contentType = resp.headers.get('content-type') ?? ''
-  const parsed = text.length
-    ? contentType.includes('json') || text.trimStart().startsWith('{') || text.trimStart().startsWith('[')
-      ? JSON.parse(text)
-      : { raw: text.slice(0, 400) }
-    : undefined
-  return { status: resp.status, body: parsed }
-}
-
 export async function targetPackumentVersions(
   registry: string,
   name: string,
   token?: string,
   authScheme: RegistryAuthScheme = 'Bearer',
 ): Promise<Record<string, { dist?: { integrity?: string } }>> {
-  const { status, body } = await targetJson(
-    new URL(escapedName(name), registry).href,
-    token,
-    'GET',
-    undefined,
-    60_000,
-    undefined,
-    authScheme,
-  )
-  if (status === 404) return {}
-  if (status !== 200) throw new Error(`target packument GET ${name} failed (${status})`)
-  const record = body as { versions?: Record<string, { dist?: { integrity?: string } }> } | undefined
+  const url = new URL(escapedName(name), registry)
+  url.searchParams.set('syncbust', String(Date.now()))
+  const authorization = formatAuthorizationHeader(token, authScheme)
+  const response = await artifactRequest(url, {
+    noProxy: '*', timeout: 60_000,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-cache', pragma: 'no-cache', ...(authorization ? { authorization } : {}) },
+  })
+  if (response.status !== 200) {
+    await response.body?.cancel()
+    if (response.status === 404) return {}
+    throw new Error(`target packument GET ${name} failed (${response.status})`)
+  }
+  const record = JSON.parse((await boundedResponse(response, maxRegistryMetadataBytes)).toString('utf8')) as { versions?: Record<string, { dist?: { integrity?: string } }> }
   if (!record?.versions || typeof record.versions !== 'object') return {}
   return record.versions
 }
@@ -660,32 +611,14 @@ export async function publishPackageVersion(
     tarball: `${targetBase}${input.name}/-/${input.filename}`,
   }
 
-  const putBody: Record<string, unknown> = {
-    _id: input.name,
-    name: input.name,
-    versions: { [input.version]: rewrittenEntry },
-    _attachments: {
-      [input.filename]: {
-        content_type: 'application/octet-stream',
-        data: input.tarballBytes.toString('base64'),
-        length: input.tarballBytes.length,
-      },
-    },
-  }
-  if (input.distTags?.length) {
-    putBody['dist-tags'] = Object.fromEntries(input.distTags.map(tag => [tag, input.version]))
-  }
-
   const putResp = await withRetry(
-    () => targetJson(
-      new URL(escapedName(input.name), targetBase).href,
-      input.token,
-      'PUT',
-      putBody,
-      300_000,
-      input.githubOidcToken,
-      authScheme,
-    ),
+    () => putNpmVersion({
+      registry: targetBase, token: input.token, authScheme, timeout: 300_000,
+      githubOidcToken: input.githubOidcToken, noProxy: '*',
+    }, {
+      name: input.name, version: input.version, entry: rewrittenEntry,
+      filename: input.filename, bytes: input.tarballBytes, tags: input.distTags,
+    }),
     3,
     3000,
   )
@@ -695,37 +628,16 @@ export async function publishPackageVersion(
     if (fresh?.dist?.integrity === input.expectedIntegrity) {
       return { status: 'already-present' }
     }
-    throw new Error(`PUT HTTP 409: ${JSON.stringify(putResp.body).slice(0, 300)}`)
+    throw new Error('PUT HTTP 409: target integrity differs')
   }
   if (![200, 201].includes(putResp.status)) {
-    throw new Error(`PUT HTTP ${putResp.status}: ${JSON.stringify(putResp.body).slice(0, 300)}`)
+    throw new Error(`PUT HTTP ${putResp.status}`)
   }
   return { status: 'published' }
 }
 
 function extractTarFile(archive: Buffer, wantedPath: string): Promise<Buffer> {
-  const chunks: Buffer[] = []
-  let found = false
-  let capturing = false
-  const parser = new TarParser({ strict: true })
-  parser.push(gunzipSync(archive, { maxOutputLength: 64 * 1024 * 1024 }))
-  parser.end()
-  for (let event = parser.next(); event; event = parser.next()) {
-    if (event.type === 'entry') {
-      if (event.entry.path === wantedPath && event.entry.type === 'File') {
-        found = true
-        capturing = true
-      } else {
-        capturing = false
-        event.entry.ignore = true
-      }
-    } else if (event.type === 'body' && capturing) {
-      chunks.push(Buffer.from(event.data))
-    } else if (event.type === 'entryEnd') {
-      capturing = false
-    }
-  }
-  return found ? Promise.resolve(Buffer.concat(chunks)) : Promise.reject(new Error(`tar missing ${wantedPath}`))
+  return tarFile(archive, wantedPath, undefined, 64 * 1024 * 1024)
 }
 
 export interface FetchUpstreamCatalogSnapshotOptions {

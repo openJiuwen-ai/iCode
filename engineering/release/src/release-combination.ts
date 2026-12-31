@@ -11,7 +11,7 @@ import { productMember } from '../contracts/product-release.js'
 import { checkedCatalogDependencyDeclarations } from '../../../framework/shared/plugin-validation/declarations.js'
 import { dependencySatisfied } from '../../../framework/shared/dependencies/dependencies.js'
 import { releaseHost } from '../contracts/release-dependencies.js'
-import type { NpmArtifactRef, FrozenNpmLock } from '../contracts/artifacts.js'
+import { checkedNpmArtifactRef, checkedNpmRegistry } from './npm-artifact-ref.js'
 
 export function releaseSnapshotBytes(release: ReleaseManifest): Buffer {
   const { npmArtifact: _, ...snapshot } = release
@@ -36,6 +36,22 @@ const component = /^[a-z0-9][a-z0-9-]{0,127}$/
 
 export function combinationId(value: Omit<ReleaseCombination, 'id'>): string {
   return sha256(Buffer.from(JSON.stringify(value)))
+}
+
+function checkLegacyLocks({ npmLocks, members }: ReleaseCombination) {
+  if (npmLocks === undefined) return
+  const hosts = new Set(members.map(member => releaseHost(member.hostApi)).filter(host => host === 'core' || host === 'service'))
+  if (!Array.isArray(npmLocks) || npmLocks.length !== hosts.size) throw new Error('invalid historical host lock set')
+  for (const lock of npmLocks) {
+    if (!lock || lock.schemaVersion !== 1 || lock.pnpmVersion !== '11.19.0' || !hosts.delete(lock.host)
+      || typeof lock.lockfile !== 'string' || !lock.lockfile || lock.lockfile.length > 16 * 1024 * 1024
+      || sha256(Buffer.from(lock.lockfile)) !== lock.sha256 || !Array.isArray(lock.roots)) throw new Error('invalid historical host lock')
+    const expected = members.filter(member => releaseHost(member.hostApi) === lock.host).map(member => member.npmArtifact)
+    if (expected.length !== lock.roots.length || new Set(lock.roots.map(ref => ref.name)).size !== expected.length
+      || lock.roots.some(ref => !expected.some(candidate => isDeepStrictEqual(candidate, ref)))) throw new Error('historical host roots differ from frozen members')
+    const registry = checkedNpmRegistry(lock.roots[0]!.registry)
+    for (const ref of lock.roots) checkedNpmArtifactRef(ref, registry)
+  }
 }
 
 export function checkedReleaseCombination(value: unknown): ReleaseCombination {
@@ -103,6 +119,7 @@ export function checkedReleaseCombination(value: unknown): ReleaseCombination {
     visiting.delete(id); visited.add(id)
   }
   for (const member of combination.members) visit(member.componentId)
+  checkLegacyLocks(combination)
   const { id, ...content } = combination
   if (combinationId(content) !== id) throw new Error('release combination identity mismatch')
   return combination

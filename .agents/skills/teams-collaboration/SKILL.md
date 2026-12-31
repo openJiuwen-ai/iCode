@@ -3,8 +3,8 @@ name: teams-collaboration
 description: "Teams collaboration & icode-teams CLI (Teams 协作/项目绑定/任务/节点/材料/环境资源): resolve workspace project bindings, find/create tasks, read status/context, report progress/results, deliver/download materials, and run authorized assignments or decisions."
 ---
 
-**CLI invocation (unified across all iCode sessions)**:
-- Any iCode session (regardless of launch entry) exposes the full installed business CLI.
+**CLI invocation (unified across all Agent sessions)**:
+- Any Agent session (regardless of launch entry) exposes the full installed business CLI.
 - Entry: `ICODE_TEAMS_CLI`/user choice, then `ICODE_TEAMS_STANDALONE_CLI`, then PATH `icode-teams` (`icode-teams-main`/`icode-teams-test` coexist). Keep its configured focus; fail explicitly without probing other envs or scanning HOME/`state.json`. Never waste a turn listing `env`; resolve inline in the first command (`$cli = $env:ICODE_TEAMS_CLI; if (!$cli) { $cli = $env:ICODE_TEAMS_STANDALONE_CLI }; if (!$cli) { $cli = 'icode-teams' }` on PowerShell; `cli="${ICODE_TEAMS_CLI:-${ICODE_TEAMS_STANDALONE_CLI:-icode-teams}}"` on POSIX).
 - Launch context supplies default focus (`project`, `team`, optional `task`/`node`). Omit `--context` (passing `--context` through Windows `.cmd` mangles quotes). Explicit parameters (`--project`/`--task`/`--node`, JSON `scope`) override the default focus; when omitted, the CLI uses the injected focus.
 - When neither default focus nor an explicit project is provided, resolve the workspace project once via `<cli> business projects binding match --path . --json`:

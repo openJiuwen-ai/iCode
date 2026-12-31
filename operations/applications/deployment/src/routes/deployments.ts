@@ -168,27 +168,26 @@ export function createDeploymentRoutes(capabilities: {
     }
     if (request.method === 'POST' && url.pathname === '/api/deployments/preview') {
       const input = object(await jsonBody<unknown>(request, 65_536))
-      if (Object.keys(input).some(key => !['requestKey', 'requestExpiresAt', 'nodeIds', 'groupId', 'targets', 'scope', 'installedOnly', 'allLatest', 'enableTargets', 'latestTargets', 'autoConfirmCore', 'plugins', 'pluginAction', 'action', 'previousSha256'].includes(key))) throw new HttpError(400, 'unknown deployment selection field')
-      if (input.plugins !== undefined && (!Array.isArray(input.plugins) || !input.plugins.length || input.plugins.length > 256 || new Set(input.plugins).size !== input.plugins.length || input.plugins.some(id => typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,127}$/.test(id)) || !['install', 'disable'].includes(String(input.pluginAction)) || !Array.isArray(input.targets) || input.targets.length || input.allLatest || input.enableTargets || input.latestTargets || input.installedOnly) || input.pluginAction !== undefined && input.plugins === undefined) throw new HttpError(400, 'invalid plugin deployment selection')
+      if (Object.keys(input).some(key => !['requestKey', 'requestExpiresAt', 'nodeIds', 'groupId', 'targets', 'scope', 'allLatest', 'enableTargets', 'latestTargets', 'autoConfirmCore', 'plugins', 'pluginAction', 'action', 'previousSha256'].includes(key))) throw new HttpError(400, 'unknown deployment selection field')
+      if (input.plugins !== undefined && (!Array.isArray(input.plugins) || !input.plugins.length || input.plugins.length > 256 || new Set(input.plugins).size !== input.plugins.length || input.plugins.some(id => typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,127}$/.test(id)) || !['install', 'disable'].includes(String(input.pluginAction)) || !Array.isArray(input.targets) || input.targets.length || input.allLatest || input.enableTargets || input.latestTargets) || input.pluginAction !== undefined && input.plugins === undefined) throw new HttpError(400, 'invalid plugin deployment selection')
       if (input.requestKey !== undefined && (typeof input.requestKey !== 'string' || !/^[a-f0-9]{64}$/.test(input.requestKey) || input.groupId !== undefined || typeof input.requestExpiresAt !== 'string')) throw new HttpError(400, 'request identity requires exact devices')
       if (input.requestExpiresAt !== undefined && input.requestKey === undefined) throw new HttpError(400, 'request expiry requires an identity')
       const hasNodes = Object.hasOwn(input, 'nodeIds'), hasGroup = Object.hasOwn(input, 'groupId')
       if (hasNodes === hasGroup || hasNodes && (!Array.isArray(input.nodeIds) || input.nodeIds.length > 4096) || !Array.isArray(input.targets) || input.targets.length > 256
         || input.scope !== undefined && !['client', 'server', 'all'].includes(String(input.scope))
-        || input.installedOnly !== undefined && (input.installedOnly !== true || input.allLatest !== true || input.scope !== 'client')
         || input.allLatest !== undefined && typeof input.allLatest !== 'boolean'
         || input.enableTargets !== undefined && (input.allLatest || input.scope !== 'server' || !Array.isArray(input.enableTargets) || !input.enableTargets.length || input.enableTargets.length > 256 || input.enableTargets.some(id => typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,127}$/.test(id)))
         || input.latestTargets !== undefined && (!input.allLatest || input.scope !== 'server' || !Array.isArray(input.latestTargets) || !input.latestTargets.length || input.latestTargets.length > 256 || new Set(input.latestTargets).size !== input.latestTargets.length || input.latestTargets.some(id => typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,127}$/.test(id)))
         || input.autoConfirmCore !== undefined && typeof input.autoConfirmCore !== 'boolean'
         || input.action !== undefined && input.action !== 'rollback'
         || input.action === 'rollback' && (input.scope !== 'server' || !hasNodes || (input.nodeIds as unknown[]).length || input.targets.length !== 1
-          || input.allLatest || input.installedOnly || input.plugins !== undefined || input.enableTargets !== undefined || input.latestTargets !== undefined || input.autoConfirmCore !== undefined
+          || input.allLatest || input.plugins !== undefined || input.enableTargets !== undefined || input.latestTargets !== undefined || input.autoConfirmCore !== undefined
           || typeof input.previousSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(input.previousSha256))
         || input.action !== 'rollback' && input.previousSha256 !== undefined) throw new HttpError(400, 'invalid deployment selection')
       const selection: AdminDeploymentSelection = { ...(input.requestKey === undefined ? {} : { requestKey: input.requestKey as string, requestExpiresAt: input.requestExpiresAt as string }), ...(input.plugins === undefined ? {} : { pluginIds: input.plugins as string[], pluginAction: input.pluginAction as 'install' | 'disable' }), ...(hasNodes ? { nodeIds: (input.nodeIds as unknown[]).map(value => string(value, 'deployment node', 128)) }
         : { groupId: string(input.groupId, 'deployment group', 128) }), targets: input.targets.map(value => {
         const target = object(value); return { componentId: string(target.componentId, 'deployment component', 128), version: string(target.version, 'deployment version', 128) }
-      }), ...(input.action === undefined ? {} : { action: 'rollback' as const, previousSha256: input.previousSha256 as string }), ...(input.installedOnly === undefined ? {} : { installedOnly: true }), ...(input.allLatest === undefined ? {} : { allLatest: input.allLatest }), ...(input.enableTargets === undefined ? {} : { enableTargets: input.enableTargets as string[] }), ...(input.latestTargets === undefined ? {} : { latestTargets: input.latestTargets as string[] }), ...(input.autoConfirmCore === undefined ? {} : { autoConfirmCore: input.autoConfirmCore }),
+      }), ...(input.action === undefined ? {} : { action: 'rollback' as const, previousSha256: input.previousSha256 as string }), ...(input.allLatest === undefined ? {} : { allLatest: input.allLatest }), ...(input.enableTargets === undefined ? {} : { enableTargets: input.enableTargets as string[] }), ...(input.latestTargets === undefined ? {} : { latestTargets: input.latestTargets as string[] }), ...(input.autoConfirmCore === undefined ? {} : { autoConfirmCore: input.autoConfirmCore }),
       ...(input.scope === undefined ? {} : { scope: input.scope as AdminDeploymentSelection['scope'] }) } as AdminDeploymentSelection
       if (actor.scope?.groupIds) {
         if (selection.scope !== 'client') {
@@ -199,6 +198,22 @@ export function createDeploymentRoutes(capabilities: {
         }
       }
       return json(response, 201, publicPreview(await deployments.preview(selection, actor)))
+    }
+    if (request.method === 'POST' && url.pathname === '/api/deployments/reconcile-legacy-client') {
+      assertUnscoped(actor)
+      const input = object(await jsonBody<unknown>(request, 2048))
+      if (!deployments.reconcileLegacyClient || Object.keys(input).some(key => !['nodeId', 'reason'].includes(key))) {
+        throw new HttpError(400, 'invalid legacy client reconciliation')
+      }
+      const nodeId = string(input.nodeId, 'deployment node', 128)
+      const reason = string(input.reason, 'reconciliation reason', 512)
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(nodeId) || !reason.trim()) {
+        throw new HttpError(400, 'invalid legacy client reconciliation')
+      }
+      const result = await deployments.reconcileLegacyClient(nodeId, reason.trim(), actor)
+      json(response, 200, result)
+      deployments.schedule?.()
+      return
     }
     const reconciliation = url.pathname.match(/^\/api\/deployments\/([a-f0-9]{64})\/reconcile-error$/)
     if (request.method === 'POST' && reconciliation) {

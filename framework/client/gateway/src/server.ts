@@ -53,6 +53,16 @@ import { terminalRelay } from '../../../shared/native-relay/native-relay.js'
 import { LanShare } from './lan-share.js'
 import { stageUpload } from './upload.js'
 import { clientEventHub } from './client-event-hub.js'
+import {
+  CompressedAssetCache,
+  COMPRESSION_THRESHOLD_BYTES,
+  compressBuffer,
+  isCompressibleContentType,
+  mergeVaryAcceptEncoding,
+  negotiateEncoding,
+  sendCompressedBuffer,
+  sendCompressedStream,
+} from './compression.js'
 import type { ClientRuntimeEnvironment } from '../../../shared/plugin-contracts/client-configuration.js'
 
 
@@ -149,10 +159,17 @@ const devReload = process.env.ICODE_DEV_WATCH === '1' ? `<script>const initialPi
 const appearanceBootstrapScript = `(r=>{r.dataset.theme=(v=>v==='dark'||v==='light'?v:matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light')(localStorage.getItem('ui.theme'));r.dataset.palette=(v=>${JSON.stringify(uiPaletteIds)}.includes(v)?v:'${defaultUiPalette}')(localStorage.getItem('ui.palette'))})(document.documentElement)`
 const html = `<!doctype html><html lang="zh-CN" data-version="${componentVersion}" data-profile="${profile}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><script>${appearanceBootstrapScript}</script><title>iCode Teams${profile === 'test' ? ' Test' : ''}</title><link rel="stylesheet" href="/style.css"></head><body><div id="root"></div><script type="module" src="/app.js"></script>${devReload}</body></html>`
 
-export function startUiServer(port = Number(process.env.ICODE_UI_PORT ?? ports.ui), coreUrl = urls.core, options: { developmentAssets?: ReadonlyMap<string, { body: string; type: string }>, installRoot?: string, dataDir?: string, onUpgradeExit?: () => void, daemonUrl?: string, nodeId?: string, onListen?: (url: string) => void, logging?: () => { queued: number; dropped: number; failed: boolean; error?: string }, recordTelemetry?: (record: TelemetryRecord) => void, share?: LanShare, remoteManager?: RemoteEndpointManager, desktopTerminal?: Omit<DesktopTerminalBridgeOptions, 'dataDir' | 'buildSshCommand'> } = {}) {
+const devAssetCache = new CompressedAssetCache({
+  maxEntries: 8,
+  maxTotalBytes: 16 * 1024 * 1024,
+  maxEntryBytes: 8 * 1024 * 1024,
+})
+
+export function startUiServer(port = Number(process.env.ICODE_UI_PORT ?? ports.ui), coreUrl = urls.core, options: { developmentAssets?: ReadonlyMap<string, { body: string; type: string }>, installRoot?: string, dataDir?: string, installedUiRoot?: string, installedUiDataDir?: string, onUpgradeExit?: () => void, daemonUrl?: string, nodeId?: string, onListen?: (url: string) => void, logging?: () => { queued: number; dropped: number; failed: boolean; error?: string }, recordTelemetry?: (record: TelemetryRecord) => void, share?: LanShare, remoteManager?: RemoteEndpointManager, desktopTerminal?: Omit<DesktopTerminalBridgeOptions, 'dataDir' | 'buildSshCommand'> } = {}) {
   const daemonUrl = options.daemonUrl ?? process.env.ICODE_DAEMON_URL ?? urls.daemon
   const nodeId = options.nodeId ?? process.env.ICODE_NODE_ID ?? 'local'
   const ownsRemoteManager = !options.remoteManager
+  const activeInstallRoot = options.installedUiRoot ?? resourcePaths.installRoot
   const remoteDataDir = options.dataDir ?? resourcePaths.dataDir
   const readInstalledProductVersion = (): string | undefined => {
     const productReleaseFile = join(remoteDataDir, 'product-release.json')
@@ -314,7 +331,7 @@ export function startUiServer(port = Number(process.env.ICODE_UI_PORT ?? ports.u
   const recoveryDeadlineMs = positiveInteger('ICODE_GATEWAY_RECOVERY_TIMEOUT_MS', 240_000)
   const pluginDeadlineMs = positiveInteger('ICODE_GATEWAY_PLUGIN_TIMEOUT_MS', 300_000)
   const contentRequests = new ContentRequests()
-  const platformComponents = createPlatformComponentCache(resourcePaths.dataDir)
+  const platformComponents = createPlatformComponentCache(options.installedUiDataDir ?? resourcePaths.dataDir)
   let activeClientUiVersion: string | undefined
   const access = new BrowserAccess()
   const telemetryCredential = process.env.ICODE_LOCAL_CREDENTIAL
@@ -330,14 +347,56 @@ export function startUiServer(port = Number(process.env.ICODE_UI_PORT ?? ports.u
   let coreEventStreamUnavailable = false
   const activation = new CoreActivation()
   let retiring = false
-  const sendUpstream = async (upstream: Response, response: ServerResponse, signal: AbortSignal, written = false) => {
-    if (!upstream.body) { response.end(); return }
-    try { await pipeline(Readable.fromWeb(upstream.body as import('node:stream/web').ReadableStream), response, { signal }) }
-    catch (error) {
-      telemetry.observe.event('gateway.response.failed', { 'http.response.status_code': upstream.status, outcome: written ? 'unknown' : 'incomplete' }, error)
-      response.destroy()
-      throw error
+  const compressedAssets = new CompressedAssetCache({
+    maxEntries: 128,
+    maxTotalBytes: 32 * 1024 * 1024,
+    maxEntryBytes: 8 * 1024 * 1024,
+  })
+  const sendUpstream = async (
+    request: IncomingMessage,
+    upstream: Response,
+    response: ServerResponse,
+    responseHeaders: Record<string, string>,
+    signal: AbortSignal,
+    options?: { written?: boolean; cacheKey?: string },
+  ) => {
+    const written = options?.written ?? false
+    if (!upstream.body) {
+      response.writeHead(upstream.status, responseHeaders)
+      response.end()
+      return
     }
+    const upstreamEncoded = Boolean(upstream.headers.get('content-encoding'))
+    if (options?.cacheKey && request.method !== 'HEAD' && upstream.status === 200 && !upstreamEncoded) {
+      const contentType = responseHeaders['content-type'] ?? upstream.headers.get('content-type') ?? ''
+      const encoding = isCompressibleContentType(contentType) ? negotiateEncoding(request.headers['accept-encoding']) : undefined
+      if (encoding) {
+        const cached = compressedAssets.get(`${options.cacheKey}:${encoding}`)
+        if (cached) {
+          await upstream.body.cancel()
+          response.writeHead(200, {
+            ...responseHeaders,
+            vary: mergeVaryAcceptEncoding(responseHeaders.vary),
+            'content-encoding': encoding,
+            'content-length': String(cached.length),
+          })
+          response.end(cached)
+          return
+        }
+      }
+    }
+    const rawLength = upstreamEncoded ? null : upstream.headers.get('content-length')
+    const knownLength = rawLength !== null && /^\d+$/.test(rawLength) ? Number(rawLength) : undefined
+    const source = Readable.fromWeb(upstream.body as import('node:stream/web').ReadableStream)
+    await sendCompressedStream(request, response, upstream.status, responseHeaders, source, signal, {
+      upstreamEncoded,
+      knownLength,
+      cache: options?.cacheKey ? compressedAssets : undefined,
+      cacheKey: options?.cacheKey,
+      onFailure(error) {
+        telemetry.observe.event('gateway.response.failed', { 'http.response.status_code': upstream.status, outcome: written ? 'unknown' : 'incomplete' }, error)
+      },
+    })
   }
   const handleRequest = async (request: IncomingMessage, response: ServerResponse) => {
     const abort = new AbortController()
@@ -459,7 +518,7 @@ export function startUiServer(port = Number(process.env.ICODE_UI_PORT ?? ports.u
       return response.end(asset.body)
     }
     const uiAsset = /^\/ui\/([a-f0-9]{64})\/(app\.js|style\.css)$/.exec(pathname)
-    if (resourcePaths.installRoot && request.method === 'GET' && (pathname === '/' || uiAsset)) {
+    if (activeInstallRoot && request.method === 'GET' && (pathname === '/' || uiAsset)) {
       try {
         const selected = uiAsset
           ? await platformComponents.byDigest('client-ui', uiAsset[1])
@@ -475,12 +534,36 @@ export function startUiServer(port = Number(process.env.ICODE_UI_PORT ?? ports.u
         try { file = await open(join(selected.directory, 'ui', uiAsset[2]), 'r') }
         catch (error) {
           platformComponents.evict('client-ui', selected.sha256)
+          compressedAssets.evictPrefix(`ui:${selected.sha256}:`)
           throw error
         }
         try {
-          response.writeHead(200, { 'content-type': uiAsset[2] === 'app.js' ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8',
-            'cache-control': 'public, max-age=31536000, immutable', 'x-icode-platform-version': selected.version })
-          await pipeline(file.createReadStream(), response, { signal: abort.signal })
+          const baseHeaders: Record<string, string> = {
+            'content-type': uiAsset[2] === 'app.js' ? 'text/javascript; charset=utf-8' : 'text/css; charset=utf-8',
+            'cache-control': 'public, max-age=31536000, immutable',
+            'x-icode-platform-version': selected.version,
+            vary: mergeVaryAcceptEncoding(undefined),
+          }
+          const encoding = negotiateEncoding(request.headers['accept-encoding'])
+          const info = await file.stat()
+          if (encoding && info.size >= COMPRESSION_THRESHOLD_BYTES) {
+            const cacheKey = `ui:${selected.sha256}:${uiAsset[2]}:${encoding}`
+            let compressed = compressedAssets.get(cacheKey)
+            if (!compressed) {
+              const raw = await file.readFile()
+              compressed = await compressBuffer(raw, encoding)
+              compressedAssets.set(cacheKey, compressed)
+            }
+            response.writeHead(200, {
+              ...baseHeaders,
+              'content-encoding': encoding,
+              'content-length': String(compressed.length),
+            })
+            response.end(compressed)
+          } else {
+            response.writeHead(200, { ...baseHeaders, 'content-length': String(info.size) })
+            await pipeline(file.createReadStream(), response, { signal: abort.signal })
+          }
         } finally { await file.close() }
         return
       } catch (error) {
@@ -496,10 +579,17 @@ export function startUiServer(port = Number(process.env.ICODE_UI_PORT ?? ports.u
       response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return response.end(html)
     }
     if (request.method === 'GET' && (pathname === '/app.js' || pathname === '/style.css')) {
-      if (resourcePaths.installRoot) { response.writeHead(404); return response.end() }
+      if (activeInstallRoot) { response.writeHead(404); return response.end() }
       const isScript = pathname === '/app.js'
-      response.writeHead(200, { 'content-type': `${isScript ? 'text/javascript' : 'text/css'}; charset=utf-8`, 'cache-control': 'no-store', 'x-icode-platform-version': 'bundled' })
-      return response.end(isScript ? javascript : uiCss)
+      await sendCompressedBuffer(
+        request,
+        response,
+        200,
+        { 'content-type': `${isScript ? 'text/javascript' : 'text/css'}; charset=utf-8`, 'cache-control': 'no-store', 'x-icode-platform-version': 'bundled' },
+        Buffer.from(isScript ? javascript! : uiCss, 'utf8'),
+        { cache: devAssetCache, cacheKey: `dev:${pathname}` },
+      )
+      return
     }
     if (pathname === '/api/remote-endpoints' || pathname.startsWith('/api/remote-endpoints/')) {
       try {
@@ -872,7 +962,7 @@ export function startUiServer(port = Number(process.env.ICODE_UI_PORT ?? ports.u
         if (!size) throw new SyntaxError('empty OTLP request body')
         const body = Buffer.concat(chunks, size)
         JSON.parse(body.toString('utf8'))
-        const uiVersion = resourcePaths.installRoot
+        const uiVersion = activeInstallRoot
           ? (activeClientUiVersion ?? (await platformComponents.active('client-ui')).version)
           : componentVersion
         if (!await enterLocalCore()) return
@@ -880,8 +970,7 @@ export function startUiServer(port = Number(process.env.ICODE_UI_PORT ?? ports.u
           authorization: `Bearer ${credential}`, 'content-type': 'application/json',
           'x-icode-telemetry-component': 'web-ui', 'x-icode-telemetry-version': uiVersion,
         }, body, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(3_000)]), redirect: 'error' })
-        response.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' })
-        return await sendUpstream(upstream, response, abort.signal, Boolean(body))
+        return await sendUpstream(request, upstream, response, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' }, abort.signal, { written: Boolean(body) })
       } catch (cause) {
         if (response.destroyed || response.headersSent) { response.destroy(); return }
         if (abort.signal.aborted) return
@@ -926,8 +1015,10 @@ export function startUiServer(port = Number(process.env.ICODE_UI_PORT ?? ports.u
         const body = ['POST', 'PATCH'].includes(request.method ?? '') ? JSON.stringify(await jsonBody(request, 65_536)) : undefined
         upstreamDeadline = deadline(request.method === 'POST' ? recoveryDeadlineMs : requestDeadlineMs)
         const upstream = await fetch(new URL(daemonRequest, daemonUrl), { method: request.method, headers: { authorization: `Bearer ${credential}`, ...(body ? { 'content-type': 'application/json' } : {}) }, body, signal: upstreamDeadline.signal })
-        response.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' })
-        return await sendUpstream(upstream, response, upstreamDeadline.signal, Boolean(body))
+        return await sendUpstream(request, upstream, response, {
+          'content-type': upstream.headers.get('content-type') ?? 'application/json',
+          'cache-control': upstream.headers.get('cache-control') ?? 'no-store',
+        }, upstreamDeadline.signal, { written: Boolean(body) })
       } catch (cause) {
         if (response.destroyed || response.headersSent) { response.destroy(); return }
         if (abort.signal.aborted) return
@@ -1140,17 +1231,19 @@ export function startUiServer(port = Number(process.env.ICODE_UI_PORT ?? ports.u
             }
             const responseHeaders: Record<string, string> = {
               'content-type': headerValue(remoteUpstream.headers['content-type']) ?? 'application/json',
+              'cache-control': headerValue(remoteUpstream.headers['cache-control']) ?? 'no-store',
             }
-            const cacheControl = headerValue(remoteUpstream.headers['cache-control'])
-            if (cacheControl) responseHeaders['cache-control'] = cacheControl
-            response.writeHead(remoteUpstream.status, responseHeaders)
-            try {
-              await pipeline(remoteUpstream.body, response, { signal })
-            } catch (error) {
-              telemetry.observe.event('gateway.response.failed', { 'http.response.status_code': remoteUpstream.status, outcome: forwardedWrite ? 'unknown' : 'incomplete' }, error)
-              response.destroy()
-              throw error
-            }
+            const remoteContentEncoding = headerValue(remoteUpstream.headers['content-encoding'])
+            if (remoteContentEncoding) responseHeaders['content-encoding'] = remoteContentEncoding
+            const remoteLengthHeader = remoteContentEncoding ? undefined : headerValue(remoteUpstream.headers['content-length'])
+            const remoteKnownLength = remoteLengthHeader !== undefined && /^\d+$/.test(remoteLengthHeader) ? Number(remoteLengthHeader) : undefined
+            await sendCompressedStream(request, response, remoteUpstream.status, responseHeaders, remoteUpstream.body, signal, {
+              upstreamEncoded: Boolean(remoteContentEncoding),
+              knownLength: remoteKnownLength,
+              onFailure(error) {
+                telemetry.observe.event('gateway.response.failed', { 'http.response.status_code': remoteUpstream.status, outcome: forwardedWrite ? 'unknown' : 'incomplete' }, error)
+              },
+            })
             return
           }
           const upstream = await fetch(new URL(request.url!, coreUrl), { method: request.method, headers,
@@ -1159,16 +1252,24 @@ export function startUiServer(port = Number(process.env.ICODE_UI_PORT ?? ports.u
             } }) as unknown as BodyInit : chunkWrite ? request as unknown as BodyInit : body, ...(upload || chunkWrite ? { duplex: 'half' } : {}),
             signal, redirect: 'error' })
           if (!upstream.ok) span.setStatus({ code: SpanStatusCode.ERROR, message: `${upstream.status} ${upstream.statusText}` })
-          const responseHeaders: Record<string, string> = { 'content-type': upstream.headers.get('content-type') ?? 'application/json' }
-          if (pathname.includes('/content/') || bundleAsset) {
-            responseHeaders['cache-control'] = upstream.headers.get('cache-control') ?? 'no-store'
-            if (pathname.includes('/content/')) {
-              responseHeaders['content-security-policy'] = upstream.headers.get('content-security-policy') ?? "default-src 'none'"
-              responseHeaders['x-content-type-options'] = 'nosniff'
-            }
+          const responseHeaders: Record<string, string> = {
+            'content-type': upstream.headers.get('content-type') ?? 'application/json',
+            'cache-control': upstream.headers.get('cache-control') ?? 'no-store',
           }
-          response.writeHead(upstream.status, responseHeaders)
-          await sendUpstream(upstream, response, signal, forwardedWrite)
+          if (pathname.includes('/content/')) {
+            responseHeaders['content-security-policy'] = upstream.headers.get('content-security-policy') ?? "default-src 'none'"
+            responseHeaders['x-content-type-options'] = 'nosniff'
+          }
+          const bundleDigest = requestUrl.searchParams.get('d')
+          const bundleCacheKey = bundleAsset
+            && bundleDigest
+            && /\bimmutable\b/i.test(responseHeaders['cache-control'] ?? '')
+            ? `bundle:${pathname}:${bundleDigest}`
+            : undefined
+          await sendUpstream(request, upstream, response, responseHeaders, signal, {
+            written: forwardedWrite,
+            cacheKey: bundleCacheKey,
+          })
           const identityChangedReason = upstream.headers.get('x-icode-identity-changed')
           if (upstream.ok && (identityChangedReason === 'login' || identityChangedReason === 'logout' || identityChangedReason === 'switch')) {
             void remoteManager.broadcastIdentityChanged({ reason: identityChangedReason })

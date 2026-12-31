@@ -3,7 +3,7 @@
 import { lstat, realpath, rm } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
-import { skillFrontmatter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document'
+import { skillFrontmatter } from '@icode-teams/plugin-sdk/node/skill-source'
 import { readSkillFile, skillPackageMaximumBytes } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import type { SharedConfigurationResource } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 import { digestSkillFiles, readManagedSkillDirectoryFiles, readManagedSkillLibraryManifest } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'

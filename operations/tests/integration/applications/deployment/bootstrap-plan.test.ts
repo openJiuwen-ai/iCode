@@ -123,7 +123,7 @@ caseTest('a TEST publication selects its exact product while ordinary installs r
   await checkpoint.rejects(read(), /withdrawn release/)
 })
 
-const plugins = { defaults: ['hook-management'], disabled: [], config: {} }
+const plugins = { disabled: [], config: {} }
 const planRecords: TelemetryRecord[] = []
 const planTelemetry = setupTelemetry({ serviceName: 'install-plan', record: record => planRecords.push(record) })
 after(() => planTelemetry.shutdown())
@@ -741,7 +741,6 @@ caseTest('t1-like legacy reinstall replenishes workflow-designer and retires chr
     catalog.releases[id] = { [version]: serviceRelease(id, version) }
   }
   const envPlugins = {
-    defaults: ['account-access', 'team-groups', 'auth-management', 'agent-management', 'agent-adapter-icode', 'workflow-designer', 'scheduled-tasks', 'mcp-market'],
     disabled: [],
     config: {},
   }
@@ -990,12 +989,11 @@ caseTest('teams feed handoff client plugin with clientInstall succeeds in bootst
         'https://archive.example',
         planTelemetry.observe,
         {
-          defaults: ['account-access', 'team-groups', 'auth-management', 'agent-management', 'agent-adapter-icode', 'workflow-designer', 'user-guide', 'acme-widget'],
           disabled: [],
-          config: {},
+          config: { 'acme-widget': {} },
         },
       ),
-      /unavailable in the eligible catalog: acme-widget/,
+      /unknown environment plugin: acme-widget/,
     )
     const plan = await bootstrapInstallPlan(
       merged,
@@ -1004,7 +1002,6 @@ caseTest('teams feed handoff client plugin with clientInstall succeeds in bootst
       'https://archive.example',
       planTelemetry.observe,
       {
-        defaults: ['account-access', 'team-groups', 'auth-management', 'agent-management', 'agent-adapter-icode', 'workflow-designer', 'user-guide'],
         disabled: [],
         config: {},
       },
@@ -1122,7 +1119,7 @@ caseTest('checkedInstallationTarget accepts verified teams feed client plugins a
     'linux-x64',
     'https://archive.example',
     planTelemetry.observe,
-    { defaults: ['hook-management', 'environment-management'], disabled: [], config: {} },
+    { disabled: [], config: {} },
   )
   const releases = plan.artifacts
     .filter(item => item.type !== 'runtime')
@@ -1344,7 +1341,7 @@ caseTest('PROD bootstrap install plan and eligibleCatalogReleases accept promote
       installation: { version: '1.0.43', digest: teamsServerDigest, artifactSha256: teamsServerDigest, enabled: true },
     },
   ]
-  const prodPlugins = { defaults: ['hook-management', 'environment-management'], disabled: [], config: {} }
+  const prodPlugins = { disabled: [], config: {} }
   const plan = await bootstrapInstallPlan(catalog, 'prod', 'linux-x64', 'https://archive.example', planTelemetry.observe, prodPlugins, undefined, false, runningServices)
   checkpoint.ok(plan.artifacts.some(item => item.componentId === 'environment-management' && item.version === '1.0.54' && item.sha256 === teamsClientDigest))
 
@@ -1673,7 +1670,7 @@ flowTest('Control end-to-end TEST and PROD HTTP cold install, public download, a
       close: async () => {},
     }
 
-    const envPlugins = { defaults: ['hook-management', 'environment-management'], disabled: [], config: {} }
+    const envPlugins = { disabled: [], config: {} }
     testControl = await createTeamsServer({
       npmRegistry: proxyConfig,
       deploymentEnvironment: 'test',

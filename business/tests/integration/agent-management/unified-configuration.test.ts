@@ -9,11 +9,11 @@ import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { parseChrysConfiguration } from '@icode-teams/internal-agent-domain/chrys-configuration-fields'
-import { isConfigurationSaveBlockedError } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-issues'
-import { at, parseConfiguration, patchConfiguration } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-fields'
+import { isConfigurationSaveBlockedError, isConfigurationSaveUnconfirmedError } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-issues'
+import { at, parseConfiguration, patchConfiguration } from '@icode-teams/internal-agent-adapter-ui/configuration-fields'
 import { nativeTemplate } from '../../../domain/agent-resources/src/shared/native-template.js'
 import { codexConfigurationSources, validateCodexConfiguration } from '../../../domain/agent-adapter-codex/src/client/configuration-files.js'
-import { agentFiles, type AgentFilesRuntime } from '@icode-teams/plugin-sdk/node/configuration-files'
+import { agentFiles, type AgentFilesRuntime } from '@icode-teams/internal-agent-adapter-ui/agent-files-node'
 import { openCodeCategorySources } from '../../../domain/agent-adapter-opencode/src/client/categories.js'
 import { validateOpenCodeConfiguration } from '../../../domain/agent-adapter-opencode/src/client/configuration-contract.js'
 import { piConfigurationSources, validatePiConfiguration } from '../../../domain/agent-adapter-pi/src/client/configuration-files.js'
@@ -26,12 +26,14 @@ import { openCodeConfigurationPort } from '../../../domain/agent-adapter-opencod
 import { piConfigurationPort } from '../../../domain/agent-adapter-pi/src/client/ui/configuration-port.js'
 import { pluginStateErrorCode } from '../../../../framework/shared/plugin-contracts/plugins.js'
 import { configurationLibrary } from '../../../foundation/agent-management/src/client/configuration-library.js'
-import { shareConfigurationQueries, shareConfigurationRequests, configurationTransport, configurationSaveFailure, checkConfigurationSave } from '@icode-teams/plugin-sdk/ui/agent'
+import { configurationTransport, checkConfigurationSave } from '../../../foundation/agent-management/contracts/configuration-transport.js'
+import { configurationSaveFailure } from '../../../foundation/agent-management/src/client/ui/configuration-save-feedback.js'
+import { shareConfigurationQueries, shareConfigurationRequests } from '@icode-teams/internal-agent-adapter-ui'
 import { ConfigurationOperations, configurationSaveRead, configurationSaveScope } from '../../../foundation/agent-management/src/client/configuration-operations.js'
 import { testGate } from '../../../../engineering/testing/async.js'
 import { configurationResourceStore, configurationPath, sameConfigurationPath, answerConfigurationApplication } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { configurationNotCommittedCode, configurationWrite, loadingResult, savedConfiguration, type ConfigurationDocument, type ConfigurationPort } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
-import { configurationLoadPolicy } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-load-policy'
+import { configurationLoadPolicy } from '../../../foundation/agent-management/src/client/configuration-load-policy.js'
 import { skillResourceGroups, skillResourceSources, skillInventoryCounts, preferredSkillResource } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-skills'
 import { bindObservedOperation, observedOperation, observedTestContext } from '../../../../engineering/testing/observed-operation-flow.js'
 import { chrysConfiguration } from '../../../domain/agent-adapter-icode/src/client/configuration/configuration.js'
@@ -457,7 +459,7 @@ caseTest('Unconfirmed save replies retain their identity and never become a defi
     lookupFails=fail
     await assert.rejects(request(command),error=>{
       const message=configurationSaveFailure(error)
-      assert.match(message,/尚未确认是否保存成功/);assert.doesNotMatch(message,/^保存失败|^保存成功/)
+      assert.match(message,/Configuration save outcome is unconfirmed/);assert.doesNotMatch(message,/^保存失败|^保存成功/)
       const foreign=Object.assign(Error((error as Error).message),{code:(error as Error&{code:string}).code})
       assert.equal(configurationSaveFailure(foreign),message,'independent plugin bundles preserve the uncertain result')
       return true
@@ -526,7 +528,7 @@ caseTest('Later configuration saves fence old refresh results and preserve succe
 caseTest('Configuration saves show a restart hint without checking loading and failed writes retain drafts', {category:'unit',reason:'The real editor reads and saves despite unavailable history/loading endpoints and never reports a rejected write as saved.',timeout:30000},async()=>{
   const compiled=await build({stdin:{contents:`
     import {mountConfigurationEditor} from './business/foundation/agent-management/src/client/ui/configuration-editor.ts';
-    import {shareConfigurationQueries} from './packages/plugin-sdk/src/ui/agent/configuration-query.ts';
+    import {shareConfigurationQueries} from './packages/internal-agent-adapter-ui/src/configuration-query.ts';
     import {savedConfiguration,loadingResult} from '@icode-teams/plugin-sdk/foundation/agent-runtime';
     let content='{}',revision='one',change;window.saveCount=0;window.failSave=false;window.historyCalls=0;window.loadingCalls=0;
     const resource={id:'fixture',name:'Fixture',scope:'user'},document=()=>({resource,content,revision,format:'json',native:{}});
@@ -867,7 +869,7 @@ caseTest('Inactive project Agent declarations render separately and remain read-
 caseTest('Reopening native-only configuration refreshes its own port and never enters shared file queries', {category:'unit',reason:'The actual common container and native summary exercise native-only routing on reopen, including refresh intent and directory identity without manufacturing an editable configuration.',timeout:30000},async()=>{
   const compiled=await build({stdin:{contents:`
     import {mountConfigurationEditor} from './business/foundation/agent-management/src/client/ui/configuration-editor.ts';
-    import {mountNativeSummary} from './packages/plugin-sdk/src/ui/agent/native-summary.ts';
+    import {mountNativeSummary} from './packages/internal-agent-adapter-ui/src/native-summary.ts';
     window.nativeCalls=[];window.sharedCalls=0;
     const context={signal:new AbortController().signal,setDirty(){}};
     const port={toolType:'fixture',target:'fixture',categories:['agent'],nativeOnly:['hook'],async list(category){if(category==='agent')return [];window.sharedCalls++;throw Error('Native-only category entered shared queries')},async read(){throw Error('Unexpected file read')},groups(){return []},patch(){throw Error('Unexpected patch')},validate(){},async save(){throw Error('Unexpected save')}};
@@ -1985,7 +1987,7 @@ caseTest('Unconfirmed configuration saves query their original operation and blo
   const {ConfigurationSaveUnconfirmedError}=await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
   let failure:InstanceType<typeof ConfigurationSaveUnconfirmedError>|undefined
   try{await port.save('model',source,'new')}catch(error){assert.ok(error instanceof ConfigurationSaveUnconfirmedError);failure=error as InstanceType<typeof ConfigurationSaveUnconfirmedError>}
-  await assert.rejects(port.save('model',source,'different'),/尚未确认/);assert.equal(writes,1)
+  await assert.rejects(port.save('model',source,'different'),isConfigurationSaveBlockedError);assert.equal(writes,1)
   confirmed=true;const saved=await failure!.recover!();assert.equal(saved.revision,'2');assert.equal(writes,1);assert.ok(reads>=2)
 })
 
@@ -2016,7 +2018,7 @@ caseTest('Unconfirmed saves isolate physical files across categories and install
     let uncertain:unknown
     try{await request.configurationSave('model',command)}catch(error){uncertain=error}
     assert.equal((uncertain as {code:string}).code,'configuration-save-unconfirmed');assert.equal(writes,1)
-    await assert.rejects(request.configurationSave('skill',{...command,id:'two',content:'{"skills":[]}'}),/此配置文件.*尚未确认/)
+    await assert.rejects(request.configurationSave('skill',{...command,id:'two',content:'{"skills":[]}'}),isConfigurationSaveBlockedError)
     const independent=(await invoke({action:'config.native.read',key:'models'})).document!
     await request.configurationSave('model',{...command,key:'models',content:'{"providers":{}}',expectedRevision:independent.revision})
     assert.equal(writes,2);assert.equal(await readFile(join(root,'models.json'),'utf8'),'{"providers":{}}')
@@ -2029,7 +2031,7 @@ caseTest('Unconfirmed saves isolate physical files across categories and install
     assert.equal(writes,3,'confirmation and receipt consumption must not replay the original save');assert.equal(ids.length,3)
     queryUnavailable=true;lostReply=true
     const base=(await invoke({action:'config.native.read',key:'settings'})).document!
-    await assert.rejects(request.configurationSave('model',{...command,expectedRevision:base.revision}),/尚未确认/)
+    await assert.rejects(request.configurationSave('model',{...command,expectedRevision:base.revision}),isConfigurationSaveUnconfirmedError)
     const external='{"defaultModel":"external"}'
     await writeFile(join(root,'settings.json'),external)
     const disk=(await invoke({action:'config.native.read',key:'settings'})).document!
@@ -2066,7 +2068,7 @@ for(const phase of ['unknown','saved'] as const) caseTest(`A divergent ${phase} 
     return {saved:true} as T
   },'fixture')
   const save=(category:string,key:string,content:string)=>request.configurationSave(category,{action:'config.native.save',key,content,expectedRevision:'rev'})
-  await assert.rejects(save('model','settings','first'),/尚未确认/)
+  await assert.rejects(save('model','settings','first'),isConfigurationSaveUnconfirmedError)
   const blocked=await save('mcp','settings','draft').catch((error:unknown)=>error)
   assert.ok(isConfigurationSaveBlockedError(blocked))
   assert.equal(blocked.operationId,originalId)
@@ -2082,7 +2084,7 @@ for(const phase of ['unknown','saved'] as const) caseTest(`A divergent ${phase} 
   await save('mcp','settings','reviewed')
   assert.equal(writes,3)
   mode='immediate'
-  await assert.rejects(save('model','settings','lost again'),/配置文件已变化/)
+  await assert.rejects(save('model','settings','lost again'),error=>isConfigurationSaveUnconfirmedError(error)&&error.changed===true)
   mode='changed'
   await save('mcp','settings','fresh after reopening')
   assert.equal(writes,5,'a divergent first check must not leave a pending owner')
@@ -2148,9 +2150,9 @@ caseTest('Readable malformed native files remain repairable without weakening UT
 })
 
 caseTest('Separately bundled adapter and manager recover an unconfirmed save without replay or losing the draft', {category:'unit',reason:'Two independent browser bundles reproduce the real plugin boundary, with a lost save response and an explicit confirmation action.',timeout:30_000},async()=>{
-  const adapter=await build({stdin:{contents:`import {shareConfigurationQueries} from './packages/plugin-sdk/src/ui/agent/configuration-query.ts';import {requestConfigurationSave} from './packages/plugin-sdk/src/ui/agent/configuration-transport.ts';
+  const adapter=await build({stdin:{contents:`import {shareConfigurationQueries} from './packages/internal-agent-adapter-ui/src/configuration-query.ts';import {requestConfigurationSave} from './business/foundation/agent-management/contracts/configuration-transport.ts';
     window.makePort=request=>{const resource={id:'one',name:'配置',scope:'用户'},source={resource,content:'old',revision:'1',format:'fixture',native:{}};return shareConfigurationQueries({target:'fixture',toolType:'fixture',categories:['model'],async list(){return[resource]},async read(){return source},groups(){return []},validate(){},patch(c,d,s){return s},async save(category,document,content){return(await requestConfigurationSave(request,category,{action:'config.native.save',key:'one',content,expectedRevision:document.revision})).document}})};`,resolveDir:process.cwd()},bundle:true,write:false,platform:'browser',format:'iife'})
-  const manager=await build({stdin:{contents:`import {mountConfigurationEditor} from './business/foundation/agent-management/src/client/ui/configuration-editor.ts';import {configurationTransport} from './packages/plugin-sdk/src/ui/agent/configuration-transport.ts';
+  const manager=await build({stdin:{contents:`import {mountConfigurationEditor} from './business/foundation/agent-management/src/client/ui/configuration-editor.ts';import {configurationTransport} from './business/foundation/agent-management/contracts/configuration-transport.ts';
     window.writes=0;window.confirmed=false;
     const request=configurationTransport(async request=>{if(request.action==='configuration.operation.target')return {scope:['file:one']};if(request.action==='adapter.call'){window.writes++;throw Error('响应丢失')}if(!window.confirmed)throw Error('查询暂不可用');if(window.changed)return {operation:{operationId:request.operationId,phase:'unknown'},current:{document:{content:'external',revision:'3'}}};if(window.rejected)return {operation:{operationId:request.operationId,phase:'failed'}};return {operation:{operationId:request.operationId,phase:'saved'},result:{document:{resource:{id:'one',name:'配置',scope:'用户'},content:'new',revision:'2',format:'fixture',native:{}}}}},'fixture');
     window.mount=()=>{window.editor=mountConfigurationEditor(document.querySelector('main'),{signal:new AbortController().signal,setDirty(value){document.body.dataset.dirty=String(value)}},window.makePort(request),()=>{throw Error('unexpected native view')});window.editor.selectCategory('model')};window.mount();`,resolveDir:process.cwd()},bundle:true,write:false,platform:'browser',format:'iife'})
@@ -2198,8 +2200,8 @@ caseTest('Separately bundled adapter and manager recover an unconfirmed save wit
 })
 
 caseTest('Configuration field errors retain invalid values and later Provider groups without copying syntax secrets into diagnostics', {category:'unit',reason:'Real field projections exercise wrong collection/scalar types, invalid named siblings and safe syntax diagnostics.'},async()=>{
-  const {field,recordGroups,group}=await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
-  const {configurationFieldError}=await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
+  const {field,recordGroups,group}=await import('@icode-teams/internal-agent-adapter-ui/configuration-fields')
+  const {configurationFieldError}=await import('../../../foundation/agent-management/src/client/ui/configuration-messages.js')
   assert.ok(field('paths','额外搜索路径','[]',{kind:'list'}).error,'a string containing JSON is still not a native array')
   assert.ok(field('enabled','启用','false',{kind:'toggle'}).error,'a string must not be shown as a disabled boolean')
   assert.match(configurationFieldError(field('timeout','超时',-1,{kind:'number',min:1}))!,/不小于/)
@@ -2231,9 +2233,9 @@ for (const surface of ['shared', 'native', 'opencode'] as const) caseTest(`${sur
 }, async () => {
   const compiled=await build({stdin:{contents:`
     import {mountConfigurationEditor} from './business/foundation/agent-management/src/client/ui/configuration-editor.ts';
-    import {mountAgentFiles} from './packages/plugin-sdk/src/ui/agent/agent-files.ts';
+    import {mountAgentFiles} from './packages/internal-agent-adapter-ui/src/agent-files.ts';
     import {mountOpenCodeConfiguration} from './business/domain/agent-adapter-opencode/src/client/ui/configuration-ui.ts';
-    import {configurationTransport,attachConfigurationOperations,checkConfigurationSave} from './packages/plugin-sdk/src/ui/agent/configuration-transport.ts';
+    import {configurationTransport,attachConfigurationOperations,checkConfigurationSave} from './business/foundation/agent-management/contracts/configuration-transport.ts';
     const abort=new AbortController(),resource={id:'settings',name:'Settings',scope:'user'},target={tool:'codex',id:'fixture'};
     const state=window.fixture={content:'{}',revision:'one',mode:'offline',writes:0,queries:[],revisions:[],allowSave:false,clipboard:'',copyFails:false};
     Object.defineProperty(navigator,'clipboard',{configurable:true,value:{async writeText(value){if(state.copyFails)throw Error('clipboard denied');state.clipboard=value}}});

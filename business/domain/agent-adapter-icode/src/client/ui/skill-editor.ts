@@ -2,7 +2,7 @@
 
 import { bindMarkdownCopy } from '@icode-teams/plugin-sdk/ui'
 import { ui } from '@icode-teams/plugin-sdk/ui'
-import { skillFrontmatter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document'
+import { skillFrontmatter } from './skill-frontmatter.js'
 import { skillScopeSummary, type ChrysSkillScope } from '@icode-teams/internal-agent-domain/chrys-skill-scope'
 
 export interface SkillDetailOptions {

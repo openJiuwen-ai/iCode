@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { access, lstat, open, realpath, type FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, posix, relative, sep, win32 } from 'node:path'
 import type { SessionImportPlan } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import'
-import type { SessionImportInheritedBaseline } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-provenance'
+import type { SessionImportInheritedBaseline } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-baseline'
 import { SessionJson } from './session-json.js'
 
 export async function ownedDirectory(path: string, privateOnly: boolean | PathPermissionTier = false): Promise<string> {

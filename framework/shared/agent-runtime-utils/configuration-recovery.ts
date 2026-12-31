@@ -216,5 +216,10 @@ export function initializeConfigurationLibrary(dataDir: string, activatePeer?: (
 }
 export async function requireConfigurationLibrary(dataDir: string, activatePeer?: () => Promise<unknown>): Promise<void> {
   const status = await initializeConfigurationLibrary(dataDir, activatePeer)
-  if (status.state === 'legacy') throw new ConfigurationLibraryUpgradeRequired(status)
+  if (status.state === 'legacy') {
+    throw new ConfigurationLibraryUpgradeRequired(
+      status,
+      `本机资源库为旧格式，暂时无法使用公共资源。请使用 teams-resource-upgrade Skill 升级，原资源和应用关系已保留。文件位置：${status.paths.join('、')}`,
+    )
+  }
 }

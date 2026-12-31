@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 const root = join(import.meta.dirname, '..', '..')
 const scanRoots = process.argv.slice(2).length ? process.argv.slice(2) : [
   'business/domain', 'business/foundation', 'packages/plugin-sdk/src/ui',
-  'packages/internal-data-tools/src', 'packages/internal-session-ui/src', 'packages/internal-collab-ui/src', 'packages/internal-agent-domain/src',
+  'packages/internal-data-tools/src', 'packages/internal-session-ui/src', 'packages/internal-collab-ui/src', 'packages/internal-agent-domain/src', 'packages/internal-agent-adapter-ui/src',
   'framework/client',
   'observability/diagnostics/ui', 'observability/telemetry/src',
   'console/src/ui/shell', 'console/src/ui/data', 'console/src/ui/pages',

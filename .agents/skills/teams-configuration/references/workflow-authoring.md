@@ -5,7 +5,7 @@ For listing, name lookup, details or comparison, use [workflow browsing](workflo
 ## Project-level template model
 
 - Templates belong to a project and are isolated per project. Reference templates seeded during project initialization are ordinary maintainable project templates—there are no permanent read-only `builtin.*` templates, and no requirement to leave the session or click “创建副本并调整” before editing.
-- Any iCode session exposes the full `business workflow` CLI. Omit `--project` to use the current focused project, or pass `--project <id>` explicitly.
+- Any Agent session exposes the full `business workflow` CLI. Omit `--project` to use the current focused project, or pass `--project <id>` explicitly.
 - Server RBAC is the single authority: project business Owner / team Owner can create, edit, publish, delete, and set default templates; regular members have read-only access and receive `403` (`permission-denied`) on writes.
 
 ## CLI workflow

@@ -118,7 +118,7 @@ export interface ArchiveTextPublishInput {
   title?: string
   cwd?: string
   repoIdentity?: string
-  touchedFiles: string[]
+  touchedFiles?: string[]
   text?: unknown
   expectedVersion?: unknown
   projectId: string | null
@@ -127,10 +127,11 @@ export interface ArchiveTextPublishInput {
 
 export interface ArchiveTextPublishResult {
   streamId: string
+  tool?: string
+  indexedRevision?: number
   version?: string | null
   textVersion?: string | null
   textRevision?: number | null
-  revision?: number | null
   syncedMs?: number | null
   published?: boolean
   replay?: boolean
@@ -151,6 +152,23 @@ export async function archiveTextPublish(
 ): Promise<ArchiveTextPublishResult> {
   const raw = await callArchive(callPlugin, { action: 'archive.text.publish', ...input }, 'archive.text.publish')
   return raw as unknown as ArchiveTextPublishResult
+}
+
+export function confirmedTextIndex(result: ArchiveTextPublishResult, streamId: string, version: unknown) {
+  const { textVersion, textRevision, syncedMs, indexedRevision, tool, title, cwd, repoIdentity, touchedFiles, turnCount, latestPreview, meaningful } = result
+  if (result.published !== true || result.streamId !== streamId || result.version !== version ||
+    typeof textVersion !== 'string' || textVersion !== version ||
+    typeof textRevision !== 'number' || !Number.isSafeInteger(textRevision) || textRevision < 1 ||
+    typeof syncedMs !== 'number' || !Number.isSafeInteger(syncedMs) ||
+    typeof indexedRevision !== 'number' || !Number.isSafeInteger(indexedRevision) ||
+    typeof tool !== 'string' || typeof title !== 'string' || (cwd !== null && typeof cwd !== 'string') ||
+    (repoIdentity !== null && typeof repoIdentity !== 'string') || !Array.isArray(touchedFiles) ||
+    touchedFiles.length > 200 || touchedFiles.some(file => typeof file !== 'string' || !file.trim() || file.length > 512) ||
+    typeof turnCount !== 'number' || !Number.isSafeInteger(turnCount) || turnCount < 0 ||
+    typeof latestPreview !== 'string' || typeof meaningful !== 'boolean') {
+    throw new SharedSessionError('invalid-input', 'archive.text.publish returned an incomplete text index', 502)
+  }
+  return { textVersion, textRevision, syncedMs, indexedRevision, tool, title, cwd, repoIdentity, touchedFiles, turnCount, latestPreview, meaningful }
 }
 
 export interface ArchiveTextReadInput {

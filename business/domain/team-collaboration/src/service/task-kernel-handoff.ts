@@ -10,6 +10,7 @@ import type {
   UpstreamResultSummary,
 } from '../../contracts/task-kernel.js'
 import type { TaskMaterial } from '../../contracts/task-materials.js'
+import { currentApplicability, type ApplicabilityBody } from './task-kernel-applicability.js'
 import type { FlowDocument } from './task-kernel-flow.js'
 import { canonical } from './task-kernel-flow.js'
 import type { NodeRow, ResultRef, TaskRow, Tx } from './task-kernel-common.js'
@@ -182,11 +183,14 @@ export async function collectUpstreamHandoff(
       const decisions = (await runSql<{
         id: string
         node_id: string
-        body: { sources?: Array<{ edgeId?: string; declaredValue?: unknown }> }
-      }>(tx, `SELECT id, node_id, body FROM ${tableName(tx,'task_kernel_decisions')} WHERE task_id=$1 AND id IN (${arrayValues(tx,'$2')}) AND kind='node-applicability' AND active`, [task.id, decisionIds])).rows
+        round_id: string
+        body: ApplicabilityBody
+      }>(tx, `SELECT id, node_id, round_id, body FROM ${tableName(tx,'task_kernel_decisions')} WHERE task_id=$1 AND id IN (${arrayValues(tx,'$2')}) AND kind='node-applicability' AND active`, [task.id, decisionIds])).rows
       const edgeById = new Map(flow.edges.filter(e => e.id).map(e => [e.id!, e]))
       for (const decision of decisions) {
-        for (const source of decision.body?.sources ?? []) {
+        const node = byId.get(decision.node_id)
+        if (node?.applicability_decision_id !== decision.id || node.round_id !== decision.round_id || !currentApplicability(task, decision.body)) continue
+        for (const source of decision.body.sources) {
           if (!source.edgeId) continue
           const edge = edgeById.get(source.edgeId)
           if (!edge || edge.kind !== 'conditional' || !edge.condition) continue

@@ -70,6 +70,13 @@ export function currentUiSlots(): OwnedSlot[] {
   return [...activeUi.values()].flatMap(bundle => bundle.slots)
 }
 
+const UI_BUNDLE_IMPORT_CONCURRENCY = 3
+
+function declaresStartupContribution(bundle: UiBundle): boolean {
+  return Array.isArray(bundle.contributions)
+    && bundle.contributions.some(item => item !== null && typeof item === 'object' && item.slot === 'startup')
+}
+
 const regionListeners = new Set<() => void>()
 let syncQueue: Promise<unknown> = Promise.resolve()
 export function syncUiBundles(bundles: UiBundle[], deferReplacement: (bundleId: string) => boolean = hasDirtyEditors, observation: Pick<BrowserObservation, 'observeBrowserOperation'>): Promise<OwnedSlot[]> {
@@ -103,13 +110,31 @@ async function performSync(bundles: UiBundle[], deferReplacement: (bundleId: str
       if (supportsUiState(bundle.uiApi) && !deferReplacement(bundle.id)) activeUi.get(bundle.id)?.state?.dispose()
     }
     const admitted = bundles.filter(bundle => { try { validateUiExtensions(bundle.id, bundle.uiApi, bundle.uiExtensions); return true } catch (cause) { reject(bundle, cause); return false } })
-    const ordered = orderUiStateBundles(admitted, reject)
+    const prioritized = [
+      ...admitted.filter(declaresStartupContribution),
+      ...admitted.filter(bundle => !declaresStartupContribution(bundle)),
+    ]
+    const ordered = orderUiStateBundles(prioritized, reject)
     const loadBundle = (module: string) => Promise.allSettled([import(/* @vite-ignore */ module)]).then(([result]) => result)
-    const imports = new Map<string, ReturnType<typeof loadBundle>>()
+    const imports = new Map<UiBundle, ReturnType<typeof loadBundle>>()
+    const queue: Array<{ module: string; resolve: (result: Awaited<ReturnType<typeof loadBundle>>) => void }> = []
     for (const bundle of ordered) {
       const existing = activeUi.get(bundle.id)
       if (existing && existing.module === bundle.module && existing.observation === observation) continue
-      imports.set(bundle.id, loadBundle(bundle.module))
+      let resolve!: (result: Awaited<ReturnType<typeof loadBundle>>) => void
+      const promise = new Promise<Awaited<ReturnType<typeof loadBundle>>>(done => { resolve = done })
+      imports.set(bundle, promise)
+      queue.push({ module: bundle.module, resolve })
+    }
+    let nextTask = 0
+    const workerCount = Math.min(UI_BUNDLE_IMPORT_CONCURRENCY, queue.length)
+    for (let worker = 0; worker < workerCount; worker++) {
+      void (async () => {
+        while (nextTask < queue.length) {
+          const item = queue[nextTask++]!
+          item.resolve(await loadBundle(item.module))
+        }
+      })()
     }
     for (const bundle of ordered) {
       let state: UiStateLease | undefined
@@ -128,7 +153,7 @@ async function performSync(bundles: UiBundle[], deferReplacement: (bundleId: str
       }
       if (current && deferReplacement(bundle.id)) continue
       const slots: OwnedSlot[] = []
-      const loaded = await (imports.get(bundle.id) ?? loadBundle(bundle.module))
+      const loaded = await (imports.get(bundle) ?? loadBundle(bundle.module))
       if (loaded.status === 'rejected') {
         const rawMessage = loaded.reason instanceof Error ? loaded.reason.message : String(loaded.reason)
         if (/Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module/i.test(rawMessage)) {

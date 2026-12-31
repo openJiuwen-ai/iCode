@@ -3,7 +3,7 @@
 import { useMemo, useState } from 'react'
 import { Alert, Button, Collapse, Empty, Space, Tag, Typography } from 'antd'
 import type { UiMountContext } from '@icode-teams/plugin-sdk/ui'
-import type { AssistantRegionInput } from '@icode-teams/plugin-sdk/foundation/assistant'
+import type { AssistantRegionInput } from '@icode-teams/plugin-sdk/host/assistant'
 import type { ICodeEntryPreview } from '../../../contracts/icode-entry.js'
 import type { ProjectWork } from '../../../contracts/work.js'
 import type { ProjectExperienceInput } from '@icode-teams/plugin-sdk/ui/workspace'

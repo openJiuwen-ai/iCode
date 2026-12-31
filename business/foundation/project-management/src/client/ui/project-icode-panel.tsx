@@ -8,7 +8,7 @@ import {
   Tag,
   s,
 } from "@icode-teams/plugin-sdk/ui/workspace";
-import type { DemoWorkTarget } from "@icode-teams/plugin-sdk/ui/workspace";
+import type { DemoWorkTarget } from "./demo-state.js";
 import type {
   ProjectICodeSession,
   ProjectICodeState,

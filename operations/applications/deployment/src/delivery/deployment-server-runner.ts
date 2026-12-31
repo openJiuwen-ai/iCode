@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type { FleetNode as StoredNode } from '../../../../devices/src/fleet/index.js'
 import type { FrozenHostPlan, HostPlanReceipt } from '../../contracts/deployment-plan.js'
+import type { HostAdvanceOutcome, HostPreparationOutcome } from '../../contracts/host-state.js'
 import type { StoredDeploymentExecution, StoredDeploymentPreview } from '../../contracts/deployment-records.js'
 import type { ServiceDeploymentRecord } from '../../contracts/service-deployment.js'
 import type { ServiceDeploymentClient } from '../../contracts/service-runtime.js'
@@ -42,8 +43,8 @@ export interface ServerDeploymentRunnerDependencies extends BaselineReader {
   releaseSnapshot(preview: StoredDeploymentPreview): Promise<{ releases: ReleaseManifest[]; baselineReleases: ReleaseManifest[] }>
   artifact(release: ReleaseManifest): Promise<Buffer>
   toolArtifact(release: ReleaseManifest, payload: { tarball: string; sha256: string }): Promise<Buffer>
-  prepareHosts(execution: StoredDeploymentExecution): Promise<'ready' | 'pending' | 'failed'>
-  advanceHosts(execution: StoredDeploymentExecution): Promise<'completed' | 'pending' | 'failed' | 'cancelled'>
+  prepareHosts(execution: StoredDeploymentExecution): Promise<HostPreparationOutcome>
+  advanceHosts(execution: StoredDeploymentExecution): Promise<HostAdvanceOutcome>
 }
 
 export interface ServerDeploymentRunner {
@@ -305,8 +306,12 @@ export function createServerDeploymentRunner(deps: ServerDeploymentRunnerDepende
     }
     if (host.components.some(item => item.change && item.release.hostApi === 'server-host-v1')) {
       const prepared = await deps.prepareHosts(execution)
-      if (prepared === 'pending') return
-      if (prepared === 'failed') throw new Error('Host artifact preparation failed')
+      const prepareOutcome = typeof prepared === 'string' ? prepared : prepared.outcome
+      const prepareError = typeof prepared === 'string' ? undefined : prepared.error?.trim() || undefined
+      if (prepareOutcome === 'pending') return
+      if (prepareOutcome === 'failed') {
+        throw new Error((prepareError ? `Host artifact preparation failed: ${prepareError}` : 'Host artifact preparation failed').slice(0, 4096))
+      }
     }
     const receipt: HostPlanReceipt = {
       planId: execution.plan.id,
@@ -390,7 +395,9 @@ export function createServerDeploymentRunner(deps: ServerDeploymentRunnerDepende
       if (record.phase !== 'completed') throw new Error('Service deployment did not execute')
     }
     if (host.components.some(item => item.change && item.release.hostApi === 'server-host-v1')) {
-      const outcome = await deps.advanceHosts(execution)
+      const advanced = await deps.advanceHosts(execution)
+      const outcome = typeof advanced === 'string' ? advanced : advanced.outcome
+      const hostError = typeof advanced === 'string' ? undefined : advanced.error?.trim() || undefined
       if (outcome === 'pending') return
       if (outcome === 'cancelled' && !hasService) {
         await deps.withStore(async () => {
@@ -418,7 +425,10 @@ export function createServerDeploymentRunner(deps: ServerDeploymentRunnerDepende
           }
         } else if (!await platformMatches(true)) return
         await admit()
-        await recordServerReceipt(execution, host, 'rolled-back', 'Host upgrade failed; complete server baseline restored')
+        const rollbackMessage = (hostError
+          ? `Host upgrade failed; complete server baseline restored: ${hostError}`
+          : 'Host upgrade failed; complete server baseline restored').slice(0, 4096)
+        await recordServerReceipt(execution, host, 'rolled-back', rollbackMessage)
         return
       }
       if (!await platformMatches(false)) return

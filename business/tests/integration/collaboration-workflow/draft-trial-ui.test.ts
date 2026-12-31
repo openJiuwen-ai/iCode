@@ -604,7 +604,7 @@ caseTest('returned draft keeps dirty false until manual edit, copy syncs URL and
           import {mountSharedWorkflowLibrary} from './business/domain/collaboration-workflow/src/client/ui/shared-workflow-library.tsx';
           import {mountAssistantSharedAuthoring} from './business/domain/collaboration-workflow/src/client/ui/assistant-shared-authoring.tsx';
           import {workflowAssistant} from './business/domain/collaboration-workflow/src/client/ui/assistant-page.ts';
-          import {workflowAssistantPage} from './packages/plugin-sdk/src/foundation/assistant.ts';
+          import {workflowAssistantPage} from './packages/internal-collab-ui/src/assistant-pages.ts';
           import {accountIdentityState} from './business/foundation/account-access/src/contract.ts';
           import {UiStateRuntime} from './framework/client/ui/src/ui-state-runtime.ts';
           import {uiCss} from './framework/client/ui/src/styles.ts';

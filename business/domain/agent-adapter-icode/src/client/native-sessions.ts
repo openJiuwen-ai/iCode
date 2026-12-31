@@ -156,6 +156,24 @@ export class ChrysNativeSessions {
     if (sessionId !== undefined) return this.states.get(sessionId)?.connection === 'connected'
     return this.tasks.size > 0 || [...this.states.values()].some(state => state.connection === 'connected')
   }
+  private readonly preparationWaiters = new Map<string, () => void>()
+  async waitForPreparationChange(sessionId: string, deadline: number) {
+    const state = this.states.get(sessionId)
+    if (this.disposed) throw new Error('Native preparation session is disposed')
+    if (state?.connection !== 'connected' || state.session.status !== 'active' || state.requests.length) return
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return
+    if (this.preparationWaiters.has(sessionId)) throw new Error('Preparation already has a waiter')
+    await new Promise<void>(resolve => {
+      const wake = () => {
+        clearTimeout(timer)
+        this.preparationWaiters.delete(sessionId)
+        resolve()
+      }
+      const timer = setTimeout(wake, remaining)
+      this.preparationWaiters.set(sessionId, wake)
+    })
+  }
   private disposed=false
   async resumeConfiguration(native: { sessionId: string; cwd: string }, parameters?: SessionCommand['parameters']) {
     if (!this.installation.savedSession) throw new Error('Saved iCode session configuration reader is unavailable')
@@ -230,6 +248,7 @@ export class ChrysNativeSessions {
         }
         this.rpc = undefined
         this.callbacks.clear()
+        for (const wake of this.preparationWaiters.values()) wake()
       },
       chrysRequestError
     )
@@ -346,6 +365,7 @@ export class ChrysNativeSessions {
               }
       this.callbacks.set(key, { id, method, sessionId: p.sessionId })
       state.requests.push(request)
+      this.preparationWaiters.get(p.sessionId)?.()
       return
     }
     if (!state) return
@@ -672,6 +692,7 @@ export class ChrysNativeSessions {
     if (c.action === 'native.delete') {
       await rpc.request('_session/delete', { sessionId: id, cwd: original.cwd })
       this.states.delete(id)
+      this.preparationWaiters.get(id)?.()
       this.summaries.delete(id)
       return { deleted: true }
     }
@@ -762,6 +783,7 @@ export class ChrysNativeSessions {
         .finally(() => {
           this.tasks.delete(task)
           state.requests = []
+          this.preparationWaiters.get(id)?.()
           for (const [key, value] of this.callbacks)
             if (value.sessionId === id) this.callbacks.delete(key)
         })
@@ -794,6 +816,7 @@ export class ChrysNativeSessions {
   }
   async dispose() {
     this.disposed=true
+    for (const wake of this.preparationWaiters.values()) wake()
     await this.rpc?.close()
     await Promise.allSettled(this.tasks)
     this.states.clear()

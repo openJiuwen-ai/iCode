@@ -20,14 +20,17 @@ export class RecoveryReadError extends Error {
   constructor(message: string, readonly terminal: boolean) { super(message) }
 }
 
+const DAEMON_STATE_TIMEOUT_MS = 5_000
+
 export async function readCoreRecovery(
   observation: Pick<BrowserObservation, 'tracedJson'>,
   signal?: AbortSignal,
   options?: { quietWhenOk?: boolean },
 ): Promise<CoreRecoveryObservation> {
   const { response, value } = await observation.tracedJson<any>('ui.refresh.daemon', '/api/daemon-state', {
+    cache: 'no-store',
     headers: { accept: 'application/json' },
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(3_000)]) : AbortSignal.timeout(3_000),
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(DAEMON_STATE_TIMEOUT_MS)]) : AbortSignal.timeout(DAEMON_STATE_TIMEOUT_MS),
     ...(options?.quietWhenOk ? { quietWhenOk: true } : {}),
   })
   if (!response.ok) throw new RecoveryReadError(value?.error ?? `救援服务请求失败 (${response.status})`, response.status === 401 || response.status === 403)

@@ -11,11 +11,12 @@ import { isSharedResourceCategory, type ResourceFile, type ResourcePackage } fro
 import type { ConfigurationDefinition, SharedConfigurationResource } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 import { checkedPackage } from '../shared/validation.js'
 import { projectNativeTemplate } from '../shared/native-template.js'
-import { checkSkillPathsV2, compareSkillPaths, extendedSkillPaths, skillDirectoryPartV2, skillFilePartV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
+import { checkSkillPathsV2 } from '@icode-teams/plugin-sdk/node/skill-source'
+import { compareSkillPaths, extendedSkillPaths, skillDirectoryPartV2, skillFilePartV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
 import { load as yamlLoad, dump as yamlDump } from 'js-yaml'
 import { digestSkillFiles } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
-import { parseConfiguration } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-fields'
-import { parseAgentFile } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
+import { parseConfiguration } from '@icode-teams/internal-agent-adapter-ui/configuration-fields'
+import { parseAgentFile } from '@icode-teams/internal-agent-adapter-ui/agent-file-parse'
 
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex')
 export async function readSkillPackageFiles(directory: string): Promise<ResourceFile[]> {

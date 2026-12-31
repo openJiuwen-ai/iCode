@@ -91,7 +91,7 @@ flowTest('component updater switches and recovers only participating Hosts', { c
     const reader = fixtureMainCandidate([newControl, oldBusiness].map(release => fixtureRelease(release.componentId, release.version, [], {
       type: 'platform', hostApi: release.hostApi, sha256: release.sha256,
     })))
-    const target = await mainEnvironmentTargets(reader, { defaults: [], disabled: [], config: {} }, 'server', [])
+    const target = await mainEnvironmentTargets(reader, { disabled: [], config: {} }, 'server', [])
     const installedHosts = async () => Promise.all(['control-host', 'business-host'].map(async id => {
       const text = await readFile(join(root, 'components', id, 'identity.env'), 'utf8')
       const values = Object.fromEntries(text.trim().split('\n').map(line => line.split('=')))

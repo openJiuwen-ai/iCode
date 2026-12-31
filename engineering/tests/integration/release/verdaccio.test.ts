@@ -10,11 +10,17 @@ import { dirname, join, resolve } from 'node:path'
 import { Agent, get, type Server } from 'node:http'
 import type { Socket } from 'node:net'
 import { runServer } from 'verdaccio'
+import { dependencyRoots, generateSbomFromLockfile } from '../../../security/sbom.js'
 import { createHash } from 'node:crypto'
+import { tarFile } from '../../../release/registry/plugins/verdaccio-teams-publish-guard/catalog-tar.cjs'
 import { publicationEnabled } from '../../../release/registry/plugins/verdaccio-teams-publish-guard/publication-identity.cjs'
 import { githubOidcFixture } from '../../support/release/github-oidc.js'
 import { gzipSync } from 'node:zlib'
-import { extract, Header, Pax } from 'tar'
+import { tarHeader, paxPath } from '../../../testing/tar-fixtures.js'
+import { extract } from 'tar-stream'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { createGunzip } from 'node:zlib'
 import { npmRegistryFixture } from '../../support/release/npm-registry.js'
 import { commitNpmReleaseCatalog, fetchNpmReleaseCatalog } from '../../../release/src/npm-release-catalog.js'
 import { prepareBoundedCatalog, submitBoundedCatalog } from '../../../release/src/npm-catalog-commit.js'
@@ -116,21 +122,38 @@ caseTest('registry fixture keeps catalog downloads reusable beyond the native si
   } finally { agent.destroy(); await fixture.close() }
 })
 
+caseTest('standalone catalog reader rejects conflicting paths, malformed extensions and trailing members', {
+  category: 'harness', reason: 'The independently packaged publish guard and mirror must agree on one complete catalog member.',
+}, async () => {
+  const path = 'package/payload/catalog.json'
+  const header = tarHeader({ path }), end = Buffer.alloc(1024)
+  for (const tail of [
+    tarHeader({ path: 'package/PAYLOAD/other' }), tarHeader({ path: 'package/payload' }),
+    tarHeader({ path: path + '/other' }), paxPath(path), Buffer.concat([end, header]),
+    tarHeader({ path: 'package/link', type: 'SymbolicLink', linkpath: path }),
+  ]) {
+    await checkpoint.rejects(tarFile(gzipSync(Buffer.concat([header, tail, end])), path))
+  }
+  await checkpoint.rejects(tarFile(gzipSync(Buffer.concat([header, end])), path, ['package/package.json']))
+  await checkpoint.rejects(tarFile(gzipSync(Buffer.concat([header, end])), path, undefined, 1024))
+  checkpoint.deepEqual(await tarFile(gzipSync(Buffer.concat([header, end])), path), Buffer.alloc(0))
+})
+
 caseTest('catalog guard rejects archive aliases and duplicate entries that npm consumers would read differently', {
   category: 'harness', reason: 'Compares tar extraction with npm-style root stripping with bounded commit authorization through actual Verdaccio HTTP, including PAX and GNU path extensions.',
 }, async () => {
   const fixture = await npmRegistryFixture({} as Flow, { githubOidc: true })
   try {
     const entry = (path: string, data: Buffer, type: 'File' | 'NextFileHasLongPath' = 'File') => {
-      const header = new Header({ path, size: data.length, mode: 0o644, type }); header.encode()
-      return Buffer.concat([header.block!, data, Buffer.alloc((512 - data.length % 512) % 512)])
+      const header = tarHeader({ path, size: data.length, mode: 0o644, type })
+      return Buffer.concat([header, data, Buffer.alloc((512 - data.length % 512) % 512)])
     }
     const body = Buffer.from(JSON.stringify({ schemaVersion: 4, generation: 1, previous: null, root: null, current: {}, changes: [], combinationCount: 0 }))
     const cases = [
       { label: 'duplicate catalog', tail: entry('package/payload/catalog.json', body) },
       { label: 'dot path alias', tail: entry('package/payload/./catalog.json', body) },
       { label: 'different npm root', tail: entry('other/payload/catalog.json', body) },
-      { label: 'PAX path override', tail: Buffer.concat([new Pax({ path: 'package/payload/catalog.json' }).encode()!, entry('package/decoy.json', body)]) },
+      { label: 'PAX path override', tail: Buffer.concat([paxPath('package/payload/catalog.json'), entry('package/decoy.json', body)]) },
       { label: 'GNU long path override', tail: Buffer.concat([entry('././@LongLink', Buffer.from('package/payload/catalog.json\0'), 'NextFileHasLongPath'), entry('package/decoy.json', body)]) },
     ]
     const publish = async (id: string, tail: Buffer, duplicate: boolean) => {
@@ -150,15 +173,22 @@ caseTest('catalog guard rejects archive aliases and duplicate entries that npm c
     }
     for (const [index, sample] of cases.entries()) {
       const result = await publish(createHash('sha256').update(String(index)).digest('hex'), sample.tail, true)
-      const archive = join(fixture.root, `archive-${index}.tgz`), extracted = join(fixture.root, `extracted-${index}`)
-      await writeFile(archive, result.bytes)
-      await mkdir(extracted)
-      await extract({ file: archive, cwd: extracted, strip: 1, strict: true })
-      checkpoint.deepEqual(await readFile(join(extracted, 'payload/catalog.json')), body, sample.label)
+      const parser = extract()
+      const strippedCatalog = async () => {
+        let catalog: Buffer | undefined
+        for await (const member of parser) {
+          const chunks: Buffer[] = []
+          for await (const bytes of member) chunks.push(bytes)
+          if (join(...member.header.name.split('/').slice(1)) === join('payload', 'catalog.json')) catalog = Buffer.concat(chunks)
+        }
+        return catalog
+      }
+      const [catalog] = await Promise.all([strippedCatalog(), pipeline(Readable.from([result.bytes]), createGunzip(), parser)])
+      checkpoint.deepEqual(catalog, body, sample.label)
       checkpoint.equal(result.status, 403, sample.label); checkpoint.match(result.error, /unique canonical package paths/)
       checkpoint.equal(await fetchNpmReleaseCatalog(fixture.config), undefined, 'uploaded malformed archive cannot become a committed head')
     }
-    const valid = await publish(createHash('sha256').update(body).digest('hex'), Buffer.concat([new Pax({ path: 'package/payload/catalog.json' }).encode()!, entry('package/decoy.json', body)]), false)
+    const valid = await publish(createHash('sha256').update(body).digest('hex'), Buffer.concat([paxPath('package/payload/catalog.json'), entry('package/decoy.json', body)]), false)
     checkpoint.equal(valid.status, 200, 'one effective canonical PAX path remains valid')
   } finally { await fixture.close() }
 })
@@ -192,6 +222,99 @@ caseTest('offline registry deployment preserves isolated state and rejects inval
   execFileSync('python3', ['-B', 'operations/tests/fixtures/applications/deployment/test_verdaccio.py'], { stdio: 'pipe' })
 })
 
+caseTest('only the pinned Verdaccio core resolves the local package matcher in both lockfiles', {
+  category: 'harness', reason: 'Checks runtime module resolution and the CycloneDX dependency edges, including npm aliases.',
+}, async () => {
+  const require = createRequire(import.meta.url)
+  const fromCore = createRequire(require.resolve('@verdaccio/core'))
+  checkpoint.equal(fromCore.resolve('minimatch'), await realpath('engineering/release/registry/matcher/index.cjs'))
+  const matcher = 'pkg:npm/%40icode-teams/verdaccio-matcher@1.0.0'
+  for (const base of ['.', 'engineering/release/registry']) {
+    const { bom } = await generateSbomFromLockfile(join(base, 'package-lock.json'))
+    const consumers = bom.dependencies.filter(edge => edge.dependsOn.includes(matcher)).map(edge => edge.ref)
+    checkpoint.deepEqual(consumers.filter(ref => ref !== bom.metadata.component.purl), ['pkg:npm/%40verdaccio/core@8.4.3'])
+    checkpoint.deepEqual(bom.dependencies.find(edge => edge.ref === matcher)?.dependsOn, ['pkg:npm/picomatch@4.0.5'])
+    const legacy = bom.components.filter(component => ['minimatch', 'nonrecursive-glob-match'].includes(component.name))
+    if (base !== '.') checkpoint.deepEqual(legacy, [])
+    const core = bom.dependencies.find(edge => edge.ref === 'pkg:npm/%40verdaccio/core@8.4.3')!
+    checkpoint.equal(legacy.some(component => core.dependsOn.includes(component.purl)), false)
+  }
+})
+
+caseTest('Verdaccio matches package names case-insensitively in configured order with segment boundaries', {
+  category: 'harness', reason: 'Exercises both upstream entry points with exact private grants before the wildcard denial.',
+}, async () => {
+  const cjs = createRequire(import.meta.url)('@verdaccio/core')
+  const esm = await import('@verdaccio/core')
+  const patterns = ['@teams-private-lab/plugins', '@teams-private-lab/promotions', '@teams-private-*/*',
+    '@teams-user-*/*', '@teams-group-*/*', '@icode-teams/*', '@*/*', '**']
+  const rules = Object.fromEntries(patterns.map(key => [key, { key }]))
+  const cases: [string, string | undefined][] = [
+    ['@teams-private-lab/plugins', '@teams-private-lab/plugins'],
+    ['@teams-private-lab//promotions/', '@teams-private-lab/promotions'],
+    ['@teams-private-lab/plugins-more', '@teams-private-*/*'],
+    ['@teams-private-lab-2/promotions', '@teams-private-*/*'],
+    ['@teams-private-/plugins', '@teams-private-*/*'],
+    ['@teams-user-abc/x.y', '@teams-user-*/*'], ['@teams-group-123/x', '@teams-group-*/*'],
+    ['@icode-teams/plugin-sdk', '@icode-teams/*'], ['@teams-private/unlisted', '@*/*'],
+    ['@other/x', '@*/*'], ['unscoped', '**'], ['@scope/foo/bar', '**'], ['@scope/.hidden', undefined],
+  ]
+  for (const { authUtils } of [cjs, esm]) {
+    const match = authUtils.getMatchedPackagesSpec
+    for (const [name, expected] of cases) {
+      for (const input of [name, name.toUpperCase()]) checkpoint.equal(match(input, rules)?.key, expected, input)
+    }
+    checkpoint.equal(match('@teams-private-lab/plugins', { '**': rules['**'], ...rules }), rules['**'])
+    checkpoint.equal(match('@teams-private-lab/plugins', { '@other/*': {} }), undefined)
+    checkpoint.throws(() => match('x', { '(x|y)': {}, '**': {} }), /Unsupported Verdaccio package pattern/)
+  }
+})
+
+caseTest('both Verdaccio consumers resolve the local MIT authentication package in both lockfiles and SBOMs', {
+  category: 'harness', reason: 'Checks the actual dependency graph including nested copies and the runtime resolution used by the plugin loader.',
+}, async () => {
+  const name = 'verdaccio-htpasswd'
+  const source = join(dependencyRoots.registry, 'htpasswd')
+  const local = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'))
+  checkpoint.equal(local.name, name)
+  checkpoint.equal(local.license, 'MIT')
+  checkpoint.equal(local.version, '13.1.3-icode.1')
+  checkpoint.match(await readFile(join(source, 'LICENSE'), 'utf8'), /Copyright \(c\) 2025 Verdaccio contributors/)
+  checkpoint.match(await readFile('NOTICE', 'utf8'), /verdaccio-htpasswd 13\.1\.3-icode\.1 \(MIT\)/)
+  for (const [key, root] of Object.entries(dependencyRoots)) {
+    const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
+    const lockfile = join(root, 'package-lock.json')
+    const raw = await readFile(lockfile, 'utf8')
+    checkpoint.doesNotMatch(raw, /unix-crypt-td-js/)
+    const { packages } = JSON.parse(raw)
+    const target = key === 'main' ? source.replaceAll('\\', '/') : 'htpasswd'
+    checkpoint.equal(manifest.overrides[name], '$verdaccio-htpasswd')
+    checkpoint.equal((key === 'main' ? manifest.devDependencies : manifest.dependencies)[name], 'file:' + target)
+    checkpoint.deepEqual(Object.keys(packages).filter(path => path.endsWith('/' + name)), ['node_modules/' + name])
+    checkpoint.deepEqual(packages['node_modules/' + name], { resolved: target, link: true })
+    checkpoint.deepEqual(packages[target].dependencies, local.dependencies)
+    const { bom } = await generateSbomFromLockfile(lockfile)
+    const components = bom.components.filter(component => component.name === name)
+    checkpoint.deepEqual(components.map(component => component.version), [local.version])
+    checkpoint.deepEqual(components[0]!.licenses, [{ license: { id: 'MIT' } }])
+    for (const owner of ['verdaccio', '@verdaccio/auth']) {
+      const qualified = bom.components.find(component => [component.group, component.name].filter(Boolean).join('/') === owner)
+      checkpoint.ok(bom.dependencies.find(edge => edge.ref === qualified?.purl)?.dependsOn.includes(components[0]!.purl), owner)
+    }
+  }
+  const requireVerdaccio = createRequire(createRequire(import.meta.url).resolve('verdaccio'))
+  const requireAuth = createRequire(requireVerdaccio.resolve('@verdaccio/auth'))
+  for (const consumer of [requireVerdaccio, requireAuth]) {
+    checkpoint.equal(consumer.resolve(name), await realpath(join(source, 'index.js')))
+  }
+  const plugin = requireAuth(name)
+  checkpoint.throws(() => plugin.default({ algorithm: 'crypt', file: 'unused' }, {}), /Unsupported htpasswd/)
+  const { generateHtpasswdLine, verifyPassword } = createRequire(requireAuth.resolve(name))('./utils')
+  await checkpoint.rejects(generateHtpasswdLine('fixture', 'unused', { algorithm: 'crypt' }), /Unexpected hash algorithm/)
+  checkpoint.equal(await verifyPassword('unused', 'invalidrecord'), false)
+  checkpoint.equal(await verifyPassword('unused', '$2b$invalid'), false)
+})
+
 async function stageRegistryModules(current: string) {
   const source = 'engineering/release/registry'
   const manifest = JSON.parse(await readFile(join(source, 'package.json'), 'utf8'))
@@ -200,7 +323,7 @@ async function stageRegistryModules(current: string) {
   checkpoint.equal(packages[''].license, manifest.license)
   const plugins = join(current, 'plugins')
   await cp(join(source, 'plugins'), plugins, { recursive: true })
-  const modules = new Set(['verdaccio', 'js-yaml'])
+  const modules = new Set(['verdaccio', 'js-yaml', 'verdaccio-htpasswd'])
   for (const plugin of await readdir(plugins, { withFileTypes: true })) {
     if (!plugin.isDirectory()) continue
     const metadata = JSON.parse(await readFile(join(plugins, plugin.name, 'package.json'), 'utf8'))
@@ -215,9 +338,11 @@ async function stageRegistryModules(current: string) {
     const path = `node_modules/${name}`
     const installed = JSON.parse(await readFile(join(path, 'package.json'), 'utf8'))
     checkpoint.equal(installed.name, name)
-    checkpoint.equal(packages[path].version, version, name)
-    checkpoint.equal(installed.version, version, name)
-    checkpoint.equal(installed.license, packages[path].license, name)
+    const entry = packages[path]
+    const locked = entry.link ? packages[entry.resolved] : entry
+    checkpoint.equal(entry.link ? 'file:' + entry.resolved : locked.version, version, name)
+    checkpoint.equal(installed.version, locked.version, name)
+    checkpoint.equal(installed.license, locked.license, name)
     await mkdir(dirname(join(current, path)), { recursive: true })
     await symlink(await realpath(path), join(current, path), 'junction')
   }

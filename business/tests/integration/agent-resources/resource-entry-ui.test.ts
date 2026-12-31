@@ -100,7 +100,7 @@ async function fixture(options: { full?: boolean; agents?: number; unavailable?:
       else if (body.action === 'local.mcp.status') result = { state: 'not-started' }
       else if (body.action === 'catalog.page') result = resourceUiReadFixture(body, [], local)
       else if (body.action === 'identity') result = { account: { userId: 'user-a', username: '测试用户' }, roster: { groups: [] } }
-      else if (body.action === 'adapter.list') result = { adapters: [{ id: 'fixture', name: '测试 Agent', uiBundleId: 'fixture-ui' }] }
+      else if (body.action === 'adapter.list' || body.action === 'local.adapters') result = { adapters: [{ id: 'fixture', name: '测试 Agent', uiBundleId: 'fixture-ui' }] }
       else if (body.action === 'working-directory.list') result = { directories: {}, recentDirectories: {} }
       else if (body.action === 'work.default.get') result = { instances: [], effectiveOwner: null }
       else if (body.action === 'fixture.instances') {

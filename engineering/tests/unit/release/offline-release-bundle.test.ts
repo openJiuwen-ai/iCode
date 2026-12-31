@@ -9,6 +9,8 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { gzipSync } from 'node:zlib'
+import { zipSync } from 'fflate'
+import { checkNodeRuntime } from '../../../release/build/check-runtime.js'
 import { createTarArchive } from '../../../../framework/shared/archive/safe-tar.js'
 import { setupTelemetry } from '../../../../observability/telemetry/src/telemetry.js'
 import { caseTest } from '../../../testing/flow-test.js'
@@ -328,8 +330,47 @@ function buildRawUstarTarGz(entries: Array<{ name: string; typeflag: string; con
   return gzipSync(Buffer.concat(blocks))
 }
 
+caseTest('client runtime archive checks cover copied packages inside npm on Windows and Unix', {
+  category: 'unit', reason: 'Checks actual nested manifests without unpacking or executing runtime code.',
+}, async test => {
+  const root = await mkdtemp(join(tmpdir(), 'runtime-archive-'))
+  test.after(() => rm(root, { recursive: true, force: true }))
+  const npm = 'node_modules/npm'
+  const nested = npm + '/node_modules/path-scurry'
+  const archive = join(root, 'runtime.tar.gz')
+  const zip = join(root, 'runtime.zip')
+  await mkdir(join(root, 'node/lib', nested), { recursive: true })
+  const check = async (dependencies: Record<string, string>) => {
+    const contents = {
+      [npm + '/package.json']: Buffer.from(JSON.stringify({ name: 'npm', version: '1.0.0', dependencies })),
+      [nested + '/package.json']: Buffer.from(JSON.stringify({ name: 'path-scurry', version: '3.0.3' })),
+    }
+    for (const [name, bytes] of Object.entries(contents)) await writeFile(join(root, 'node/lib', name), bytes)
+    await writeFile(zip, zipSync(contents))
+    await createTarArchive({ file: archive, cwd: root, gzip: true }, ['node'])
+  }
+  await check({ 'path-scurry': '3.0.3' })
+  for (const file of [archive, zip]) await checkNodeRuntime(file)
+  await check({})
+  for (const file of [archive, zip]) await assert.rejects(checkNodeRuntime(file), /Development dependency.*path-scurry/)
+})
+
 caseTest('offline release bundle exports from upstream, verifies checksums, imports offline with SDK, and skips unchanged versions on re-import', {
   category: 'unit',
+  caseId: 'dlv-airgap-release-bundle-roundtrip',
+  quality: {
+    title: '离线发布包导出校验、含 SDK 离线导入与幂等复导',
+    summary: '验证上游导出离线包与 SHA256SUMS 后关闭上游，执行干跑与离线导入（含 plugin-sdk 与运行时）及二次幂等跳过。',
+    domainKey: 'eng-release',
+    relatedDomainKeys: ['ops-deployment-devices', 'plat-control'],
+    flowRefs: [{ flowKey: 'enterprise-airgap-delivery', stepKey: 'dual-repo-bundle' }],
+    actors: ['admin', 'system'],
+    steps: [
+      '从上游导出目标版本离线发布包、SDK 与 SHA256SUMS 后关闭上游仓库',
+      '校验离线包完整性并执行 dry-run 确认零写入，再正式导入目标内网仓库',
+      '二次重导同一离线包，核验已导入版本与 SDK 全部跳过且目录零重复提交',
+    ],
+  },
   reason: 'Exercises full air-gapped export, SHA256SUMS verification, offline import after upstream shutdown (including plugin-sdk and bootstrap runtimes), dry-run, and idempotent re-import.',
 }, async () => {
   const upstream = await startMockRegistry()
@@ -600,6 +641,23 @@ caseTest('offline release bundle exports from upstream, verifies checksums, impo
 
 caseTest('offline release bundle verification rejects 1-byte archive tamper, inner tarball tamper, extra files, path traversal, and symlinks', {
   category: 'unit',
+  caseId: 'dlv-airgap-release-bundle-tamper-reject',
+  quality: {
+    title: '离线发布包单字节篡改、夹带文件、路径穿越与符号链接拒收',
+    summary: '验证离线发布包在 SHA256SUMS、内层 sha256/sha512、未声明文件、路径穿越及符号链接异常下严格 fail-closed。',
+    domainKey: 'eng-release',
+    relatedDomainKeys: ['ops-deployment-devices', 'plat-observability'],
+    flowRefs: [
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'dual-repo-bundle' },
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'airgap-isolation' },
+    ],
+    actors: ['admin', 'system'],
+    steps: [
+      '对归档外层与内层制品分别执行单字节篡改并校验，验证显式拒绝且不触达目标仓库',
+      '构造夹带额外文件、相对/绝对路径穿越及符号链接归档并验证全部拒收',
+      '校验非支持 schemaVersion 与缺失文件声明清单均触发显式校验失败',
+    ],
+  },
   reason: 'Verifies fail-closed tamper resistance across SHA256SUMS, manifest file digests, sha512 tarball integrity, archive smuggling, traversal, and symlink attacks.',
 }, async () => {
   const upstream = await startMockRegistry()
@@ -762,6 +820,20 @@ caseTest('offline release bundle verification rejects 1-byte archive tamper, inn
 
 caseTest('offline bundle import preserves local enterprise private plugins and checks SDK compatibility across compatible, incompatible, and unchecked cases', {
   category: 'unit',
+  caseId: 'dlv-airgap-release-bundle-private-plugin-preserve',
+  quality: {
+    title: '离线导入保留企业本地私有插件并校验 SDK/hostApi 兼容性',
+    summary: '验证导入官方离线发布包后目标内网既有企业私有插件保持完好，并准确分类私有插件的 hostApi、SDK 与依赖兼容性。',
+    domainKey: 'plat-framework-shared',
+    relatedDomainKeys: ['eng-release', 'ops-deployment-devices'],
+    flowRefs: [{ flowKey: 'enterprise-airgap-delivery', stepKey: 'offline-upgrade-plugins' }],
+    actors: ['admin', 'system'],
+    steps: [
+      '在目标内网预置企业私有插件后导入官方离线发布包',
+      '核验合并后的目标目录保留原有企业私有插件版本与归档引用',
+      '运行 checkPrivatePluginSdkCompatibility 验证兼容、不兼容与未检查三类判定',
+    ],
+  },
   reason: 'Verifies target-only private plugins survive official release bundle import intact and checkPrivatePluginSdkCompatibility accurately classifies hostApi, SDK range, and dependency compatibility.',
 }, async () => {
   const upstream = await startMockRegistry()
@@ -1268,6 +1340,20 @@ caseTest('offline bundle export includes requested prerelease fork version even 
 
 caseTest('offline release bundle exports, verifies, and idempotently imports signed external plugin feeds and Ed25519 public keys', {
   category: 'unit',
+  caseId: 'dlv-airgap-release-bundle-signed-feeds',
+  quality: {
+    title: '双仓离线发布包打包并幂等导入签名外部插件源与 Ed25519 公钥',
+    summary: '验证离线发布包将主仓目录与 @<scope>/plugins、@<scope>/promotions 及 Ed25519 公钥整体打包、验签并幂等导入。',
+    domainKey: 'eng-release',
+    relatedDomainKeys: ['ops-deployment-devices', 'plat-control'],
+    flowRefs: [{ flowKey: 'enterprise-airgap-delivery', stepKey: 'dual-repo-bundle' }],
+    actors: ['admin', 'system'],
+    steps: [
+      '配置外部签名插件源、推广记录与 Ed25519 公钥执行双仓离线包导出',
+      '校验归档内扩展源与公钥摘要后导入目标内网并落盘公钥目录',
+      '再次导入验证扩展包与主仓目录均幂等跳过无重复发布',
+    ],
+  },
   reason: 'Verifies air-gapped dual-repo bundles package main catalog + external @<scope>/plugins + @<scope>/promotions + Ed25519 public keys with SHA256 verification and idempotent import.',
 }, async () => {
   const { generateKeyPairSync } = await import('node:crypto')

@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { physicalSharedSkillRoot } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
-import { configurationErrorMessage } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-issues'
+import { configurationErrorMessage } from '@icode-teams/internal-agent-adapter-ui/configuration-messages'
 import { linkedSkillPath, skillFile, scanSkillFiles, skillDiscoveryDepth } from './skill-files.js'
 import { skillRelativePath } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document'
 import { assertUnchangedManagedIcodeHooks } from '@icode-teams/internal-agent-domain/icode-hooks'
@@ -14,7 +14,7 @@ import { join, dirname, basename } from 'node:path'
 import { loadChrysYaml as load } from '@icode-teams/internal-agent-domain/chrys-yaml'
 import type { ChrysConfigurationDocument, ChrysResource, ChrysResourceKind, ChrysConfigurationIssue } from '@icode-teams/internal-agent-domain/chrys-configuration'
 import { icodeHookEvents, parseIcodeHooks } from '@icode-teams/internal-agent-domain/icode-hooks'
-import { skillFrontmatter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document'
+import { skillFrontmatter } from '@icode-teams/plugin-sdk/node/skill-source'
 import { configurationWrite } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 
 const hookFiles: Record<string, string> = { 'hooks-yaml': 'hooks.yaml', 'hooks-yml': 'hooks.yml', 'hooks-json': 'hooks.json' }

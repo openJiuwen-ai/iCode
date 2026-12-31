@@ -5,8 +5,9 @@ import { mkdtemp, writeFile, readFile, rm, symlink, mkdir, realpath } from 'node
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { captureOpenCodeText } from '../../../domain/agent-adapter-opencode/src/client/session-snapshot.js'
+import { OpenCodeInstanceProbe, probeOpenCode } from '../../../domain/agent-adapter-opencode/src/client/runtime.js'
 import { openCodeSources } from '../../../domain/agent-adapter-opencode/src/client/configuration.js'
-import { agentFiles } from '@icode-teams/plugin-sdk/node/configuration-files'
+import { agentFiles } from '@icode-teams/internal-agent-adapter-ui/agent-files-node'
 import { openCodeFileDialect } from '../../../domain/agent-adapter-opencode/src/client/configuration-contract.js'
 import { configurationNotCommittedCode } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 
@@ -205,6 +206,107 @@ caseTest('Packaged OpenCode native operations serialize same-revision writes und
   await assert.rejects(service.call({command:{action:'agent.files.save',target,key,content:document.content,expectedRevision:document.revision}}),/changed/)
   assert.equal(JSON.parse(await readFile(join(config,'opencode.jsonc'),'utf8')).theme,'keep')
  }finally{await observed.context.fiber.dispose();if(previous===undefined)delete process.env.ICODE_OPENCODE_COMMAND;else process.env.ICODE_OPENCODE_COMMAND=previous;await rm(root,{recursive:true,force:true})}
+})
+
+for (const viaOverride of [false, true]) caseTest(`OpenCode rechecks a fixed POSIX wrapper${viaOverride ? ' behind OPENCODE_BIN_PATH' : ''} after ten minutes even with continuous cache hits`, {
+  category: 'harness', reason: 'A shell wrapper forwards to a replaceable executable. A controlled clock measures expiry and concurrent process starts.',
+  skip: process.platform === 'win32',
+}, async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'teams-opencode-wrapper-')))
+  try {
+    const entry = join(root, 'opencode'), binary = join(root, 'actual'), log = join(root, 'probes')
+    const env: NodeJS.ProcessEnv = { HOME: root, ICODE_OPENCODE_COMMAND: entry }
+    const target = viaOverride ? '$OPENCODE_BIN_PATH' : '$HOME/actual'
+    await writeFile(entry, `#!/bin/sh\necho probe >> "$HOME/probes"\nexec "${target}" "$@"\n`, { mode: 0o755 })
+    if (viaOverride) {
+      env.OPENCODE_BIN_PATH = join(root, 'forward')
+      await writeFile(env.OPENCODE_BIN_PATH, '#!/bin/sh\nexec "$HOME/actual" "$@"\n', { mode: 0o755 })
+    }
+    const install = (version: string) => writeFile(binary, `#!/bin/sh\necho ${version}\n`, { mode: 0o755 })
+    let now = 0
+    const cache = new OpenCodeInstanceProbe(() => now)
+    const probe = async () => (await probeOpenCode(env, cache)).provider
+    await install('1.14.18')
+    assert.equal((await probe()).version, '1.14.18')
+    await install('2.0.9')
+    for (now = 60_000; now < 600_000; now += 60_000) assert.equal((await probe()).version, '1.14.18')
+    const results = await Promise.all(Array.from({ length: 10 }, probe))
+    assert.deepEqual(results.map(result => result.version), Array(10).fill('2.0.9'))
+    assert.equal(await readFile(log, 'utf8'), 'probe\nprobe\n')
+    await rm(binary)
+    now += 600_000
+    assert.equal((await probe()).health, 'critical')
+    await install('2.0.10')
+    assert.equal((await probe()).version, '2.0.10')
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+caseTest('Managed OpenCode uses the current installation for work, export and native writes after a wrapper upgrade', {
+  category: 'harness', reason: 'Packaged providers and a fixed shell entry exercise real discovery and binding checks while the delegated executable changes.',
+  skip: process.platform === 'win32', timeout: 60_000,
+}, async () => {
+  const { pathToFileURL } = await import('node:url')
+  const { Context } = await import('@deepseek-ai/cordis')
+  const { AgentEnvironment } = await import('@icode-teams/plugin-sdk/node/local-terminal')
+  const { createExtensionRegistry } = await import('@icode-teams/plugin-sdk/host')
+  const { packAgentAdapterOpenCode } = await import('../../../domain/agent-adapter-opencode/pack.js')
+  const { packAgentManagement } = await import('../../../foundation/agent-management/src/client/pack.js')
+  const { observedTestContext } = await import('../../../../engineering/testing/observed-operation-flow.js')
+  const { importFixtureModule } = await import('../../../../engineering/testing/fixture-module.js')
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'teams-opencode-managed-')))
+  const ctx = observedTestContext('opencode-managed-upgrade').context
+  try {
+    const entry = join(root, 'opencode'), binary = join(root, 'actual')
+    await writeFile(entry, '#!/bin/sh\necho "$1" >> "$HOME/log"\nexec "$HOME/actual" "$@"\n', { mode: 0o755 })
+    const upgrade = (version: string) => writeFile(binary, `#!/bin/sh\necho ${version}\n`, { mode: 0o755 })
+    await writeFile(join(root, 'opencode.json'), '{"model":"fixture/test"}')
+    const env = new AgentEnvironment({ inherited: () => ({ HOME: root, ICODE_OPENCODE_COMMAND: entry, OPENCODE_CONFIG_DIR: root }) })
+    const artifact = await packAgentAdapterOpenCode('1.0.0-test', join(root, 'adapter.json'))
+    const management = await packAgentManagement('1.0.0-test', join(root, 'manager.json'))
+    const load = async (file: string, source: string) => {
+      await writeFile(file, source)
+      return (await importFixtureModule(pathToFileURL(file).href)).default
+    }
+    const factory = await load(join(root, 'adapter.mjs'), artifact.files['business.js']!)
+    const install = (context: InstanceType<typeof Context>) => factory(context, { dataDir: join(root, 'adapter') }, env)
+    install.inject = ['observe']
+    await ctx.plugin(install)
+    const { id: componentId, version } = artifact.manifest
+    const entries = artifact.manifest.extensions!.implements!.map(({ version: pointVersion, ...entry }) =>
+      ({ ...entry, componentId, version, pointVersion, active: true }))
+    const extensions = createExtensionRegistry(() => ({ contractVersion: 1, revision: 1, entries }))
+    await ctx.plugin(await load(join(root, 'manager.mjs'), management.files['business.js']!), {
+      dataDir: join(root, 'manager'), lifecycle: 'installation-validation', extensions,
+    })
+    const adapter = ctx.get(componentId) as any, manager = ctx.get('agent-management') as any
+    const peer = (id: string, input: any) => {
+      if (id === componentId) return adapter.call(input, undefined, { componentId: 'agent-management' })
+      assert.equal(id, 'agent-execution')
+      return input.installation ?? input.instances.find((item: any) => item.owner.adapterId === 'opencode').installation
+    }
+    const call = (action: string, args = {}) => manager.call({ action, ...args }, peer, {
+      componentId: action.startsWith('work.') ? 'team-collaboration' : 'data-platform',
+    })
+    await upgrade('2.4.0')
+    const { owner } = (await call('session.capture.sources')).sources[0]
+    await call('session.capture.sources')
+    const old = await call('native.call', { owner, command: { action: 'native.capabilities' } })
+    assert.equal(old.version, '2.4.0')
+    assert.equal(await readFile(join(root, 'log'), 'utf8'), '--version\n')
+    await upgrade('2.4.1')
+    assert.equal((await call('work.preview', { owner })).available, true)
+    await upgrade('2.4.2')
+    assert.equal((await call('session.export.capabilities', { owner })).source.nativeOwner.adapterId, 'opencode')
+    assert.equal((await call('work.preview', { owner })).available, true)
+    await upgrade('2.4.3')
+    assert.equal((await call('work.prepare')).version, '2.4.3')
+    await upgrade('2.4.4')
+    assert.equal((await call('native.call', { owner, command: { action: 'native.rename', sessionId: 'ses_fixture', name: 'New' } })).version, '2.4.4')
+    await assert.rejects(adapter.call({ command: { action: 'work.verify-binding' }, installation: old }, undefined, { componentId: 'agent-execution' }), /binding changed/)
+  } finally {
+    await ctx.fiber.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 caseTest('OpenCode Linux discovery searches version-manager and user bin directories beyond PATH', { category: 'unit', reason: 'Isolated HOME directory verifies Linux CLI search directories and explicit absolute-path non-fallback without touching user installations.' }, async () => {
@@ -1093,6 +1195,12 @@ caseTest('OpenCode native.* verifies configRoot and work.* rejects mode=new with
     )
     const caps = await service.call({ command: { action: 'native.capabilities' }, installation: validInst })
     assert.ok(caps.capabilities)
+    await writeFile(entry, `#!${process.execPath}\nconsole.log('2.4.6')\n`)
+    const updated = await service.call({ action: 'adapter.probe', projection: 'instances' })
+    assert.equal(updated.provider.version, '2.4.6')
+    await assert.rejects(service.call({ command: { action: 'native.capabilities' }, installation: validInst }), /binding changed/)
+    const newCaps = await service.call({ command: { action: 'native.capabilities' }, installation: { ...validInst, version: updated.provider.version } })
+    assert.deepEqual(newCaps, caps)
 
     const workInst = { ...validInst, kind: 'cli', status: 'ready', launchCommand: probe.launch.command, launchArgs: probe.launch.args }
     const basePlan = {
@@ -1410,6 +1518,10 @@ caseTest('Packaged OpenCode adapter supports HTTP v2 session capture with echo g
     }))
 
     const serverScript = join(root, 'opencode-v2-fixture.mjs')
+    const cliVersion = join(root, 'cli-version')
+    const versionLog = join(root, 'version-probes')
+    const probes = async () => (await readFile(versionLog, 'utf8')).trim().split('\n')
+    await writeFile(cliVersion, '2.0.9')
     const forceConflictFile = join(root, 'force-409.flag')
     const bumpUpdatedFile = join(root, 'bump-updated.flag')
     const importLogFile = join(root, 'import-calls.jsonl')
@@ -1419,15 +1531,18 @@ caseTest('Packaged OpenCode adapter supports HTTP v2 session capture with echo g
 
     await writeFile(serverScript, `
 import { createServer } from 'node:http'
-import { appendFileSync, existsSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 
 const args = process.argv.slice(2)
 if (args[0] === '--version') {
-  console.log('2.4.5')
+  const version = readFileSync(${JSON.stringify(cliVersion)}, 'utf8')
+  appendFileSync(${JSON.stringify(versionLog)}, version + '\\n')
+  console.log(version)
   process.exit(0)
 }
+if (!existsSync(${JSON.stringify(cliVersion)})) process.exit(127)
 const port = Number(args[args.indexOf('--port') + 1])
 const auth = 'Basic ' + Buffer.from('opencode:' + process.env.OPENCODE_PASSWORD).toString('base64')
 const dataDir = ${JSON.stringify(dataDir)}
@@ -1670,7 +1785,21 @@ process.stdin.once('end', () => process.exit(0))
       assert.ok(described.actions.includes(action), `adapter.describe missing action ${action}`)
     }
 
-    const probe = await adapter.call({ action: 'adapter.probe' })
+    const owner = { adapterId: 'opencode', instanceId: 'opencode', environment: 'local' as const }
+    const discover = () => adapter.call({ action: 'adapter.probe', projection: 'instances' })
+    const capture = () => adapter.call({ command: { action: 'session.capture.list', owner } }, undefined, managementCaller)
+    assert.equal((await discover()).provider.version, '2.0.9')
+    await rm(cliVersion)
+    await assert.rejects(capture(), /OpenCode native server failed to start \(127\)/)
+    assert.deepEqual(await probes(), ['2.0.9'])
+    await writeFile(cliVersion, '2.4.0')
+    assert.equal((await discover()).provider.version, '2.4.0')
+    await writeFile(cliVersion, '2.4.5')
+    await assert.rejects(capture(), /OpenCode server identity is not verified/)
+    assert.deepEqual(await probes(), ['2.0.9', '2.4.0'])
+    assert.equal((await capture()).items.length, 2)
+    const probe = await discover()
+    assert.equal(probe.provider.version, '2.4.5')
     assert.equal(probe.provider.health, 'healthy')
     const installation = {
       id: 'opencode',
@@ -1683,7 +1812,6 @@ process.stdin.once('end', () => process.exit(0))
       status: 'ready',
       checkedAt: new Date().toISOString(),
     }
-    const owner = { adapterId: 'opencode', instanceId: 'opencode', environment: 'local' as const }
 
     await assert.rejects(
       adapter.call({ command: { action: 'session.capture.list', owner }, installation }, undefined, executionCaller),
@@ -1722,6 +1850,7 @@ process.stdin.once('end', () => process.exit(0))
       managementCaller,
     )
     assert.deepEqual(filteredTarget.items.map((x: { sessionId: string }) => x.sessionId), [olderSessionId])
+    assert.deepEqual(await probes(), ['2.0.9', '2.4.0', '2.4.5'])
 
     const exportCaps = await adapter.call(
       { command: { action: 'session.export.capabilities' }, installation },
@@ -2032,6 +2161,9 @@ process.stdin.once('end', () => process.exit(0))
     const failed409 = await waitForStage('req-oc-409', ['loaded', 'failed'])
     assert.equal(failed409.stage, 'failed')
     assert.match(failed409.diagnostic, /409/)
+    await writeFile(cliVersion, '2.4.6')
+    assert.equal((await adapter.call({ action: 'adapter.probe' })).provider.version, '2.4.6')
+    await assert.rejects(capture(), /installation changed; unload before reconnecting/)
   } finally {
     await ctx.fiber.dispose()
     await rm(root, { recursive: true, force: true })

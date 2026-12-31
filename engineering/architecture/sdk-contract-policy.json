@@ -1,0 +1,40 @@
+{
+  "foundationOwners": {
+    "index": ["account-access", "auth-management", "team-groups", "project-management", "agent-management", "agent-execution", "hook-management", "client-configuration", "scm-platform"],
+    "auth": ["auth-management"],
+    "identity": ["account-access"],
+    "identity-service-call": ["account-access"],
+    "client-configuration": ["client-configuration"],
+    "team-groups": ["team-groups"],
+    "workspace": ["project-management"],
+    "workspace-types": ["project-management"],
+    "workspace-overview": ["project-management"],
+    "workspace-repository": ["project-management"],
+    "connection-vault": ["scm-platform"],
+    "agent-runtime": ["agent-management", "agent-execution", "hook-management"]
+  },
+  "allowedUiPrimitives": [
+    "packages/plugin-sdk/src/ui/assistant.ts",
+    "packages/plugin-sdk/src/ui/index.ts",
+    "packages/plugin-sdk/src/ui/observation.ts",
+    "packages/plugin-sdk/src/ui/path-input.tsx",
+    "packages/plugin-sdk/src/ui/state.ts",
+    "packages/plugin-sdk/src/ui/telemetry.ts",
+    "packages/plugin-sdk/src/ui/workspace/components.tsx",
+    "packages/plugin-sdk/src/ui/workspace/contract.ts",
+    "packages/plugin-sdk/src/ui/workspace/controls.tsx",
+    "packages/plugin-sdk/src/ui/workspace/experience-contract.ts",
+    "packages/plugin-sdk/src/ui/workspace/forms.tsx",
+    "packages/plugin-sdk/src/ui/workspace/index.ts",
+    "packages/plugin-sdk/src/ui/workspace/page-heading.tsx",
+    "packages/plugin-sdk/src/ui/workspace/pending-writes.ts",
+    "packages/plugin-sdk/src/ui/workspace/people.tsx",
+    "packages/plugin-sdk/src/ui/workspace/remote.tsx",
+    "packages/plugin-sdk/src/ui/workspace/styles.ts"
+  ],
+  "allowedFoundationReadFenceContracts": [
+    "business/foundation/project-management/contracts/authorization-fence.ts",
+    "business/foundation/team-groups/src/contract.ts"
+  ],
+  "maxThinFoundationRuntimeStatements": 12
+}

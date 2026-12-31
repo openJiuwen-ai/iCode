@@ -410,7 +410,7 @@ export async function runProdProfileCapacity() {
     })
     const remoteRuntime = new RemoteBusinessHost(service.url, businessToken, remoteObservation.observe)
     app = await createTeamsServer({
-      environmentPlugins: { defaults: [], disabled: [], config: {} },
+      environmentPlugins: { disabled: [], config: {} },
       deploymentEnvironment: 'prod',
       deploymentPolicy: { purpose: 'prod', productionArchive },
       npmRegistry: { registry: registryUrl, cache: join(root, 'control-npm-cache'), noProxy: '127.0.0.1' },

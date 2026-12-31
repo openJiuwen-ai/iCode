@@ -12,7 +12,7 @@ import { LiveApplicabilityPanel } from "./experience-applicability.js";
 import { LiveSessionPanel } from "./experience-sessions.js";
 import { formatSessionOpenedNotice, ScopedICode, type ICodeSessionOpenedDetail } from "./experience-icode.js";
 import { taskSessionChangesEvent, type TaskSessionChangesDetail } from "./experience-events.js";
-import type { ICodeScope } from "@icode-teams/plugin-sdk/ui/workspace";
+import type { WorkSessionScope } from "@icode-teams/plugin-sdk/ui/workspace";
 import {
   Fragment,
   useCallback,
@@ -280,7 +280,7 @@ function ProjectExperience({ context, input: providedInput, trial, controller }:
     setFilterProjectId(input.project.id);
     setConsumedFilterRequestId(0);
   }
-  const [icodeScope, setICodeScope] = useState<{ id: number; scope: ICodeScope; mode?: 'default' | 'new' }>();
+  const [icodeScope, setICodeScope] = useState<{ id: number; scope: WorkSessionScope; mode?: 'default' | 'new' }>();
   const headerLaunch = useRef(0);
   const [reading, setReading] = useState<ReadingDetail & { taskId: string; nodeId?: string; selectedTask: string; selectedNode: string; access: string; identity: string; subject: (task: PreviewTask) => unknown }>();
   const readingReturn = useRef<{ trigger?: HTMLElement } | undefined>(undefined);

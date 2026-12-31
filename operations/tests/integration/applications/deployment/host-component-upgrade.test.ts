@@ -15,6 +15,12 @@ import type { TelemetryRecord } from '../../../../../observability/telemetry/con
 
 import { buildReleaseCatalog } from '../../../../../engineering/release/src/release-catalog.js'
 import { businessRuntimeIdentity } from '../../../../../engineering/tests/support/release/business-runtime-identity.js'
+import { createHostDeploymentCoordinator } from '../../../../applications/deployment/src/host-deployment-coordinator.js'
+import { createServerDeploymentRunner } from '../../../../applications/deployment/src/delivery/deployment-server-runner.js'
+import { deploymentPlanId, hostPreparationId } from '../../../../applications/deployment/src/runtime/deployment-plan.js'
+import { startDeployment } from '../../../../applications/deployment/src/delivery/deployment-execution.js'
+import { fixtureRelease } from '../../../../../engineering/tests/support/release/main-candidate.js'
+import { setupTelemetry } from '../../../../../observability/telemetry/src/telemetry.js'
 
 flowTest('Control freezes exact component identities for independent and joint Host upgrades', { category: 'business' }, async flow => {
   let records: TelemetryRecord[] = []
@@ -35,7 +41,7 @@ flowTest('Control freezes exact component identities for independent and joint H
     const saved = Object.fromEntries(['ICODE_COMPONENT_VERSION', 'ICODE_COMPONENT_SHA256'].map(key => [key, process.env[key]]))
     process.env.ICODE_COMPONENT_VERSION = '2.0.0'
     process.env.ICODE_COMPONENT_SHA256 = initial.releases.control.sha256
-    const options = { environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), hostToken: 'host-token', baselineComponents: [],
+    const options = { environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), hostToken: 'host-token', baselineComponents: [],
       businessRuntime: businessRuntimeIdentity('2.0.0', initial.releases.business.sha256), ...archive.options }
     let control = await createTeamsServer(options)
     const call = async <T>(path: string, method = 'GET', token?: string, body?: unknown, updater = false) => {
@@ -144,7 +150,7 @@ flowTest('Control rejects an explicitly selected Host with an incompatible Host 
   const archive = await createArtifactArchive(join(root, 'sha256'), join(root, 'releases'))
   const saved = { version: process.env.ICODE_COMPONENT_VERSION, sha256: process.env.ICODE_COMPONENT_SHA256 }
   process.env.ICODE_COMPONENT_VERSION = initial.releases.control.version; process.env.ICODE_COMPONENT_SHA256 = initial.releases.control.sha256
-  const control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), baselineComponents: [],
+  const control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), baselineComponents: [],
     businessRuntime: businessRuntimeIdentity(initial.releases.business.version, initial.releases.business.sha256), ...archive.options })
   try {
     const session = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'owner', password: 'owner-password' }) }).then(response => response.json()) as { accessToken: string }
@@ -163,5 +169,122 @@ flowTest('Control rejects an explicitly selected Host with an incompatible Host 
     await control.close(); await archive.close(); await rm(root, { recursive: true, force: true })
     if (saved.version === undefined) delete process.env.ICODE_COMPONENT_VERSION; else process.env.ICODE_COMPONENT_VERSION = saved.version
     if (saved.sha256 === undefined) delete process.env.ICODE_COMPONENT_SHA256; else process.env.ICODE_COMPONENT_SHA256 = saved.sha256
+  }
+})
+
+caseTest('Host coordinator and server deployment runner preserve underlying deployment error on rollback and preparation failure', {
+  category: 'unit', reason: 'Verifies advanceHosts and prepareHosts preserve host updater error diagnostics in rolled-back and failed execution receipts while keeping default messages unchanged when no detail is reported.',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'icode-host-error-preserve-'))
+  const telemetry = setupTelemetry({ serviceName: 'host-error-preserve' })
+  try {
+    const fromControl = fixtureRelease('control-host', '2.0.0', [], { type: 'platform', hostApi: 'server-host-v1', sha256: '1'.repeat(64) })
+    const toControl = fixtureRelease('control-host', '2.1.0', [], { type: 'platform', hostApi: 'server-host-v1', sha256: '2'.repeat(64) })
+    const fromBusiness = fixtureRelease('business-host', '2.0.0', [], { type: 'platform', hostApi: 'server-host-v1', sha256: '3'.repeat(64) })
+    const baselineInstall = { version: fromControl.version, digest: fromControl.sha256, artifactSha256: fromControl.sha256, enabled: true }
+    const hostPlan = {
+      nodeId: 'server',
+      role: 'server' as const,
+      requiresConfirmation: false,
+      transactionComponentIds: ['control-host'],
+      components: [{ release: toControl, baseline: baselineInstall, enabled: true, change: true }],
+    }
+    const planBody = {
+      schemaVersion: 2 as const,
+      catalogRevision: 'a'.repeat(64),
+      createdBy: 'admin',
+      createdAt: new Date().toISOString(),
+      prepareDeadline: new Date(Date.now() + 60_000).toISOString(),
+      hosts: [hostPlan],
+    }
+    const plan = { ...planBody, id: deploymentPlanId(planBody) }
+    const preparationId = hostPreparationId(plan, 'server')
+    const makeExecution = (hostDeploymentId: string): StoredDeploymentExecution => ({
+      ...startDeployment(plan, 'independent'),
+      requestId: plan.id,
+      hostDeploymentId,
+      serverOperations: [],
+    })
+    const runScenario = async (reportedError?: string) => {
+      const execution = makeExecution(`${plan.id}.host`)
+      execution.hosts[0]!.phase = 'switching'
+      const hostDeployment: HostDeploymentState = {
+        id: execution.hostDeploymentId!,
+        coordinated: { planId: plan.id, preparationId, action: 'execute' },
+        action: 'upgrade',
+        contractVersion: 3,
+        components: [{ componentId: 'control-host', from: fromControl, to: toControl }],
+        status: 'rolled-back',
+        createdAt: plan.createdAt,
+        completedAt: new Date().toISOString(),
+        ...(reportedError !== undefined ? { error: reportedError } : {}),
+      }
+      const store = { deployments: [execution], deploymentPreviews: [] as StoredDeploymentPreview[], hostDeployments: [hostDeployment] }
+      const coordinator = createHostDeploymentCoordinator({
+        state: { current: store },
+        withStore: async work => work(),
+        save: async () => {},
+        remoteCatalog: async () => undefined,
+        currentHostReleases: async () => ({ control: fromControl, business: fromBusiness }),
+        lastUpdaterPoll: () => Date.now(),
+        now: () => Date.now(),
+      })
+      const advanced = await coordinator.advanceHosts(execution)
+      if (reportedError) checkpoint.deepEqual(advanced, { outcome: 'failed', error: reportedError })
+      else checkpoint.equal(advanced, 'failed')
+      const runner = createServerDeploymentRunner({
+        dataDir: root,
+        business: {},
+        observe: telemetry.observe,
+        timestamp: () => new Date().toISOString(),
+        withStore: async work => work(),
+        save: async () => {},
+        snapshotNodes: () => [],
+        findExecution: async id => store.deployments.find(item => item.plan.id === id),
+        findPreview: async () => undefined,
+        releaseSnapshot: async () => ({ releases: [toControl], baselineReleases: [fromControl] }),
+        serverComponents: async () => [{ id: 'control-host', type: 'platform', version: fromControl.version, health: 'healthy', installation: baselineInstall }],
+        artifact: async () => Buffer.alloc(0),
+        toolArtifact: async () => Buffer.alloc(0),
+        prepareHosts: async exec => coordinator.prepareHosts(exec),
+        advanceHosts: async exec => coordinator.advanceHosts(exec),
+      })
+      await runner.execute(execution, hostPlan)
+      return execution
+    }
+    const withDetail = await runScenario('control-host health check failed on port 45830')
+    checkpoint.equal(withDetail.hosts[0]!.phase, 'rolled-back')
+    checkpoint.equal(withDetail.hosts[0]!.error, 'Host upgrade failed; complete server baseline restored: control-host health check failed on port 45830')
+    checkpoint.equal(withDetail.hosts[0]!.receipt?.error, 'Host upgrade failed; complete server baseline restored: control-host health check failed on port 45830')
+
+    const withoutDetail = await runScenario(undefined)
+    checkpoint.equal(withoutDetail.hosts[0]!.phase, 'rolled-back')
+    checkpoint.equal(withoutDetail.hosts[0]!.error, 'Host upgrade failed; complete server baseline restored')
+
+    const failedPrepExecution = makeExecution(`${plan.id}.prep`)
+    const failedPrepHost: HostDeploymentState = {
+      id: failedPrepExecution.hostDeploymentId!,
+      coordinated: { planId: plan.id, preparationId, action: 'prepare' },
+      action: 'upgrade',
+      contractVersion: 3,
+      components: [{ componentId: 'control-host', from: fromControl, to: toControl }],
+      status: 'failed',
+      createdAt: plan.createdAt,
+      completedAt: new Date().toISOString(),
+      error: 'artifact digest mismatch',
+    }
+    const prepCoordinator = createHostDeploymentCoordinator({
+      state: { current: { deployments: [failedPrepExecution], deploymentPreviews: [], hostDeployments: [failedPrepHost] } },
+      withStore: async work => work(),
+      save: async () => {},
+      remoteCatalog: async () => undefined,
+      currentHostReleases: async () => ({ control: fromControl, business: fromBusiness }),
+      lastUpdaterPoll: () => Date.now(),
+      now: () => Date.now(),
+    })
+    checkpoint.deepEqual(await prepCoordinator.prepareHosts(failedPrepExecution), { outcome: 'failed', error: 'artifact digest mismatch' })
+  } finally {
+    await telemetry.shutdown()
+    await rm(root, { recursive: true, force: true })
   }
 })

@@ -866,6 +866,7 @@ mount(document.querySelector('main'), { state:resourceState, contributionId: new
       else if (command.action === 'catalog.owners') reply = [mcpPub]
       else if (command.action === 'publication.page' || command.action === 'publication.list') reply = [draftPub, mcpPub]
       else if (['local.page', 'local.list', 'local.detail', 'local.names', 'local.publication-versions'].includes(String(command.action))) reply = local
+      else if (command.action === 'local.adapters') reply = { adapters: [{ id: 'chrys', name: 'iCode', toolType: 'icode' }, { id: 'codex', name: 'Codex', toolType: 'codex' }] }
       else if (command.action === 'local.apply-targets') reply = { targets: [], relations: [] }
       else if (command.action === 'acquisition.list') reply = []
       else if (command.action === 'resource.inspect') { releaseInspect?.(); await inspectGate; reply = [{ resource: mcpPub, version: '1.0.0', files: [] }] }

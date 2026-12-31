@@ -55,8 +55,16 @@ export interface MainInstallationHoldStatus {
   hold: MainInstallationHold | null
   deployments: Array<{ requestId: string; planId: string; candidateId?: string; hosts: Array<{ nodeId: string; phase: string; error?: string }> }>
 }
+export interface LegacyClientReconciliationResult {
+  reconciliationId: string
+  nodeId: string
+  reconciledAt: string
+  reason: string
+  executionIds: string[]
+  previewIds: string[]
+}
 export interface AdminDeploymentService {
-  clientUpdateSelection?(selection: import('./client-update.js').ClientUpdateSelection): Promise<Pick<import('./client-update.js').ClientUpdateInput, 'nodeIds' | 'targets' | 'installedOnly'>>
+  clientUpdateSelection?(selection: import('./client-update.js').ClientUpdateSelection): Promise<Pick<import('./client-update.js').ClientUpdateInput, 'nodeIds' | 'targets'>>
   mainHoldStatus?(): Promise<MainInstallationHoldStatus>
   mainHold?(action: MainInstallationHoldAction, candidateId: string, actor: AdminActor, previousHold?: MainInstallationHold): Promise<{ candidateId: string; held: boolean }>
   isolation(): Promise<NonNullable<StoredDeploymentPreview['isolated']>>
@@ -72,6 +80,7 @@ export interface AdminDeploymentService {
   authorizeSwitch(id: string, actor: AdminActor): Promise<StoredDeploymentPreview>
   withdraw(id: string, actor: AdminActor): Promise<StoredDeploymentExecution | StoredDeploymentPreview>
   reconcileError(id: string, targetNodeId: string, preparationId: string, reason: string, actor: AdminActor): Promise<StoredDeploymentExecution>
+  reconcileLegacyClient?(nodeId: string, reason: string, actor: AdminActor): Promise<LegacyClientReconciliationResult>
   wake(): Promise<void>
   schedule(): void
 }

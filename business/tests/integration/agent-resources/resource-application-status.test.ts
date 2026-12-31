@@ -448,6 +448,7 @@ for (const state of ['v1', 'pending'] as const) caseTest(`我的发布重新检�
   const { fixture, page, open, button, calls, close } = await legacyBrowseFixture(state)
   try {
     await open('published')
+    await assertLocatorCount(button('发布资源'), 0)
     await assertLocatorDisabled(button('重试发布'))
     const dialog = page.getByRole('dialog')
     const version = (text: string) => dialog.locator('.arc-version-row').filter({ has: page.getByText(text, { exact: true }) })
@@ -459,6 +460,7 @@ for (const state of ['v1', 'pending'] as const) caseTest(`我的发布重新检�
     await fixture.upgrade()
     await button('重新检查').click()
     await assertLocatorCount(page.locator('[data-legacy-library]'), 0)
+    await assertLocatorCount(button('发布资源'), 1)
     await assertLocatorEnabled(button('重试发布'))
     await button('版本历史').click()
     await assertLocatorCount(version('1.0.0').getByText('本机已有此版本'), 1)
@@ -1015,7 +1017,7 @@ let items=[{...current,id:'keep',state:'retained',resourceId:'removed',directory
 caseTest('disabled Gemini explains blocked sync and confirms record-only cancellation', {
   category: 'unit', reason: '历史 Gemini CLI 记录显示停用原因，取消操作须确认仅移除记录并指向原地址。',
 }, async () => {
-  const reason = 'Teams 已停止支持 Gemini CLI，不能同步此记录'
+  const reason = '所选 Agent 适配器未安装或已不再支持'
   const resource = { ...pendingMcp, name: 'mcp-choose-entry', revision: revB }
   const link = { resourceId: resource.id, category: 'mcp', target: '["gemini","gemini"]', nativeId: '38562d9adfcb23f332e23c7070732d64/mcp/mcp-choose-entry', appliedRevision: revA }
   const relation = { ...link, key: JSON.stringify([link.resourceId, link.target, link.category, link.nativeId]), state: 'outdated', label: '未解析目标', syncDisabledReason: reason }
@@ -1032,7 +1034,7 @@ throw new Error('unexpected '+body.action);`)
     await page.setContent('<main id="root"></main>')
     await page.addScriptTag({ content: built.outputFiles![0].text })
     await page.addStyleTag({ content: uiCss })
-    await page.getByText('Gemini CLI（gemini）', { exact: true }).hover()
+    await page.getByText('gemini（gemini）', { exact: true }).hover()
     assert.equal(await page.getByRole('tooltip').count(), 0)
     const sync = page.getByRole('button', { name: '同步', exact: true })
     assert.equal(await sync.isDisabled(), true)
@@ -1086,7 +1088,7 @@ let links=entries.flatMap(e=>e.records.map((record,index)=>{const link={...recor
     await page.setViewportSize({width:1360,height:940})
     const cells = page.locator('.arc-apps tbody tr td:first-child')
     await cells.getByText('iCode · 0.38.0 · Code Agent', { exact: true }).waitFor()
-    assert.deepEqual(await cells.allTextContents(), ['iCode · 0.38.0 · Code Agent', 'iCode · 0.38.0 · 未解析目标', 'Gemini CLI · 0.71.1', 'Codex · cli · 0.174.0 · 应用 1', 'Codex · cli · 0.174.0 · 应用 2', 'DeepSeek Harness · 0.2.2-rc.5', 'OpenCode · 2.0.9', '未解析目标'])
+    assert.deepEqual(await cells.allTextContents(), ['iCode · 0.38.0 · Code Agent', 'iCode · 0.38.0 · 未解析目标', 'Gemini CLI · 0.71.1', 'Codex · cli · 0.174.0 · 应用 1', 'Codex · cli · 0.174.0 · 应用 2', 'DeepSeek Harness · 0.2.2-rc.5', 'OpenCode · 2.0.9', 'detached（detached）'])
     for (const cell of [cells.nth(2), cells.last()]) {
       await cell.hover()
       assert.equal(await cell.getAttribute('tabindex'), null)

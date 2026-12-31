@@ -22,20 +22,25 @@ export const productMember = (role: 'client' | 'server', member: { hostApi: stri
   ? ['core', 'resource'].includes(releaseHost(member.hostApi) ?? '')
   : member.hostApi === 'server-host-v1' || releaseHost(member.hostApi) === 'service'
 
-export function productVersionState(installation: ProductInstallation | undefined, components: readonly {
-  id: string; version: string; installation?: { version: string; artifactSha256?: string; enabled: boolean }
-}[]): ProductVersionState {
+export function productVersionState(
+  installation: ProductInstallation | undefined,
+  components: readonly {
+    id: string; version: string; installation?: { version: string; artifactSha256?: string; enabled: boolean }
+  }[],
+  options?: { disabledComponentIds?: readonly string[] },
+): ProductVersionState {
   if (!installation) return { status: 'unconfirmed', differences: [] }
   const { release, deploymentId } = installation
   const differences: string[] = []
+  const disabled = new Set(options?.disabledComponentIds ?? [])
   const managed = new Set<string>(release.product.role === 'client'
     ? [...clientPlatformIds, ...pluginCatalog.flatMap(plugin => plugin.client ? [plugin.client] : []), 'skill-teams-collaboration', 'skill-teams-configuration', 'skill-teams-domain-sharing']
     : ['control-host', 'business-host', ...pluginCatalog.flatMap(plugin => plugin.service ? [plugin.service] : [])])
   for (const actual of components) if (actual.installation?.enabled && managed.has(actual.id)
     && !release.members.some(member => member.componentId === actual.id && productMember(release.product.role, member))) differences.push(actual.id)
   for (const member of release.members.filter(member => productMember(release.product.role, member))) {
+    if (disabled.has(member.componentId) && !release.product.requiredComponentIds.includes(member.componentId)) continue
     const actual = components.find(component => component.id === member.componentId)
-    if (!actual?.installation?.enabled && !release.product.requiredComponentIds.includes(member.componentId)) continue
     if (!actual?.installation?.enabled || actual.version !== member.version || actual.installation.version !== member.version
       || actual.installation.artifactSha256 !== member.sha256) differences.push(member.componentId)
   }

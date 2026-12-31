@@ -3,14 +3,11 @@
 import type { PackageBuildContext } from './context.js'
 import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
-import { createHash } from 'node:crypto'
-import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join, posix, win32 } from 'node:path'
-import { pipeline } from 'node:stream/promises'
-import fetchArtifact from 'make-fetch-happen'
-import { extract } from 'tar'
+import { goArchive } from './go-download.js'
+import { extractTarSafely } from '../../../framework/shared/archive/safe-tar.js'
 
 const goVersion = 'go1.27.1'
 const goArchives: Record<string, string> = {
@@ -94,22 +91,12 @@ export async function buildClientProcessRunners(
   const temporary = await mkdtemp(join(tmpdir(), 'teams-go-build-'))
   try {
     const filename = goVersion + '.' + archive
-    const download = await fetchArtifact('https://go.dev/dl/' + filename, {
-      cache: 'force-cache',
-      cachePath: goToolchainCachePath(),
-      integrity: 'sha256-' + Buffer.from(digest, 'hex').toString('base64'),
-      compress: false,
-      timeout: 120_000,
-      retry: { retries: 1 },
-    })
-    if (download.status !== 200) throw new Error(`Go toolchain download failed for ${filename} (${download.status})`)
-    const archivePath = join(temporary, filename)
-    await pipeline(download.body, createWriteStream(archivePath, { flags: 'wx' }))
-    const checksum = createHash('sha256')
-    for await (const chunk of createReadStream(archivePath)) checksum.update(chunk)
-    if (checksum.digest('hex') !== digest) throw new Error(`Go toolchain checksum mismatch for ${filename}`)
+    const archivePath = await goArchive(filename, digest, goToolchainCachePath(), temporary)
     if (windows) execFileSync('tar.exe', ['-xf', archivePath, '-C', temporary], { stdio: 'inherit' })
-    else await extract({ file: archivePath, cwd: temporary, preservePaths: false, strict: true, codecs: [] })
+    else await extractTarSafely({
+      file: archivePath, cwd: temporary, label: 'Go toolchain', allowedPrefixes: ['go'],
+      maxEntries: 50_000, maxExtractedBytes: 1024 ** 3,
+    })
 
     const goRoot = join(temporary, 'go')
     const go = join(goRoot, 'bin', windows ? 'go.exe' : 'go')

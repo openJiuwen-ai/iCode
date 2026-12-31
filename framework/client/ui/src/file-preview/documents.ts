@@ -1,7 +1,9 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { parse, serialize, type DefaultTreeAdapterTypes as Tree } from 'parse5'
-import { parse as parseCSS, generate, walk } from 'css-tree'
+import parseCSS from 'css-tree/parser'
+import generate from 'css-tree/generator'
+import walk from 'css-tree/walker'
 import { embeddedImageValidator } from '../components/document-images.js'
 
 const elements = new Set(('html head body style main article section header footer aside nav div span details summary p a strong em b i u s del ins sub sup small mark abbr kbd samp var cite time figure figcaption blockquote hr br h1 h2 h3 h4 h5 h6 table caption thead tbody tfoot tr th td col colgroup ul ol li dl dt dd pre code img svg g circle ellipse rect path line polygon polyline text tspan').split(' '))

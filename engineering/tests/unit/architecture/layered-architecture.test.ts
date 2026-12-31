@@ -589,7 +589,7 @@ caseTest('Stage 1 workspace architecture guards pass with zero violations', {
   const g2 = extensionSpiManifestViolations(manifests)
   const g3a = pluginSdkImportViolations(sources)
   const g3b = pluginSdkPurityViolations(sdkSources)
-  const g3c = antiReworkSeamViolations(sdkSources)
+  const g3c = antiReworkSeamViolations(sdkSources, sources)
   const sdkExports = sdkNodeExportViolations(sources, sdkSources, JSON.parse(config).compilerOptions.paths)
   const g4 = optionalDependencyGuardViolations(manifests, new Map([...sources, ...sdkSources, ...internalSources]))
   const g5 = platformReverseImportViolations(sources)

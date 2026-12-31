@@ -14,7 +14,7 @@ import {
   stageToExecutionMilestone,
   readDfxStages,
 } from '../e2e-schema-loader.js'
-import { checkedProjectBlueprint, type ProjectBlueprintDomain, type ProjectBlueprintInput } from '@icode-teams/plugin-sdk/foundation/workspace'
+import { checkedProjectBlueprint, type ProjectBlueprintDomain, type ProjectBlueprintInput } from './blueprint-schema.js'
 import { parseBlueprintYaml, type ParseBlueprintYamlDefaults } from './blueprint-yaml.js'
 import { checkedCatalog, checkedMap } from './contracts/index.js'
 import type {

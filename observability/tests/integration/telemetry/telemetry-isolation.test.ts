@@ -20,7 +20,7 @@ import { otlpFixture } from '../../../../engineering/testing/otlp-fixture.js'
 
 caseTest('Control telemetry ingestion cannot recursively create management journals', { category: 'trace-contract', reason: 'A real OTLP retry burst must stay on the bounded observation path instead of amplifying filesystem retention work.' }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'icode-control-otlp-journal-'))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json') })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json') })
   try {
     const payload = JSON.stringify({ resourceSpans: [] })
     const responses = await Promise.all(Array.from({ length: 128 }, () => fetch(`${app.url}/api/node/otlp/v1/traces`, {
@@ -1129,7 +1129,7 @@ caseTest('Control publishes all nested operations and the terminal HTTP span acr
   const { createControlApplication } = await import('../../../../console/src/assembly/application.js')
   const root = await mkdtemp(join(tmpdir(), 'icode-control-catalog-'))
   const directory = join(root, 'logs/control-operations')
-  const app = await createControlApplication({ dataFile: join(root, 'control.json'), environmentPlugins: { defaults: [], disabled: [], config: {} } }, runtime => ({
+  const app = await createControlApplication({ dataFile: join(root, 'control.json'), environmentPlugins: { disabled: [], config: {} } }, runtime => ({
     modules: [],
     routes: [async (_request, response) => {
       for (let index = 0; index < 312; index++) {
@@ -1190,4 +1190,38 @@ caseTest('trace sampling retains operation boundaries and sampled parents while 
   assert.ok(records.some(record => record.kind === 'span' && record.name === 'sampled.operation'))
   assert.ok(records.some(record => record.kind === 'span' && record.name === 'operation.child'))
   assert.equal(records.some(record => record.name === 'internal.root'), false)
+})
+
+caseTest('Node OTLP exporter isolates detached keep-alive socket EPIPE without crashing the host process', {
+  category: 'trace-contract', reason: 'An OTLP receiver closing a keep-alive connection immediately after responding must not surface an unhandled Socket EPIPE during gzipped export.',
+}, async () => {
+  const { createServer: createNetServer } = await import('node:net')
+  const sockets = new Set<import('node:net').Socket>()
+  const server = createNetServer(socket => {
+    sockets.add(socket)
+    socket.once('close', () => sockets.delete(socket))
+    socket.once('data', () => {
+      socket.write('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}')
+      socket.destroy()
+    })
+  })
+  await new Promise<void>((resolve, reject) => server.listen(0, '127.0.0.1', resolve).once('error', reject))
+  const port = (server.address() as { port: number }).port
+  const telemetry = setupTelemetry({
+    serviceName: 'otlp-detached-epipe-test',
+    deliveryTimeoutMs: 1_000,
+    otlp: { tracesUrl: `http://127.0.0.1:${port}/v1/traces`, logsUrl: `http://127.0.0.1:${port}/v1/logs`, scheduledDelayMillis: 5 },
+  })
+  try {
+    for (let batch = 0; batch < 25; batch++) {
+      for (let index = 0; index < 35; index++) {
+        await inSpan(telemetry.tracer, `detached.epipe.${batch}.${index}`, { payload: 'a'.repeat(3000) }, async () => undefined)
+      }
+      await telemetry.flush()
+    }
+  } finally {
+    await telemetry.shutdown()
+    for (const socket of sockets) socket.destroy()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
 })

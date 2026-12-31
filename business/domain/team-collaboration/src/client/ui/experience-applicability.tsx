@@ -20,7 +20,8 @@ export function LiveApplicabilityPanel({ controller, input, taskId, node }: { co
   const staleDraft = !busy && !!basis && submittedFingerprint !== basis.fingerprint && basis.fingerprint !== current.fingerprint;
   const undecided = basis?.incoming.some(source => source.kind === 'conditional' && (!['completed', 'not-applicable'].includes(source.state) || !source.decisionId));
   const readBasis = () => { setSubmittedFingerprint(null); setBasis(current); setDeclared({}); setError(''); };
-  const title = result.state === 'stale' ? '判断依据已变更，等待业务Owner重新核对' : result.state === 'required' ? '条件尚未判断，等待业务Owner确认' : `业务Owner已判断：${result.verdict === 'not-applicable' ? '不适用' : '适用'}`;
+  const staleTitle = node.status === '已完成' ? '判断依据已变更，请重开节点后重新核对' : '判断依据已变更，等待任务负责人或业务 Owner 重新核对';
+  const title = result.state === 'stale' ? staleTitle : result.state === 'required' ? '条件尚未判断，等待业务Owner确认' : `业务Owner已判断：${result.verdict === 'not-applicable' ? '不适用' : '适用'}`;
   return <>
     <Alert style={{ marginTop: 14 }} type={result.state === 'current' ? 'info' : 'warning'} title={title} description={result.reason} action={mayJudge ? <Button size="small" onClick={readBasis}>判断节点适用性</Button> : undefined} />
     <Modal title="业务Owner判断节点适用性" open={!!basis && mayJudge} footer={null} onCancel={() => { if (!busy) { setSubmittedFingerprint(null); setBasis(undefined); } }} width={760} destroyOnHidden>

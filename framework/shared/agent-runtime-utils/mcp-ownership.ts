@@ -4,11 +4,36 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
+import { parse as parseJsonc, type ParseError } from 'jsonc-parser'
+import { parse as parseToml } from 'smol-toml'
 import { parseDocument } from 'yaml'
-import { at, parseConfiguration } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-fields'
 import { configurationNotCommittedCode, isNotCommitted, type ConfigurationApplication, type ConfigurationDocument, type ConfigurationOperationLock, type McpBinding, type McpWrite } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 import { configurationPath } from './configuration-path.js'
-import { isPlainObject as object } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
+
+const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
+function at(data: unknown, path: Array<string | number>): unknown {
+  for (const key of path) {
+    if (!data || typeof data !== 'object') return undefined
+    data = (data as Record<string | number, unknown>)[key]
+  }
+  return data
+}
+function parseConfiguration(text: string, format: 'jsonc' | 'yaml' | 'toml'): Record<string, unknown> {
+  let data: unknown
+  if (format === 'toml') {
+    try { data = parseToml(text) } catch (error) { const position = error as { line?: unknown; column?: unknown }; const location = typeof position.line === 'number' ? `（第 ${position.line} 行${typeof position.column === 'number' ? `，第 ${position.column} 列` : ''}）` : ''; throw new Error(`TOML 配置格式无效${location}，请检查原始配置文件。`) }
+  } else if (format === 'yaml') {
+    const document = parseDocument(text, { uniqueKeys: true })
+    if (document.errors.length) throw new Error(document.errors[0].message)
+    data = document.toJS()
+  } else {
+    const errors: ParseError[] = []
+    data = parseJsonc(text, errors, { allowTrailingComma: true, disallowComments: false })
+    if (errors.length) throw new Error('原生配置格式无效')
+  }
+  if (!object(data)) throw new Error('原生配置必须是对象')
+  return data
+}
 
 type Terminal = { state: 'managed' | 'released'; owner: string; generation: string; operationId: string; revision?: string }
 type Marker = Omit<Terminal, 'state'> & { state: 'writing' | Terminal['state']; previous?: string | null; prior?: Terminal | null; before?: string; cancelling?: boolean }

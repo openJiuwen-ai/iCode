@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { assistantCliScopeResolver, assistantContribution, type AssistantPage, type AssistantPageAction } from '@icode-teams/plugin-sdk/foundation/assistant'
+import { assistantCliScopeResolver, assistantContribution, type AssistantPage, type AssistantPageAction } from '@icode-teams/plugin-sdk/host/assistant'
 import type { UiStateRef } from '@icode-teams/plugin-sdk/ui/state'
 
 export const enterpriseAssistantPage: UiStateRef<AssistantPage | null, AssistantPageAction> = { id: 'enterprise-connections.assistant-page', version: 1 }

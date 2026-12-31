@@ -10,7 +10,7 @@ import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { create as createTar } from 'tar'
+import { createTarArchive as createTar } from '../../../shared/archive/safe-tar.js'
 
 import { clientPlatformIds } from '../../../../engineering/release/contracts/client-platform.js'
 import { readCoreInstance, verifyCoreInstance } from '../../../client/shared/core-instance/core-instance.js'

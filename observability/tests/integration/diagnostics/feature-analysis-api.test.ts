@@ -34,7 +34,7 @@ const catalog = featureCatalog([{ id: 'component-upgrade', paths: [{ id: feature
 
 flowTest('Control exposes business-instance evidence and directional feature summaries from admitted Trace records', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-feature-analysis-'))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), featureCatalog: catalog })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), featureCatalog: catalog })
   const http = controlFlow(flow, () => app)
   try {
     await http.request('/api/admin/bootstrap', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'feature-owner', password: 'correct-horse-password' }) }, { status: 201 }, async (check: Assertions, response) => {

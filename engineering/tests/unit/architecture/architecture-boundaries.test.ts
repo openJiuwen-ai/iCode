@@ -98,7 +98,7 @@ caseTest('global assistant seams admit declarative UI providers without opening 
   for (const plugin of ['project-management', 'team-collaboration', 'collaboration-workflow', 'teams-assistant', 'enterprise-connections', 'new-business']) {
     const entry = `business/domain/${plugin}/src/client/ui/assistant.ts`
     assert.ok(sourceOwnershipViolations(entry, "import type { AssistantObject } from '../../../../../shared/assistant-contracts/contract.js'").length)
-    assert.deepEqual(sourceOwnershipViolations(entry, "import type { AssistantObject } from '@icode-teams/plugin-sdk/foundation/assistant'"), [])
+    assert.deepEqual(sourceOwnershipViolations(entry, "import type { AssistantObject } from '@icode-teams/plugin-sdk/host/assistant'"), [])
     assert.deepEqual(sourceOwnershipViolations(entry, "import { createAssistantPagePublisher } from '@icode-teams/plugin-sdk/ui/assistant'"), [])
     assert.ok(sourceOwnershipViolations(`business/domain/${plugin}/src/service/assistant.ts`, "import type { AssistantObject } from '../../../../shared/assistant-contracts/contract.js'").length)
   }
@@ -2479,13 +2479,13 @@ caseTest('direct tar and ws imports are restricted to bounded framework seams an
     'framework/client/plugins/src/local-plugin-package.ts',
     'console/src/routes/upload.ts',
   ]) {
-    assert.ok(
-      sourceOwnershipViolations(forbiddenTar, "import { extract } from 'tar'").some(m => m.includes('framework/shared/archive/safe-tar.ts')),
-      forbiddenTar,
-    )
+    for (const source of ["import { extract } from 'tar'", "import { pack } from 'tar-stream'", "require('tar-stream/headers.js')", "import('tar-stream')"]) {
+      assert.ok(sourceOwnershipViolations(forbiddenTar, source).some(m => m.includes('framework/shared/archive/safe-tar.ts')), forbiddenTar)
+    }
   }
-  assert.deepEqual(sourceOwnershipViolations('framework/shared/archive/safe-tar.ts', "import { extract } from 'tar'"), [])
-  assert.deepEqual(sourceOwnershipViolations('engineering/release/src/npm-artifacts.ts', "import { Parser } from 'tar'"), [])
+  assert.deepEqual(sourceOwnershipViolations('framework/shared/archive/safe-tar.ts', "import { pack } from 'tar-stream'"), [])
+  assert.ok(sourceOwnershipViolations('framework/shared/archive/safe-tar.ts', "import { extract } from 'tar'").length)
+  assert.ok(sourceOwnershipViolations('engineering/release/src/npm-artifacts.ts', "import { extract } from 'tar-stream'").length)
 
   for (const forbiddenWs of [
     'business/domain/demo/src/client/ws.ts',

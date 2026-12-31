@@ -4,8 +4,7 @@
 
 const { json } = require('express')
 const { createPublicKey, verify, createHash } = require('node:crypto')
-const { gunzipSync } = require('node:zlib')
-const { Parser } = require('tar')
+const { tarFile } = require('./catalog-tar.cjs')
 const { hydrateCatalogRecords, checkedCatalogRecordIndex } = require('./catalog-records.cjs')
 const { checkedPublicationTestExecutor } = require('./publication-test-executor.cjs')
 const { assertCurrentMainCandidateContract } = require('./current-main-candidate.cjs')
@@ -32,42 +31,6 @@ const jsonPart = value => {
   const bytes = Buffer.from(value, 'base64url')
   if (bytes.toString('base64url') !== value) throw new Error('non-canonical GitHub OIDC token encoding')
   return JSON.parse(bytes.toString('utf8'))
-}
-const tarFile = (archive, wanted, allowedPaths) => {
-  try {
-    const paths = new Set(), chunks = []
-    let found = false
-    let capturing = false
-    const parser = new Parser({ strict: true })
-    parser.push(gunzipSync(archive, { maxOutputLength: 16 * 1024 * 1024 }))
-    parser.end()
-    for (let event = parser.next(); event; event = parser.next()) {
-      if (event.type === 'entry') {
-        const entry = event.entry
-        const path = entry.type === 'Directory' ? entry.path.replace(/\/$/, '') : entry.path
-        if (!['File', 'Directory'].includes(entry.type) || path.includes('\\')
-          || path.split('/').some(part => !part || part === '.' || part === '..')
-          || path !== 'package' && !path.startsWith('package/') || paths.has(path) || allowedPaths && !allowedPaths.includes(path)) {
-          return Promise.reject(new Error('npm catalog tar requires unique canonical package paths and regular files'))
-        }
-        paths.add(path)
-        if (path === wanted && entry.type === 'File') {
-          found = true
-          capturing = true
-        } else {
-          capturing = false
-          entry.ignore = true
-        }
-      } else if (event.type === 'body' && capturing) {
-        chunks.push(Buffer.from(event.data))
-      } else if (event.type === 'entryEnd') {
-        capturing = false
-      }
-    }
-    return found ? Promise.resolve(Buffer.concat(chunks)) : Promise.reject(new Error(`npm catalog tar is missing ${wanted}`))
-  } catch (error) {
-    return Promise.reject(error)
-  }
 }
 const catalogPayload = async archive => {
   const payload = JSON.parse((await tarFile(archive, 'package/payload/catalog.json')).toString('utf8'))

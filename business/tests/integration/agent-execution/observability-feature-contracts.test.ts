@@ -8,10 +8,20 @@ import type { Context } from '@deepseek-ai/cordis'
 import { flowTest, type Assertions } from '../../../../engineering/testing/flow-test.js'
 import { observedTestContext } from '../../../../engineering/testing/observed-operation-flow.js'
 import { observeEntryJob } from '../../../domain/team-collaboration/src/client/entry-observation.js'
-import { staticAdapterDescription } from '@icode-teams/plugin-sdk/foundation/agent-runtime/static-descriptors'
+import type { AgentAdapterDescription } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter'
 import type { ICodeEntryCommand } from '../../../domain/team-collaboration/contracts/icode-entry.js'
 import { testAgentExtensions } from '../../support/agent-management/extension-registry-fixture.js'
 ;(globalThis as unknown as { BUNDLE_VERSION: string }).BUNDLE_VERSION = 'test'
+
+const codexAdapterDescriptor: AgentAdapterDescription = {
+  id: 'codex',
+  name: 'Codex',
+  uiBundleId: 'agent-adapter-codex',
+  actions: ['adapter.probe', 'adapter.launch', 'session.import.prepare', 'work.session.cleanup'],
+  workSessions: true,
+  nativeSessions: true,
+  sessionCapabilities: { capture: true, export: true, import: true, sessionIdFormat: 'uuid' },
+}
 
 const businessUrl = 'http://127.0.0.1:45832/'
 const serviceBindingId = 'sha256:' + createHash('sha256').update(businessUrl).digest('hex')
@@ -161,7 +171,7 @@ flowTest('agent session import records verified completion and failure paths', {
       }
       if (componentId === 'agent-adapter-codex') {
         const action = (body as { action?: string; command?: { action?: string } }).action ?? (body as { command?: { action?: string } }).command?.action
-        if (action === 'adapter.describe') return staticAdapterDescription('agent-adapter-codex')
+        if (action === 'adapter.describe') return codexAdapterDescriptor
         if (action === 'session.import.prepare') return { prepared: true }
       }
       return {}
@@ -282,7 +292,7 @@ flowTest('agent work session records verified completion and failure paths', {
     const callPeer = async (componentId: string, body: unknown) => {
       if (componentId === 'agent-adapter-codex') {
         const action = (body as { action?: string; command?: { action?: string } }).action ?? (body as { command?: { action?: string } }).command?.action
-        if (action === 'adapter.describe') return staticAdapterDescription('agent-adapter-codex')
+        if (action === 'adapter.describe') return codexAdapterDescriptor
         return { retired: true }
       }
       return {}

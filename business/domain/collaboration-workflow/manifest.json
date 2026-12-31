@@ -163,7 +163,7 @@
         {
           "id": "collaboration-workflow.project-authoring",
           "point": {
-            "id": "teams-assistant.capabilities",
+            "id": "host.assistant.capabilities",
             "version": 1
           },
           "state": {
@@ -264,7 +264,7 @@
         {
           "id": "collaboration-workflow.shared-authoring",
           "point": {
-            "id": "teams-assistant.capabilities",
+            "id": "host.assistant.capabilities",
             "version": 1
           },
           "state": {

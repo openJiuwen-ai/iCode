@@ -228,8 +228,6 @@ def license_inputs(paths, packages):
     files = {'LICENSE'}
     if 'framework/client/ui/src/contracts/ui-icons.ts' in paths:
         files.add('NOTICE')
-    if 'engineering/release/build/pnpm-notices.ts' in paths:
-        files.add('engineering/release/build/pnpm-licenses/NOTICE')
     if any(path in paths for path in ('engineering/release/build/client-process-runners.ts',
                                       'engineering/release/build/targets/client-core.ts')):
         files.add('engineering/release/build/licenses/Go.txt')

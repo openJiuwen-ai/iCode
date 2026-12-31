@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import type { AgentUiInstance } from '@icode-teams/plugin-sdk/ui/agent'
+import type { AgentUiInstance } from '../../../contracts/ui-contract.js'
 
 const labels: Record<string,string> = {
   healthy:'可用',ready:'可用',critical:'异常',error:'异常',failed:'失败',unavailable:'不可用',

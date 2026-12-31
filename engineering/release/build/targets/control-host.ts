@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import { checkDeliveryInputs } from '../delivery-check.js'
 import { cp, mkdir } from 'node:fs/promises'
 import { buildControlBrowserAssets } from '../browser.js'
 import { writeComponentArtifact } from '../component-artifact.js'
@@ -27,7 +28,8 @@ export async function buildControlHost(context: PackageBuildContext): Promise<vo
   if (!context.has('control-host')) return
   const version = context.componentVersion('control-host')
   await buildNodeArtifact(entries, 'dist', version)
-  await buildControlBrowserAssets({ write: true })
+  const browser = await buildControlBrowserAssets({ write: true })
+  await checkDeliveryInputs([browser.metafile])
   await mkdir('dist/deploy', { recursive: true })
   for (const name of ['install.sh', 'install.ps1', 'uninstall.sh', 'uninstall.ps1']) {
     await cp(`framework/client/installation/src/${name}`, `dist/deploy/${name}`)

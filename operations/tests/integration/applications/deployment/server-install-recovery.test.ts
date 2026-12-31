@@ -77,7 +77,7 @@ caseTest('server role selection projects the actual packaged Compose inputs and 
   const compose = await readFile('operations/applications/deployment/install/server/compose.yaml', 'utf8')
   const values: Record<string, string> = Object.fromEntries([...compose.matchAll(/\$\{([A-Z][A-Z0-9_]*):\?required\}/g)].map(match => [match[1]!, `fixture-${match[1]}`]))
   Object.assign(values, { ICODE_TEAMS_IMAGE: `registry.example/teams@sha256:${'a'.repeat(64)}`, ICODE_SERVER_RUNTIME_SHA256: 'a'.repeat(64),
-    ICODE_DEPLOYMENT_ROOT: '/opt/icode-teams/test', ICODE_STATE_ROOT: '/var/lib/icode-teams/test', ICODE_PLUGIN_POLICY: '{"defaults":[],"disabled":[],"config":{}}',
+    ICODE_DEPLOYMENT_ROOT: '/opt/icode-teams/test', ICODE_STATE_ROOT: '/var/lib/icode-teams/test', ICODE_PLUGIN_POLICY: '{"disabled":[],"config":{}}',
     ICODE_PG_URL: 'postgresql://fixture@127.0.0.1/business', ICODE_OBJECT_STORAGE_CONFIG_FILE: '/run/config/original-storage.json', ICODE_GITHUB_PROXY_URL: 'http://127.0.0.1:18080' })
   const select = (nextValues: Record<string, string>, changedHosts: Array<'control' | 'business'> = [], nextCompose = compose) => affectedServerRoles({
     previousCompose: compose, nextCompose, previousValues: values, nextValues, changedHosts, initialize: false,

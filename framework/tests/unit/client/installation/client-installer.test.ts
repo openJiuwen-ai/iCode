@@ -2516,7 +2516,7 @@ caseTest('assembleBootstrapApp deployOnly mode validates the full 6-component BO
     assert.ok(!result.files.includes('deploy/linux-arm64/process-runner'))
     assert.ok(!result.files.includes(darwinRunnerBinary()))
     assert.equal(await readFile(join(appRoot, 'dist/deploy/win32-x64/control-pipe.exe'), 'utf8'), 'client-installer:deploy/win32-x64/control-pipe.exe')
-    await assert.rejects(readFile(join(appRoot, 'dist/core/pnpm.mjs')), { code: 'ENOENT' })
+    await assert.rejects(readFile(join(appRoot, 'dist/core/index.js')), { code: 'ENOENT' })
     await assert.rejects(readFile(join(appRoot, 'dist/daemon/index.js')), { code: 'ENOENT' })
     await assert.rejects(readFile(join(appRoot, 'dist/deploy/linux-x64/process-runner')), { code: 'ENOENT' })
   } finally {

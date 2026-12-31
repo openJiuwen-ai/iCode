@@ -62,19 +62,18 @@ flowTest('client package publishes independent platform artifacts and assembles 
   checkpoint.equal(core.componentId, 'client-core')
   checkpoint.ok(core.files['core/index.js'])
   checkpoint.ok(core.files['core/plugin-worker.js'])
-  checkpoint.deepEqual(Object.keys(core.files).sort(), ['core/index.js', 'core/plugin-worker.js', 'core/pnpm.mjs', 'core/windows-usage.exe'], 'Core ships the package installer and platform sampler without business plugins')
+  checkpoint.deepEqual(Object.keys(core.files).sort(), ['core/index.js', 'core/plugin-worker.js', 'core/windows-usage.exe'], 'Core ships the plugin worker and platform sampler without business plugins')
   checkpoint.equal(Buffer.from(core.files['core/windows-usage.exe'], 'base64').subarray(0, 2).toString(), 'MZ')
-  checkpoint.ok(Buffer.from(core.files['core/pnpm.mjs'], 'base64').length > 100_000, 'pinned pnpm must be shipped in the client artifact')
   const coreSource = Buffer.from(core.files['core/index.js'], 'base64').toString()
-  const pnpm = Buffer.from(core.files['core/pnpm.mjs'], 'base64')
-  checkpoint.ok(coreSource.includes(createHash('sha256').update(pnpm).digest('hex')))
-  for (const notice of ['tar@', 'Blue Oak Model License', 'spdx-exceptions@', 'CC-BY-3.0', 'spdx-license-ids@', 'CC0-1.0',
-    'libnpmpublish@', 'make-fetch-happen@', 'path-scurry@', 'openpgp@', 'GNU LESSER GENERAL PUBLIC LICENSE', 'next-path@', 'Copyright 2009 The Go Authors.']) {
+  checkpoint.doesNotMatch(coreSource, /pnpm\.mjs|openpgp@|next-path@|ICODE_PNPM_EXECUTABLE|libnpmpublish@|make-fetch-happen@|npm-registry-fetch@/)
+  checkpoint.doesNotMatch(coreSource, /\btar@\d|pacote@\d/)
+  for (const notice of ['undici@6.29.2 (MIT)',
+    'acorn@8.18.0 (MIT)', 'tar-stream@3.2.0 (MIT)', 'streamx@', 'fast-fifo@', 'b4a@', 'Copyright 2009 The Go Authors.']) {
     checkpoint.ok(coreSource.includes(notice), notice)
   }
   checkpoint.match(Buffer.from(files['deploy/client-install.js'], 'base64').toString(), /Copyright 2009 The Go Authors/)
   checkpoint.match(Buffer.from(files['ui/app.js'], 'base64').toString(), /Lucide Contributors/)
-  checkpoint.doesNotMatch(Buffer.from(files['ui/app.js'], 'base64').toString(), /libnpmpublish@/)
+  checkpoint.doesNotMatch(Buffer.from(files['ui/app.js'], 'base64').toString(), /libnpmpublish@|make-fetch-happen@|undici@/)
   checkpoint.ok(JSON.parse(await readFile('dist/plugins/agent-management/artifact.json', 'utf8')).manifest.clientInstall.default)
   checkpoint.equal(core.files['daemon/index.js'], undefined)
   checkpoint.deepEqual(bom.components.map(item => item.componentId), clientPlatformIds)
@@ -274,11 +273,14 @@ flowTest('bootstrap publication records both Mac architectures, both Linux archi
   }
   const env = { ...process.env, ICODE_ARTIFACT_ARCHIVE_DIR: archiveDir, ICODE_GIT_REF: 'refs/heads/main', ICODE_GIT_COMMIT: 'b'.repeat(40), ICODE_NODE_VERSION: '22.22.3', ICODE_BUILD_TIME: '2026-09-07T01:00:00.000Z', ICODE_RELEASE_PUBLISH: '1' }
   try {
-    for (const [platform, { app, runtime }] of Object.entries(layouts)) {
+    for (const [platform, { app }] of Object.entries(layouts)) {
       await mkdir(join(directory, platform), { recursive: true })
       await writeFile(join(directory, platform, app), `app-${platform}`)
-      await writeFile(join(directory, platform, runtime), `runtime-${platform}`)
-      await writeFile(join(directory, platform, 'SHA256SUMS.txt'), `sums-${platform}`)
+      const runtime = join(directory, platform, `node-v22.22.3-${platform.replace('win32', 'win')}`)
+      await mkdir(join(runtime, 'bin'), { recursive: true })
+      await writeFile(join(runtime, 'LICENSE'), `complete license ${platform}\nembedded licenses\n`)
+      await writeFile(join(runtime, platform === 'win32-x64' ? 'node.exe' : 'bin/node'), `runtime-${platform}`)
+      await writeFile(join(runtime, 'bin/npm'), 'build tool')
     }
     const bomFile = join(root, 'bom.json')
     const bom = { product: 'icode-teams-client', version: '3.1.0', components: clientPlatformIds.map(componentId => ({ componentId, version: '3.1.0' })),
@@ -296,6 +298,20 @@ flowTest('bootstrap publication records both Mac architectures, both Linux archi
     checkpoint.equal(manifest.nodeVersion, '22.22.3')
     checkpoint.equal((await readdir(archiveDir)).length, 15)
     for (const [platform, { app, runtime }] of Object.entries(layouts)) {
+      const proof = manifest.platforms[platform]
+      const archive = join(directory, platform, runtime)
+      const windows = platform === 'win32-x64'
+      const prefix = `node-v22.22.3-${platform.replace('win32', 'win')}`
+      const names = [`${prefix}/${windows ? 'node.exe' : 'bin/node'}`, `${prefix}/LICENSE`]
+      const listing = windows ? await exec('unzip', ['-Z1', archive]) : await exec('tar', ['-tzf', archive])
+      checkpoint.deepEqual(listing.stdout.trim().split('\n'), names)
+      checkpoint.deepEqual(proof.nodeSbom.components.map((item: { name: string }) => item.name), names)
+      for (const [index, name] of names.entries()) {
+        const content = windows ? await exec('unzip', ['-p', archive, name]) : await exec('tar', ['-xOzf', archive, name])
+        checkpoint.equal(content.stdout, index ? `complete license ${platform}\nembedded licenses\n` : `runtime-${platform}`)
+        checkpoint.equal(createHash('sha256').update(content.stdout).digest('hex'), proof.nodeSbom.components[index].hashes[0].content)
+      }
+      if (!windows) checkpoint.match((await exec('tar', ['-tvzf', archive])).stdout, /^-rwxr-xr-x/)
       for (const file of [app, runtime, 'SHA256SUMS.txt']) {
         checkpoint.equal(manifest.platforms[platform].files[file].size, (await stat(join(directory, platform, file))).size)
         const digest = manifest.platforms[platform].files[file].sha256

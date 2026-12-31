@@ -104,7 +104,7 @@ caseTest('catalog installer resumes its original candidate after bounded discove
       ICODE_STATE_ROOT: state, ICODE_NPM_REGISTRY: publication.config.registry, ICODE_NPM_TOKEN_FILE: secret, ICODE_PG_URL: 'postgresql://fixture:fixture@127.0.0.1/fixture',
       ICODE_RELEASE_ROOT: join(temporary, 'releases'), ICODE_ARTIFACT_ARCHIVE_ROOT_HOST: join(temporary, 'archive'), ICODE_ARTIFACT_ARCHIVE_SIGNING_KEY_FILE: secret,
       ICODE_CONTROL_URL: 'http://127.0.0.1:1', ICODE_BUSINESS_HEALTH_URL: 'http://127.0.0.1:2/health',
-      ICODE_PLUGIN_POLICY: JSON.stringify({ defaults: [], disabled: [], config: {} }), ICODE_TEAMS_IMAGE: image, ICODE_DEPLOYMENT_ROOT: root,
+      ICODE_PLUGIN_POLICY: JSON.stringify({ disabled: [], config: {} }), ICODE_TEAMS_IMAGE: image, ICODE_DEPLOYMENT_ROOT: root,
       ICODE_CONTROL_MEMORY_LIMIT: '1g',
       ICODE_SERVER_RUNTIME_VERSION: '1.0.0', ICODE_SERVER_RUNTIME_SHA256: runtime.sha256, ICODE_SERVER_INSTALL_MATERIALS: 'b'.repeat(64) }
     await writeFile(config, Object.entries(values).map(([key, value]) => `${key}=${value}`).join('\n'))
@@ -458,7 +458,7 @@ flowTest('production exposes only its promoted release at Control API boundaries
     addBootstrap('1.0.0'), addBootstrap('1.1.0-rc.1'),
   ])
   const promoted = await promotedCatalog(root, await localCatalogMetadata(releaseDir), { 'policy-feature': '1.0.0' }, '1.0.0')
-  let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'prod.json'), releaseDir, deploymentEnvironment: 'prod', baselineComponents: [], hostToken: 'host-token', ...archive.options, ...promoted.options }).catch(async error => { await promoted.close(); await archive.close(); throw error })
+  let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'prod.json'), releaseDir, deploymentEnvironment: 'prod', baselineComponents: [], hostToken: 'host-token', ...archive.options, ...promoted.options }).catch(async error => { await promoted.close(); await archive.close(); throw error })
   const http = controlFlow(flow, () => app)
   const get = <T>(path: string, status: number, headers: Record<string, string> = {}, verify: (assert: Assertions, value: T) => void | Promise<void>) => http.request(path, { headers }, { status }, async (assert: Assertions, response) => {
     assert.equal(response.status, status); const value = await response.json() as T; await verify(assert, value); return value
@@ -476,7 +476,7 @@ flowTest('production exposes only its promoted release at Control API boundaries
       assert.equal(response.status, 409); assert.match((await response.json() as { error: string }).error, /control-host/)
     })
     await app.close()
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'test.json'), releaseDir, deploymentEnvironment: 'test', baselineComponents: [], ...archive.options })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'test.json'), releaseDir, deploymentEnvironment: 'test', baselineComponents: [], ...archive.options })
     const testSession = await bootstrap('policy-admin')
     await get<ReleaseManifest[]>('/api/releases', 200, { authorization: `Bearer ${testSession.accessToken}` }, (assert: Assertions, releases) => {
       assert.equal(releases.some(item => item.version === '1.1.0-rc.1'), true)
@@ -502,7 +502,7 @@ flowTest('Control applies server config revisions and reports rollback to the pr
       if (values.reject) throw new Error('rejected config')
     },
   }
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'state.json'), businessRuntime })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'state.json'), businessRuntime })
   const http = controlFlow(flow, () => app)
   const put = async (values: Record<string, string | number | boolean>, token: string, verify: (assert: Assertions, report: { desiredRevision: number; appliedRevision?: number; error?: string }) => void | Promise<void>) => http.request('/api/config-desired/server/config-service', {
     method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ values }),
@@ -538,7 +538,7 @@ flowTest('production rejects unpromoted Hosts while dev independently freezes re
   const options = { dataFile: join(root, 'prod.json'), releaseDir: join(root, 'releases'), deploymentEnvironment: 'prod' as const, baselineComponents: [], hostToken: 'host-token',
     businessRuntime: businessRuntimeIdentity(initial.releases.business.version, initial.releases.business.sha256), ...archive.options }
   const promoted = await promotedCatalog(root, await localCatalogMetadata(options.releaseDir), { 'control-host': initial.releases.control.version, 'business-host': initial.releases.business.version })
-  let control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, ...options, ...promoted.options }).catch(async error => { await promoted.close(); await archive.close(); throw error })
+  let control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, ...options, ...promoted.options }).catch(async error => { await promoted.close(); await archive.close(); throw error })
   const http = controlFlow(flow, () => control)
   try {
     const admin = await http.request('/api/admin/bootstrap', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'owner', password: 'policy-password' }) }, { status: 201 }, async (assert: Assertions, response) => {
@@ -550,7 +550,7 @@ flowTest('production rejects unpromoted Hosts while dev independently freezes re
       assert.match((await response.json() as { error: string }).error, /control-host/)
     })
     await control.close()
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, ...options, dataFile: join(root, 'test.json'), deploymentEnvironment: 'test' })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, ...options, dataFile: join(root, 'test.json'), deploymentEnvironment: 'test' })
     const testAdmin = await http.request('/api/admin/bootstrap', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'owner', password: 'policy-password' }) }, { status: 201 }, async (assert: Assertions, response) => {
       assert.equal(response.status, 201)
       return response.json() as Promise<Session>
@@ -572,7 +572,7 @@ flowTest('production rejects unpromoted Hosts while dev independently freezes re
 flowTest('catalog delivery, target conflicts, independent queues and explicit downgrade preserve authorization across restart', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-release-frozen-')), releaseDir = join(root, 'releases')
   const archive = await createArtifactArchive(join(root, 'archive'))
-  const options = { environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'state.json'), releaseDir, baselineComponents: [], deploymentPrepareTimeoutMs: 0, ...archive.options }
+  const options = { environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'state.json'), releaseDir, baselineComponents: [], deploymentPrepareTimeoutMs: 0, ...archive.options }
   let app = await createTeamsServer(options)
   const http = controlFlow(flow, () => app)
   const post = <T>(path: string, body: unknown, credential = '') => requestJson<T>(app.url + path, { method: 'POST', headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' }, body: JSON.stringify(body) })
@@ -725,7 +725,7 @@ flowTest('the catalog rejects tool declarations outside Service feature componen
   await addRelease('client-toolful-feature', '4', 'feature', [declaredTool])
   await addRelease('service-toolful-feature', 'server-v2', 'feature', [declaredTool])
   await addRelease('toolful-host', 'server-host-v1', 'platform', [declaredTool])
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'state.json'), releaseDir, deploymentEnvironment: 'test', baselineComponents: [], ...archive.options })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'state.json'), releaseDir, deploymentEnvironment: 'test', baselineComponents: [], ...archive.options })
   const http = controlFlow(flow, () => app)
   try {
     const session = await http.request('/api/admin/bootstrap', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'boundary-owner', password: 'correct-horse' }) }, { status: 201 }, async (assert: Assertions, response) => {

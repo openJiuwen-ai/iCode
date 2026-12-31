@@ -3,7 +3,7 @@
 import { runSql, jsonField, taskInVersion, mutationLock, insertOnce, arrayValues, tableName, rowLock } from './portable.js'
 import type { ReleaseVersion } from '../../contracts/releases.js'
 import type { Context } from '@deepseek-ai/cordis'
-import type { IntakeContext, ConclusionRecord } from '@icode-teams/plugin-sdk/foundation/intake-collaboration'
+import type { IntakeContext, ConclusionRecord } from '../shared/external-intake.js'
 import type { PluginDatabase, PluginDatabaseTransaction } from '@icode-teams/plugin-sdk/host'
 import { conflict, digestOf, now, taskSummary, contextView, currentBasis } from './delivery/model.js'
 import type { DeliveryTask, InputReference, PublishedReference, TaskNodeDefinition, BusinessGuidance } from '../../contracts/contract.js'

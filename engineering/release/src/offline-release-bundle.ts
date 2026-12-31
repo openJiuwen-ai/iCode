@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import { deliveryPolicy } from '../../security/delivery-dependencies.js'
 import { execFile } from 'node:child_process'
 import { createHash, createPublicKey, randomUUID } from 'node:crypto'
 import { createReadStream, existsSync } from 'node:fs'
@@ -13,6 +14,7 @@ import {
   createTarArchive,
   extractTarSafely,
 } from '../../../framework/shared/archive/safe-tar.js'
+import { visitTar } from '../../../framework/shared/archive/tar-reader.js'
 import { atomicRename, atomicWrite } from '../../../framework/shared/atomic-file/atomic-file.js'
 import type { ComponentDependency } from '../../../framework/shared/plugin-contracts/declarations.js'
 import { setupTelemetry } from '../../../observability/telemetry/src/telemetry.js'
@@ -374,38 +376,39 @@ function extractProductsFromCatalog(
   }
 }
 
-async function readSdkPackageMetadata(tarballPath: string, scratchRoot: string): Promise<{
+async function readSdkPackageMetadata(tarballPath: string): Promise<{
   packageJson: Record<string, unknown>
   version: string
 }> {
-  const inspectDir = join(scratchRoot, `sdk-inspect-${randomUUID()}`)
-  await mkdir(inspectDir, { recursive: true, mode: 0o700 })
-  try {
-    await extractTarSafely({
-      file: tarballPath,
-      cwd: inspectDir,
-      label: 'plugin-sdk tarball',
-      allowedPrefixes: ['package'],
-      maxEntries: DEFAULT_BUNDLE_MAX_ENTRIES,
-      maxExtractedBytes: DEFAULT_SDK_MAX_EXTRACTED_BYTES,
-    })
-    const packageJsonPath = join(inspectDir, 'package', 'package.json')
-    await assertWithinRoot(inspectDir, packageJsonPath, 'plugin-sdk package.json')
-    const raw = JSON.parse(await readFile(packageJsonPath, 'utf8')) as unknown
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error('plugin-sdk tarball package.json must be an object')
-    }
-    const pkg = raw as Record<string, unknown>
-    if (pkg.name !== OFFLINE_RELEASE_BUNDLE_SDK_PACKAGE_NAME) {
-      throw new Error(`plugin-sdk tarball package.json name must be ${OFFLINE_RELEASE_BUNDLE_SDK_PACKAGE_NAME}`)
-    }
-    if (!isOfflineBundleReleaseVersion(pkg.version)) {
-      throw new Error(`plugin-sdk tarball package.json has invalid version: ${String(pkg.version)}`)
-    }
-    return { packageJson: pkg, version: pkg.version }
-  } finally {
-    await rm(inspectDir, { recursive: true, force: true })
+  const files = new Map<string, Buffer[]>()
+  await visitTar(tarballPath, {
+    label: 'plugin-sdk tarball',
+    maxEntries: DEFAULT_BUNDLE_MAX_ENTRIES,
+    maxExtractedBytes: DEFAULT_SDK_MAX_EXTRACTED_BYTES,
+  }, ({ path, directory }) => {
+    if (directory && path === 'package') return
+    if (!path.startsWith('package/')) throw new Error('invalid archive member')
+    if (directory || !path.endsWith('/package.json')) return
+    const chunks: Buffer[] = []
+    files.set(path, chunks)
+    return chunk => { chunks.push(chunk) }
+  })
+  const manifests = new Map([...files].map(([path, chunks]) => [path, Buffer.concat(chunks).toString('utf8')]))
+  const manifest = manifests.get('package/package.json')
+  if (manifest === undefined) throw new Error('package.json is missing')
+  const raw: unknown = JSON.parse(manifest)
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('plugin-sdk tarball package.json must be an object')
   }
+  const pkg = raw as Record<string, unknown>
+  if (pkg.name !== OFFLINE_RELEASE_BUNDLE_SDK_PACKAGE_NAME) {
+    throw new Error(`plugin-sdk tarball package.json name must be ${OFFLINE_RELEASE_BUNDLE_SDK_PACKAGE_NAME}`)
+  }
+  if (!isOfflineBundleReleaseVersion(pkg.version)) {
+    throw new Error(`plugin-sdk tarball package.json has invalid version: ${String(pkg.version)}`)
+  }
+  deliveryPolicy(REPO_ROOT).checkManifests(manifests)
+  return { packageJson: pkg, version: pkg.version }
 }
 
 async function packSdkIntoDir(outDir: string): Promise<string> {
@@ -816,7 +819,7 @@ export async function exportOfflineReleaseBundle(
       if (sdkInfo.isSymbolicLink() || !sdkInfo.isFile()) {
         throw new Error(`sdkTarball must be a regular file: ${sdkTarballPath}`)
       }
-      const { version: sdkVersion } = await readSdkPackageMetadata(sdkTarballPath, workDir)
+      const { version: sdkVersion } = await readSdkPackageMetadata(sdkTarballPath)
       const sdkBytes = await readFile(sdkTarballPath)
       const sdkRelFile = posix.join('sdk', `icode-teams-plugin-sdk-${sdkVersion}.tgz`)
       const stagedSdkPath = join(stageDir, sdkRelFile)
@@ -1024,7 +1027,6 @@ export async function verifyOfflineReleaseBundle(
   const targetExtractDir = options.extractDir
     ? resolve(options.extractDir)
     : (ownedExtractDir = await mkdtemp(join(tmpdir(), 'offline-release-bundle-verify-')))
-  const scratchDir = await mkdtemp(join(tmpdir(), 'offline-release-bundle-verify-scratch-'))
 
   try {
     await mkdir(targetExtractDir, { recursive: true })
@@ -1124,7 +1126,7 @@ export async function verifyOfflineReleaseBundle(
         integrity: manifest.sdk.integrity,
         shasum: manifest.sdk.shasum,
       })
-      const { version: actualSdkVersion } = await readSdkPackageMetadata(sdkPath, scratchDir)
+      const { version: actualSdkVersion } = await readSdkPackageMetadata(sdkPath)
       if (actualSdkVersion !== manifest.sdk.version) {
         throw new Error(
           `offline release bundle sdk version mismatch: manifest=${manifest.sdk.version}, tarball=${actualSdkVersion}`,
@@ -1151,7 +1153,6 @@ export async function verifyOfflineReleaseBundle(
       verifiedSdk: Boolean(manifest.sdk),
     }
   } finally {
-    await rm(scratchDir, { recursive: true, force: true })
     if (ownedExtractDir) {
       await rm(ownedExtractDir, { recursive: true, force: true })
     }
@@ -1438,7 +1439,7 @@ export async function importOfflineReleaseBundle(
     let sdkStatus: 'imported' | 'skipped' | 'planned' | 'failed' | undefined
     if (manifest.sdk) {
       const sdkLocalPath = join(extractDir, manifest.sdk.file)
-      const { packageJson } = await readSdkPackageMetadata(sdkLocalPath, workDir)
+      const { packageJson } = await readSdkPackageMetadata(sdkLocalPath)
       addTask({
         name: manifest.sdk.name,
         version: manifest.sdk.version,

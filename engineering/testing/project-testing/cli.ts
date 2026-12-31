@@ -811,6 +811,10 @@ export async function testingProducerCli(args: string[]): Promise<unknown> {
     const catalog = values.catalog ? checkedCatalog(await readTestingJson(values.catalog)) : undefined
     const context = await readContext()
     const summary = (await readTestingJson(requireValue('report'))) as PlatformAcceptanceSummary
+    const upgrade = summary.upgradeMatrix === undefined ? undefined : upgradeOutcome(summary.upgradeMatrix, summary.upgradeEvidence)
+    if (summary.cases.some(item => item.id === 'platform-upgrade-lab' && item.status === 'PASS') && upgrade?.status !== 'PASS') {
+      throw new Error('Container upgrade PASS requires a complete passing matrix')
+    }
     const bundle = platformAcceptanceTestingBundle(catalog, summary, context)
     if (values.output) {
       await writeTestingJson(values.output, bundle)
@@ -856,8 +860,8 @@ export async function testingProducerCli(args: string[]): Promise<unknown> {
         )
       }
     }
-    if (summary.upgradeMatrix) {
-      await appendDfxResult(bundle, upgradeOutcome(summary.upgradeMatrix, summary.upgradeEvidence), values.output,
+    if (upgrade) {
+      await appendDfxResult(bundle, upgrade, values.output,
         values.publish ? { ...resolveSubmitTransport(), projectId: requireValue('project'), activate: false } : undefined)
     }
     return {

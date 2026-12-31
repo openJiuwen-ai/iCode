@@ -1,15 +1,15 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { createDemoSessions } from "@icode-teams/plugin-sdk/ui/workspace";
 import {
   isRecord,
-  isWorkContext,
-  type DemoWorkContext,
-} from "@icode-teams/plugin-sdk/ui/workspace";
-import {
   projectPages,
   type ProjectPage,
 } from "@icode-teams/plugin-sdk/ui/workspace";
+import {
+  createDemoSessions,
+  isWorkContext,
+  type DemoWorkContext,
+} from "./demo-state.js";
 import { sessionSeeds } from "./project-icode-seeds.js";
 
 export interface ProjectICodeSession {

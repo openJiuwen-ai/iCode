@@ -3,7 +3,6 @@
 import { isValidConnectorId } from '@icode-teams/plugin-sdk/foundation/connection-vault'
 import { isValidRoleCapabilityKey } from '@icode-teams/plugin-sdk/foundation/identity'
 import {
-  checkedDomainKey,
   isProjectOverviewCardId,
   projectRepositoryValidation,
   type ProjectClientCommand,
@@ -19,6 +18,15 @@ import { apiTokenMaxExpiryDays, apiTokenMaxScopes, isApiTokenScope, isValidProfi
 
 const { fail, object, keys, text, id, revision, repositoryIdentity, checkedBranch } = projectRepositoryValidation
 export { fail, object, keys, text, id, revision, repositoryIdentity, checkedBranch }
+
+function checkedDomainKey(value: unknown, label = 'domainKey'): string {
+  if (typeof value !== 'string') return fail(400, 'invalid-input', `${label} must be a string`)
+  const trimmed = value.trim()
+  if (!trimmed || trimmed !== value || trimmed.length > 128 || !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(trimmed)) {
+    return fail(400, 'invalid-input', `${label} must be a valid domain identifier`)
+  }
+  return trimmed
+}
 
 export type ProjectManagementServiceCommand =
   | ProjectCommand

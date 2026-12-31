@@ -1,17 +1,13 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
-import { mountConfigurationSaveFeedback } from '@icode-teams/plugin-sdk/ui/agent'
-import { checkConfigurationSave } from '@icode-teams/plugin-sdk/ui/agent'
-import { mountHookEntries } from '@icode-teams/plugin-sdk/ui/agent'
-import { pathTooltip } from '@icode-teams/plugin-sdk/ui/agent'
-import { createFeedback } from '@icode-teams/plugin-sdk/ui/agent'
+import { mountConfigurationSaveFeedback, checkConfigurationSave, mountHookEntries, pathTooltip, createFeedback } from '@icode-teams/internal-agent-adapter-ui'
 import { applyEdits, modify } from 'jsonc-parser'
 import { ui } from '@icode-teams/plugin-sdk/ui'
-import type { AgentCategory, AgentUiAdapterContext, AgentConfigurationController, AgentDraftCounts } from '@icode-teams/plugin-sdk/ui/agent'
+import type { AgentCategory, AgentUiAdapterContext, AgentConfigurationController, AgentDraftCounts } from '@icode-teams/plugin-sdk/foundation/agent-runtime/ui-contract'
 import { savedConfiguration } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
-import type { AgentFileDocument } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-file-contract'
-import { isPlainObject as object } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
+import type { AgentFileDocument } from '@icode-teams/internal-agent-adapter-ui/agent-file-contract'
+import { isPlainObject as object } from '@icode-teams/internal-agent-adapter-ui/agent-file-parse'
 import { parseOpenCodeConfiguration, validateOpenCodeConfiguration, type OpenCodeCategory, type OpenCodeConfiguration } from '../configuration-contract.js'
 export function mountOpenCodeConfiguration(container: HTMLElement, context: AgentUiAdapterContext, nativeMount: (panel: HTMLElement, dirty: (value: boolean) => void, select: (category: AgentCategory) => void) => AgentConfigurationController): AgentConfigurationController {
   const abort = new AbortController(); context.signal.addEventListener('abort', () => abort.abort(), {once: true})

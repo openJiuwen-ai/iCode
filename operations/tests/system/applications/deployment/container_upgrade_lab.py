@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Repeatable, container-isolated upgrade experiments around U01-U18. Product failures remain failures.
+"""Repeatable, container-isolated upgrade experiments across all registered upgrade scenarios. Product failures remain failures.
 
 The registered upgrade test calls this isolated laboratory controller through the repository test runner.
 No operation addresses an existing installation, external Control or shared PostgreSQL.
@@ -52,8 +52,8 @@ RELAYS = {
 }
 
 
-def command(*args, timeout=120, check=True, env=None, stdin=None):
-    result = subprocess.run([str(a) for a in args], cwd=REPOSITORY, capture_output=True, text=True, timeout=timeout, env=env, input=stdin)
+def command(*args, timeout=120, check=True, env=None, stdin=None, cwd=REPOSITORY):
+    result = subprocess.run([str(a) for a in args], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env, input=stdin)
     if check and result.returncode:
         raise RuntimeError(f"{args[0]} {args[1] if len(args) > 1 else ''} exited {result.returncode}: {result.stderr[-3000:] or result.stdout[-3000:]}")
     return result
@@ -115,7 +115,8 @@ def write_report(directory, results, selected, provenance):
         "local pending queue + PostgreSQL schema_migrations); no external npm publication or Windows/macOS claim"
     )
     atomic_json(directory / "report.json", {"schema": 1, "scope": scope, "provenance": provenance, "results": results, "notRun": pending})
-    lines = ["# 容器升级场景结果（U01–U18）", "", scope, "", "| 场景 | 组 | 结果 | 说明 |", "| --- | --- | --- | --- |"]
+    range_label = f"（{selected[0].id.split('-')[0]}–{selected[-1].id.split('-')[0]}）" if selected else ""
+    lines = [f"# 容器升级场景结果{range_label}", "", scope, "", "| 场景 | 组 | 结果 | 说明 |", "| --- | --- | --- | --- |"]
     for row in results + pending:
         error = row.get("error", "").replace("|", "\\|").replace("\n", " ")[:320]
         lines.append(f"| {row['id']} · {row['name']} | {row['group']} | {row['status']} | {error} |")
@@ -247,6 +248,12 @@ class Scenario:
     baseline: bool = True
     clients: int = 1
     exclusive_server: bool = False
+    summary: str = ""
+    domain_key: str = ""
+    related_domain_keys: tuple[str, ...] = ()
+    flow_refs: tuple[tuple[str, str], ...] = ()
+    actors: tuple[str, ...] = ()
+    steps: tuple[str, ...] = ()
 
 
 class Lab:
@@ -795,7 +802,7 @@ await fs.writeFile(file+'.lab',Object.entries(env).map(([k,v])=>k+'='+v).join('\
         self.node(host, setup_script)
         return self.cli("plugin-install-local", plugin_dir, index=index, check=check)
 
-    def preview(self, components, version="b", indices=None, key=None, token=True, product_release=False, installed_only=False):
+    def preview(self, components, version="b", indices=None, key=None, token=True, product_release=False):
         targets = [{"componentId": component, "version": self.release(component, version)["version"]} for component in components]
         selection = {"requestKey": key or secrets.token_hex(32), "requestExpiresAt": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).isoformat(),
                      "nodeIds": [self.clients[i]["nodeId"] for i in (indices if indices is not None else range(len(self.clients)))], "targets": targets}
@@ -804,12 +811,10 @@ await fs.writeFile(file+'.lab',Object.entries(env).map(([k,v])=>k+'='+v).join('\
             product_id = (self.fixtures.get("productIds") or {}).get(product_key)
             require(bool(product_id), f"fixture productIds missing for version {product_key}")
             selection["productReleaseId"] = product_id
-        if installed_only:
-            selection["installedOnly"] = True
         return self.api("/api/deployments/client-update-preview", selection, token), selection
 
-    def push(self, components, version="b", indices=None, product_release=False, installed_only=False):
-        preview, _ = self.preview(components, version, indices, product_release=product_release, installed_only=installed_only)
+    def push(self, components, version="b", indices=None, product_release=False):
+        preview, _ = self.preview(components, version, indices, product_release=product_release)
         require(preview["status"] == 200, f"client preview rejected: {preview}")
         result = self.api("/api/deployments/client-update", {"id": preview["body"]["id"], "start": True})
         require(result["status"] == 200, f"client authorization failed: {result}")
@@ -819,7 +824,7 @@ await fs.writeFile(file+'.lab',Object.entries(env).map(([k,v])=>k+'='+v).join('\
                 for client in self.clients:
                     if client["nodeId"] == device["nodeId"]:
                         client["expected_target"] = device["targetId"]
-        self.record("target.authorized", request=result["body"]["id"], components=components, fixture=version, productRelease=product_release, installedOnly=installed_only)
+        self.record("target.authorized", request=result["body"]["id"], components=components, fixture=version, productRelease=product_release)
         return result["body"]
 
     def current(self, index=0):
@@ -1308,11 +1313,15 @@ def build_historical_client_platform(workspace: Path) -> Path:
         return historical
     if historical.exists():
         shutil.rmtree(historical)
-    historical.mkdir()
+    historical.mkdir(mode=0o700)
     archive = workspace / "historical-source.tar"
     command("git", "archive", "--format=tar", "--output=" + str(archive), HISTORICAL_REF)
     command("tar", "-xf", archive, "-C", historical)
-    (historical / "node_modules").symlink_to(REPOSITORY / "node_modules", target_is_directory=True)
+    env = {key: os.environ[key] for key in ("PATH", "npm_config_cache", "ICODE_GO_TOOLCHAIN_CACHE", "GOMAXPROCS") if key in os.environ}
+    env.update(HOME=str(workspace), TMPDIR=str(workspace))
+    install = command("npm", "ci", "--include=dev", "--prefer-offline", "--ignore-scripts", "--no-audit", "--no-fund", cwd=historical, env=env, check=False)
+    if install.returncode:
+        raise EnvironmentFailure("historical client dependency installation failed: " + install.stderr[-2000:])
     plan_file = workspace / "historical-client-plan.json"
     plan = {
         "schemaVersion": 1,
@@ -1325,7 +1334,7 @@ def build_historical_client_platform(workspace: Path) -> Path:
         "reuse": [],
     }
     plan_file.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
-    env = {**os.environ, "ICODE_RELEASE_PLAN_FILE": str(plan_file)}
+    env["ICODE_RELEASE_PLAN_FILE"] = str(plan_file)
     result = subprocess.run(
         ["npm", "run", "package", "--", "--quiet"],
         cwd=historical,
@@ -1379,7 +1388,23 @@ def execute(args, workspace, parser, SCENARIOS):
         print(json.dumps({"cleanupErrors": errors}))
         return 1 if errors else 0
     if args.action == "list":
-        print(json.dumps([{"id": s.id, "group": s.group, "name": s.name} for s in SCENARIOS], ensure_ascii=False, indent=2))
+        print(json.dumps([
+            {
+                "id": s.id,
+                "group": s.group,
+                "name": s.name,
+                "clients": s.clients,
+                "baseline": s.baseline,
+                "exclusiveServer": s.exclusive_server,
+                "summary": s.summary,
+                "domainKey": s.domain_key,
+                "relatedDomainKeys": list(s.related_domain_keys),
+                "flowRefs": [{"flowKey": fk, "stepKey": sk} for fk, sk in s.flow_refs],
+                "actors": list(s.actors),
+                "steps": list(s.steps),
+            }
+            for s in SCENARIOS
+        ], ensure_ascii=False, indent=2))
         return 0
     if args.action == "prepare":
         if command("node", "--version").stdout.strip() != "v24.14.1":

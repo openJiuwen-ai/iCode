@@ -11,7 +11,7 @@ import { checkedAgreement, checkedDeliveryArtifactReference, type AgreementDraft
 import type { BusinessGuidance, DeliveryArtifact, DeliveryWorkMaterial, TaskSessionAttempt, TaskSessionAssociation, UploadedArtifact, DeliveryTask, InputReference, OperationReceipt, PublishedReference, TaskWorkflowSnapshot } from '../../../contracts/contract.js'
 import { fail } from '../store.js'
 import type { DeliveryIntakePort } from './intake.js'
-import type { ConclusionRecord, FormationRecord, LegacyMigrationRecord } from '@icode-teams/plugin-sdk/foundation/intake-collaboration'
+import type { ConclusionRecord, FormationRecord, LegacyMigrationRecord } from '../../shared/external-intake.js'
 import { adoptInputs, canConfirm, checkInputs, contextView, createTask, decideResult, digestOf, getAdoption, getResult, nodeRecord, now, reopenNodes, requireContributor, requireTaskOwner, reviseWorkflow, submitResult, taskSummary, updateAgreement, validateResult, conflict, definition, resultInput } from './model.js'
 
 export interface DeliveryProviders {

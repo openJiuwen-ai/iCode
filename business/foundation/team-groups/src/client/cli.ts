@@ -2,7 +2,8 @@
 
 import { checkedCliValues, type CliParameter } from '@icode-teams/plugin-sdk/host'
 import type { PluginCliContribution, PluginCliOutput, PluginCliResult } from '@icode-teams/plugin-sdk/host'
-import { checkedAdministrators, type GroupMemberRole, type GroupServiceCommand } from '../contract.js'
+import type { GroupMemberRole, GroupServiceCommand } from '../contract.js'
+import { checkedAdministrators } from './response-guards.js'
 
 const errors = {
   'invalid-input': 'A CLI parameter is invalid.',

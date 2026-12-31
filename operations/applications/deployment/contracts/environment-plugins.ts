@@ -3,7 +3,6 @@
 import type { RuntimeConfigValues } from '../../../../framework/shared/plugin-contracts/configuration.js'
 
 export interface EnvironmentPlugins {
-  defaults: string[]
   disabled: string[]
   config: Record<string, RuntimeConfigValues>
   secrets?: Record<string, Record<string, string>>

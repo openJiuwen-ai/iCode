@@ -20,6 +20,7 @@ import {
   extractRecordKeyFromLink,
   formatExternalMaterialTitle,
   type ExternalAuthSource,
+  type ExternalLoginRequired,
   type ExternalRecordBadge,
   type ExternalRecordDetail,
   type ExternalRecordGetResult,
@@ -506,12 +507,17 @@ function useProviderRecordList({
     pageSize: 20,
     nonce: 0,
   }))
-  const [loading, setLoading] = useState(enabled)
-  const [error, setError] = useState<{ display: string; code?: string } | null>(null)
-  const [page, setPage] = useState<ExternalRecordPage<ExternalRecordSummary> | null>(null)
+  const source = useMemo(() => enabled && sourceKey ? { providerId, sourceKey } : null, [enabled, providerId, sourceKey])
+  type ListRequest = { source: NonNullable<typeof source>; submitted: typeof submitted }
+  const [loaded, setLoaded] = useState<(ListRequest & { page: ExternalRecordPage<ExternalRecordSummary> }) | null>(null)
+  type ListFailure = ExternalLoginRequired | { state: 'error'; display: string; code?: string }
+  const [failure, setFailure] = useState<(ListRequest & ListFailure) | null>(null)
+  const current = loaded?.source === source ? loaded : null
+  const rejected = failure?.source === source && failure.submitted === submitted ? failure : null
+  const loading = Boolean(source && !rejected && current?.submitted !== submitted)
 
   useEffect(() => {
-    if (!enabled || !sourceKey) return
+    if (!source) return
     const controller = new AbortController()
     const signal = AbortSignal.any([context.signal, controller.signal])
     const trimmedQuery = submitted.query.trim().slice(0, 200)
@@ -519,8 +525,7 @@ function useProviderRecordList({
       context,
       {
         action: 'datasource.items.list',
-        providerId,
-        sourceKey,
+        ...source,
         ...(submitted.view ? { view: submitted.view } : {}),
         ...(trimmedQuery ? { query: trimmedQuery } : {}),
         pageIndex: submitted.pageIndex,
@@ -531,24 +536,22 @@ function useProviderRecordList({
       .then(result => {
         if (signal.aborted) return
         if (result.state === 'login-required') {
+          setFailure({ source, submitted, ...result })
           onLoginRequired(result.sourceKey)
-          setLoading(false)
           return
         }
-        setPage(result.page)
-        setError(null)
-        setLoading(false)
+        setLoaded({ source, submitted, page: result.page })
+        setFailure(null)
       })
       .catch(cause => {
         if (signal.aborted || isAbortError(cause)) return
         const code = errorCode(cause)
-        setError({ code, display: code === EXTERNAL_RECORDS_ERROR_CODES.responseTooLarge
+        setFailure({ source, submitted, state: 'error', code, display: code === EXTERNAL_RECORDS_ERROR_CODES.responseTooLarge
           ? failureMessage(cause, '单次响应超出 4 MiB 限制，请缩小每页条数或补充筛选条件')
           : errorMessage(cause) })
-        setLoading(false)
       })
     return () => controller.abort()
-  }, [context, providerId, sourceKey, enabled, submitted, onLoginRequired])
+  }, [context, source, submitted, onLoginRequired])
 
   const triggerQuery = useCallback((overrides: Partial<typeof submitted> = {}) => {
     const nextView = 'view' in overrides ? overrides.view : view
@@ -556,8 +559,6 @@ function useProviderRecordList({
     const nextPageSize = overrides.pageSize ?? pageSize
     setPageIndex(nextPageIndex)
     setPageSize(nextPageSize)
-    setLoading(true)
-    setError(null)
     setSubmitted(prev => ({
       view: nextView,
       query: overrides.query ?? query,
@@ -567,7 +568,13 @@ function useProviderRecordList({
     }))
   }, [view, pageSize, query])
 
-  return { views, view, setView, query, setQuery, pageIndex, pageSize, loading, error, page, triggerQuery }
+  return {
+    views, view, setView, query, setQuery, pageIndex, pageSize, loading, triggerQuery,
+    error: rejected?.state === 'error' ? rejected : null,
+    loginSource: rejected?.state === 'login-required' ? rejected.sourceKey : null,
+    page: current?.page,
+    ready: loading || rejected ? null : current,
+  }
 }
 
 function RecordPickerDrawer({
@@ -1189,6 +1196,11 @@ function UnavailableProviderPanel({
   )
 }
 
+type ProjectImportRow = ExternalRecordSummary & {
+  source: { providerId: string; sourceKey: string }
+  identityKey: string
+}
+
 function ProjectImportProviderPanel({
   context,
   input,
@@ -1202,8 +1214,7 @@ function ProjectImportProviderPanel({
   descriptor: ExternalSourceDescriptor
   parentNonce: number
 }) {
-  const [loginSource, setLoginSource] = useState<string | null>(null)
-  const [selectedMap, setSelectedMap] = useState<Record<string, ExternalRecordSummary>>({})
+  const [selection, setSelection] = useState<ProjectImportRow[]>([])
   const [sourceReloadNonce, setSourceReloadNonce] = useState(0)
 
   const { sources, sourcesLoaded, sourcesError, sourceKey, setSourceKey, selectedSource } = useProviderSources(
@@ -1211,38 +1222,43 @@ function ProjectImportProviderPanel({
     providerId,
     parentNonce + sourceReloadNonce,
   )
-  const effectiveLoginSource = loginSource ?? (selectedSource && selectedSource.status !== 'authenticated' ? selectedSource.key : null)
-
-  const handleLoginRequired = useCallback((key: string) => setLoginSource(key), [])
-  const { views, view, setView, query, setQuery, pageIndex, loading, error: listErrorObj, page, triggerQuery } = useProviderRecordList({
+  const handleLoginRequired = useCallback(() => setSelection([]), [])
+  const { views, view, setView, query, setQuery, pageIndex, loading, error: listErrorObj, loginSource, ready, triggerQuery } = useProviderRecordList({
     context,
     providerId,
     descriptor,
     sourceKey,
-    enabled: Boolean(sourcesLoaded && sourceKey && !effectiveLoginSource),
+    enabled: sourcesLoaded && !sourcesError && selectedSource?.status === 'authenticated',
     onLoginRequired: handleLoginRequired,
   })
+  const effectiveLoginSource = loginSource ?? (selectedSource && selectedSource.status !== 'authenticated' ? selectedSource.key : null)
   const listError = listErrorObj?.display ?? ''
+  const page = ready?.page
+  const rows = useMemo<ProjectImportRow[]>(() => ready ? ready.page.items.map(item => ({
+    ...item,
+    source: ready.source,
+    identityKey: JSON.stringify([ready.source.providerId, ready.source.sourceKey, item.key]),
+  })) : [], [ready])
 
   const existingByIdentity = useMemo(
     () => new Map((input.existingSources ?? []).map(item => [item.identityKey, item])),
     [input.existingSources],
   )
 
-  const emitImport = (items: ExternalRecordSummary[]) => {
-    if (!sourceKey || !items.length) return
+  const emitImport = (items: ProjectImportRow[]) => {
+    if (input.readonly || context.signal.aborted || !ready || !items.length) return
+    if (items.some(item => item.source !== ready.source || item.source.providerId !== providerId || item.source.sourceKey !== sourceKey)) return
     const candidates: TaskExternalImportCandidate[] = items.map(item => ({
       title: item.title || item.key,
       externalSource: buildTaskExternalSourceProjection({
-        providerId,
+        ...item.source,
         providerName: descriptor.displayName,
-        sourceKey,
         item,
       }),
     }))
     const intent: TaskExternalRecordsIntent = { type: 'task.external.import', items: candidates }
     context.emitIntent?.(intent)
-    setSelectedMap({})
+    setSelection([])
   }
 
   const facetColumns = useMemo(() => {
@@ -1256,7 +1272,7 @@ function ProjectImportProviderPanel({
     return [...seen.entries()].slice(0, 4).map(([key, label]) => ({ key, label }))
   }, [descriptor.listColumns, page?.items])
 
-  const selectedItems = Object.values(selectedMap)
+  const selectedItems = selection.filter(item => item.source === ready?.source)
 
   return (
     <section
@@ -1283,8 +1299,7 @@ function ProjectImportProviderPanel({
               options={sources.map(item => ({ value: item.key, label: item.name }))}
               onChange={next => {
                 setSourceKey(next)
-                setLoginSource(null)
-                setSelectedMap({})
+                setSelection([])
                 writePreferences(context, providerId, { sourceKey: next })
                 triggerQuery({ pageIndex: 1 })
               }}
@@ -1292,7 +1307,10 @@ function ProjectImportProviderPanel({
           )}
         </Space>
         <Space size={8}>
-          <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => triggerQuery()}>
+          <Button size="small" icon={<ReloadOutlined />} loading={loading} onClick={() => {
+            if (sourcesError || !selectedSource || effectiveLoginSource) setSourceReloadNonce(v => v + 1)
+            triggerQuery()
+          }}>
             刷新
           </Button>
           {!input.readonly && (
@@ -1317,7 +1335,7 @@ function ProjectImportProviderPanel({
           context={context}
           displayName={descriptor.displayName}
           sourceKey={effectiveLoginSource}
-          onRetry={() => { setLoginSource(null); setSourceReloadNonce(v => v + 1); triggerQuery({ pageIndex: 1 }) }}
+          onRetry={() => { setSourceReloadNonce(v => v + 1); triggerQuery({ pageIndex: 1 }) }}
         />
       ) : (
         <>
@@ -1349,29 +1367,21 @@ function ProjectImportProviderPanel({
             <Button onClick={() => triggerQuery({ pageIndex: 1 })}>搜索</Button>
           </Space>
           {listError && <Alert type="error" title={listError} />}
-          <Table<ExternalRecordSummary>
-            rowKey="key"
+          <Table<ProjectImportRow>
+            rowKey="identityKey"
             size="small"
             loading={loading}
             pagination={false}
-            dataSource={page?.items ?? []}
+            dataSource={rows}
             rowSelection={input.readonly ? undefined : {
-              selectedRowKeys: Object.keys(selectedMap),
+              selectedRowKeys: selectedItems.map(item => item.identityKey),
               preserveSelectedRowKeys: true,
               getCheckboxProps: record => ({
-                disabled: existingByIdentity.has(JSON.stringify([providerId, sourceKey, record.key])),
+                disabled: existingByIdentity.has(record.identityKey),
               }),
-              onChange: (keys, rows) => {
-                const next: Record<string, ExternalRecordSummary> = {}
-                const byKey = new Map<string, ExternalRecordSummary>([
-                  ...Object.entries(selectedMap),
-                  ...rows.map(item => [item.key, item] as const),
-                ])
-                for (const key of keys) {
-                  const found = byKey.get(String(key))
-                  if (found) next[found.key] = found
-                }
-                setSelectedMap(next)
+              onChange: keys => {
+                const byIdentity = new Map([...selectedItems, ...rows].map(item => [item.identityKey, item]))
+                setSelection(keys.map(key => byIdentity.get(String(key))).filter(item => item !== undefined))
               },
             }}
             columns={[
@@ -1420,7 +1430,7 @@ function ProjectImportProviderPanel({
                 key: 'action',
                 width: 110,
                 render: (_, record) => {
-                  const existing = existingByIdentity.get(JSON.stringify([providerId, sourceKey, record.key]))
+                  const existing = existingByIdentity.get(record.identityKey)
                   if (existing) {
                     return (
                       <Button

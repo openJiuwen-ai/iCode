@@ -1,5 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import { checkDeliveryImage } from '../../../../../../engineering/release/build/check-image.js'
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
@@ -357,6 +358,9 @@ export async function exportInfraBundle(options: ExportInfraBundleOptions): Prom
     for (const planned of plannedImages) {
       const relativeFile = `images/${planned.role}.tar`
       const destFile = join(stageDir, relativeFile)
+      if (planned.role === 'registry' || planned.role === 'runtime') {
+        await checkDeliveryImage(planned.role, planned.tag, runDocker)
+      }
       await runDocker(['save', '-o', destFile, planned.tag])
       const digest = await hashAndStatFile(destFile)
       if (digest.size < 1) {

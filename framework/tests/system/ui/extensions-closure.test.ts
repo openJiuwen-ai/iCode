@@ -64,7 +64,7 @@ flowTest('H5, MiniApp and Agent Tool Providers reach inventory and trace through
   })
   await observed.checkpoint('inventory', async (checkpoint: Assertions) => {
   const keys = await ensureDemoReleaseKeys(join(root, 'private.pem'), join(root, 'public.pem'))
-  const teams = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir: join(root, 'releases') })
+  const teams = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir: join(root, 'releases') })
   const source = await startCustomExtensionSampleSource({ privateKey: keys.privateKey, dataDir: join(root, 'source') })
   const post = <T>(path: string, body: unknown, bearer?: string) => requestJson<T>(`${teams.url}${path}`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) }, body: JSON.stringify(body),

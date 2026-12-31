@@ -30,7 +30,38 @@ async function buildSnapshot(directory: string): Promise<Record<string, string>>
 for (const independent of [true, false]) {
 flowTest(independent
   ? 'component publication archives every packaged default client plugin independently of Core'
-  : 'automatic component publication passes the delivery version to client-configuration', { category: 'business', timeout: 180_000 }, async flow => {
+  : 'automatic component publication passes the delivery version to client-configuration', {
+  category: 'business',
+  caseId: independent ? 'dlv-rel-default-plugin-independent' : 'dlv-rel-default-plugin-bundled',
+  quality: independent
+    ? {
+        title: '默认客户端插件独立版本打包与归档发布',
+        summary: '验证默认客户端插件以独立于 Core 的版本号构建、组装归档并与 SHA-256 制品内容一致。',
+        domainKey: 'eng-release',
+        relatedDomainKeys: ['plat-framework-shared', 'plat-client'],
+        flowRefs: [{ flowKey: 'product-release-delivery', stepKey: 'package-prepare' }],
+        actors: ['system'],
+        steps: [
+          '以独立版本构建全部组件与插件并执行仅组装发布',
+          '核验每个已发布组件 manifest 与 sha256 归档字节一致',
+          '验证 client-configuration 保留独立版本并进入默认客户端插件清单',
+        ],
+      }
+    : {
+        title: '自动组装发布向默认客户端插件透传交付版本',
+        summary: '验证未提前分步构建时，publish-release 自动将交付版本透传至默认插件并完成完整制品归档。',
+        domainKey: 'eng-release',
+        relatedDomainKeys: ['plat-framework-shared', 'plat-client'],
+        flowRefs: [{ flowKey: 'product-release-delivery', stepKey: 'package-prepare' }],
+        actors: ['system'],
+        steps: [
+          '直接调用 publish-release 触发自动构建与组装发布',
+          '核验 client-configuration 继承交付版本并写入默认客户端插件归档',
+          '验证 Core 归档文件集合完整且共享 dist 目录未被污染',
+        ],
+      },
+  timeout: 180_000,
+}, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-default-publication-'))
   const traced = processTrace(flow, root, { name: 'release.publish.batch', terminal: 'ok', checkpoints: {
     published: { event: 'release.publish.completed', attributes: { mode: 'batch' } },
@@ -43,7 +74,7 @@ flowTest(independent
   const checkpoint: Assertions = assert
   try {
     await mkdir(workspace)
-    const basePaths = ['.agents', 'business', 'framework', 'operations', 'observability', 'engineering', 'console', 'packages', 'package.json', 'tsconfig.json', 'LICENSE', 'NOTICE']
+    const basePaths = ['.agents', 'business', 'framework', 'operations', 'observability', 'engineering', 'console', 'packages', 'package.json', 'package-lock.json', 'tsconfig.json', 'LICENSE', 'NOTICE']
     const baseRoots = new Set(basePaths)
     const releaseInventory = JSON.parse(await readFile('engineering/release/release-components.json', 'utf8')) as {
       components: Record<string, { buildInputs?: string[]; sourceRoots?: string[] }>
@@ -127,7 +158,7 @@ flowTest(independent
     checkpoint.ok(defaults.includes('client-configuration'), 'client configuration is published and archived as an actual default')
     checkpoint.ok(defaults.length > 0, 'published actual packaged defaults')
     const core = JSON.parse(await readFile(join(root, 'releases/client-core', version, 'artifact.json'), 'utf8'))
-    checkpoint.deepEqual(Object.keys(core.files).sort(), ['core/index.js', 'core/plugin-worker.js', 'core/pnpm.mjs', 'core/windows-usage.exe'])
+    checkpoint.deepEqual(Object.keys(core.files).sort(), ['core/index.js', 'core/plugin-worker.js', 'core/windows-usage.exe'])
   } finally {
     await rm(root, { recursive: true, force: true })
     checkpoint.deepEqual(await buildSnapshot(resolve('dist')), originalBuild, 'publication must preserve shared build bytes and CI receipts')

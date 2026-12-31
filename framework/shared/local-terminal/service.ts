@@ -12,7 +12,6 @@ import { launchCliTerminal, checkedUnsetEnvironment } from './launch.js'
 import { resolveClientEnvironment } from './windows-environment.js'
 import { remoteLaunchEnvironment } from './remote-tools.js'
 import type { AgentInvocation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter'
-import { headlessLinuxLaunchMessage } from '@icode-teams/plugin-sdk/foundation/agent-runtime/linux-guidance'
 import { getActiveRemoteDesktop, type RemoteDesktopCapabilities } from '../plugin-contracts/remote-delegation.js'
 
 async function terminalDiscoveryEnvironment(
@@ -207,7 +206,7 @@ export async function startLocalTerminal(invocation: AgentInvocation, options: {
     const environment = [...unset.map(key => `-u ${key}`), ...assignments]
     return guide(
       platform === 'linux'
-        ? headlessLinuxLaunchMessage(context.hostname, context.user, options.toolName)
+        ? `当前 Linux 环境无桌面终端，暂不支持自动拉起窗口。请在 ${context.hostname} 上以 ${context.user} 主动启动 ${options.toolName?.trim() || 'iCode'}（或运行以下命令），用自然语言完成任务查询、创建、工作、状态同步及 Teams 配置管理。`
         : `请在 ${context.hostname} 上以 ${context.user} 打开终端运行以下命令。`,
       `cd ${quote(options.cwd)} && ${environment.length ? 'env ' + environment.join(' ') + ' ' : ''}${[invocation.command, ...invocation.args].map(quote).join(' ')}`,
     )

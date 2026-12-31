@@ -6,7 +6,7 @@ import { UI_REGION_PROBE_API_VERSION, type UiMountContext } from '@icode-teams/p
 import type { UiExtensionsDeclaration, UiPluginConfig } from '@icode-teams/plugin-sdk/ui/state'
 import { accountIdentityState } from '@icode-teams/plugin-sdk/foundation/identity'
 import { teamSelectionState } from '@icode-teams/plugin-sdk/foundation/team-groups'
-import { collaborationAssistantPage } from '@icode-teams/plugin-sdk/foundation/assistant'
+import { collaborationAssistantPage } from '@icode-teams/internal-collab-ui/assistant-pages'
 import { projectSelectionState } from '@icode-teams/plugin-sdk/foundation/workspace'
 import { taskAssistantContributions, taskConfigurationAssistantPage } from '../../assistant-contributions.js'
 import { mountAssistantTaskConfiguration, taskConfigurationPage } from './assistant-configuration.js'

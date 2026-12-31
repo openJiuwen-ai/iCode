@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { utimes, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { assembleBootstrapApp } from './assemble-bootstrap.js'
-import { create as createTar } from 'tar'
+import { createTarArchive as createTar } from '../../framework/shared/archive/safe-tar.js'
 
 const [, , distRoot, appRoot, expectedVersion, ...archives] = process.argv
 if (!distRoot || !appRoot) throw new Error('usage: assemble-bootstrap DIST_ROOT APP_ROOT [VERSION [ARCHIVE ...]]')

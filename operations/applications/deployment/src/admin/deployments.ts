@@ -82,6 +82,8 @@ export function createAdminDeploymentService(capabilities: {
     withdraw: (id: string, actor: AdminActor) => deployments.withdraw(id, actor.userId, actor),
     reconcileError: (id: string, targetNodeId: string, preparationId: string, reason: string, actor: AdminActor) =>
       deployments.reconcileError(id, targetNodeId, preparationId, reason, actor),
+    reconcileLegacyClient: (nodeId: string, reason: string, actor: AdminActor) =>
+      deployments.reconcileLegacyClient(nodeId, reason, actor),
     wake: () => deployments.wake(),
     schedule: () => deployments.schedule(),
   }

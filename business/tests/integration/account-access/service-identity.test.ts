@@ -188,7 +188,7 @@ flowTest('signed identity plugin authorizes direct Service calls and restores se
     const groupsArtifact = join(root, 'team-groups.json')
     await packTeamGroupsService('2.0.4', groupsArtifact)
     await install('team-groups-server', '2.0.4', await readFile(groupsArtifact))
-    const control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'isolated-control.json'), businessUrl: app.url, businessToken: options.token, agentToken: 'test-agent-token' })
+    const control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'isolated-control.json'), businessUrl: app.url, businessToken: options.token, agentToken: 'test-agent-token' })
     try {
       const admin = await (await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'reviewer', password: 'review-password' }) })).json()
       const deviceCredential = 'd'.repeat(43)
@@ -309,7 +309,7 @@ flowTest('missing group snapshots remain distinct from live Service and availabl
   const fixture = await singleAccountFixture()
   const service = await createBusinessHost({ dataDir: join(root, 'service'), token: 'management', callToken: 'business', pg: fixture.pg, controlUrl: `http://127.0.0.1:${(collector.address() as { port: number }).port}` })
   const client = new RemoteBusinessHost(service.url, 'management')
-  const control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), businessUrl: service.url, businessToken: 'management', agentToken: 'reader' })
+  const control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), businessUrl: service.url, businessToken: 'management', agentToken: 'reader' })
   try {
     const artifact = join(root, 'account.json')
     await packAccountService('3.1.4', artifact)
@@ -422,7 +422,7 @@ flowTest('Service startup and HTTP capabilities keep management credentials sepa
     let app!: Awaited<ReturnType<typeof createBusinessHost>>
     await observedOperation(flow, () => records, { name: 'service.host.start', componentId: 'teams-business-host', terminal: 'ok', event: 'service.host.listening' }, async (assert: Assertions) => {
       await assert.rejects(stat(dataDir), { code: 'ENOENT' })
-      await assert.rejects(createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), businessUrl: 'http://127.0.0.1:1' }), /management token is required/)
+      await assert.rejects(createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), businessUrl: 'http://127.0.0.1:1' }), /management token is required/)
       await assert.rejects(readFile(join(root, 'control.json')), { code: 'ENOENT' })
       const before = records.length
       app = await createBusinessHost({ dataDir, token: 'management-canary', callToken: 'business-canary', pg: testPgOptions(), controlUrl })

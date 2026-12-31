@@ -51,7 +51,7 @@ export async function coordinatedFixture(flow: Flow, options: {
       return remote
     }
     const controlRecords: TelemetryRecord[] = []
-    const controlOptions = { environmentPlugins: { defaults: [], disabled: [], config: {} }, port: 0, dataFile: join(root, 'control.json'), releaseDir: releaseRoot, businessToken: 'management', baselineComponents: [], deploymentPrepareTimeoutMs: 0, offlineAfterMs, observationEnabled: true,
+    const controlOptions = { environmentPlugins: { disabled: [], config: {} }, port: 0, dataFile: join(root, 'control.json'), releaseDir: releaseRoot, businessToken: 'management', baselineComponents: [], deploymentPrepareTimeoutMs: 0, offlineAfterMs, observationEnabled: true,
       recordTelemetry: (record: TelemetryRecord) => controlRecords.push(record), ...archive.options,
       ...(beforeArtifactRead ? { localReleaseSource: {
         catalog: async () => {

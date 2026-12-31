@@ -13,10 +13,12 @@ export default async function* report(source) {
   const evidence = output ? JSON.parse(readFileSync(output, 'utf8')) : undefined;
   const files = new Map();
   const normalize = file => relative(realpathSync(process.cwd()), realpathSync(file)).replaceAll('\\', '/');
+  const focusedFile = evidence?.focusedFile && normalize(evidence.focusedFile);
+  let focusedPassed = 0;
   const save = () => {
     if (!output) return;
     evidence.files = [...files.values()];
-    writeFileSync(`${output}.tmp`, JSON.stringify(evidence, null, 2));
+    writeFileSync(`${output}.tmp`, JSON.stringify(evidence, null, 2), { flush: true });
     renameSync(`${output}.tmp`, output);
   };
   for await (const event of source) {
@@ -65,20 +67,32 @@ export default async function* report(source) {
       const record = files.get(file);
       if (event.type === 'test:dequeue') record.started = true;
       if (event.type === 'test:pass' || event.type === 'test:fail') {
+        if (file === focusedFile && !record.counts && event.type === 'test:pass' && data.details.type === 'test' && !data.skip && !data.todo) {
+          focusedPassed++;
+        }
         record.scenarios.push({ name: data.name, line: data.line, column: data.column,
           nesting: data.nesting, status: data.skip ? 'skipped' : data.todo ? 'todo' : event.type === 'test:pass' ? 'passed' : 'failed',
-          durationMs: data.details.duration_ms, ...(classified ? { category: classified.category, contract: classified.status, ...(typeof classified.timeoutMs === 'number' ? { timeoutMs: classified.timeoutMs } : {}), ...(classified.audit ? { traceAudit: classified.audit } : {}), ...(classified.reason ? { reason: classified.reason } : {}) } : {}) });
+          durationMs: data.details.duration_ms, ...(classified ? { category: classified.category, contract: classified.status, ...(classified.caseId ? { caseId: classified.caseId } : {}), ...(typeof classified.timeoutMs === 'number' ? { timeoutMs: classified.timeoutMs } : {}), ...(classified.audit ? { traceAudit: classified.audit } : {}), ...(classified.reason ? { reason: classified.reason } : {}) } : {}) });
       }
       if (event.type === 'test:summary') {
         const c = data.counts;
         record.counts = c;
         record.durationMs = data.duration_ms;
-        record.complete = !evidence.filtered && c.tests > 0 && c.skipped === 0 && c.todo === 0 && c.cancelled === 0;
+        record.complete = !evidence.filtered && c.tests > 0 && c.skipped === 0 && c.todo === 0 && c.cancelled === 0
+          && (file !== focusedFile || !data.success || focusedPassed > 0);
         record.status = !data.success || c.failed > 0 ? 'failed' : record.complete ? 'passed' : 'incomplete';
         save();
       }
     }
     if (event.type === 'test:summary' && !data.file) {
+      const focused = files.get(focusedFile);
+      const counts = focused?.counts;
+      if (data.success && counts && focused.status !== 'failed' && counts.cancelled === 0 && counts.passed >= focusedPassed) {
+        evidence.focusedPassed = focusedPassed;
+      }
+      if (focused && !counts?.tests) {
+        focused.scenarios = focused.scenarios.filter(scenario => scenario.status !== 'passed');
+      }
       evidence.streamComplete = true;
       evidence.durationMs = data.duration_ms;
       save();

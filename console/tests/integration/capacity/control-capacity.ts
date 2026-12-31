@@ -66,7 +66,7 @@ await new Promise<void>((resolve, reject) => relay.listen(0, '127.0.0.1', resolv
 const relayUrl = `http://127.0.0.1:${(relay.address() as { port: number }).port}`
 const root = await mkdtemp(join(tmpdir(), 'icode-control-capacity-'))
 const dataFile = join(root, 'control.json')
-let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, observationEnabled: observationMode !== 'off', dataFile, releaseDir: join(root, 'releases'), businessToken })
+let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, observationEnabled: observationMode !== 'off', dataFile, releaseDir: join(root, 'releases'), businessToken })
 const post = async (path: string, body: unknown, token?: string) => {
   const response = await fetch(`${app.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) })
   assert.ok(response.ok, `${path}: ${response.status}`)
@@ -121,7 +121,7 @@ try {
   gcObserver.observe({ entryTypes: ['gc'] })
   const delay = monitorEventLoopDelay({ resolution: 10 }); delay.enable()
   const started = performance.now()
-  app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, observationEnabled: observationMode !== 'off', dataFile, releaseDir: join(root, 'releases'), businessToken, ...(remote ? { businessRuntime: remote } : {}) })
+  app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, observationEnabled: observationMode !== 'off', dataFile, releaseDir: join(root, 'releases'), businessToken, ...(remote ? { businessRuntime: remote } : {}) })
   const recoveryMs = performance.now() - started
   if (observationMode === 'fault') await mkdir(`${dataFile}.telemetry-index.json.tmp`)
   if (service && observationMode !== 'off') { const port = Number(new URL(service.url).port); await service.close(); service = await createBusinessHost({ observationEnabled: observationMode !== 'off', dataDir: join(root, 'service'), port, token: businessToken, callToken: 'isolated-business-call', pg: testPgOptions(), controlUrl: app.url }) }
@@ -210,7 +210,7 @@ try {
   const used = process.cpuUsage(cpu)
   await app.close()
   const committedRecoveryStarted = performance.now()
-  app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, observationEnabled: observationMode !== 'off', dataFile, releaseDir: join(root, 'releases'), businessToken })
+  app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, observationEnabled: observationMode !== 'off', dataFile, releaseDir: join(root, 'releases'), businessToken })
   const committedRecoveryMs = performance.now() - committedRecoveryStarted
   const persisted = JSON.parse(await readFile(dataFile, 'utf8'))
   const history = JSON.parse(await readFile(`${dataFile}.operations.${persisted.operationSnapshot.slot}.json`, 'utf8'))

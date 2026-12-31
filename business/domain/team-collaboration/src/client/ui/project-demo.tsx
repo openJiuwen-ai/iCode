@@ -13,20 +13,20 @@ import {
   Section,
 } from "@icode-teams/plugin-sdk/ui/workspace";
 import {
-  isTaskDraftIntent,
-  type IntakeDemoInput,
+  isRecord,
   type ProjectPage,
 } from "@icode-teams/plugin-sdk/ui/workspace";
+import {
+  isTaskDraftIntent,
+  isWorkspaceInput,
+  workKey,
+  type DemoWorkContext,
+  type IntakeDemoInput,
+} from "./demo-contract.js";
 import { DeliveryDemo } from "./project-delivery.js";
 import { ReleaseDemo } from "./project-release.js";
 import { demoSessions } from "./project-demo-state.js";
 
-import {
-  isRecord,
-  isWorkspaceInput,
-  workKey,
-  type DemoWorkContext,
-} from "@icode-teams/plugin-sdk/ui/workspace";
 import { nodeNames, taskNodes } from "./project-demo-state.js";
 
 function CollaborationDemo({ context }: { context: UiMountContext }) {

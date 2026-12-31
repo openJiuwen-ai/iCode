@@ -18,7 +18,7 @@ import { packAgentAdapterCodex } from '../../../domain/agent-adapter-codex/pack.
 import { packAgentAdapterPi } from '../../../domain/agent-adapter-pi/pack.js'
 import { createPiProjectSession, locatePiSessionFile, piSessionsRoot, readPiSessionHeader } from '../../../domain/agent-adapter-pi/src/client/session-locator.js'
 import { checkedAdapterDescription } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter'
-import { AgentAdapterRegistry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
+import { AgentAdapterRegistry } from '../../../foundation/agent-execution/contracts/adapter-registry.js'
 import type { CallClientPlugin } from '../../../../framework/shared/plugin-contracts/calls.js'
 import { packAgentAdapterOpenCode } from '../../../domain/agent-adapter-opencode/pack.js'
 import { packAgentAdapterDsh } from '../../../domain/agent-adapter-dsh/pack.js'

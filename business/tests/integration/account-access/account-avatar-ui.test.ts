@@ -11,15 +11,20 @@ const avatarBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAA
 caseTest('the account page shows the sidebar-matching default avatar and switches to an uploaded one through the JSON channel', { category: 'unit', reason: 'Real browser exercises the account avatar UI: default letter circle, compressed upload command, display refresh and the local sidebar cache against a controlled backend.', timeout: 60_000 }, async () => {
   let uploaded = false
   const uploads: Array<{ bytesBase64: string; contentType: string }> = []
-  const source = await build({ stdin: { contents: `import { mount } from './business/foundation/account-access/src/client/ui/index.ts'; import { browserObservation } from './observability/telemetry/src/adapters/browser/telemetry.ts'; mount(document.querySelector('main'), { observation: browserObservation, signal: new AbortController().signal, setDirty() {}, reportError() {}, contributionId: 'fixture', preview: false })`, resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'browser', define: { BUNDLE_VERSION: '"fixture"' } })
+  const identity = { contractVersion: 1, subject: 'fixture-user-id', serviceBindingId: 'sha256:' + 'a'.repeat(64) }
+  const source = await build({ stdin: { contents: `import { mount } from './business/foundation/account-access/src/client/ui/index.ts'; import { browserObservation } from './observability/telemetry/src/adapters/browser/telemetry.ts'; mount(document.querySelector('main'), { observation: browserObservation, state: { async request() {}, read() { return { status: 'ready', value: { identity: ${JSON.stringify(identity)}, identityRevision: '1' } } } }, signal: new AbortController().signal, setDirty() {}, reportError() {}, contributionId: 'fixture', preview: false })`, resolveDir: process.cwd() }, bundle: true, write: false, format: 'esm', platform: 'browser', define: { BUNDLE_VERSION: '"fixture"' } })
   const server = createServer(async (request, response) => {
     if (request.url === '/app.js') { response.setHeader('content-type', 'text/javascript'); response.end(source.outputFiles[0]!.text); return }
-    if (request.url === '/api/bundles/account-access/call') {
+    if (request.url === '/api/bundles/account-access/call' || request.url === '/api/bundles/account-access/call-bound') {
       let text = ''
       for await (const chunk of request) text += chunk
       const command = JSON.parse(text) as { action: string; bytesBase64?: string; contentType?: string }
       response.setHeader('content-type', 'application/json')
+      if (command.action === 'request-identity') { response.end(JSON.stringify({ result: identity })); return }
+      if (command.action === 'status') { response.end(JSON.stringify({ result: { account: { username: 'fixture-user', userId: identity.subject } } })); return }
       if (command.action === 'login-methods') { response.end(JSON.stringify({ result: [{ id: 'local', kind: 'local', name: '账号密码登录' }] })); return }
+      assert.equal(request.url, '/api/bundles/account-access/call-bound')
+      assert.deepEqual(JSON.parse(String(request.headers['x-icode-expected-identity'])), identity)
       if (command.action === 'avatar-upload') {
         uploads.push({ bytesBase64: command.bytesBase64 ?? '', contentType: command.contentType ?? '' })
         uploaded = true
@@ -31,7 +36,7 @@ caseTest('the account page shows the sidebar-matching default avatar and switche
       if (command.action === 'profile-get') {
         response.end(JSON.stringify({ result: { userId: 'fixture-user-id', username: 'fixture-user' } })); return
       }
-      response.end(JSON.stringify({ result: { account: uploaded ? { username: 'fixture-user' } : { username: 'fixture-user' } } })); return
+      response.writeHead(400).end('{"error":"unexpected action"}'); return
     }
     response.setHeader('content-type', 'text/html'); response.end('<main></main><script type="module" src="/app.js"></script>')
   })

@@ -5,7 +5,7 @@ import {
   workKey,
   type DemoWorkspaceInput,
   type DemoWorkContext,
-} from "@icode-teams/plugin-sdk/ui/workspace";
+} from "./demo-contract.js";
 import {
   releaseFeatures,
   selectReleaseTarget,

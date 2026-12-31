@@ -40,7 +40,7 @@ caseTest('MAIN client switches permit compatible maintenance without completing 
   const history = [...f.releases, old.release, oldServer, provider, extra]
   const current = { nodes: [node], deployments: [execution], deploymentPreviews: [] as StoredDeploymentPreview[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
   const state = { current, withStore: async <T>(work: () => Promise<T>) => work(), save: async () => {} }
-  const make = () => createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state, dataDir: root, prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now,
+  const make = () => createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state, dataDir: root, prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now,
     observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false, mainInstance: true,
     mainClientAdmission: async () => ({ candidate: selected, accepted: true, validationNodeIds: [] }), executionReleases: async () => history,
     executionCandidates: async () => [selected, target], catalog: async () => ({ candidate: selected, revision: 'f'.repeat(64), releases: selected.components.map(item => item.release), baselineReleases: history }),
@@ -145,7 +145,7 @@ async function serverMaintenanceFixture(crossEnd = false, exactHistory = false) 
   const services: ComponentState[] = f.baselines[0]!.components.map(item => ({ id: item.release.componentId, version: item.release.version,
     type: item.release.type!, health: 'healthy', installation: item.installation }))
   const state = { current, withStore: async <T>(work: () => Promise<T>) => work(), save: async () => {} }
-  const make = () => createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state, dataDir: root,
+  const make = () => createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state, dataDir: root,
     prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now, observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false, mainInstance: true,
     mainClientAdmission: async () => ({ candidate: selected, accepted: false, validationNodeIds: ['validation'] }), executionReleases: async releases => {
       requested.push(structuredClone(releases ?? []))
@@ -249,7 +249,7 @@ caseTest('manual MAIN clients retain their frozen targets across compatible Serv
   const current = { nodes, deployments: executions, deploymentPreviews: [] as StoredDeploymentPreview[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
   const state = { current, withStore: async <T>(work: () => Promise<T>) => work(), save: async () => {} }
   const history = [...f.releases, oldCore.release, provider, auxiliary]
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state, dataDir: root, prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now,
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state, dataDir: root, prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now,
     observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false, mainInstance: true,
     mainClientAdmission: async () => ({ candidate: selected, accepted, validationNodeIds: [] }), executionReleases: async () => history,
     catalog: async () => ({ candidate: selected, revision: 'f'.repeat(64), releases: selected.components.map(item => item.release), baselineReleases: history }),
@@ -310,7 +310,7 @@ caseTest('MAIN client preparation fencing persists and queued client waits do no
     lastSeenAt: new Date().toISOString(), health: 'healthy' as const, components: [] as ComponentState[] }], deployments: [] as StoredDeploymentExecution[],
     deploymentPreviews: [] as StoredDeploymentPreview[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
   const state = { current, withStore: async <T>(work: () => Promise<T>) => work(), save: async () => {} }
-  const make = () => createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state, dataDir: root, prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now,
+  const make = () => createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state, dataDir: root, prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now,
     observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false, mainInstance: true,
     mainClientAdmission: async () => ({ candidate: selected, accepted: false, validationNodeIds: ['client'] }), executionReleases: async () => [a, b],
     catalog: async () => ({ candidate: selected, revision: 'f'.repeat(64), releases: [a, b], baselineReleases: [a, b] }), serverComponents: async () => [],
@@ -367,7 +367,7 @@ caseTest('MAIN fixed validation clients prepare and execute before acceptance wh
   const state = { current, withStore: async <T>(work: () => Promise<T>) => work(), save: async () => {} }
   const services: ComponentState[] = f.baselines[0]!.components.map(item => ({ id: item.release.componentId, version: item.release.version,
     type: item.release.type!, health: 'healthy', installation: item.installation }))
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state, dataDir: root, prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now,
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state, dataDir: root, prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now,
     observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false, mainInstance: true,
     mainClientAdmission: async () => ({ candidate: selected, accepted, validationNodeIds }), executionReleases: async () => [...f.releases, old.release],
     catalog: async () => ({ candidate: selected, revision: 'f'.repeat(64), releases: f.releases, baselineReleases: [...f.releases, old.release] }),
@@ -416,7 +416,7 @@ caseTest('MAIN batch upgrades clients without old artifact proof and queues only
   const state = { current, withStore: async <T>(work: () => Promise<T>) => work(), readStore: async <T>(work: () => Promise<T>) => work(), save: async () => {} }
   const history = [...f.releases, core.release, nextCore]
   let archivedMain = false, candidateEligible = true
-  const makeController = () => createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state, dataDir: root, prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now, observe: telemetry.observe,
+  const makeController = () => createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state, dataDir: root, prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now, observe: telemetry.observe,
     runAdvance: async () => {}, allowAutoConfirmCore: false, mainInstance: true,
     ...(archivedMain ? { mainValidationNodeIds: ['dedicated'] } : { mainClientAdmission: async () => ({ candidate: selected, accepted: true, validationNodeIds: ['dedicated'] }) }),
     executionCandidates: async () => candidateEligible ? [selected, f.c] : [f.c],
@@ -506,7 +506,7 @@ caseTest('MAIN server no-op completes with unrelated client isolation while sele
   for (const host of oldExecution.hosts) host.phase = host.nodeId === 'server' ? 'completed' : 'switching'
   current.deployments.push(oldExecution)
   const state = { current, withStore: async <T>(work: () => Promise<T>) => work(), save: async () => {} }
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state, dataDir: root, prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now,
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state, dataDir: root, prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now,
     observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false, mainInstance: true,
     mainClientAdmission: async () => ({ candidate: f.c, accepted: false, validationNodeIds: ['dedicated'] }),
     executionReleases: async references => { if (references?.some(item => item.componentId === 'client-core')) throw new Error('retained client registry unavailable'); return f.releases },

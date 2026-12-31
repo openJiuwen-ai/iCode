@@ -9,7 +9,7 @@ import { bad, change, checkExpected, contributor, currentNodes, isTaskManager, l
 import { taskRestartSelection, requireTaskAnalysisFlow, checkedTaskFlow, type DeliverableWaiver, type TaskNodeProjection, type TaskPolicySnapshot } from '../../contracts/task-kernel.js'
 import { canonical, completionChecks, isAdditive, loadFlow, normalizeFlow, requireDownstreamImpact, requireExplicitRichFields } from './task-kernel-flow.js'
 import { verifyDeliverablesForCompletion } from './task-kernel-handoff.js'
-import { assessApplicability, readyProof } from './task-kernel-applicability.js'
+import { assessApplicability, readyProof, requireDecidedApplicability } from './task-kernel-applicability.js'
 import type { PreparedTemplate } from './task-kernel-template.js'
 import { hasTaskExecutionRecords, type PreparedTypeChange } from './task-kernel-type.js'
 
@@ -61,6 +61,7 @@ async function recomputeCompletion(tx: Tx, task: TaskRow, subject: string, trigg
   const required=nodes.filter(node=>node.required)
   if (!required.length) return bad(422,'conditions-unmet','flow must contain at least one required node')
   if (required.every(node=>(node.state==='completed' || node.state==='not-applicable') && node.decision_id)) {
+    for (const node of required) await requireDecidedApplicability(tx,task,node)
     const requirement=(await runSql<{body:{goal?:unknown;completionCriteria?:unknown}}>(tx, `SELECT body FROM ${tableName(tx,'task_kernel_versions')} WHERE task_id=$1 AND kind='requirement' AND revision=$2`, [task.id,task.requirement_revision])).rows[0]?.body
     if (typeof requirement?.goal !== 'string' || !requirement.goal.trim() || typeof requirement.completionCriteria !== 'string' || !requirement.completionCriteria.trim()) return bad(422,'conditions-unmet','task goal and completion criteria must be specified before completion')
     const policy = (await runSql<{body:{configuration?:unknown}}>(tx, `SELECT body FROM ${tableName(tx,'task_kernel_versions')} WHERE task_id=$1 AND kind='policy' AND revision=$2`, [task.id, task.policy_revision])).rows[0]?.body

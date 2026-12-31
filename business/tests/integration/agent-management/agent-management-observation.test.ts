@@ -110,7 +110,7 @@ caseTest('Agent Provider optional observation preserves results, errors and proc
 caseTest('packaged Provider actions reach Control read-only operation evidence through Core', { category: 'trace-contract', reason: 'Exercises telemetry transport, correlation or failure isolation itself; evidence may deliberately be absent.',  skip: process.platform === 'win32', timeout: 20_000 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'icode-provider-control-'))
   const restore = await fixture(root)
-  const control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), agentToken: 'provider-agent' })
+  const control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), agentToken: 'provider-agent' })
   let core: Awaited<ReturnType<typeof startCore>> | undefined
   try {
     const post = <T>(path: string, body: unknown, credential?: string) => requestJson<T>(`${control.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...(credential ? { authorization: `Bearer ${credential}` } : {}) }, body: JSON.stringify(body) })

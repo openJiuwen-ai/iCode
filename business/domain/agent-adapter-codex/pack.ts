@@ -13,7 +13,7 @@ export async function packAgentAdapterCodex(version: string, artifactFile: strin
   manifest.version = version
   const node = await build({
     ...clientPluginNodeBuildOptions,
-    entryPoints: { business: `${root}/src/client/index.ts`, contract: `${root}/../../../packages/plugin-sdk/src/foundation/agent-runtime/protocol-contract.ts` },
+    entryPoints: { business: `${root}/src/client/index.ts`, contract: `${root}/src/shared/protocol-contract.ts` },
     outdir: 'bundle', bundle: true, write: false, format: 'esm', platform: 'node', target: 'node22', mainFields: ['module', 'main'],
     define: { BUNDLE_VERSION: JSON.stringify(version) },
     banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },

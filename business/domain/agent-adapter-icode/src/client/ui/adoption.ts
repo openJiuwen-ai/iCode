@@ -1,11 +1,11 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { showRemoteDiagnostics } from '@icode-teams/plugin-sdk/ui/agent'
+import { showRemoteDiagnostics } from '@icode-teams/internal-agent-adapter-ui'
 import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
-import { createFeedback } from '@icode-teams/plugin-sdk/ui/agent'
+import { createFeedback } from '@icode-teams/internal-agent-adapter-ui'
 import { ui, type ObservedUiMountContext } from '@icode-teams/plugin-sdk/ui'
-import { confirmAttachment, readAttachments, isAttached, type AttachmentState } from '@icode-teams/plugin-sdk/ui/agent'
-import type { AgentUiAdapterContext } from '@icode-teams/plugin-sdk/ui/agent'
+import { confirmAttachment, readAttachments, isAttached, type AttachmentState } from '@icode-teams/internal-agent-adapter-ui'
+import type { AgentUiAdapterContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/ui-contract'
 import { upgradeBlocked, upgradeRunning, type ChrysRuntimeStatus } from '../../shared/chrys.js'
 import { mount as mountLifecycle } from './lifecycle.js'
 import { mountExistingInstallations, isIcodeInstanceAttached } from './adoption-existing.js'

@@ -31,7 +31,7 @@
       ],
       "discovers": [
         {
-          "id": "teams-assistant.capabilities",
+          "id": "host.assistant.capabilities",
           "version": 1
         }
       ]

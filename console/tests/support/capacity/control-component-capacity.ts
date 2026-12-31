@@ -32,7 +32,7 @@ export async function controlComponentCapacity(flow: Flow, observationMode: 'off
   let service = await createBusinessHost(serviceOptions)
   const servicePort = Number(new URL(service.url).port)
   const options = { dataFile, releaseDir: join(root, 'releases'), businessToken: 'management', baselineComponents: [], deploymentPrepareTimeoutMs: 0, offlineAfterMs: 1, ...archive.options }
-  let control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, ...options, businessRuntime: new RemoteBusinessHost(service.url, 'management', undefined, [], observationMode !== 'off') })
+  let control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, ...options, businessRuntime: new RemoteBusinessHost(service.url, 'management', undefined, [], observationMode !== 'off') })
   const http = controlFlow(flow, () => control)
   let token = '', calls = 0, active = 0, peak = 0
   let releaseExecution!: () => void, enteredExecution!: () => void
@@ -74,7 +74,7 @@ export async function controlComponentCapacity(flow: Flow, observationMode: 'off
       calls++; active++; peak = Math.max(peak, active)
       try { if (calls === 1) { enteredExecution(); await gate } return await execute(id) } finally { active-- }
     }
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, ...options, businessRuntime: remote })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, ...options, businessRuntime: remote })
     const controlPort = Number(new URL(control.url).port)
     if (observationMode === 'fault') await mkdir(`${dataFile}.telemetry-index.json.tmp`)
     await service.close(); service = await createBusinessHost({ ...serviceOptions, port: servicePort, ...(observationMode !== 'off' ? { controlUrl: control.url } : {}) })
@@ -185,7 +185,7 @@ export async function controlComponentCapacity(flow: Flow, observationMode: 'off
     })
     await control.close()
     const recoveryStart = performance.now()
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, ...options, port: controlPort, businessRuntime: new RemoteBusinessHost(service.url, 'management', undefined, [], observationMode !== 'off') })
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, ...options, port: controlPort, businessRuntime: new RemoteBusinessHost(service.url, 'management', undefined, [], observationMode !== 'off') })
     const recoveryMs = performance.now() - recoveryStart
     for (const preview of previews) await post(`/api/deployments/${preview.id}/start`, {})
     await http.request('/api/deployments', { headers: { authorization: `Bearer ${token}` } }, { status: 200, event: 'control.deployment.snapshot' }, async (assert: Assertions, response) => {

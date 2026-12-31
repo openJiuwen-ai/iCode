@@ -3,7 +3,7 @@
 import { join } from 'node:path'
 import { realpath } from 'node:fs/promises'
 import type { HookWriterDescription, HookWriterEntriesRequest, HookWriterReading, HookWriterTarget } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-contract'
-import { icodeHookEvents, parseIcodeHooks, patchIcodeHook, type HookRecord } from '@icode-teams/internal-agent-domain/icode-hooks'
+import { hookAction, icodeHookEvents, parseIcodeHooks, patchIcodeHook, type HookRecord } from '@icode-teams/internal-agent-domain/icode-hooks'
 import { checkedDirectory, readBoundedFile } from '@icode-teams/plugin-sdk/node/configuration-files'
 
 export interface ChrysHookBinding { entry: string; target: string; configRoot: string; version: string; runtimeBindingDigest?: string }
@@ -100,10 +100,16 @@ export function selectedChrysHookBinding(status: unknown): ChrysHookBinding | un
 }
 
 const capabilities = (): HookWriterDescription['capabilities'] => ({
-  list: true, register: true, update: true, setEnabled: true, remove: true,
+  list: true, register: true, update: true, setEnabled: true, remove: true, editable: true,
   kinds: ['hooks.yaml', 'hooks.yml', 'hooks.json'], events: [...icodeHookEvents],
   payload: 'iCode 原生 Hook 事件 JSON stdin；run/match/execution 保持原生定义，不执行 Hook 探测。',
 })
+
+const isAbsolutePath = (value: string): boolean => value.startsWith('/') || /^[A-Za-z]:[\\/]/.test(value)
+const isDeclaredBinding = (binding: ChrysHookBinding): boolean =>
+  binding.version === 'declared' && binding.entry === binding.configRoot && binding.target === binding.configRoot && isAbsolutePath(binding.configRoot)
+const preferredKindOf = (target: unknown): 'hooks.yaml' | 'hooks.yml' | 'hooks.json' | undefined =>
+  record(target) && target.version === 'declared' && (target.kind === 'hooks.yaml' || target.kind === 'hooks.yml' || target.kind === 'hooks.json') ? target.kind : undefined
 
 export function createChrysHookWriter(probe: () => Promise<ChrysHookBinding[] | ChrysHookBinding | undefined>) {
   const readBindings = async (): Promise<ChrysHookBinding[]> => {
@@ -127,16 +133,25 @@ export function createChrysHookWriter(probe: () => Promise<ChrysHookBinding[] | 
   const ensureRoot = async (configRoot: string): Promise<void> => {
     if (!await checkedDirectory(configRoot)) throw new Error('iCode Hook configuration root is unavailable')
   }
-  const fileOf = async (configRoot: string) => {
+  const fileOf = async (configRoot: string, preferredKind?: 'hooks.yaml' | 'hooks.yml' | 'hooks.json') => {
     await ensureRoot(configRoot)
     const directory = join(configRoot, 'hooks')
-    let filename = 'hooks.yaml', content: string | undefined
-    if (await checkedDirectory(directory)) for (const name of ['hooks.yaml', 'hooks.yml', 'hooks.json']) {
-      const candidate = await readBoundedFile(join(directory, name))
-      if (candidate !== undefined) { filename = name; content = candidate; break }
+    let filename: 'hooks.yaml' | 'hooks.yml' | 'hooks.json' = preferredKind ?? 'hooks.yaml', content: string | undefined
+    if (await checkedDirectory(directory)) {
+      if (preferredKind) {
+        content = await readBoundedFile(join(directory, preferredKind))
+      } else {
+        for (const name of ['hooks.yaml', 'hooks.yml', 'hooks.json'] as const) {
+          const candidate = await readBoundedFile(join(directory, name))
+          if (candidate !== undefined) { filename = name; content = candidate; break }
+        }
+      }
     }
     const format: 'yaml' | 'json' = filename.endsWith('.json') ? 'json' : 'yaml'
-    const entries = (value: string) => parseIcodeHooks(value, format).hooks.map(({ id, ...definition }) => ({ id, definition }))
+    const entries = (value: string) => parseIcodeHooks(value, format).hooks.map(hook => {
+      const { id, ...definition } = hook
+      return { id, definition, action: hookAction(hook) }
+    })
     return { path: join(directory, filename), content, format, entries }
   }
   const targets = async (): Promise<HookWriterTarget[]> => {
@@ -150,13 +165,13 @@ export function createChrysHookWriter(probe: () => Promise<ChrysHookBinding[] | 
   }
   const read = async (target: unknown): Promise<HookWriterReading> => {
     const binding = bindingOf(target)
-    const file = await fileOf(binding.configRoot)
+    const file = await fileOf(binding.configRoot, preferredKindOf(target))
     return { path: file.path, ...(file.content === undefined ? {} : { content: file.content }), entries: file.content === undefined ? [] : file.entries(file.content) }
   }
   const patch = async (request: Record<string, unknown>): Promise<string> => {
     const binding = bindingOf(request.target)
-    await fence(binding)
-    const file = await fileOf(binding.configRoot)
+    if (!isDeclaredBinding(binding)) await fence(binding)
+    const file = await fileOf(binding.configRoot, preferredKindOf(request.target))
     const id = text(request.id)
     if (!id) throw new Error('A native Hook id is required')
     const definition = request.definition
@@ -172,10 +187,21 @@ export function createChrysHookWriter(probe: () => Promise<ChrysHookBinding[] | 
   }
   const entries = async (request: HookWriterEntriesRequest) => {
     const binding = bindingOf(request.target)
-    await fence(binding)
-    const file = await fileOf(binding.configRoot)
+    if (!isDeclaredBinding(binding)) await fence(binding)
     if (typeof request.content !== 'string' || request.content.includes('\0')) throw new Error('Invalid iCode Hook content')
-    return { entries: parseIcodeHooks(request.content, file.format).hooks.map(({ id, ...definition }) => ({ id, definition })) }
+    const preferred = preferredKindOf(request.target)
+    if (preferred) {
+      await ensureRoot(binding.configRoot)
+      const format: 'yaml' | 'json' = preferred.endsWith('.json') ? 'json' : 'yaml'
+      return {
+        entries: parseIcodeHooks(request.content, format).hooks.map(hook => {
+          const { id, ...definition } = hook
+          return { id, definition, action: hookAction(hook) }
+        }),
+      }
+    }
+    const file = await fileOf(binding.configRoot)
+    return { entries: file.entries(request.content) }
   }
   const enabled = (definition: Record<string, unknown>, value: boolean) => ({ ...definition, enabled: value })
   return {

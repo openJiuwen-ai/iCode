@@ -35,7 +35,7 @@ flowTest('Control liveness responds while a Service query is still waiting', { c
   let release!: () => void
   const entered = new Promise<void>(resolve => { markEntered = resolve })
   const waiting = new Promise<void>(resolve => { release = resolve })
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(directory, 'server.json'), releaseDir: join(directory, 'releases'), businessRuntime: {
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(directory, 'server.json'), releaseDir: join(directory, 'releases'), businessRuntime: {
     async components() { markEntered(); await waiting; return [] },
     async revision() { throw new Error('unexpected revision query') },
     async operation() { throw new Error('unexpected operation query') },
@@ -88,7 +88,7 @@ flowTest('Control liveness responds while a Service query is still waiting', { c
 flowTest('Control rejects an uncommitted registration and can retry after storage recovers', { category: 'business' }, async flow => {
   const directory = await mkdtemp(join(tmpdir(), 'icode-control-persistence-'))
   const dataFile = join(directory, 'server.json')
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
   const records: TelemetryRecord[] = []
   let administratorToken: string | undefined
   const register = async (username: string) => {
@@ -169,7 +169,7 @@ flowTest('Control observation writes are independent of control snapshots and pu
   const observationFile = `${dataFile}.telemetry-index.json`
   const records: TelemetryRecord[] = []
   const captured: TelemetryRecord[] = []
-  let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, businessToken: 'business-telemetry', recordTelemetry: record => { captured.push(record) } })
+  let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, businessToken: 'business-telemetry', recordTelemetry: record => { captured.push(record) } })
   const bind = (status: number, event: string, attributes: Record<string, string | number | boolean>) => bindObservedOperation(flow, () => records, {
     name: 'control.http.request', componentId: 'teams-server', terminal: status < 400 ? 'ok' : 'error', checkpoints: { result: { event, attributes } },
   })
@@ -232,7 +232,7 @@ flowTest('Control observation writes are independent of control snapshots and pu
       await slowOperation.checkpoint('result', async (assert: Assertions) => { assert.equal(await slowResponse, 400); await collect(slowHeaders, nodeOtlpPath) })
     }
     await app.close()
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, businessToken: 'business-telemetry', recordTelemetry: record => { captured.push(record) } })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, businessToken: 'business-telemetry', recordTelemetry: record => { captured.push(record) } })
     await query(4, (assert: Assertions, restored) => { assert.deepEqual(restored.map((record: { name: string }) => record.name).sort(), ['control.http.request', 'first', 'second-观测😀', 'third']) })
     const beforeReplay = await readObservations(observationFile)
     const replayed = await Promise.all(Array.from({ length: 3 }, () => send('first', 200)))
@@ -274,14 +274,14 @@ flowTest('legacy observations migrate once and interruption or corruption never 
     await writeFile(dataFile, original)
     await mkdir(`${dataFile}.tmp`)
     await check('control.start', 'error', 'control.observation.restored', { source: 'legacy', records: 1 }, async (assert: Assertions) => {
-      await assert.rejects(createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile }), /EISDIR/)
+      await assert.rejects(createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile }), /EISDIR/)
       assert.equal(await readFile(dataFile, 'utf8'), original)
       assert.deepEqual(JSON.parse(await readObservations(observationFile)).map((item: { name: string }) => item.name), ['legacy'])
     })
     await rm(`${dataFile}.tmp`, { recursive: true })
     await writeFile(dataFile, JSON.stringify({ ...legacy, telemetry: 'invalid obsolete copy' }))
     await check('control.start', 'ok', 'control.observation.migrated', { records: 1, observationStoreVersion: 2 }, async (assert: Assertions) => {
-      const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+      const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
       try {
         const migrated = await readFile(dataFile, 'utf8')
         assert.equal(Object.hasOwn(JSON.parse(migrated), 'telemetry'), false)
@@ -291,7 +291,7 @@ flowTest('legacy observations migrate once and interruption or corruption never 
     })
     await writeFile(observationFile, '{corrupt')
     const corruptApp = await check('control.start', 'ok', 'control.observation.restore_failed', { records: 0, evidenceGap: true }, async (assert: Assertions) => {
-      const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+      const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
       try { assert.equal(await readFile(observationFile, 'utf8'), '{corrupt'); return app }
       catch (error) { await app.close(); throw error }
     })
@@ -316,7 +316,7 @@ flowTest('legacy observations migrate once and interruption or corruption never 
     } finally { await corruptApp.close() }
     await rm(observationFile)
     const missingApp = await check('control.start', 'ok', 'control.observation.restore_failed', { records: 0, evidenceGap: true }, async (assert: Assertions) => {
-      const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+      const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
       try { await assert.rejects(readFile(observationFile), { code: 'ENOENT' }); return app }
       catch (error) { await app.close(); throw error }
     })
@@ -347,7 +347,7 @@ flowTest('Control isolates oversized and unreadable optional observation files w
         await writeFile(observationFile, '')
         await truncate(observationFile, 4 * 1024 * 1024 + 1)
       } else await mkdir(observationFile)
-      const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+      const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
       try {
         const operation = bindObservedOperation(flow, () => records, { name: 'control.http.request', componentId: 'teams-server', terminal: 'ok', checkpoints: {
           result: { event: 'control.health.read', attributes: { ok: true, restoreFailures: 1, evidenceGap: true, stored: 0 } },
@@ -372,7 +372,7 @@ flowTest('Control reuses only committed operation history across unrelated commi
   const directory = await mkdtemp(join(tmpdir(), 'icode-history-commit-'))
   const dataFile = join(directory, 'server.json')
   const records: TelemetryRecord[] = []
-  let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } })
+  let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } })
   const post = (path: string, body: unknown, credential?: string) => {
     const headers: Record<string, string> = { 'content-type': 'application/json', ...(credential ? { authorization: `Bearer ${credential}` } : {}) }; traceHeaders(headers)
     return fetch(`${app.url}${path}`, { method: 'POST', headers, body: JSON.stringify(body) })
@@ -414,7 +414,7 @@ flowTest('Control reuses only committed operation history across unrelated commi
     await rm(`${dataFile}.operations.0.json.tmp`, { recursive: true })
     await rm(`${dataFile}.operations.1.json.tmp`, { recursive: true })
     await app.close()
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } })
     await check(200, 'control.operations.selected', { lane: 'core', history: 1, historySha256: committedHash }, async (assert: Assertions) => {
       assert.equal((await heartbeat()).status, 200)
       assert.deepEqual((await readControlSnapshot(dataFile, assert)).operations, persisted.operations, 'restart and another heartbeat preserve committed history')
@@ -427,7 +427,7 @@ flowTest('Control operation snapshot reference survives interrupted commits and 
   const directory = await mkdtemp(join(tmpdir(), 'icode-history-slots-'))
   const dataFile = join(directory, 'server.json')
   const records: TelemetryRecord[] = []
-  let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } })
+  let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } })
   let closed = false
   const check = async <T>(name: 'control.start' | 'control.http.request' | 'control.operation.result', terminal: 'ok' | 'error', event: string,
     attributes: Record<string, string | number | boolean>, body: (assert: Assertions) => Promise<T>) => {
@@ -446,7 +446,7 @@ flowTest('Control operation snapshot reference survives interrupted commits and 
     return fetch(`${app.url}${path}`, { method: 'POST', headers, body: JSON.stringify(body) })
   }
   const restart = async (source: string, verify?: (assert: Assertions) => Promise<void>) => check('control.start', 'ok', 'control.history.restored', { source, history: 1 }, async (assert: Assertions) => {
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } }); closed = false
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } }); closed = false
     assert.ok(app.url); await verify?.(assert)
   })
   try {
@@ -502,17 +502,17 @@ flowTest('Control operation snapshot reference survives interrupted commits and 
     await app.close(); closed = true
     await rm(historyFile)
     await check('control.start', 'error', 'control.history.rejected', { reason: 'unavailable', slot: root.operationSnapshot.slot }, async (assert: Assertions) => {
-      await assert.rejects(createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } }), /committed operation snapshot is unavailable/)
+      await assert.rejects(createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } }), /committed operation snapshot is unavailable/)
       assert.equal(await readFile(dataFile, 'utf8'), committed)
     })
     await writeFile(historyFile, '[]')
     await check('control.start', 'error', 'control.history.rejected', { reason: 'integrity', slot: root.operationSnapshot.slot }, async (assert: Assertions) => {
-      await assert.rejects(createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } }), /operation snapshot integrity check failed/)
+      await assert.rejects(createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } }), /operation snapshot integrity check failed/)
     })
     await writeFile(historyFile, 'null')
     await writeFile(dataFile, JSON.stringify({ ...root, operationSnapshot: { ...root.operationSnapshot, sha256: createHash('sha256').update('null').digest('hex') } }))
     await check('control.start', 'error', 'control.history.rejected', { reason: 'content', slot: root.operationSnapshot.slot }, async (assert: Assertions) => {
-      await assert.rejects(createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } }), /invalid operation snapshot content/)
+      await assert.rejects(createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } }), /invalid operation snapshot content/)
     })
     await writeFile(dataFile, committed)
     await writeFile(historyFile, history)
@@ -527,7 +527,7 @@ flowTest('Control reports observation arrival separately from successful storage
   const directory = await mkdtemp(join(tmpdir(), 'icode-observation-times-'))
   const dataFile = join(directory, 'server.json')
   const captured: TelemetryRecord[] = []
-  let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, businessToken: 'business-telemetry', recordTelemetry: record => { captured.push(record) } })
+  let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, businessToken: 'business-telemetry', recordTelemetry: record => { captured.push(record) } })
   const call = async (path: string, init: RequestInit = {}) => {
     const parent = { traceId: randomBytes(16).toString('hex'), spanId: randomBytes(8).toString('hex') }
     const response = await fetch(`${app.url}${path}`, { ...init, headers: { ...init.headers, traceparent: `00-${parent.traceId}-${parent.spanId}-01` } })
@@ -573,7 +573,7 @@ flowTest('Control reports observation arrival separately from successful storage
     })
     await rm(`${dataFile}.telemetry-index.json.tmp`, { recursive: true })
     await app.close()
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, businessToken: 'business-telemetry', recordTelemetry: record => { captured.push(record) } })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, businessToken: 'business-telemetry', recordTelemetry: record => { captured.push(record) } })
     await health((assert: Assertions, value) => { assert.equal(value.stored, 1); assert.equal(value.lastReceivedAt, null); assert.equal(value.lastSavedAt, null) })
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })
@@ -583,7 +583,7 @@ flowTest('pending operation lookup follows durable commits, failed writes and re
   const directory = await mkdtemp(join(tmpdir(), 'icode-pending-operation-index-'))
   const dataFile = join(directory, 'server.json')
   const records: TelemetryRecord[] = []
-  let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } })
+  let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } })
   let token = ''
   const post = async (path: string, body: unknown, status: number, event: string, attributes: Record<string, string | number | boolean>, verify: (assert: Assertions, value: any) => void | Promise<void>, credential = token) => {
     const result = path.includes('/result')
@@ -615,7 +615,7 @@ flowTest('pending operation lookup follows durable commits, failed writes and re
     await rm(`${dataFile}.tmp`, { recursive: true })
     await pending([core.id])
     await app.close()
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, recordTelemetry: record => { records.push(record) } })
     await pending([core.id])
     await pending([recovery.id], 'recovery')
     await post(resultPath, outcome, 200, 'control.operation.result.committed', { status: 'succeeded' }, (assert: Assertions, value) => { assert.equal(value.ok, true) }, node.credential)
@@ -628,7 +628,7 @@ flowTest('coalesced observation failures reject uncommitted duplicates and prese
   const dataFile = join(directory, 'control.json'), file = `${dataFile}.telemetry-index.json`
   const records: TelemetryRecord[] = []
   const captured: TelemetryRecord[] = []
-  let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, businessToken: 'batch-token', observationEnabled: false, recordTelemetry: record => { captured.push(record) } })
+  let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, businessToken: 'batch-token', observationEnabled: false, recordTelemetry: record => { captured.push(record) } })
   const check = async <T>(path: string, terminal: 'ok' | 'error', event: string, attributes: Record<string, string | number | boolean>, body: (assert: Assertions, headers: Record<string, string>) => Promise<T>) => {
     const operation = bindObservedOperation(flow, () => records, { name: 'control.http.request', componentId: 'teams-server', terminal, checkpoints: { result: { event, attributes } } })
     return await operation.checkpoint('result', async (assert: Assertions) => await operation.run(async () => {
@@ -688,7 +688,7 @@ flowTest('coalesced observation failures reject uncommitted duplicates and prese
     })
     refuseWriteProgress = false
     await app.close()
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, businessToken: 'batch-token', observationEnabled: false, recordTelemetry: record => { captured.push(record) } })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, businessToken: 'batch-token', observationEnabled: false, recordTelemetry: record => { captured.push(record) } })
     await health({ stored: 3 }, async (assert: Assertions, storage) => { assert.equal(storage.stored, 3) })
     await send('new', 200)
     await app.flushTrace()
@@ -710,7 +710,7 @@ flowTest('management heartbeats do not select upgrades while explicit catalog an
   await mkdir(join(releaseDir, 'unrelated', '1.0.0'), { recursive: true })
   await writeFile(join(releaseDir, 'unrelated', '1.0.0', 'manifest.json'), '{broken')
   const dataFile = join(directory, 'control.json')
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, releaseDir, baselineComponents: ['needed'], observationEnabled: false, ...archive.options })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, releaseDir, baselineComponents: ['needed'], observationEnabled: false, ...archive.options })
   const records: TelemetryRecord[] = []
   const post = (path: string, body: unknown, token?: string) => {
     const headers: Record<string, string> = { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }; traceHeaders(headers)
@@ -755,7 +755,7 @@ flowTest('optional observation writes yield to an already queued business commit
   const dataFile = join(directory, 'control.json')
   const records: TelemetryRecord[] = []
   const captured: TelemetryRecord[] = []
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, businessToken: 'priority-token', observationEnabled: false, recordTelemetry: record => { captured.push(record) } })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, businessToken: 'priority-token', observationEnabled: false, recordTelemetry: record => { captured.push(record) } })
   let release!: () => void, entered!: () => void
   const blocked = new Promise<void>(resolve => { release = resolve })
   const writing = new Promise<void>(resolve => { entered = resolve })
@@ -857,7 +857,7 @@ flowTest('optional observation writes yield to an already queued business commit
 flowTest('cached heartbeat serialization preserves independent nodes, other writes and rollback after a failed commit', { category: 'business' }, async flow => {
   const directory = await mkdtemp(join(tmpdir(), 'icode-snapshot-rows-'))
   const dataFile = join(directory, 'control.json')
-  let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, baselineComponents: [] })
+  let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, baselineComponents: [] })
   const records: TelemetryRecord[] = []
   const post = async (path: string, body: unknown, token: string | undefined, status: number, event: string,
     attributes: Record<string, string | number | boolean>, verify?: (assert: Assertions) => Promise<void>) => {
@@ -895,7 +895,7 @@ flowTest('cached heartbeat serialization preserves independent nodes, other writ
     await post('/api/admin/users', { username: 'another-owner', password: 'owner-password' }, admin.accessToken, 201, 'control.identity.committed', { bootstrap: false, users: 2 })
     await heartbeat(first, 'first-final', 2, 2)
     await app.close()
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, baselineComponents: [] })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, baselineComponents: [] })
     await heartbeat(second, 'second-final', 2, 2, async (assert: Assertions) => {
       const final = await readControlSnapshot(dataFile, assert)
       assert.deepEqual(final.nodes.map((n: { hostname: string }) => n.hostname), ['first-final', 'second-final'])
@@ -968,7 +968,7 @@ caseTest('diagnostic evidence remains readable during a Business Host outage wit
   const dataFile = join(directory, 'server.json')
   let offline = false, attempts = 0
   const unavailable = async (): Promise<never> => { attempts++; throw new Error('Business Host unavailable') }
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} },
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} },
     dataFile, businessToken: 'fixture-telemetry', businessUrl: 'http://service.invalid', businessRuntime: {
       async managementSnapshot() { return unavailable() },
       async components() { return offline ? unavailable() : [] },
@@ -1009,7 +1009,7 @@ flowTest('authoritative Service commits remain readable when optional observatio
   const actorId = '11111111-1111-4111-8111-111111111111'
   const commits = { total: 1, records: [{ id: '22222222-2222-4222-8222-222222222222', operationId: 'service-login-committed', actorId, action: 'login', version: '1.0.0', committedAt: '2026-10-01T00:00:00.000Z' }] }
   let invalidBusiness = false
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, businessToken: 'evidence-test-token', businessUrl: 'http://service.invalid', businessRuntime: {
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, businessToken: 'evidence-test-token', businessUrl: 'http://service.invalid', businessRuntime: {
     async managementSnapshot() { return invalidBusiness ? { users: 'invalid' } : { users: [{ id: actorId, username: 'owner' }], commits } },
     async components() { return [] }, async revision() { throw new Error('unexpected revision') }, async operation() { throw new Error('unexpected operation') },
     async executeOperation() { throw new Error('unexpected operation') }, async apply() { throw new Error('unexpected apply') },
@@ -1085,7 +1085,7 @@ caseTest('Control defers lastSeenAt-only heartbeat writes, batch-flushes nodes.j
   const dataFile = join(directory, 'server.json')
   const nodesFile = `${dataFile}.nodes.json`
   const app = await createTeamsServer({
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     dataFile,
     releaseDir: join(directory, 'releases'),
     heartbeatFlushMs: 180,
@@ -1201,7 +1201,7 @@ caseTest('Control defers lastSeenAt-only heartbeat writes, batch-flushes nodes.j
     const freshNodes = JSON.parse(await readFile(nodesFile, 'utf8')) as Array<{ id: string; lastSeenAt: string }>
     freshNodes[0].lastSeenAt = new Date(Date.now() - 50_000).toISOString()
     await writeFile(nodesFile, JSON.stringify(freshNodes, null, 2))
-    const restarted = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, releaseDir: join(directory, 'releases') })
+    const restarted = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, releaseDir: join(directory, 'releases') })
     try {
       const n50 = (await (await fetch(`${restarted.url}/api/nodes`, { headers: { authorization: `Bearer ${accessToken}` } })).json() as Array<{ id: string; health: string }>).find(n => n.id === nodeId)!
       assert.equal(n50.health, 'healthy', 'node seen 50s ago must stay healthy under 105s default offlineAfterMs')
@@ -1209,7 +1209,7 @@ caseTest('Control defers lastSeenAt-only heartbeat writes, batch-flushes nodes.j
 
     freshNodes[0].lastSeenAt = new Date(Date.now() - 110_000).toISOString()
     await writeFile(nodesFile, JSON.stringify(freshNodes, null, 2))
-    const restartedOld = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, releaseDir: join(directory, 'releases') })
+    const restartedOld = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, releaseDir: join(directory, 'releases') })
     try {
       const n110 = (await (await fetch(`${restartedOld.url}/api/nodes`, { headers: { authorization: `Bearer ${accessToken}` } })).json() as Array<{ id: string; health: string }>).find(n => n.id === nodeId)!
       assert.equal(n110.health, 'offline', 'node seen 110s ago must be marked offline under 105s default offlineAfterMs')

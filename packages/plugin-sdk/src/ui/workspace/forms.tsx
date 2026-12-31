@@ -148,7 +148,7 @@ export function PendingWrites({ context, principal, projectId }: { context: UiMo
   };
   const canAbandon = (entry: PendingWrite) => {
     const command = JSON.parse(entry.body) as Record<string, unknown>;
-    return entry.componentId === "team-collaboration" && command.action === "project.launch.start" && typeof command.projectId === "string" && typeof command.workId === "string" && command.requestId === entry.operationId;
+    return Boolean(entry.componentId) && command.action === "project.launch.start" && typeof command.projectId === "string" && typeof command.workId === "string" && command.requestId === entry.operationId;
   };
   const abandon = async (entry: PendingWrite) => {
     if (busy) return;

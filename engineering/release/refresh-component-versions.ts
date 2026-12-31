@@ -258,15 +258,66 @@ export interface VersionRefreshQualityOptions {
   sync?: (payload: { readiness: ReleaseReadinessSnapshotInput; release: DeliveryReleaseInput }) => Promise<void>
 }
 
-export function versionRefreshBody(plan: VersionRefreshPlan, options: VersionRefreshBodyOptions = {}): string {
-  const verification = options.verification ?? evaluateVersionRefreshVerification({
-    plan,
-    tiers: loadDefaultComponentTiersSync(),
-  })
+const sharedInputComponentThreshold = 10
+const maxComponentChangedFilesDisplay = 3
+const maxSharedInputsDisplay = 12
+const maxIdenticalFilesDisplay = 3
+const maxPrBodyChars = 60_000
+
+function summarizeFileList(files: readonly string[], limit: number, emptyLabel: string): string {
+  if (!files.length) return emptyLabel
+  if (files.length <= limit) return files.join(', ')
+  return `${files.slice(0, limit).join(', ')} 等 ${files.length} 个文件`
+}
+
+function formatComponentChangedCell(
+  changedFiles: readonly string[],
+  sharedFileSet: ReadonlySet<string>,
+  fileDisplayLimit: number,
+): string {
+  if (!changedFiles.length) return '构建输入摘要变化'
+  const ownFiles = changedFiles.filter(file => !sharedFileSet.has(file))
+  const sharedCount = changedFiles.length - ownFiles.length
+  if (!ownFiles.length) return `仅共享构建输入变化（${sharedCount} 个文件）`
+  if (fileDisplayLimit <= 0) {
+    return sharedCount > 0
+      ? `组件自身 ${ownFiles.length} 个 + 共享 ${sharedCount} 个文件`
+      : `共 ${ownFiles.length} 个文件`
+  }
+  const ownSummary = summarizeFileList(ownFiles, fileDisplayLimit, '')
+  return sharedCount > 0 ? `${ownSummary}（另含 ${sharedCount} 个共享输入）` : ownSummary
+}
+
+function renderVersionRefreshBodyContent(
+  plan: VersionRefreshPlan,
+  verification: VersionRefreshVerificationResult,
+  options: VersionRefreshBodyOptions,
+  budget: {
+    fileDisplayLimit: number
+    sharedDisplayLimit: number
+    identicalDisplayLimit: number
+    maxIdenticalEntries: number
+  },
+): string {
   const changed = plan.components.filter(item => item.status === 'changed')
   const changedMap = new Map(changed.map(item => [item.componentId, item]))
-  const identical = plan.components.filter(item => item.identicalPluginOutput)
-    .map(item => `- ${item.componentId}@${item.from} — ${item.changedFiles.join(', ')}`)
+  const fileCounts = new Map<string, number>()
+  for (const item of changed) {
+    for (const file of item.changedFiles) {
+      fileCounts.set(file, (fileCounts.get(file) ?? 0) + 1)
+    }
+  }
+  const sharedEntries = [...fileCounts.entries()]
+    .filter(([, count]) => count >= sharedInputComponentThreshold)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+  const sharedFileSet = new Set(sharedEntries.map(([file]) => file))
+
+  const identicalItems = plan.components.filter(item => item.identicalPluginOutput)
+  const identical = identicalItems.slice(0, budget.maxIdenticalEntries)
+    .map(item => `- ${item.componentId}@${item.from} — ${summarizeFileList(item.changedFiles, budget.identicalDisplayLimit, '构建输入摘要变化')}`)
+  if (identicalItems.length > budget.maxIdenticalEntries) {
+    identical.push(`- …（其余 ${identicalItems.length - budget.maxIdenticalEntries} 个插件已省略）`)
+  }
 
   const tierSections: Array<{ key: 'platform' | 'foundation' | 'domain'; heading: string }> = [
     { key: 'platform', heading: '平台底座组件（platform）' },
@@ -288,7 +339,7 @@ export function versionRefreshBody(plan: VersionRefreshPlan, options: VersionRef
     '',
     `按真实构建输入扫描 main，生成交付版本 \`${plan.delivery.from} → ${plan.delivery.to}\` 的组件升版声明（真实升版组件 ${changed.length} 个：${tierCounts}`
       + `${plan.assembly.length ? `；组包输入变化：${plan.assembly.map(item => item.componentId).join(', ')}` : ''}`
-      + `${identical.length ? `；另有 ${identical.length} 个插件同版本出包一致已去噪保留原版本` : ''}）。`
+      + `${identicalItems.length ? `；另有 ${identicalItems.length} 个插件同版本出包一致已去噪保留原版本` : ''}）。`
       + '无业务功能代码改动，合入后由现有 main 工作流按声明统一出包，兼容性与 major/minor 调整仍需维护者审查。',
     '',
     '## 变更说明',
@@ -302,6 +353,20 @@ export function versionRefreshBody(plan: VersionRefreshPlan, options: VersionRef
     `- **组包输入变化**：${plan.assembly.map(item => `\`${item.componentId}\``).join('、') || '无'}`,
   ]
 
+  if (sharedEntries.length) {
+    lines.push('', `### 共享构建输入变化（影响 ≥${sharedInputComponentThreshold} 个组件，共 ${sharedEntries.length} 个文件）`, '')
+    if (budget.sharedDisplayLimit > 0) {
+      for (const [file, count] of sharedEntries.slice(0, budget.sharedDisplayLimit)) {
+        lines.push(`- \`${file}\`（影响 ${count} 个组件）`)
+      }
+      if (sharedEntries.length > budget.sharedDisplayLimit) {
+        lines.push(`- …（其余 ${sharedEntries.length - budget.sharedDisplayLimit} 个共享输入文件已省略）`)
+      }
+    } else {
+      lines.push(`- 共 ${sharedEntries.length} 个共享输入文件变化（因正文长度预算已折叠明细）`)
+    }
+  }
+
   for (const section of tierSections) {
     const items = verification.changedByTier[section.key]
       .map(info => changedMap.get(info.componentId))
@@ -309,7 +374,8 @@ export function versionRefreshBody(plan: VersionRefreshPlan, options: VersionRef
     if (!items.length) continue
     lines.push('', `### ${section.heading}`, '', '| 组件 | 版本 | 变化输入 |', '| --- | --- | --- |')
     for (const item of items) {
-      lines.push(`| ${item.componentId} | ${item.from} → ${item.to} | ${item.changedFiles.join(', ') || '构建输入摘要变化'} |`)
+      const cell = formatComponentChangedCell(item.changedFiles, sharedFileSet, budget.fileDisplayLimit)
+      lines.push(`| ${item.componentId} | ${item.from} → ${item.to} | ${cell} |`)
     }
   }
 
@@ -321,7 +387,7 @@ export function versionRefreshBody(plan: VersionRefreshPlan, options: VersionRef
 
   lines.push('', '## 开发调测说明', '')
   if (verification.escalation === 'platform-review') {
-    lines.push('> [!IMPORTANT] 本次升版涉及平台底座（`platform`）：已自动纳入全部 `skeleton` 核心骨架与平台真环境验收项（Docker 升级实验台 U01–U12、Windows 原生安装、跨版本发版验收），请发版负责人评估是否升级为 `business-full`。', '')
+    lines.push('> [!IMPORTANT] 本次升版涉及平台底座（`platform`）：已自动纳入全部 `skeleton` 核心骨架与平台真环境验收项（Docker 容器升级实验台、Windows 原生安装、跨版本发版验收），请发版负责人评估是否升级为 `business-full`。', '')
   } else if (verification.escalation === 'skeleton') {
     lines.push('> [!NOTE] 本次升版涉及平台基础插件（`foundation`）：已自动追加全部 `skeleton` 核心骨架业务 E2E。', '')
   }
@@ -378,6 +444,40 @@ export function versionRefreshBody(plan: VersionRefreshPlan, options: VersionRef
 
   lines.push('', 'PR 必要源码态门禁由 CI 自动执行；合入 `main` 并完成 `Deploy MAIN` 后按上述清单补跑真环境验收，发版前由 `Deploy PROD` 软门禁核验结果。')
   return lines.join('\n') + '\n'
+}
+
+export function versionRefreshBody(plan: VersionRefreshPlan, options: VersionRefreshBodyOptions = {}): string {
+  const verification = options.verification ?? evaluateVersionRefreshVerification({
+    plan,
+    tiers: loadDefaultComponentTiersSync(),
+  })
+  const identicalCount = plan.components.filter(item => item.identicalPluginOutput).length
+  const tiers = [
+    {
+      fileDisplayLimit: maxComponentChangedFilesDisplay,
+      sharedDisplayLimit: maxSharedInputsDisplay,
+      identicalDisplayLimit: maxIdenticalFilesDisplay,
+      maxIdenticalEntries: identicalCount,
+    },
+    {
+      fileDisplayLimit: 0,
+      sharedDisplayLimit: 5,
+      identicalDisplayLimit: 1,
+      maxIdenticalEntries: 10,
+    },
+    {
+      fileDisplayLimit: 0,
+      sharedDisplayLimit: 0,
+      identicalDisplayLimit: 0,
+      maxIdenticalEntries: 5,
+    },
+  ]
+  let rendered = ''
+  for (const budget of tiers) {
+    rendered = renderVersionRefreshBodyContent(plan, verification, options, budget)
+    if (rendered.length <= maxPrBodyChars) return rendered
+  }
+  return rendered
 }
 
 export async function applyVersionRefresh(plan: VersionRefreshPlan, options: {

@@ -1,9 +1,11 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import { checkDeliveryInputs } from './delivery-check.js'
 import { build, type BuildOptions, type BuildResult } from 'esbuild'
 import { writeJavascriptNotices } from './package-licenses.js'
 
 interface ArtifactOptions extends Pick<BuildOptions, 'sourcemap'> {
+  workspace?: string
   notices?: 'separate' | Record<string, string[]>
 }
 
@@ -17,6 +19,7 @@ export async function buildNodeArtifact(entryPoints: Record<string, string>, out
     banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); const __filename = import.meta.filename; const __dirname = import.meta.dirname;" },
   }
   const result = await build({ ...options, entryPoints })
+  await checkDeliveryInputs([result.metafile!], process.cwd(), output.workspace)
   if (output.notices !== 'separate') await writeJavascriptNotices(result.metafile!, output.notices)
   return result
 }

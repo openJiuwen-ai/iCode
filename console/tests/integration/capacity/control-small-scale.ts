@@ -16,7 +16,7 @@ export async function prepareControlSmallScale(root: string, devices: 1 | 5 | 10
   assert.ok(root && [1, 5, 10].includes(devices), 'invalid isolated capacity scenario')
   await mkdir(root, { recursive: true })
   const dataFile = join(root, 'server.json')
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, releaseDir: join(root, 'releases'), observationEnabled: false })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, releaseDir: join(root, 'releases'), observationEnabled: false })
   const post = async (path: string, body: unknown, token?: string) => {
     const response = await fetch(`${app.url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body) })
     assert.equal(response.status, 201, `${path}: ${response.status}`)

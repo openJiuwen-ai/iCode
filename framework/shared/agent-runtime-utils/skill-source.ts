@@ -6,7 +6,9 @@ import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { inspectSkillDocument, skillCredentialRisk, skillPrimaryMaximumBytes, type SkillCredentialRisk, type SkillNotice } from './skill-document.js'
 import { skillPackageMaximumBytes } from './skill-file-snapshot.js'
 import { inspectSkillLocation, readCheckedSkillFile, sameSkillLocation, verifySkillLocation, withinSkillDirectory, type CheckedSkillLocation, type SkillLink, type SkillReadAccess } from './skill-location.js'
-import { checkSkillPathsV2, compareSkillPaths, skillDirectoryPartV2, skillFilePartV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
+import { checkSkillPathsV2 } from './skill-frontmatter.js'
+export { checkSkillPathsV2 } from './skill-frontmatter.js'
+import { compareSkillPaths, skillDirectoryPartV2, skillFilePartV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
 export { compareSkillPaths } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
 
 export type SkillSourceOrigin =

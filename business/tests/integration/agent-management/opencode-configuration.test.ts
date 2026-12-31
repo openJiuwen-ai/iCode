@@ -7,7 +7,7 @@ import { mkdtemp, mkdir, readFile, writeFile, rm, symlink, realpath } from 'node
 import { nativeExecutableSource, writeNativeExecutable } from '../../../../engineering/testing/native-executable-fixture.js'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { agentFiles } from '@icode-teams/plugin-sdk/node/configuration-files'
+import { agentFiles } from '@icode-teams/internal-agent-adapter-ui/agent-files-node'
 import { openCodeCategorySources as discoverCategorySources } from '../../../domain/agent-adapter-opencode/src/client/categories.js'
 import { openCodeConfigurationPort } from '../../../domain/agent-adapter-opencode/src/client/ui/configuration-port.js'
 import { parseOpenCodeConfiguration, validateOpenCodeConfiguration } from '../../../domain/agent-adapter-opencode/src/client/configuration-contract.js'

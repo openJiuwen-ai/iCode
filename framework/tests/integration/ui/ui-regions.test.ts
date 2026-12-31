@@ -617,7 +617,8 @@ caseTest('API 11 preview binds verified bytes to one version, runs only after co
         {key:'b',initialKey:'2',versions:[item('2','source.js')]},
         {key:'c',initialKey:'3',versions:[item('3','复杂原型.html')]},
       ]})
-  ` }, bundle: true, write: false, platform: 'browser', format: 'esm' })
+  ` }, bundle: true, write: false, platform: 'browser', format: 'esm', metafile: true })
+  assert.deepEqual(Object.keys(source.metafile.inputs).filter(path => /(?:^|\/)(?:css-tree\/(?:dist|lib)\/data\.js|mdn-data\/)/.test(path)), [])
   const reads: number[] = []
   let corrupt = false
   let probes = 0
@@ -934,6 +935,26 @@ caseTest('preview checks formats and reconstructs inert HTML, markdown and embed
   assert.deepEqual(outline[0].children.map(item => [item.title, item.href]), [['记录', '#doc-1'], ['记录', '#doc-2'], ['最后', '#doc-3']])
   assert.throws(() => markdownDocument('> '.repeat(105) + '深层', 'doc'), /嵌套过深/)
   assert.throws(() => markdownDocument('![图片](data:image/png;base64,YQ==)', 'doc'), /图片不完整/)
+})
+
+caseTest('preview retains safe CSS while removing unsafe syntax and enforcing a shared style budget', {
+  category: 'unit', reason: 'Untrusted stylesheets and inline declarations must share one resource bound and retain the rendering security policy.',
+}, async () => {
+  const { readingDocument } = await import('../../../client/ui/src/file-preview/documents.js')
+  const result = readingDocument('<style>@import "https://outside.invalid";@font-face{font-family:x;src:url(https://outside.invalid)}' +
+    '@media screen{p{display:none}}p{color:rgb(1,2,3);margin:calc(1px + 2px);background:url(https://outside.invalid);' +
+    '--remote:red;padding:var(--remote);content:"<img>";broken}</style>' +
+    '<p style="color:hsl(0,100%,50%);transform:translateX(2px);background:url(https://outside.invalid)">正文</p>')
+  assert.equal(result.restricted, true)
+  assert.match(result.html, /color:rgb\(1,2,3\)/)
+  assert.match(result.html, /margin:calc\(1px \+ 2px\)/)
+  assert.match(result.html, /color:hsl\(0,100%,50%\);transform:translateX\(2px\)/)
+  assert.match(result.html, /content:"\\3c img>"/)
+  assert.doesNotMatch(result.html, /outside\.invalid|@import|@font-face|@media|url\(|var\(|--remote|broken|<img>/)
+  const declarations = 'color:red;'.repeat(9_000)
+  assert.doesNotThrow(() => readingDocument('<style>p{' + declarations + '}</style>'))
+  assert.doesNotThrow(() => readingDocument('<p style="' + declarations + '">正文</p>'))
+  assert.throws(() => readingDocument('<style>p{' + declarations + '}</style><p style="' + declarations + '">正文</p>'), /样式过于复杂/)
 })
 
 caseTest('preview rejects missing, truncated, oversized and corrupted content before rendering', {

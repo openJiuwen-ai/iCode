@@ -7,10 +7,8 @@ import {
   s,
 } from "@icode-teams/plugin-sdk/ui/workspace";
 import type { UiMountContext } from "@icode-teams/plugin-sdk/ui";
-import type {
-  IntakeDemoInput,
-  ProjectPage,
-} from "@icode-teams/plugin-sdk/ui/workspace";
+import type { ProjectPage } from "@icode-teams/plugin-sdk/ui/workspace";
+import type { IntakeDemoInput } from "./demo-contract.js";
 import type { DemoState, UpdateDemo } from "./project-demo-state.js";
 export function TaskManagementDemo({
   context,

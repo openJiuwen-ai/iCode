@@ -13,7 +13,7 @@ import { checkedBusinessInvocationContext } from '@icode-teams/plugin-sdk/founda
 import { checkWorkInvocationAuthority, checkedWorkInvocationContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/work-invocation'
 import type { WorkLaunchPlan, WorkSharedSkillsCapability, WorkSkillApplication } from '@icode-teams/plugin-sdk/foundation/agent-runtime/work-launch'
 import { canonicalSharedSkillRoot, physicalSharedSkillRoot } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
-import type { CodexInstallation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import type { CodexInstallation } from '../shared/protocol-contract.js'
 import { archiveSupersededSkills, inspectBuiltinSkill, installBuiltinSkill, userSharedAgentsRoot, verifyBuiltinSkillPin } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { isVerifiedCodexVersion } from '../shared/verified-version.js'
 import { startLocalTerminal } from '@icode-teams/plugin-sdk/node/local-terminal'

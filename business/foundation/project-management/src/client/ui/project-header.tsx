@@ -14,7 +14,8 @@ export const projectPages: Array<{ key: ExperiencePage; label: string }> = [
   { key: 'ai-guide', label: 'AI 指南' },
   { key: 'blueprint', label: '业务蓝图' },
   { key: 'architecture', label: '架构蓝图' },
-  { key: 'testing', label: '质量交付' },
+  { key: 'testing', label: '质量看护' },
+  { key: 'cicd', label: 'CI/CD' },
   { key: 'environments', label: '项目环境' },
   { key: 'settings', label: '设置' },
 ]
@@ -23,7 +24,8 @@ export const projectExtensionTabs: ReadonlyArray<{ key: ExperiencePage; label: s
   { key: 'ai-guide', label: 'AI 指南', target: 'project.ai-guide', memberOnly: true },
   { key: 'blueprint', label: '业务蓝图', target: 'project.blueprint' },
   { key: 'architecture', label: '架构蓝图', target: 'project.architecture' },
-  { key: 'testing', label: '质量交付', target: 'project.testing' },
+  { key: 'testing', label: '质量看护', target: 'project.testing' },
+  { key: 'cicd', label: 'CI/CD', target: 'project.cicd' },
   { key: 'environments', label: '项目环境', target: 'project.environments' },
 ]
 

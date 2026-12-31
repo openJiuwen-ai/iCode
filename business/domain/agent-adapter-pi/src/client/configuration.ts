@@ -1,13 +1,13 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { codeHookCandidates, type CodeHook } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-code'
+import { codeHookCandidates, type CodeHook } from '@icode-teams/internal-agent-adapter-ui/hook-code'
 import { execFile } from 'node:child_process'
 import { promisify, stripVTControlCharacters } from 'node:util'
 import { readdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { resolvePiCommand, type PiCommand } from '../shared/pi-command.js'
-import type { PiConfigurationSummary } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import type { PiConfigurationSummary } from '../shared/protocol-contract.js'
 import { checkedDirectory, readBoundedFile } from '@icode-teams/plugin-sdk/node/configuration-files'
 
 const execute = promisify(execFile)

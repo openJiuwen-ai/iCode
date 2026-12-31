@@ -11,8 +11,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { uiCss } from '../../../../framework/client/gateway/src/server.js'
 import { codexSources } from '../../../domain/agent-adapter-codex/src/client/agent-files.js'
-import type { AgentCategorySummary } from '@icode-teams/plugin-sdk/ui/agent'
-import { agentFiles } from '@icode-teams/plugin-sdk/node/configuration-files'
+import type { AgentCategorySummary } from '@icode-teams/plugin-sdk/foundation/agent-runtime/ui-contract'
+import { agentFiles } from '@icode-teams/internal-agent-adapter-ui/agent-files-node'
 
 caseTest('Codex Hook routes initial, fresh and directory reads without stale common loading feedback', {
   category:'unit',reason:'Actual common editor and Codex controller handle deferred file and Hook responses, refresh failures and retries; no Hook permissions or file contents are changed.',timeout:30_000,

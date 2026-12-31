@@ -8,7 +8,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { atomicWrite } from '../../../framework/shared/atomic-file/atomic-file.js'
-import { checkedProjectBlueprint, type ProjectBlueprintInput } from '@icode-teams/plugin-sdk/foundation/workspace'
+import { checkedProjectBlueprint, type ProjectBlueprintInput } from './blueprint-schema.js'
 import type {
   DeliveryRelease,
   DeliveryReleaseStatus,

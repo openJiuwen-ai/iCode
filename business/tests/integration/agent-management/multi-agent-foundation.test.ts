@@ -5,14 +5,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { caseTest, checkpoint as assert } from '../../../../engineering/testing/flow-test.js'
 import { createExtensionRegistry } from '@icode-teams/plugin-sdk/host'
-import { staticAdapterDescriptors } from '@icode-teams/plugin-sdk/foundation/agent-runtime/static-descriptors'
 import { terminalWork } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { readBoundedFile } from '@icode-teams/plugin-sdk/node/configuration-files'
 import { acquireFileLock } from '../../../../framework/shared/file-lock/file-lock.js'
 import type { AgentInvocation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter'
 import { fileWorkDefaultStore } from '../../../foundation/agent-management/src/client/work-default-store.js'
 import { linuxCliSearchDirectories, resolveCliEntry } from '@icode-teams/plugin-sdk/node/local-terminal'
-import { headlessLinuxLaunchMessage } from '@icode-teams/plugin-sdk/foundation/agent-runtime/linux-guidance'
+import { headlessLinuxLaunchMessage } from '@icode-teams/internal-agent-domain/linux-guidance'
 import { semverAtLeast } from '@icode-teams/plugin-sdk/foundation/agent-runtime/verified-versions'
 import { isVerifiedClaudeCodeVersion } from '../../../domain/agent-adapter-claude-code/src/shared/verified-version.js'
 import { isVerifiedIcodeVersion } from '../../../domain/agent-adapter-icode/src/shared/verified-version.js'
@@ -224,8 +223,8 @@ caseTest('agent-management isolates arbitrary per-adapter probe and work.capabil
     const allAdapterExtensions = createExtensionRegistry(() => ({
       contractVersion: 1,
       revision: 1,
-      entries: staticAdapterDescriptors().map(item => ({
-        componentId: item.uiBundleId,
+      entries: Object.entries(descriptions).map(([componentId, item]) => ({
+        componentId,
         version: '2.0.0',
         point: 'agent.adapter',
         pointVersion: 1,
@@ -431,8 +430,8 @@ caseTest('session.instances isolates per-adapter probe errors for non-chrys adap
     const allAdapterExtensions = createExtensionRegistry(() => ({
       contractVersion: 1,
       revision: 1,
-      entries: staticAdapterDescriptors().map(item => ({
-        componentId: item.uiBundleId,
+      entries: Object.entries(descriptions).map(([componentId, item]) => ({
+        componentId,
         version: '2.0.0',
         point: 'agent.adapter',
         pointVersion: 1,
@@ -466,7 +465,7 @@ caseTest('HookWriterRegistry isolates per-writer target discovery errors while p
   category: 'unit',
   reason: 'Regression for P1 HookWriterRegistry isolation: one failing HookWriter.targets() must not crash discovery for healthy writers and must be reported in targetsWithDiagnostics().failures.',
 }, async () => {
-  const { HookWriterRegistry } = await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
+  const { HookWriterRegistry } = await import('../../../foundation/hook-management/src/client/native/hook-writer-registry.js')
   const healthyTarget = { tool: 'codex', kind: 'hooks.json', label: 'Codex', version: '0.160.1', writable: false, binding: { entry: '/codex', target: '/codex', configRoot: '/codex-cfg' } }
   const brokenWriter = {
     describe: async () => ({ tool: 'broken', label: 'Broken', uiBundleId: 'broken', capabilities: { list: true, register: false, update: false, setEnabled: false, remove: false, kinds: ['x'], events: [], payload: '' } }),
@@ -489,14 +488,13 @@ caseTest('HookWriterRegistry isolates per-writer target discovery errors while p
   assert.deepEqual(detailed.failures, [{ tool: 'broken', message: 'broken adapter offline' }])
 })
 
-caseTest('static adapter descriptors match every built-in adapter.describe response and allow zero-wakeup AgentAdapterRegistry lookups', {
+caseTest('built-in adapter.describe responses pass checkedAdapterDescription and AgentAdapterRegistry supports targeted single-adapter resolution with revision caching', {
   category: 'unit',
-  reason: 'Guarantees static adapter metadata never drifts from adapter.describe implementations and verifies AgentAdapterRegistry resolves statically or targets a single adapter without waking unrelated Workers.',
+  reason: 'Guarantees every built-in adapter returns a valid descriptor via dynamic adapter.describe and verifies AgentAdapterRegistry caches per revision and targets a single adapter without waking unrelated Workers.',
   timeout: 30_000,
 }, async () => {
   ;(globalThis as { BUNDLE_VERSION?: string }).BUNDLE_VERSION = 'test'
-  const { AgentAdapterRegistry } = await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
-  const { staticAdapterComponentId, staticAdapterDescription } = await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
+  const { AgentAdapterRegistry } = await import('../../../foundation/agent-execution/contracts/adapter-registry.js')
   const { checkedAdapterDescription } = await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
   const { callOpenCode } = await import('../../../domain/agent-adapter-opencode/src/client/index.js')
   const { callDsh } = await import('../../../domain/agent-adapter-dsh/src/client/index.js')
@@ -508,9 +506,9 @@ caseTest('static adapter descriptors match every built-in adapter.describe respo
   const codexAdapter = (await import('../../../domain/agent-adapter-codex/src/client/index.js')).default
   const icodeAdapter = (await import('../../../domain/agent-adapter-icode/src/client/index.js')).default
 
-  const root = await mkdtemp(join(tmpdir(), 'teams-static-desc-parity-'))
+  const root = await mkdtemp(join(tmpdir(), 'teams-dynamic-desc-parity-'))
   const ctx = new Context()
-  const telemetry = setupTelemetry({ serviceName: 'static-desc-parity', nodeId: 'fixture', emit: () => {} })
+  const telemetry = setupTelemetry({ serviceName: 'dynamic-desc-parity', nodeId: 'fixture', emit: () => {} })
   telemetry.provide(ctx)
   try {
     await ctx.plugin(piAdapter, { lifecycle: 'installation-validation', dataDir: join(root, 'pi') })
@@ -527,36 +525,39 @@ caseTest('static adapter descriptors match every built-in adapter.describe respo
       'agent-adapter-agy': await callAgy({ action: 'adapter.describe' }),
     }
     const components = Object.keys(actualByComponent)
-    for (const componentId of components) {
+    const validatedEntries = components.map(componentId => {
       const expected = checkedAdapterDescription(actualByComponent[componentId], componentId)
-      const staticDesc = staticAdapterDescription(componentId)
-      assert.ok(staticDesc, `missing static descriptor for ${componentId}`)
-      assert.deepEqual(staticDesc, expected, `static descriptor drift detected for ${componentId}`)
-      assert.equal(staticAdapterComponentId(expected.id), componentId)
-    }
+      return {
+        componentId,
+        version: '2.0.0',
+        point: 'agent.adapter',
+        pointVersion: 1,
+        id: expected.id,
+        active: true,
+      }
+    })
+    const extensions = createExtensionRegistry(() => ({
+      contractVersion: 1,
+      revision: 1,
+      entries: validatedEntries,
+    }))
 
     const ipcCalls: string[] = []
-    const staticRegistry = new AgentAdapterRegistry(components, {
-      getRevision: () => 1,
-      componentIdForAdapter: staticAdapterComponentId,
-      getStaticDescriptor: staticAdapterDescription,
-    })
     const recordingCall = async (componentId: string, input: unknown) => {
       ipcCalls.push(`${componentId}:${String((input as { action?: unknown })?.action ?? (input as { command?: { action?: unknown } })?.command?.action)}`)
       return actualByComponent[componentId]
     }
-    const listed = await staticRegistry.list(recordingCall)
-    assert.equal(listed.length, 7)
-    assert.equal((await staticRegistry.resolve(recordingCall, 'codex')).uiBundleId, 'agent-adapter-codex')
-    assert.deepEqual(ipcCalls, [], 'static descriptor lookups must perform zero adapter.describe IPCs')
-
-    const targetedRegistry = new AgentAdapterRegistry(components, {
-      getRevision: () => 1,
-      componentIdForAdapter: staticAdapterComponentId,
-    })
+    const targetedRegistry = new AgentAdapterRegistry(extensions)
     const codex = await targetedRegistry.resolve(recordingCall, 'codex')
     assert.equal(codex.id, 'codex')
     assert.deepEqual(ipcCalls, ['agent-adapter-codex:adapter.describe'], 'targeted resolve must wake only the requested adapter')
+
+    const listed = await targetedRegistry.list(recordingCall)
+    assert.equal(listed.length, 7)
+    assert.equal((await targetedRegistry.resolve(recordingCall, 'codex')).uiBundleId, 'agent-adapter-codex')
+    const afterWarmup = ipcCalls.length
+    assert.equal((await targetedRegistry.list(recordingCall)).length, 7)
+    assert.equal(ipcCalls.length, afterWarmup, 'same-revision cached lookups must perform zero repeat adapter.describe IPCs')
   } finally {
     await ctx.fiber.dispose()
     await telemetry.shutdown()
@@ -564,9 +565,9 @@ caseTest('static adapter descriptors match every built-in adapter.describe respo
   }
 })
 
-caseTest('agent-management avoids waking uninstalled or unsupported adapter Workers during adapter.list, session.instances, and session.capture.sources', {
+caseTest('agent-management avoids probing absent adapter Workers during session.instances and session.capture.sources and caches adapter.list per revision', {
   category: 'unit',
-  reason: 'Verifies Workstream D acceptance: on an iCode+Codex host snapshot, adapter.list wakes zero adapters, bulk discovery skips absent single-instance CLIs (opencode/pi/dsh/claude-code/agy), while explicit overrides/installed CLIs still wake their target adapter.',
+  reason: 'Verifies dynamic adapter discovery caches per revision, bulk discovery skips absent single-instance CLIs (opencode/pi/dsh/claude-code/agy), while explicit overrides/installed CLIs still wake their target adapter.',
   timeout: 30_000,
 }, async () => {
   const { pathToFileURL } = await import('node:url')
@@ -634,13 +635,24 @@ caseTest('agent-management avoids waking uninstalled or unsupported adapter Work
     await writeFile(modulePath, artifact.files['business.js'])
     const agentManagement = (await importFixtureModule(pathToFileURL(modulePath).href)).default
 
-    const allAdapterComponents = [
-      'agent-adapter-icode', 'agent-adapter-codex', 'agent-adapter-opencode', 'agent-adapter-pi',
-      'agent-adapter-dsh', 'agent-adapter-claude-code', 'agent-adapter-agy',
-    ]
+    const allAdapterDescriptions: Record<string, any> = {
+      'agent-adapter-icode': { id: 'chrys', toolType: 'icode', name: 'iCode', uiBundleId: 'agent-adapter-icode', actions: ['adapter.probe', 'adapter.launch'], instanceProbeProjection: true, workSessions: true, snapshotFormats: ['icode-session-json'], sessionCapabilities: { capture: true, export: true, import: true, sessionIdFormat: 'uuid', canonicalToolId: 'icode' } },
+      'agent-adapter-codex': { id: 'codex', toolType: 'codex', name: 'Codex', uiBundleId: 'agent-adapter-codex', actions: ['adapter.probe', 'adapter.launch', 'codex.discover', 'codex.inspect', 'session.capture.list', 'session.capture.text'], recordActions: { inspect: 'codex.inspect', discover: 'codex.discover' }, workSessions: true, snapshotFormats: ['codex-rollout-jsonl'], sessionCapabilities: { capture: true, sessionsDirectory: 'sessions', export: true, import: true, sessionIdFormat: 'uuid', canonicalToolId: 'codex' } },
+      'agent-adapter-opencode': { id: 'opencode', toolType: 'opencode', name: 'OpenCode', uiBundleId: 'agent-adapter-opencode', actions: ['adapter.probe', 'adapter.launch'], workSessions: true, captureMinVersion: '2.0.0', snapshotFormats: ['opencode-session-json'], sessionCapabilities: { capture: true, export: true, import: true, sessionIdFormat: 'opaque', canonicalToolId: 'opencode' } },
+      'agent-adapter-pi': { id: 'pi', toolType: 'pi', name: 'Pi', uiBundleId: 'agent-adapter-pi', actions: ['adapter.probe', 'adapter.launch'], sessionCapabilities: { capture: true, export: false, import: false, sessionIdFormat: 'uuid' } },
+      'agent-adapter-dsh': { id: 'dsh', toolType: 'dsh', name: 'DeepSeek Harness', uiBundleId: 'agent-adapter-dsh', actions: ['adapter.probe', 'adapter.launch'], sessionCapabilities: { capture: true, export: false, import: false, sessionIdFormat: 'uuid' } },
+      'agent-adapter-claude-code': { id: 'claude-code', toolType: 'claude-code', name: 'Claude Code', uiBundleId: 'agent-adapter-claude-code', actions: ['adapter.probe', 'adapter.launch'], workSessions: true, sessionCapabilities: { capture: true, export: false, import: false, sessionIdFormat: 'uuid' } },
+      'agent-adapter-agy': { id: 'agy', toolType: 'agy', name: 'Antigravity CLI', uiBundleId: 'agent-adapter-agy', actions: ['adapter.probe', 'adapter.launch'], workSessions: true, sessionCapabilities: { capture: true, export: false, import: false, sessionIdFormat: 'uuid' } },
+    }
+    const allAdapterComponents = Object.keys(allAdapterDescriptions)
     const calledComponents = new Set<string>()
     const call = async (componentId: string, input: any): Promise<any> => {
       calledComponents.add(componentId)
+      if (input?.action === 'adapter.describe') {
+        const desc = allAdapterDescriptions[componentId]
+        if (!desc) throw new Error(`Unknown adapter: ${componentId}`)
+        return desc
+      }
       if (componentId === 'agent-adapter-icode' && input?.command?.action === 'adapter.probe') {
         return {
           status: {
@@ -696,7 +708,11 @@ caseTest('agent-management avoids waking uninstalled or unsupported adapter Work
 
     const listed = await service.call({ action: 'adapter.list' }, call)
     assert.equal(listed.adapters.length, 7)
-    assert.deepEqual([...calledComponents], [], 'adapter.list must not wake any adapter Worker')
+    assert.equal(calledComponents.size, 7, 'initial adapter.list discovers all registered adapters dynamically via adapter.describe')
+    calledComponents.clear()
+    const cachedList = await service.call({ action: 'adapter.list' }, call)
+    assert.equal(cachedList.adapters.length, 7)
+    assert.deepEqual([...calledComponents], [], 'cached adapter.list must not repeat adapter.describe IPCs on the same revision')
 
     const instances = await service.call({ action: 'session.instances' }, call)
     assert.equal(instances.instances.length, 1)
@@ -714,12 +730,15 @@ caseTest('agent-management avoids waking uninstalled or unsupported adapter Work
     await assert.rejects(discover(async () => { throw expired }), (error: unknown) => error === expired)
     assert.deepEqual((await discover(async () => { throw new Error('adapter offline') })).sources, [])
     await writeFile(join(dataDir, 'provider-state.json'), JSON.stringify({ schemaVersion: 2, attached: { opencode: ['opencode'] }, removed: {}, legacyRemoved: [] }))
+    const probes: unknown[] = []
     const withVersion = (version: string) => discover(async (target, request) => {
       if (target !== 'agent-adapter-opencode') return call(target, request)
+      probes.push(request.command)
       return request.command.action === 'adapter.probe' ? { provider: { detected: true, health: 'healthy', version } } : { invocation: { command: 'opencode' } }
     })
     assert.equal((await withVersion('1.19.0')).sources.length, 1)
     assert.equal((await withVersion('2.0.9')).sources.length, 2)
+    assert.deepEqual(probes, Array(2).fill([{ action: 'adapter.probe' }, { action: 'adapter.launch' }]).flat())
     await rm(join(dataDir, 'provider-state.json'))
 
     const configRoot = join(root, 'shared-codex')

@@ -51,7 +51,7 @@ flowTest('real incremental Control publication is consumed without coupling Busi
     archive = await createArtifactArchive(join(root, 'sha256'), join(root, 'releases'))
     process.env.ICODE_COMPONENT_VERSION = oldControl.version
     process.env.ICODE_COMPONENT_SHA256 = oldControl.sha256
-    control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(output, 'control.json'), releaseDir: join(root, 'releases'), hostToken: 'host-token', baselineComponents: [],
+    control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(output, 'control.json'), releaseDir: join(root, 'releases'), hostToken: 'host-token', baselineComponents: [],
       businessRuntime: businessRuntimeIdentity(oldBusiness.version, oldBusiness.sha256), ...archive.options })
     const admin = await fetch(`${control.url}/api/admin/bootstrap`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'owner', password: 'owner-password' }) }).then(response => response.json()) as { accessToken: string }
     await fetch(`${control.url}/api/host/deployment`, { headers: { authorization: 'Bearer host-token', 'x-icode-host-updater-contract': '4' } })

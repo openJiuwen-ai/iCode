@@ -46,7 +46,6 @@ export async function readBootstrapCandidates(payload: string, observe?: Observe
       checkArtifact(artifact, release)
       return { release, bytes, artifact: artifact as ServerArtifact }
     }))
-    validateReleaseSet(candidates.map(candidate => candidate.release))
     const ordered = dependencyOrder(candidates)
     resources?.finish()
     return ordered
@@ -56,14 +55,24 @@ export async function readBootstrapCandidates(payload: string, observe?: Observe
   }
 }
 
+function bootstrapDependencies<T extends { release: ReleaseManifest }>(release: ReleaseManifest, providers: Map<string, T>): T[] {
+  return (release.dependencies ?? []).flatMap(dependency => {
+    const provider = providers.get(dependency.componentId)
+    if (provider) return [provider]
+    if (dependency.optional) return []
+    throw new Error(`required bootstrap dependency is missing: ${dependency.componentId}`)
+  })
+}
+
 export function requiredBootstrapCandidates<T extends { release: ReleaseManifest }>(available: T[]): T[] {
+  const providers = new Map(available.map(item => [item.release.componentId, item]))
   const selected = new Set<string>()
   const visit = (id: string) => {
     if (selected.has(id)) return
-    const candidate = available.find(item => item.release.componentId === id)
+    const candidate = providers.get(id)
     if (!candidate) throw new Error(`required bootstrap dependency is missing: ${id}`)
     selected.add(id)
-    for (const dependency of candidate.release.dependencies ?? []) visit(dependency.componentId)
+    for (const provider of bootstrapDependencies(candidate.release, providers)) visit(provider.release.componentId)
   }
   for (const candidate of available) if ((bootstrapComponentIds as readonly string[]).includes(candidate.release.componentId)) visit(candidate.release.componentId)
   return available.filter(candidate => selected.has(candidate.release.componentId))
@@ -82,10 +91,11 @@ function checkArtifact(artifact: Partial<ServerArtifact>, release: ReleaseManife
 
 function dependencyOrder<T extends { release: ReleaseManifest }>(candidates: T[]): T[] {
   validateReleaseSet(candidates.map(candidate => candidate.release))
+  const providers = new Map(candidates.map(item => [item.release.componentId, item]))
   const ordered: T[] = [], selected = new Set<string>()
   const visit = (candidate: T) => {
     if (selected.has(candidate.release.componentId)) return
-    for (const dependency of candidate.release.dependencies ?? []) visit(candidates.find(item => item.release.componentId === dependency.componentId)!)
+    for (const provider of bootstrapDependencies(candidate.release, providers)) visit(provider)
     selected.add(candidate.release.componentId); ordered.push(candidate)
   }
   for (const candidate of candidates) visit(candidate)

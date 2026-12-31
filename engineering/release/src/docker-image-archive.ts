@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { stat } from 'node:fs/promises'
-import { list } from 'tar'
+import { visitTar } from '../../../framework/shared/archive/tar-reader.js'
 import { createHash } from 'node:crypto'
 
 export const serverImagePlatform = 'linux-x64' as const
@@ -17,14 +17,15 @@ export function serverImagePlatformForArchitecture(architecture: string): Server
 type DockerSaveManifest = Array<{ Config?: unknown }>
 
 async function metadataEntry(archive: string, wanted: string): Promise<Buffer | undefined> {
-  let result: Buffer | undefined
-  await list({ file: archive, onEntry: async entry => {
-    if (entry.type !== 'File' || entry.path !== wanted) return
-    if (result) throw new Error('duplicate Docker image archive metadata entry')
+  const chunks: Buffer[] = []
+  let found = false
+  await visitTar(archive, { label: 'Docker image', maxEntries: 100_000, maxExtractedBytes: 64 * 1024 ** 3, maxDecodedBytes: 65 * 1024 ** 3 }, entry => {
+    if (entry.directory || entry.path !== wanted) return
     if (entry.size > 1024 * 1024) throw new Error('Docker image archive metadata is too large')
-    result = Buffer.from(await entry.bytes())
-  } })
-  return result
+    found = true
+    return chunk => { chunks.push(chunk) }
+  })
+  return found ? Buffer.concat(chunks) : undefined
 }
 
 export async function checkedDockerImageArchivePlatform(archive: string, expected?: ServerImagePlatform): Promise<ServerImagePlatform> {

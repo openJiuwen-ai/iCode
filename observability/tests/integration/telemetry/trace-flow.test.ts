@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os'
 import type { NodeRegistration } from '../../../../operations/devices/contracts/device.js'
 import type { Session } from '../../../../business/foundation/account-access/contracts/session.js'
 import type { TelemetryRecord } from '../../../telemetry/contracts/evidence.js'
-import { tracedFetch, tracedJson, setBrowserTelemetryTestHook, forceFlushBrowserTelemetry, browserTelemetryState } from '../../../telemetry/src/adapters/browser/telemetry.js'
+import { tracedFetch, tracedJson, setBrowserTelemetryTestHook, createBrowserObservation, browserTelemetryState } from '../../../telemetry/src/adapters/browser/telemetry.js'
 import { createTeamsServer } from '../../../../console/src/server.js'
 import { startDaemon } from '../../../../framework/client/daemon/src/runtime.js'
 import { assertTraceOperation, assertTraceSpan, waitForTraceOperation } from '../../../../engineering/testing/trace.js'
@@ -52,17 +52,35 @@ caseTest('browser trace reports empty JSON as the first failure', { category: 't
 })
 
 caseTest('browser telemetry outage does not change the business response', { category: 'trace-contract', reason: 'Exercises telemetry transport, correlation or failure isolation itself; evidence may deliberately be absent.' }, async () => {
-  const nativeFetch = globalThis.fetch
-  const failuresBefore = browserTelemetryState().failed
-  globalThis.fetch = async input => {
-    return Response.json({ ok: true })
-  }
+  const previousLocation = Object.getOwnPropertyDescriptor(globalThis, 'location')
+  let refused = 0
+  const receiver = createServer((request, response) => {
+    request.resume()
+    if (request.url === '/business') {
+      response.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}')
+      return
+    }
+    if (request.method === 'POST' && request.url === '/api/otlp/v1/traces') refused++
+    response.writeHead(400).end()
+  }).listen(0, '127.0.0.1')
+  await once(receiver, 'listening')
+  const origin = 'http://127.0.0.1:' + (receiver.address() as { port: number }).port
   try {
-    const result = await tracedJson<{ ok: boolean }>('ui.telemetry-offline', '/business')
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin } })
+    const runtime = createBrowserObservation()
+    const failuresBefore = browserTelemetryState().failed
+    const result = await runtime.tracedJson<{ ok: boolean }>('ui.telemetry-offline', origin + '/business')
     assert.equal(result.value.ok, true)
-    await forceFlushBrowserTelemetry().catch(() => {})
+    await assert.rejects(runtime.forceFlush())
+    await waitFor(() => refused > 0 && browserTelemetryState().failed > failuresBefore)
+    assert.equal(refused, 1)
     assert.ok(browserTelemetryState().failed > failuresBefore, 'OTLP export outage must be visible in health')
-  } finally { globalThis.fetch = nativeFetch }
+  } finally {
+    if (previousLocation) Object.defineProperty(globalThis, 'location', previousLocation)
+    else Reflect.deleteProperty(globalThis, 'location')
+    receiver.closeAllConnections()
+    await new Promise<void>((resolve, reject) => receiver.close(error => error ? reject(error) : resolve()))
+  }
 })
 
 caseTest('W3C trace context crosses browser, UI proxy, Core and CLI with error status', { category: 'trace-contract', reason: 'Exercises telemetry transport, correlation or failure isolation itself; evidence may deliberately be absent.' }, async t => {
@@ -207,7 +225,7 @@ caseTest('one trace reaches Control through Core OTLP without Daemon', { categor
   let records: TelemetryRecord[] = []
   const evidence = captureEvidence(t, () => records)
   const root = await mkdtemp(join(tmpdir(), 'icode-trace-server-'))
-  const teams = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'server.json') })
+  const teams = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'server.json') })
   const post = <T>(path: string, body: unknown, token?: string) => requestJson<T>(`${teams.url}${path}`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(body),
   })

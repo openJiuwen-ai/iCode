@@ -3,7 +3,7 @@
 import { withRemoteTools } from '@icode-teams/plugin-sdk/node/local-terminal'
 import { captureOpenCodeText } from './session-snapshot.js'
 import { observeNativeCalls } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
-import { OpenCodeNativeSessions } from './native-sessions.js'
+import { OpenCodeNativeSessions, openCodeSessionCapabilities } from './native-sessions.js'
 import { checkedSessionCommand, type SessionOwner } from '@icode-teams/plugin-sdk/foundation/agent-runtime/native-session'
 import { checkedSessionCaptureCommand } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-capture'
 import { checkedSessionSnapshotCommand, sessionSnapshotActions } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-snapshot'
@@ -15,10 +15,10 @@ import { withMcpNativeWrite } from '@icode-teams/plugin-sdk/node/agent-runtime-u
 import { acquireFileLock } from '@icode-teams/plugin-sdk/node/file-lock'
 import type { CallClientPlugin } from '@icode-teams/plugin-sdk/host'
 import type { ClientPluginCaller, ClientPluginConfig } from '@icode-teams/plugin-sdk/host'
-import { checkedAgentFiles } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-file-contract'
-import { agentFiles } from '@icode-teams/plugin-sdk/node/configuration-files'
+import { checkedAgentFiles } from '@icode-teams/internal-agent-adapter-ui/agent-file-contract'
+import { agentFiles } from '@icode-teams/internal-agent-adapter-ui/agent-files-node'
 import { openCodeSources } from './configuration.js'
-import { openCodeDefaultConfigRoot, inspectOpenCodeFiles, probeOpenCode, resolveOpenCodeEntry, openCodeCommand } from './runtime.js'
+import { openCodeDefaultConfigRoot, inspectOpenCodeFiles, OpenCodeInstanceProbe, probeOpenCode, resolveOpenCodeEntry, openCodeCommand } from './runtime.js'
 import { openCodeEnvironmentValue } from './launch.js'
 import { configurationBinding, openCodeCategorySources } from './categories.js'
 import { validateOpenCodeConfiguration } from './configuration-contract.js'
@@ -74,8 +74,11 @@ export async function callOpenCode(input: unknown, _dataDir?: string, environmen
   const actionName=command.action
   return configurationCommand(command, async delegating => {
   if (actionName.startsWith('adapter.')) {
-    const allowed=command.action==='adapter.launch'?['action','id']:command.action==='adapter.probe'?['action','refreshEnvironment']:['action']
-    if (Object.keys(command).some(key=>!allowed.includes(key)) || command.id!==undefined&&command.id!=='opencode' || command.refreshEnvironment!==undefined&&typeof command.refreshEnvironment!=='boolean') throw new Error('Invalid OpenCode adapter action')
+    if (command.action === 'adapter.probe') checkProbe(command)
+    else {
+      const allowed = command.action === 'adapter.launch' ? ['action', 'id'] : ['action']
+      if (Object.keys(command).some(key=>!allowed.includes(key)) || command.id!==undefined&&command.id!=='opencode') throw new Error('Invalid OpenCode adapter action')
+    }
   }
   if (command.action === 'adapter.describe') {
     return {
@@ -176,6 +179,11 @@ export async function callOpenCode(input: unknown, _dataDir?: string, environmen
   throw new Error('OpenCode adapter does not own this operation')
   })
 }
+function checkProbe(command: Record<string, unknown>) {
+  if (Object.keys(command).some(key => !['action', 'refreshEnvironment', 'projection'].includes(key))
+    || command.refreshEnvironment !== undefined && typeof command.refreshEnvironment !== 'boolean'
+    || command.projection !== undefined && command.projection !== 'instances') throw new Error('Invalid OpenCode adapter action')
+}
 function requireCaptureVersion(version: string) {
   if (!isVerifiedOpenCodeVersion(version)) {
     throw new Error(`unsupported-capability: OpenCode CLI ${version} does not support session capture/export (requires >= ${verifiedOpenCodeMinVersion})`)
@@ -193,10 +201,12 @@ export default function openCodeAdapter(
     ? join(dirname(dirname(rawDataDir)), 'agent-management', 'data')
     : rawDataDir
   let native:OpenCodeNativeSessions|undefined,binding:string|undefined,disposed=false
+  const instanceProbe = new OpenCodeInstanceProbe()
   const exports = new OpenCodeSessionExports()
   const imports = rawDataDir ? new OpenCodeSessionImports(rawDataDir, workDataDir, startTerminal) : undefined
   ctx.effect(()=>async()=>{
     disposed = true
+    instanceProbe.clear()
     await Promise.allSettled([imports?.dispose(), exports.close()])
     await native?.dispose()
     native=undefined
@@ -218,15 +228,19 @@ export default function openCodeAdapter(
     if (native && binding !== current) {
       throw new Error('OpenCode installation changed; unload before reconnecting')
     }
-    native ??= new OpenCodeNativeSessions(state.launch.command, state.provider.version, state.launch.args, env)
+    native ??= new OpenCodeNativeSessions(state.launch.command, state.provider.version, state.launch.args, env, undefined, failed => {
+      if (native !== failed) return
+      instanceProbe.clear()
+      native = undefined
+      binding = undefined
+    })
     binding = current
     return native
   }
   const call=async(input:unknown, callPlugin?: CallClientPlugin, caller?: ClientPluginCaller):Promise<unknown>=>{
     const envelope=input as any,raw=envelope?.command ?? envelope
-    if(raw?.action==='adapter.probe'&&(Object.keys(raw).some(key=>!['action','refreshEnvironment'].includes(key))||raw.refreshEnvironment!==undefined&&typeof raw.refreshEnvironment!=='boolean'))throw new Error('Invalid OpenCode adapter action')
+    if (raw?.action === 'adapter.probe') checkProbe(raw)
     if(raw?.action==='adapter.probe'&&raw.refreshEnvironment===true&&environment.canRefresh){
-      if(Object.keys(raw).some(key=>!['action','refreshEnvironment'].includes(key)))throw new Error('Invalid OpenCode adapter action')
       await environment.refresh(async candidate=>{
         if(busy())throw new AgentEnvironmentBusyError(`已读取新环境（${openCodeEnvironmentValue(candidate.env,'ICODE_OPENCODE_COMMAND')??'opencode'}）；请结束当前 OpenCode 会话后重新查找以应用`)
         await native?.dispose();native=undefined;binding=undefined
@@ -284,7 +298,7 @@ export default function openCodeAdapter(
           throw new Error('unsupported-capability: OpenCode adapter only lists opencode sessions')
         }
         const rawInstallation = envelope?.installation as OpenCodeWorkInstallation | undefined
-        const state = await probeOpenCode(snapshot.env)
+        const state = await probeOpenCode(snapshot.env, instanceProbe)
         if (state.provider.health !== 'healthy' || !state.launch || !state.entry || !state.target || !state.provider.version) {
           throw new Error(state.provider.lastError ?? 'OpenCode is unavailable')
         }
@@ -557,14 +571,17 @@ export default function openCodeAdapter(
         })
       }
       if(typeof raw?.action==='string'&&raw.action.startsWith('native.')){
-        const command=checkedSessionCommand(raw),state=await probeOpenCode(snapshot.env),installation=envelope.installation
+        const command = checkedSessionCommand(raw), installation = envelope.installation
+        const readOnly = ['native.capabilities', 'native.list', 'native.read', 'native.history', 'native.options'].includes(command.action)
+        const state = await probeOpenCode(snapshot.env, readOnly ? instanceProbe : undefined)
         if(!installation||installation.id!=='opencode'||state.provider.health!=='healthy'||!state.launch||state.entry!==installation.entry||state.target!==installation.target||state.launch.binding!==installation.runtimeBindingDigest||state.provider.version!==installation.version||installation.configRoot!==state.configRoot)throw new Error('OpenCode instance binding changed')
-        const current=JSON.stringify([state.entry,state.target,state.launch.binding,state.provider.version,state.configRoot,snapshot.generation])
-        if(native&&binding!==current)throw new Error('OpenCode installation changed; unload before reconnecting')
-        native ??=new OpenCodeNativeSessions(state.launch.command,state.provider.version!,state.launch.args,snapshot.env);binding=current
-        return await native.call(command)
+        if (command.action === 'native.capabilities' && !native && !disposed) return { capabilities: openCodeSessionCapabilities }
+        return await ensureNative(state, snapshot.env, snapshot.generation).call(command)
       }
-      if(raw?.action==='adapter.probe')return {...await probeOpenCode(snapshot.env),environment:{canRefresh:environment.canRefresh,generation:snapshot.generation,source:snapshot.source}}
+      if (raw?.action === 'adapter.probe') {
+        if (raw.projection !== 'instances' || raw.refreshEnvironment) instanceProbe.clear()
+        return { ...await probeOpenCode(snapshot.env, instanceProbe), environment: { canRefresh: environment.canRefresh, generation: snapshot.generation, source: snapshot.source } }
+      }
       if(isConfigurationSaveCommand(raw))delegating()
       const result = await callOpenCode(input,config?.dataDir,snapshot.env)
       if(raw?.action==='adapter.launch'){
@@ -594,6 +611,7 @@ export default function openCodeAdapter(
     environmentKeys: ['OPENCODE_CONFIG_DIR'],
     dataDir: config?.dataDir, key: 'ICODE_OPENCODE_COMMAND', executable: 'opencode', busy, native: () => native,
     release: async () => {
+      instanceProbe.clear()
       await native?.dispose(); native = undefined; binding = undefined
     },
   })) })

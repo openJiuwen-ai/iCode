@@ -40,7 +40,7 @@ businessTest('registered user observes an independently supervised client node',
   const directory = await mkdtemp(join(tmpdir(), 'icode-teams-e2e-'))
   let boundRecords: TelemetryRecord[] = []
   const dataFile = join(directory, 'server.json')
-  let server = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile })
+  let server = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile })
   const localCredential = 'e2e-local-secret'
   let daemon: Awaited<ReturnType<typeof startDaemon>> | undefined
   try {
@@ -103,7 +103,7 @@ businessTest('registered user observes an independently supervised client node',
     }), response => response.status === 200)
     checkpoint.equal(uninterrupted.status, 200)
     await eventually(async () => fetch(`http://127.0.0.1:${corePort}/api/diagnostics/snapshot`, { headers: { authorization: `Bearer ${localCredential}` } }).then(response => response.json()), state => state.telemetry?.collector?.failed > 0 && Boolean(state.telemetry?.collector?.lastError))
-    server = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, port: serverPort })
+    server = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, port: serverPort })
     const offline = await fetch(`${server.url}/api/telemetry?traceId=${offlineTraceId}`, { headers: { authorization: `Bearer ${session.accessToken}` } }).then(response => response.json() as Promise<TelemetryRecord[]>)
     checkpoint.equal(offline.length, 0, 'unavailable optional Trace is not replayed after Control recovers')
     const onlineTraceId = 'a7'.repeat(16)

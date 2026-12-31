@@ -98,7 +98,7 @@ flowTest('server all-latest prepares a Control Host and holds Service admission 
   const keys = ['ICODE_COMPONENT_VERSION', 'ICODE_COMPONENT_SHA256'] as const
   const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]))
   Object.assign(process.env, { ICODE_COMPONENT_VERSION: '2.0.0', ICODE_COMPONENT_SHA256: initial.releases.control.sha256 })
-  const options = { environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), hostToken: 'host-token', deploymentPrepareTimeoutMs: 0, businessRuntime, ...archive.options }
+  const options = { environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), hostToken: 'host-token', deploymentPrepareTimeoutMs: 0, businessRuntime, ...archive.options }
   let control = await createTeamsServer(options)
   const http = controlFlow(flow, () => control)
   const call = async <T>(path: string, token: string, body?: unknown): Promise<T> => {

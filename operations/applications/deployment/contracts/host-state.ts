@@ -44,3 +44,16 @@ export interface HostDeploymentState {
   completedAt?: string
   error?: string
 }
+
+export type HostPreparationOutcome =
+  | 'ready'
+  | 'pending'
+  | 'failed'
+  | { outcome: 'failed'; error?: string }
+
+export type HostAdvanceOutcome =
+  | 'completed'
+  | 'pending'
+  | 'failed'
+  | 'cancelled'
+  | { outcome: 'failed' | 'cancelled'; error?: string }

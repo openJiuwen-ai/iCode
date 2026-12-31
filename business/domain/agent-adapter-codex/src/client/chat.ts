@@ -2,7 +2,7 @@
 
 import { homedir } from 'node:os'
 import { CodexAppServer, formatCodexTurnError, isRecord } from './app-server.js'
-import type { CodexChatState } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import type { CodexChatState } from '../shared/protocol-contract.js'
 
 export class CodexChat {
   configurationTarget() { return this.connection && this.state.threadId && !['stopped','error'].includes(this.state.status) ? {sessions:[this.state.threadId],request:(method:string,params:unknown,timeout:number)=>this.connection!.request(method,params,timeout)} : undefined }

@@ -25,7 +25,7 @@ caseTest('P03 thirty concurrent real publication streams resume without consumin
   const root = await mkdtemp(join(tmpdir(), 'performance-distribution-')), file = join(root, 'artifact')
   const bytes = Buffer.alloc(16 * 1024 * 1024, 0x51), digest = createHash('sha256').update(bytes).digest('hex')
   await writeFile(file, bytes)
-  const control = await createTeamsServer({ dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), environmentPlugins: { defaults: [], disabled: [], config: {} } })
+  const control = await createTeamsServer({ dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), environmentPlugins: { disabled: [], config: {} } })
   const telemetry = setupTelemetry({ serviceName: 'performance-artifact' })
   const route = createPublicationRoutes({ deploymentEnvironment: 'test', npmRegistry: { registry: 'http://127.0.0.1:1', cache: join(root, 'registry'), observe: telemetry.observe },
     withStore: async () => { throw new Error('artifact transfer must not enter the Control Store lock') }, sessionForAdmin: () => { throw new Error('public artifact needs no admin') }, catalogCommitted() {},
@@ -84,7 +84,7 @@ caseTest('P04 real OTLP ingestion rotates segments and queries the full retained
   category: 'harness', reason: 'Production telemetry exporter, Control OTLP ingress, retention and query routes are exercised; no Trace records are fabricated.', timeout: 180_000,
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'performance-otlp-')), file = join(root, 'control.json')
-  const control = await createTeamsServer({ dataFile: file, releaseDir: join(root, 'releases'), businessToken: 'performance-otlp', environmentPlugins: { defaults: [], disabled: [], config: {} } })
+  const control = await createTeamsServer({ dataFile: file, releaseDir: join(root, 'releases'), businessToken: 'performance-otlp', environmentPlugins: { disabled: [], config: {} } })
   const producer = setupTelemetry({ serviceName: 'platform-mechanism-probe', nodeId: 'server', otlp: {
     tracesUrl: control.url + '/api/internal/business/otlp/v1/traces', logsUrl: control.url + '/api/internal/business/otlp/v1/logs', headers: { authorization: 'Bearer performance-otlp' },
   } })
@@ -144,7 +144,7 @@ caseTest('P04b full-window diagnostic analytics, problem impact, package export 
   const control = await createTeamsServer({
     dataFile: join(root, 'control.json'),
     releaseDir: join(root, 'releases'),
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
   })
   const producers: Array<ReturnType<typeof setupTelemetry>> = []
   try {
@@ -353,7 +353,7 @@ caseTest('P04c multi-node agent execution lifecycles under noise and concurrent 
   const control = await createTeamsServer({
     dataFile: join(root, 'control.json'),
     releaseDir: join(root, 'releases'),
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
   })
   const producers: Array<ReturnType<typeof setupTelemetry>> = []
   try {

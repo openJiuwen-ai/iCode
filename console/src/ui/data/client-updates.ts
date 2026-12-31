@@ -6,7 +6,6 @@ import type { SessionController } from '../shell/session.js'
 export interface FrozenClientSelection {
   nodeIds: string[]
   targets: Array<{ componentId: string; version: string }>
-  installedOnly?: true
 }
 
 export interface ClientUpdatesApi {
@@ -24,7 +23,6 @@ const targets = (value: unknown): value is Array<{ componentId: string; version:
 
 const frozen = (value: unknown): value is FrozenClientSelection => hasObject(value)
   && Array.isArray(value.nodeIds) && value.nodeIds.every(isText) && targets(value.targets)
-  && (value.installedOnly === undefined || value.installedOnly === true)
 
 const phases = ['preparing', 'prepared', 'applying', 'applied', 'rolled-back', 'failed', 'cancelled'] as const
 const statuses = ['preview', 'pending', ...phases, 'superseded', 'already-target', 'rejected'] as const

@@ -175,6 +175,11 @@ async function fixture(initial: Plugin[], developmentAssets?: ReadonlyMap<string
         response.writeHead(known ? 200 : 400, { 'content-type': 'application/json' }).end(JSON.stringify(known ? { result } : { error: `Unexpected resource action: ${input.action}` }))
       }); return
     }
+    if (url.pathname.startsWith('/api/otlp/v1/')) {
+      request.resume()
+      request.once('end', () => { if (!response.destroyed) response.writeHead(200, { 'content-type': 'application/json' }).end('{}') })
+      return
+    }
     if (url.pathname.startsWith('/api/plugin-market')) control.marketCalls.push(url.pathname)
     const value = url.pathname === '/api/local-state' ? { connected: control.connected, components: [], updates: control.updates, ...(control.productVersion ? { productVersion: control.productVersion } : {}) }
       : url.pathname === '/api/bundles/contributions' ? { bundles: [...control.plugins.map(p => ({ id: p.id, version: p.version, module: `/api/bundles/${p.id}/ui.js?v=${p.version}`, ...(p.uiApi ? { uiApi: p.uiApi, contributions: p.declaredSlots ?? p.slots } : {}), ...(p.uiExtensions ? { uiExtensions: p.uiExtensions } : {}) })), { id: 'fixture-context', version: '1', module: '/api/bundles/fixture-context/ui.js', uiApi: '8', contributions: [], uiExtensions: contextExtensions }] }
@@ -231,7 +236,7 @@ async function fixture(initial: Plugin[], developmentAssets?: ReadonlyMap<string
       }
       await consumed()
     },
-    async close() { if (previousCredential === undefined) delete process.env.ICODE_LOCAL_CREDENTIAL; else process.env.ICODE_LOCAL_CREDENTIAL = previousCredential; await browser.close(); for (const peer of terminals.clients) peer.terminate(); terminals.close(); for (const stream of [...streams, ...daemonStreams]) stream.end(); await Promise.all([core, daemon, gateway].map(server => new Promise<void>((resolve, reject) => { server.close(error => error ? reject(error) : resolve()); server.closeAllConnections() }))) } }
+    async close() { if (previousCredential === undefined) delete process.env.ICODE_LOCAL_CREDENTIAL; else process.env.ICODE_LOCAL_CREDENTIAL = previousCredential; await browser.close(); for (const peer of terminals.clients) peer.terminate(); terminals.close(); for (const stream of [...streams, ...daemonStreams]) stream.end(); await this.stopGateway(); await gateway.closeTrace(); await Promise.all([core, daemon].map(server => new Promise<void>((resolve, reject) => { server.close(error => error ? reject(error) : resolve()); server.closeAllConnections() }))) } }
 }
 const mounted = (page: Page) => page.locator('[data-contribution]').evaluateAll(elements => elements.map(element => element.getAttribute('data-contribution')))
 const go = async (page: Page, route: string) => { await page.evaluate(route => { location.hash = route }, route) }

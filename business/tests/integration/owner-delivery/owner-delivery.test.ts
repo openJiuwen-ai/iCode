@@ -54,7 +54,7 @@ flowTest('an unregistered Owner delivers actual development, build, publication 
   const archive = await createArtifactArchive(join(root, 'archive'))
   const service = await createBusinessHost({ dataDir: join(root, 'service'), token: 'management', callToken: 'business', pg: testPgOptions() })
   const remote = new RemoteBusinessHost(service.url, 'management')
-  const control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), businessRuntime: remote, businessToken: 'management', baselineComponents: [], deploymentPrepareTimeoutMs: 0, ...archive.options })
+  const control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: join(root, 'releases'), businessRuntime: remote, businessToken: 'management', baselineComponents: [], deploymentPrepareTimeoutMs: 0, ...archive.options })
   const post = <T>(path: string, body: unknown, credential: string) => requestJson<T>(control.url + path, { method: 'POST', headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' }, body: JSON.stringify(body) })
   const session = await post<Session>('/api/admin/bootstrap', { username: 'owner', password: 'owner-password' }, '')
   const node = await post<NodeRegistration>('/api/nodes/register', { hostname: 'owner-delivery', platform: process.platform }, session.accessToken)

@@ -8,3 +8,15 @@ export function reactRootIdentifierPrefix(): string {
   state[sequenceKey] = sequence
   return `teams-root-${sequence}-`
 }
+
+export function createReactMountHost(container: HTMLElement): { host: HTMLElement; remove(): void } {
+  const host = container.ownerDocument.createElement('div')
+  host.style.display = 'contents'
+  container.append(host)
+  return {
+    host,
+    remove() {
+      host.remove()
+    },
+  }
+}

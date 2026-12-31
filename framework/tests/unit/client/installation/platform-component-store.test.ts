@@ -50,6 +50,34 @@ async function initialize(directory: string, entry?: string) {
   await writePlatformInventory(directory, references)
   return references
 }
+caseTest('switching Core layouts preserves the complete earlier artifact for verified rollback', {
+  category: 'unit', reason: 'Checks immutable inventory selection across the change in packaged Core files.',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'icode-core-layout-'))
+  try {
+    const refs = await initialize(root)
+    const legacy = JSON.parse(artifact('client-core', '1.0.1').bytes.toString())
+    const oldFile = 'core/pnpm.mjs'
+    legacy.files[oldFile] = Buffer.from('historical bytes').toString('base64')
+    const bytes = Buffer.from(JSON.stringify(legacy))
+    const previous = { componentId: 'client-core' as const, version: '1.0.1', sha256: sha256(bytes) }
+    const next = artifact('client-core', '1.0.2')
+    await stagePlatformComponent(root, previous, bytes)
+    await stagePlatformComponent(root, next.reference, next.bytes)
+    for (const selected of [previous, next.reference, previous]) {
+      await writePlatformInventory(root, refs.map(ref => ref.componentId === 'client-core' ? selected : ref))
+      const active = await activePlatformComponent(root, 'client-core')
+      checkpoint.equal(active.version, selected.version)
+      const historical = readFile(join(active.directory, oldFile), 'utf8')
+      if (selected === previous) checkpoint.equal(await historical, 'historical bytes')
+      else await checkpoint.rejects(historical, { code: 'ENOENT' })
+    }
+    const stored = await verifyPlatformComponent(root, previous)
+    await writeFile(join(stored.directory, oldFile), 'changed')
+    await checkpoint.rejects(verifyPlatformComponent(root, previous), /file mismatch/)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
 async function until(check: () => Promise<boolean>) {
   const deadline = Date.now() + 10_000
   let cause: unknown
@@ -167,11 +195,11 @@ caseTest('large platform files retain byte equality and immutable addressing che
       clientPlatformFiles['client-core'].map(name => [name, payload.toString('base64')])) }))
     const reference = { componentId: 'client-core' as const, version: '2.0.0', sha256: sha256(bytes) }
     const selected = await stagePlatformComponent(root, reference, bytes)
-    checkpoint.deepEqual(await readFile(join(selected.directory, 'core/pnpm.mjs')), payload)
+    checkpoint.deepEqual(await readFile(join(selected.directory, 'core/index.js')), payload)
     checkpoint.equal((await platformComponentByDigest(root, 'client-core', reference.sha256)).version, '2.0.0')
     await stagePlatformComponent(root, reference, bytes)
     await checkpoint.rejects(verifyPlatformComponent(root, { ...reference, version: '3.0.0' }), /identity mismatch/)
-    const file = join(selected.directory, 'core/pnpm.mjs')
+    const file = join(selected.directory, 'core/index.js')
     const handle = await open(file, 'r+')
     try { await handle.write(Buffer.from([255]), 0, 1, 1024 * 1024 + 3) } finally { await handle.close() }
     await checkpoint.rejects(verifyPlatformComponent(root, reference), /file mismatch/)

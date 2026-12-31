@@ -13,7 +13,8 @@ import type { ClientRollout } from '../client-rollout-batch.js'
 import { assertDeploymentCandidateRelease, assertDeploymentRelease } from '../candidate-admission.js'
 import type { DeploymentArchiveEntry } from '../../contracts/deployment-history.js'
 import { deploymentList, readDeploymentRecord } from './deployment-archive.js'
-import { isMainInstallationHold, type MainInstallationHold, type MainInstallationHoldAction, type ServerUpgradeOption } from '../../contracts/admin-deployment.js'
+import { isMainInstallationHold, type LegacyClientReconciliationResult, type MainInstallationHold, type MainInstallationHoldAction, type ServerUpgradeOption } from '../../contracts/admin-deployment.js'
+import type { HostAdvanceOutcome, HostPreparationOutcome } from '../../contracts/host-state.js'
 import type { DeploymentCompatibilityWarning } from '../../contracts/deployment-compatibility.js'
 import type { DeploymentSelection, StoredDeploymentExecution, StoredDeploymentPreview } from '../../contracts/deployment-records.js'
 import type { ObserveService } from '../../../../../framework/shared/plugin-contracts/observation.js'
@@ -29,9 +30,9 @@ import type { ServiceDeploymentClient } from '../../contracts/service-runtime.js
 import type { AdminActor } from '../../../../../console/contracts/identity.js'
 import type { FleetNode as StoredNode } from '../../../../devices/src/fleet/index.js'
 import { isControlPushEligibleNode } from '../../../../devices/contracts/device.js'
-import { assertControlPushEligibleNodeIds } from '../../../../devices/src/remote-headless.js'
+import { assertControlPushEligibleNodeIds, REMOTE_HEADLESS_ROLLOUT_ERROR } from '../../../../devices/src/remote-headless.js'
 import { HttpError } from '../../../../../framework/shared/http/request-contract.js'
-import { cancelUnstartedClientsAfterServerFailure, canSwitchDuringClientPreparation, deploymentInstruction, deploymentServiceRequirements, receiveDeploymentReceipt, recordDeploymentError, startDeployment, withdrawDeployment } from './deployment-execution.js'
+import { cancelUnstartedClientsAfterServerFailure, canSwitchDuringClientPreparation, deploymentInstruction, deploymentServiceRequirements, receiveDeploymentReceipt, recordDeploymentError, resolveDeploymentErrors, startDeployment, withdrawDeployment } from './deployment-execution.js'
 import { compactDeploymentHistory, readDeploymentReleaseSnapshot, deploymentReleaseSnapshotId, pruneDeploymentArtifacts, storeDeploymentReleaseSnapshot } from './deployment-history.js'
 import type { PluginRetirementInstruction, PluginRetirementReport } from '../../contracts/plugin-retirement.js'
 import type { ServerComponentQuery } from '../../contracts/server-component-view.js'
@@ -129,8 +130,8 @@ export interface DeploymentControllerCapabilities {
   pruneHistory?(): Promise<number>
   checkPluginUsage?(hosts: Array<{ nodeId: string; releases: ReleaseManifest[] }>): Promise<void>
   business: ServiceDeploymentClient
-  prepareHosts(execution: StoredDeploymentExecution): Promise<'ready' | 'pending' | 'failed'>
-  advanceHosts(execution: StoredDeploymentExecution): Promise<'completed' | 'pending' | 'failed' | 'cancelled'>
+  prepareHosts(execution: StoredDeploymentExecution): Promise<HostPreparationOutcome>
+  advanceHosts(execution: StoredDeploymentExecution): Promise<HostAdvanceOutcome>
 }
 
 export const serviceConsumers = (nodes: readonly StoredNode[]) =>
@@ -172,7 +173,7 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
       const targets = batch?.targets.find(item => item.nodeId === device?.nodeId)?.targets
       if (!batch || candidateId || batch.actor.userId !== createdBy || !device || requestId && device.requestId !== requestId
         || selection.nodeIds.length !== 1 || selection.scope !== 'client' || !isDeepStrictEqual(selection.targets, targets)
-        || selection.autoConfirmCore || selection.allLatest || selection.installedOnly || selection.mainRollout || selection.mainRolloutParentId
+        || selection.autoConfirmCore || selection.allLatest || selection.mainRollout || selection.mainRolloutParentId
         || selection.enableTargets || selection.latestTargets || selection.disableTargets || selection.pluginIds) {
         throw new HttpError(409, 'client request differs from its frozen batch')
       }
@@ -185,7 +186,7 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
     const batch = state.current.mainRollouts?.find(row => row.previewId === selection.mainRolloutParentId && row.candidateId === candidateId)
     const device = batch?.batch?.devices.find(row => row.nodeId === selection.nodeIds[0])
     if (!batch?.batch || batch.batch.createdBy !== createdBy || !device?.componentIds || selection.nodeIds.length !== 1
-      || requestId && device.requestId !== requestId || !selection.mainRollout || !selection.allLatest || !selection.installedOnly
+      || requestId && device.requestId !== requestId || !selection.mainRollout || !selection.allLatest
       || selection.scope !== 'client' || selection.autoConfirmCore || selection.targets.length || selection.enableTargets?.length || selection.latestTargets !== undefined
       || !isDeepStrictEqual(selection.mainValidationNodeIds, batch.validationNodeIds)
       || !isDeepStrictEqual(selection.mainRolloutComponentIds, device.componentIds)
@@ -208,7 +209,7 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
   }
 
   function planTargetIds(selection: DeploymentSelection): ReadonlySet<string> | undefined {
-    if (selection.installedOnly || selection.allLatest && !selection.clientRolloutParentId) return undefined
+    if (selection.allLatest && !selection.clientRolloutParentId) return undefined
     if (!selection.clientRolloutParentId) return new Set(selection.targets.map(target => target.componentId))
     const batch = state.current.clientRollouts?.find(item => item.id === selection.clientRolloutParentId)
     const device = batch?.batch.devices.find(item => item.nodeId === selection.nodeIds[0])
@@ -347,10 +348,10 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
     }
     const selected = new Set(hostTargets.flatMap(host => host.targets.map(target => `${target.componentId}@${target.version}`)))
     const query = buildServerComponentQuery(nodes, [...baselineReleases, ...releases], selected)
-    const server = query.componentIds.length ? await capabilities.serverComponents(query) : []
+    const observed = query.componentIds.length ? await capabilities.serverComponents({ componentIds: query.componentIds }) : []
     const current = await capabilities.catalog([
       ...hostTargets.flatMap(host => host.targets),
-      ...server.filter(item => item.installation).map(item => ({ componentId: item.id, version: item.installation!.version })),
+      ...observed.filter(item => item.installation).map(item => ({ componentId: item.id, version: item.installation!.version })),
       ...nodes.flatMap(node => node.components.filter(item => item.installation).map(item => ({ componentId: item.id, version: item.installation!.version }))),
     ], 'immutable')
     if (admission.expectedRevision !== undefined && current.revision !== admission.expectedRevision) {
@@ -359,6 +360,13 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
     const checkCandidateBinding = admission.expectedRevision !== undefined || capabilities.mainClientAdmission !== undefined || current.candidate !== undefined
     if (checkCandidateBinding && current.candidate?.id !== admission.expectedCandidateId) {
       throw new HttpError(409, 'deployment candidate changed during client compatibility admission')
+    }
+    const captured = buildServerComponentQuery(nodes, [...current.baselineReleases, ...current.releases], selected)
+    const server = captured.componentIds.length ? await capabilities.serverComponents(captured) : []
+    const previous = new Map(observed.map(item => [item.id, item]))
+    if (previous.size !== observed.length || server.length !== observed.length || new Set(server.map(item => item.id)).size !== server.length
+      || server.some(item => previous.get(item.id)?.version !== item.version || !installationEqual(previous.get(item.id)?.installation, item.installation))) {
+      throw new HttpError(409, 'server installation changed during client compatibility admission')
     }
     const [service] = isolateInstallations([{ nodeId: 'server', role: 'server', components: server }],
       current.baselineReleases, releases, new Set(), selected, new Set())
@@ -708,7 +716,7 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
     if (!capabilities.mainInstance || !capabilities.mainClientAdmission) throw new HttpError(409, 'MAIN rollout preview recovery is unavailable')
     const existing = await state.withStore(async () => {
       const value = await findPreview(id, createdBy)
-      if (!value || !value.selection.mainRollout || value.selection.scope !== 'client' || !value.selection.installedOnly || !value.selection.allLatest || value.selection.targets.length || value.selection.autoConfirmCore) {
+      if (!value || !value.selection.mainRollout || value.selection.scope !== 'client' || !value.selection.allLatest || value.selection.targets.length || value.selection.autoConfirmCore) {
         throw new HttpError(409, 'not an original MAIN rollout request')
       }
       if (value.withdrawnAt || value.supersededBy || value.error || value.rejectedTargets?.length) throw new HttpError(409, 'original MAIN rollout request is not recoverable')
@@ -909,6 +917,7 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
     }
     for (const host of existing.desiredTargets) {
       for (const target of host.targets) {
+        if (existing.selection.disableTargets?.includes(target.componentId)) continue
         if (!eligible.releases.some(release => release.componentId === target.componentId && release.version === target.version
           && frozen.releases.some(candidate => candidate.componentId === release.componentId && candidate.version === release.version && candidate.sha256 === release.sha256))) {
           throw new HttpError(409, 'deployment target was withdrawn or changed')
@@ -944,7 +953,7 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
         if (value.selection.clientValidationMode !== 'version' && !isDeepStrictEqual(snapshotNodesIdentity(relevantNodes, value.plan), snapshotNodesIdentity(deploymentBaselineNodes(value.selection, frozen.baselineReleases, snapshotNodes(), value.hostTargets), value.plan))) {
           throw new HttpError(409, 'deployment transaction installations changed during authorization')
         }
-        validateFrozenBaselines(value.plan, actual!)
+        validateFrozenBaselines(value.plan, actual!, value.selection.disableTargets)
         if (refreshed) validateFrozenTransactionTerms(value.plan, refreshed.plan)
         const predecessors: Array<{ planId: string; nodeId: string }> = []
         for (const host of value.plan.hosts.filter(isChangingHost)) {
@@ -1131,8 +1140,10 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
   }
 
   let clientEligibilityFailure: string | undefined
+  const reportedHeldPlans = new Map<string, Set<string>>()
 
   async function instructions(nodeId: string, serviceComponents: ComponentState[], heldValue?: unknown): Promise<{ instructions: DeploymentInstruction[]; changed: boolean }> {
+    if (heldValue === undefined) reportedHeldPlans.set(nodeId, new Set())
     if (heldValue === undefined && !executions().length && !capabilities.mainClientAdmission) return { instructions: [], changed: false }
     const targetNode = state.current.nodes.find(item => item.id === nodeId)
     if (targetNode && !isControlPushEligibleNode(targetNode)) return { instructions: [], changed: false }
@@ -1149,6 +1160,7 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
       }
       return execution
     }))
+    reportedHeldPlans.set(nodeId, new Set(held.map(item => item.planId)))
     const result: DeploymentInstruction[] = []
     let changed = false
     const active = executions().filter(execution => execution.hosts.some(host => host.nodeId === nodeId && !isTerminalPhase(host.phase)))
@@ -1331,6 +1343,95 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
     })
   }
 
+  async function reconcileLegacyClient(nodeId: string, reason: string, actor: AdminActor): Promise<LegacyClientReconciliationResult> {
+    const trimmedReason = reason.trim()
+    if (!trimmedReason || trimmedReason.length > 512) throw new HttpError(400, 'invalid legacy client reconciliation reason')
+    return state.withStore(async () => {
+      const node = state.current.nodes.find(item => item.id === nodeId)
+      if (!node) throw new HttpError(404, 'deployment device not found')
+      if (['revoked', 'uninstalled'].includes(node.lifecycle ?? '')) {
+        throw new HttpError(409, 'client is no longer eligible for legacy deployment reconciliation')
+      }
+      if (!isControlPushEligibleNode(node)) throw new HttpError(409, REMOTE_HEADLESS_ROLLOUT_ERROR)
+      if (node.clientUpdateProtocol !== 1) throw new HttpError(409, 'legacy deployment reconciliation requires a protocol 1 client')
+      if (node.health === 'offline' || !Number.isFinite(Date.parse(node.lastSeenAt)) || capabilities.now() - Date.parse(node.lastSeenAt) > capabilities.offlineAfterMs) {
+        throw new HttpError(409, 'legacy deployment reconciliation requires an online protocol 1 client')
+      }
+      const pendingExecutions = executions().filter(execution =>
+        execution.hosts.some(host => host.nodeId === nodeId && !isTerminalPhase(host.phase)))
+      const pendingPreviews = previews().filter(item =>
+        item.authorizedAt && !item.childPlanId && !item.withdrawnAt && !item.supersededBy
+        && !item.error && item.selection.nodeIds.includes(nodeId) && !item.repairedNodeIds?.includes(nodeId))
+      if (!pendingExecutions.length && !pendingPreviews.length) {
+        throw new HttpError(409, 'client has no unresolved legacy deployment work')
+      }
+      const held = reportedHeldPlans.get(nodeId)
+      if (pendingExecutions.length && held === undefined) {
+        throw new HttpError(409, 'legacy deployment reconciliation requires a fresh client heartbeat confirming no held legacy deployment')
+      }
+      if (held?.size) {
+        const activePlanIds = new Set<string>()
+        for (const execution of pendingExecutions) {
+          activePlanIds.add(execution.plan.id)
+          for (const child of clientStageChildren(execution)) activePlanIds.add(child.plan.id)
+        }
+        if ([...held].some(planId => activePlanIds.has(planId))) {
+          throw new HttpError(409, 'client still reports an active held legacy deployment')
+        }
+      }
+      const at = timestamp()
+      const executionIds = pendingExecutions.map(execution => execution.plan.id)
+      const previewIds = pendingPreviews.map(item => item.id)
+      const reconciliationId = sha256(Buffer.from(JSON.stringify({
+        kind: 'reconcile-legacy-client',
+        nodeId,
+        at,
+        actorId: actor.userId,
+        reason: trimmedReason,
+        executionIds,
+        previewIds,
+      })))
+      const hostError = `Legacy deployment reconciled for protocol 1 client by ${actor.userId}: ${trimmedReason}`.slice(0, 4096)
+      for (const execution of pendingExecutions) {
+        for (const target of [execution, ...clientStageChildren(execution)]) {
+          const host = target.hosts.find(item => item.nodeId === nodeId)
+          if (!host || isTerminalPhase(host.phase)) continue
+          host.phase = 'superseded'
+          host.error = hostError
+          host.updatedAt = at
+          resolveDeploymentErrors(target, nodeId, host.preparationId, at, {
+            kind: 'admin-reconciliation',
+            preparationId: host.preparationId,
+            reason: trimmedReason,
+            actor: structuredClone(actor),
+          })
+        }
+      }
+      for (const item of pendingPreviews) {
+        item.repairedNodeIds = [...new Set([...(item.repairedNodeIds ?? []), nodeId])]
+        if (item.selection.scope === 'client' && item.selection.nodeIds.every(id => item.repairedNodeIds!.includes(id))) {
+          item.supersededBy = reconciliationId
+        }
+      }
+      await save()
+      observe.event('control.deployment.legacy-client.reconciled', {
+        reconciliationId,
+        'target.nodeId': nodeId,
+        actorId: actor.userId,
+        executions: executionIds.length,
+        previews: previewIds.length,
+      })
+      return {
+        reconciliationId,
+        nodeId,
+        reconciledAt: at,
+        reason: trimmedReason,
+        executionIds,
+        previewIds,
+      }
+    })
+  }
+
   async function refreshEligibility(scope?: 'server' | 'client') {
     const captured = await state.withStore(async () => {
       const active = executions().filter(execution => execution.hosts.some(host => !isTerminalPhase(host.phase) && (!scope || execution.plan.hosts.find(item => item.nodeId === host.nodeId)?.role === scope)))
@@ -1382,7 +1483,8 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
           || item.authorizedAt !== original.authorizedAt || item.withdrawnAt || item.childPlanId || item.error || item.supersededBy) continue
         const frozen = await releaseSnapshot(item)
         if (admitted && item.candidateId && !admitted.has(item.candidateId)
-          || item.desiredTargets.some(host => host.targets.some(target => !frozen.releases.some(release => release.componentId === target.componentId && release.version === target.version && eligible(release))))) {
+          || item.desiredTargets.some(host => host.targets.some(target => !item.selection.disableTargets?.includes(target.componentId)
+            && !frozen.releases.some(release => release.componentId === target.componentId && release.version === target.version && eligible(release))))) {
           item.error = 'queued deployment target was withdrawn'
           changed = true
         }
@@ -1638,6 +1740,7 @@ export function createDeploymentController(capabilities: DeploymentControllerCap
     owns,
     withdraw,
     reconcileError,
+    reconcileLegacyClient,
     wake: scheduler.wake,
     schedule: scheduler.schedule,
     scheduleAfterHeartbeat: scheduler.scheduleAfterHeartbeat,

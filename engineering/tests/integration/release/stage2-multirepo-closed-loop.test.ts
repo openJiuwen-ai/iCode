@@ -395,7 +395,6 @@ caseTest('Stage 2 Layer-1 closed loop: Verdaccio multi-feed + SDK tarball + plug
   const allMergedReleases = Object.values(merged.releases).flatMap(versions => Object.values(versions) as ReleaseManifest[])
   const dynamicCatalog = dynamicPluginCatalogFromReleases(allMergedReleases)
   const envResolved = resolveEnvironmentPlugins({
-    defaults: ['official-notes', 'acme-connector', 'user-guide'],
     disabled: [],
     config: { 'acme-connector': { region: 'cn-north' } },
     secrets: { 'acme-connector': { apiToken: 'tok-acme-live' } },
@@ -413,7 +412,7 @@ caseTest('Stage 2 Layer-1 closed loop: Verdaccio multi-feed + SDK tarball + plug
     artifactArchiveDir: join(root, 'control/archive'),
     artifactArchiveOrigin: 'http://127.0.0.1:18089',
     artifactArchiveSigningKey: 's'.repeat(43),
-    environmentPlugins: { defaults: ['acme-connector', 'official-notes'], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     localReleaseSource: {
       catalog: async () => baseCatalog,
       artifact: async () => baseUserGuideBytes,
@@ -537,7 +536,6 @@ caseTest('Stage 2 Layer-1 closed loop: Verdaccio multi-feed + SDK tarball + plug
     access: { url: 'https://stage2.example.com', certificate: '/etc/ssl/s2.crt', privateKey: '/etc/ssl/s2.key' },
     account: { admin: { username: 'admin', password: '${ADMIN_PASS}' } },
     plugins: {
-      defaults: ['official-notes', 'acme-connector'],
       disabled: [],
       config: { 'acme-connector': { region: 'cn-north' } },
       secrets: { 'acme-connector': { apiToken: '${ACME_API_TOKEN}' } },

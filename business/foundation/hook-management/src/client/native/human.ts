@@ -1,9 +1,8 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import type { AdapterHookTarget, NativeHookEditorRequest, NativeHookEditorView, NativeHookTarget, HookViewEntry, OrphanHookEntry, OrphanHookRemoveResult } from '../../contract.js'
-import type { HookWriter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-registry'
-import type { HookWriterReading, HookWriterTarget } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-contract'
-import { hookAction, type HookRecord } from '@icode-teams/internal-agent-domain/icode-hooks'
+import type { NativeHookEditorRequest, NativeHookEditorView, NativeHookTarget, HookViewEntry, OrphanHookEntry, OrphanHookRemoveResult } from '../../contract.js'
+import type { HookWriter } from './hook-writer-registry.js'
+import type { HookWriterDescription, HookWriterReading, HookWriterTarget } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-contract'
 import {
   assertOrphanCleanupAllowed, assertUnchangedOwnedHooks, backupNativeHookFile, canonicalNativeEntries,
   commitNativeHookFile, findOrphanEntries, hookDigest, ownedHooks, removeNativeHookFile,
@@ -17,17 +16,17 @@ const conflicts = (managed: ManagedReading): string[] => managed.registrations.f
 const orphanDiagnostics = (orphans: readonly OrphanHookEntry[]): string[] =>
   orphans.map(item => `未入账孤儿 Hook ${item.nativeId}（位于 ${item.source}）；可在「Hook 诊断」页确认清理。`)
 
-function readIcode(current: HookWriterReading, managed: ManagedReading, orphans: OrphanHookEntry[]): NativeHookEditorView {
+function readEditable(target: NativeHookTarget, current: HookWriterReading, managed: ManagedReading, orphans: OrphanHookEntry[]): NativeHookEditorView {
   const key = keyOf(current.path), owners = ownersOf(managed)
-  const entries: HookViewEntry[] = current.entries.map(({ id, definition }) => ({
-    id, name: id, event: String(definition.event ?? ''), action: hookAction(definition as HookRecord),
+  const entries: HookViewEntry[] = current.entries.map(({ id, definition, action }) => ({
+    id, name: id, event: String(definition.event ?? ''), action: action ?? String(definition.action ?? definition.script ?? ''),
     matcher: definition.match ? JSON.stringify(definition.match) : undefined,
     source: owners[id] ? `${key} · ${owners[id]}` : key,
     state: definition.enabled === false ? '配置停用' : '配置启用', readOnly: Boolean(owners[id]),
   }))
   return {
-    tool: 'chrys', writable: true, key, entries, owners,
-    diagnostics: [...conflicts(managed), ...orphanDiagnostics(orphans)],
+    tool: target.tool, writable: true, key, entries, owners,
+    diagnostics: [...(current.diagnostics ?? []), ...conflicts(managed), ...orphanDiagnostics(orphans)],
     content: current.content ?? '', revision: managed.revision,
     ...(orphans.length ? { orphans } : {}),
   }
@@ -35,9 +34,9 @@ function readIcode(current: HookWriterReading, managed: ManagedReading, orphans:
 
 function readListing(target: NativeHookTarget, current: HookWriterReading, managed: ManagedReading, orphans: OrphanHookEntry[]): NativeHookEditorView {
   const owners = ownersOf(managed)
-  const entries: HookViewEntry[] = current.entries.map(({ id, definition }) => ({ id, name: String(definition.name ?? id), event: String(definition.event ?? (target.tool === 'git' ? target.kind : '')), action: String(definition.action ?? definition.script ?? ''), source: `${String(definition.source ?? keyOf(current.path))}${owners[id] ? ` · ${owners[id]}` : ''}`, state: String(definition.state ?? '原生配置'), ...(typeof definition.trust === 'string' ? {trust:definition.trust} : {}), details: definition, readOnly: true }))
+  const entries: HookViewEntry[] = current.entries.map(({ id, definition, action }) => ({ id, name: String(definition.name ?? id), event: String(definition.event ?? (target.tool === 'git' ? target.kind : '')), action: action ?? String(definition.action ?? definition.script ?? ''), source: `${String(definition.source ?? keyOf(current.path))}${owners[id] ? ` · ${owners[id]}` : ''}`, state: String(definition.state ?? '原生配置'), ...(typeof definition.trust === 'string' ? {trust:definition.trust} : {}), details: definition, readOnly: true }))
   return {
-    tool: target.tool, writable: false, key: keyOf(current.path), entries, owners: ownersOf(managed),
+    tool: target.tool, writable: false, key: keyOf(current.path), entries, owners,
     diagnostics: [...(current.diagnostics ?? []), ...conflicts(managed), ...orphanDiagnostics(orphans)],
     ...(orphans.length ? { orphans } : {}),
   }
@@ -49,16 +48,18 @@ export async function readNativeHooks(request: NativeHookEditorRequest, dataDir:
   const reading = await writer.read(writerTarget)
   const managed = await ownedHooks({ action: 'hooks.list', target }, dataDir, nativeHookFile(writer, writerTarget, reading)) as ManagedReading
   const orphans = await findOrphanEntries(dataDir, target, reading.path, reading.content, reading.entries, description.capabilities.register && description.capabilities.remove)
-  return target.tool === 'chrys' ? readIcode(reading, managed, orphans) : readListing(target, reading, managed, orphans)
+  return description.capabilities.editable ? readEditable(target, reading, managed, orphans) : readListing(target, reading, managed, orphans)
 }
 
-function writableIcode(target: NativeHookTarget): asserts target is AdapterHookTarget {
-  if (target.tool !== 'chrys') throw Object.assign(new Error('Only iCode native Hook files are editable in Teams'), { status: 501 })
+function assertEditable(description: HookWriterDescription): void {
+  if (!description.capabilities.editable) {
+    throw Object.assign(new Error(`Native Hook file for ${description.tool} is read-only and cannot be edited in Teams`), { status: 501 })
+  }
 }
 
 export async function saveNativeHooks(request: NativeHookEditorRequest, dataDir: string, writer: HookWriter, writerTarget: HookWriterTarget): Promise<NativeHookEditorView> {
   const target = request.target as NativeHookTarget
-  writableIcode(target)
+  assertEditable(await writer.describe(writerTarget))
   const reading = await writer.read(writerTarget), key = keyOf(reading.path)
   if (request.key !== key) throw Object.assign(new Error('Hook file changed; read the current file before saving'), { status: 409 })
   const content = request.content as string
@@ -71,14 +72,14 @@ export async function saveNativeHooks(request: NativeHookEditorRequest, dataDir:
 
 export async function removeNativeHooks(request: NativeHookEditorRequest, dataDir: string, writer: HookWriter, writerTarget: HookWriterTarget): Promise<NativeHookEditorView> {
   const target = request.target as NativeHookTarget
-  writableIcode(target)
+  assertEditable(await writer.describe(writerTarget))
   const reading = await writer.read(writerTarget), key = keyOf(reading.path)
   if (request.key !== key) throw Object.assign(new Error('Hook file changed; read the current file before removing'), { status: 409 })
   if (reading.content === undefined) throw Object.assign(new Error('Native Hook file is already absent'), { status: 404 })
   if (hookDigest(reading.content) !== request.expectedRevision) throw Object.assign(new Error('Hook revision conflict; reload before removing'), { status: 409 })
   await assertUnchangedOwnedHooks(dataDir, target, reading.path, [])
   await removeNativeHookFile(reading.path, reading.content)
-  return { tool: 'chrys', writable: true, key, entries: [], owners: {}, diagnostics: [], content: '', revision: hookDigest(undefined) }
+  return { tool: target.tool, writable: true, key, entries: [], owners: {}, diagnostics: [], content: '', revision: hookDigest(undefined) }
 }
 
 export async function removeOrphanNativeHook(

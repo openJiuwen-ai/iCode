@@ -15,6 +15,7 @@ import { labPlatformArtifact, reversionPluginArtifact, labVersions } from '../..
 import { labBootstrapPlan, labEnvironmentPlugins, labFaultMatches, labHeartbeatReport, labInstallCatalog } from '../../../support/applications/deployment/container-upgrade-lab-server.js'
 import { resolveEnvironmentPlugins } from '../../../../applications/deployment/src/environment-plugins.js'
 import { createClientInstallPlan } from '../../../../applications/deployment/src/runtime/client-installation-selection.js'
+import { AIRGAP_AUDIT_CHECKS } from '../../../support/applications/deployment/airgap-dual-repo-readiness-audit.js'
 import { describePlugin } from '../../../../../engineering/release/plugin-release.js'
 import { sha256 } from '../../../../../engineering/release/src/releases.js'
 import declaredVersions from '../../../../../engineering/release/versions.json' with { type: 'json' }
@@ -26,6 +27,83 @@ await readFile(new URL('../../../system/applications/deployment/container_upgrad
 async function python(source: string, timeout = 20_000) {
   return exec('python3', ['-c', `import sys; sys.path.insert(0,sys.argv[1]);\n${source}`, directory], { timeout })
 }
+
+caseTest('U16 requires the seeded account after a cold rollback refreshes the Service dependency', {
+  category: 'harness', reason: 'A heartbeat can still report the stopped Service after recovery. Other failures and a lost account must fail the scenario.',
+}, async () => {
+  await python(`
+from container_upgrade_scenarios import ProductFailure, u16_genesis_schema_jump_and_cold_rollback
+pending = {"status": 503, "body": {"error": "account-access requires running service account-access-server@>=4.0.15-0 <5.0.0-0"}}
+def logged_in(name):
+    return {"status": 200, "body": {"result": {"account": {"username": name}}}}
+class Lab:
+    seeded_accounts = [{"username": "seed", "nodeId": "one"}]
+    fixtures = {"versions": {"a": "1", "b": "2", "d": "4"}}
+    def __init__(self, replies):
+        self.replies = iter(replies)
+        self.sql = iter(["", "0", "1", "0001_initial_records"])
+    def local(self, path, body):
+        if body == {"op": "flush"}:
+            return {"status": 200}
+        assert path == "/api/bundles/account-access/call" and body == {"action": "status"}
+        return next(self.replies)
+    def pg_exec(self, sql):
+        return next(self.sql)
+    def server_rows(self, node):
+        return [{"id": "seed-one"}]
+    def deploy_server(self, targets, expect_rolled_back=False):
+        pass
+    def manage(self, path, request):
+        return {"status": 200, "body": {"body": {"baseline": True}}}
+    def wait(self, check, description, timeout):
+        assert timeout == 35
+        for _ in range(2):
+            result = check()
+            if result:
+                return result
+        raise ProductFailure(description)
+u16_genesis_schema_jump_and_cold_rollback(Lab([pending, logged_in("seed")]))
+for invalid in ([pending, pending], [logged_in("other")], [{"status": 503, "body": {"error": "other"}}], [{"status": 401}]):
+    lab = Lab([*invalid, logged_in("seed")])
+    try:
+        u16_genesis_schema_jump_and_cold_rollback(lab)
+    except ProductFailure:
+        assert next(lab.replies) == logged_in("seed")
+        continue
+    raise AssertionError("invalid rollback accepted")
+`)
+})
+
+caseTest('U17 verifies the first transaction even after a second target is prepared', {
+  category: 'harness', reason: 'Reproduces the online and cold-start races between durable completion and the next heartbeat.',
+}, async () => {
+  await python(`
+from types import SimpleNamespace
+from container_upgrade_scenarios import ROOT, ProductFailure, require_applied_first_hop
+target = 'a' * 64
+second = 'b' * 64
+for index in (1, 2):
+    path = f"{ROOT}/installation/transactions/{target}/record.json"
+    record = {"target": {"id": target}, "phase": "applied"}
+    lab = SimpleNamespace(
+        exists=lambda name, i: name == path and i == index,
+        read=lambda name, i: record,
+        current=lambda i: {"target": {"id": second}, "phase": "prepared"},
+        wait=lambda check, description, timeout: m_require(check(), description),
+    )
+    def m_require(done, message):
+        if not done:
+            raise AssertionError(message)
+    require_applied_first_hop(lab, index, target, 60)
+    for identity, phase in [(second, "applied"), (target, "rolled-back"), (target, "failed")]:
+        record = {"target": {"id": identity}, "phase": phase}
+        try:
+            require_applied_first_hop(lab, index, target, 60)
+        except ProductFailure:
+            continue
+        raise AssertionError("unverified first hop was accepted")
+`)
+})
 
 caseTest('container upgrade lab creates executable failing fixtures without modifying baseline artifacts', {
   category: 'harness', reason: 'Executes generated candidate code in independent Node processes so a mislabeled failure fixture cannot silently exercise a successful upgrade.',
@@ -335,8 +413,9 @@ import tempfile,pathlib
 import container_upgrade_lab as m
 from container_upgrade_scenarios import SCENARIOS
 assert {s.group for s in SCENARIOS}==set(range(1,5))
-assert [s.id.split('-')[0] for s in SCENARIOS]==[f'U{i:02d}' for i in range(1,19)]
-assert len({s.id for s in SCENARIOS})==18
+assert len(SCENARIOS) >= 18
+assert [s.id.split('-')[0] for s in SCENARIOS] == [f'U{i:02d}' for i in range(1, len(SCENARIOS) + 1)]
+assert len({s.id for s in SCENARIOS}) == len(SCENARIOS)
 assert all(callable(s.action) for s in SCENARIOS)
 with tempfile.TemporaryDirectory() as root:
  lab=object.__new__(m.Lab); lab.directory=pathlib.Path(root); lab.events=[]; lab.stage='scenario'
@@ -402,8 +481,12 @@ caseTest('container upgrade lab catalog solves 3-seed reinstall preserving optio
   const environmentPolicy = resolveEnvironmentPlugins(labEnvironmentPlugins, knownLabCatalog)
   assert.deepEqual(environmentPolicy.defaultClientComponents, ['account-access', 'client-configuration'])
   assert.throws(
-    () => resolveEnvironmentPlugins({ ...labEnvironmentPlugins, defaults: [...labEnvironmentPlugins.defaults, 'upgrade-lab-probe'] }, knownLabCatalog),
+    () => resolveEnvironmentPlugins({ ...labEnvironmentPlugins, config: { 'upgrade-lab-probe': {} } }, knownLabCatalog),
     /unknown environment plugin: upgrade-lab-probe/,
+  )
+  assert.throws(
+    () => resolveEnvironmentPlugins({ ...labEnvironmentPlugins, defaults: ['account-access'] } as unknown as typeof labEnvironmentPlugins, knownLabCatalog),
+    /plugins\.defaults is removed/,
   )
   const modelB = labInstallCatalog({ versions: labVersions, plans, artifacts: artifactsByKey, releases }, 'b')
   const catalogReleases = Object.values(modelB.catalog.releases).flatMap(byVer => Object.values(byVer as Record<string, any>)).map((r: any) => ({
@@ -645,8 +728,8 @@ caseTest('reversionPluginArtifact updates exported version in real minified clie
 
 caseTest('container upgrade lab builds only pinned historical client platform artifacts without unrelated server plugins', {
   category: 'harness',
-  reason: 'Verifies build_historical_client_platform builds the real pinned historical client platform and bootstrap app using current node_modules without pulling removed server-plugin dependencies like legacy postgres.',
-  skip: process.platform !== 'linux' && 'Linux container upgrade lab builds the pinned historical client platform with POSIX symlinks',
+  reason: 'Verifies build_historical_client_platform builds the real pinned historical client platform and bootstrap app with its own locked dependencies, independently of the current install.',
+  skip: process.platform !== 'linux' && 'Linux container upgrade lab builds the pinned historical client platform',
   timeout: 120000,
 }, async () => {
   const result = await python(`
@@ -656,6 +739,13 @@ import container_upgrade_lab as m
 with tempfile.TemporaryDirectory() as root:
   ws = pathlib.Path(root)
   historical = m.build_historical_client_platform(ws)
+  modules = historical / 'node_modules'
+  assert modules.is_dir() and not modules.is_symlink()
+  for name in ('package.json', 'package-lock.json'):
+    assert (historical / name).read_bytes() == subprocess.check_output(['git', 'show', f'{m.HISTORICAL_REF}:{name}'])
+  locked = json.loads((historical / 'package-lock.json').read_bytes())['packages']
+  for package in ('tar', 'pacote', 'tsx'):
+    assert json.loads((modules / package / 'package.json').read_bytes())['version'] == locked['node_modules/' + package]['version']
   plan = json.loads((ws / 'historical-client-plan.json').read_text())
   assert [item['componentId'] for item in plan['new']] == [*m.HISTORICAL_CLIENT_PLATFORM_COMPONENTS, 'platform']
   assert plan['reuse'] == []
@@ -705,9 +795,96 @@ caseTest('client-upgrade system test dynamically tracks every scenario declared 
   const result = await python(`
 import json
 import container_upgrade_scenarios as s
-codes = sorted(item.id.split('-')[0] for item in s.SCENARIOS)
-assert len(codes) == 18 and codes[0] == 'U01' and codes[-1] == 'U18'
-print(json.dumps(codes))
+from container_upgrade_lab import select_scenarios
+assert select_scenarios('all', s.SCENARIOS) == list(s.SCENARIOS)
+print(json.dumps([item.id for item in s.SCENARIOS]))
 `)
-  assert.equal((JSON.parse(result.stdout.trim()) as string[]).length, 18)
+  const { stdout } = await exec('python3', [join(directory, 'container_upgrade_lab.py'), 'list'], { timeout: 20_000 })
+  const listed = JSON.parse(stdout) as Array<{ id: string }>
+  assert.deepEqual(listed.map(item => item.id), JSON.parse(result.stdout))
+})
+
+caseTest('container upgrade lab list command and AIRGAP_AUDIT_CHECKS expose complete authoritative blueprint metadata', {
+  category: 'unit',
+  reason: 'Verifies container_upgrade_lab.py list emits structured scenario metadata (including client count, domains, flowRefs, actors, steps) and AIRGAP_AUDIT_CHECKS exposes single-source P1-P7 definitions.',
+}, async () => {
+  const { stdout } = await exec('python3', [join(directory, 'container_upgrade_lab.py'), 'list'], { timeout: 20_000 })
+  const listed = JSON.parse(stdout) as Array<{
+    id: string
+    group: number
+    name: string
+    clients: number
+    baseline: boolean
+    exclusiveServer: boolean
+    summary: string
+    domainKey: string
+    relatedDomainKeys: string[]
+    flowRefs: Array<{ flowKey: string; stepKey: string }>
+    actors: string[]
+    steps: string[]
+  }>
+  assert.deepEqual(listed.slice(0, 18).map(item => item.id.split('-')[0]),
+    Array.from({ length: 18 }, (_, index) => 'U' + String(index + 1).padStart(2, '0')))
+  const validDomains = new Set([
+    'plat-client',
+    'mod-framework-client',
+    'plat-service',
+    'plat-control',
+    'ops-deployment-devices',
+    'mod-ops-deployment',
+    'eng-release',
+    'plat-framework-shared',
+    'plat-observability',
+  ])
+  const flowStepDomains: Record<string, Record<string, string[]>> = {
+    'product-release-delivery': {
+      'package-prepare': ['eng-release', 'plat-framework-shared', 'eng-testing'],
+      'publish-sign': ['eng-release', 'plat-control'],
+      'install-deploy': ['ops-deployment-devices', 'mod-ops-deployment', 'plat-client', 'plat-service'],
+      'server-upgrade': ['plat-service', 'ops-deployment-devices', 'mod-ops-deployment', 'plat-control'],
+      'client-rollout': ['plat-control', 'plat-client', 'mod-framework-client', 'ops-deployment-devices'],
+      'plugin-compat': ['plat-client', 'plat-service', 'plat-framework-shared', 'eng-release'],
+      'recovery-rollback': ['plat-control', 'plat-client', 'plat-service', 'ops-deployment-devices', 'plat-observability'],
+      'post-delivery-verify': ['mod-project-testing', 'eng-testing', 'area-collaboration', 'plat-observability'],
+    },
+    'enterprise-airgap-delivery': {
+      'airgap-isolation': ['ops-deployment-devices', 'mod-ops-deployment', 'plat-observability'],
+      'dual-repo-bundle': ['eng-release', 'ops-deployment-devices', 'mod-ops-deployment', 'plat-control'],
+      'offline-bootstrap': ['ops-deployment-devices', 'mod-ops-deployment', 'plat-service', 'plat-client'],
+      'offline-upgrade-plugins': ['plat-client', 'plat-service', 'plat-framework-shared', 'eng-release', 'ops-deployment-devices'],
+    },
+  }
+  const verifyDomainsAndFlows = (label: string, domainKey: string, related: readonly string[], flowRefs: ReadonlyArray<{ flowKey: string; stepKey: string }>) => {
+    assert.ok(validDomains.has(domainKey), `${label} unknown domainKey: ${domainKey}`)
+    assert.equal(new Set(related).size, related.length, `${label} duplicate relatedDomainKeys`)
+    assert.equal(related.includes(domainKey), false, `${label} relatedDomainKeys repeats domainKey`)
+    for (const rel of related) assert.ok(validDomains.has(rel), `${label} unknown related domain: ${rel}`)
+    const owned = new Set([domainKey, ...related])
+    assert.ok(flowRefs.length > 0, `${label} requires flowRefs`)
+    for (const ref of flowRefs) {
+      const allowed = flowStepDomains[ref.flowKey]?.[ref.stepKey]
+      assert.ok(allowed, `${label} unknown flowRef: ${ref.flowKey}/${ref.stepKey}`)
+      assert.ok(allowed.some(d => owned.has(d)), `${label} domains do not intersect ${ref.flowKey}/${ref.stepKey}`)
+    }
+  }
+  for (const item of listed) {
+    assert.ok(item.summary.trim().length > 0, `${item.id} missing summary`)
+    assert.ok(item.actors.length > 0, `${item.id} missing actors`)
+    assert.ok(item.steps.length > 0, `${item.id} missing steps`)
+    assert.equal(Number.isSafeInteger(item.clients) && item.clients >= 0, true, `${item.id} invalid clients`)
+    verifyDomainsAndFlows(item.id, item.domainKey, item.relatedDomainKeys, item.flowRefs)
+  }
+  const u17 = listed.find(item => item.id.startsWith('U17-'))!
+  assert.ok(u17.flowRefs.some(ref => ref.flowKey === 'product-release-delivery' && ref.stepKey === 'client-rollout'))
+  const u18 = listed.find(item => item.id.startsWith('U18-'))!
+  assert.equal(u18.clients, 0)
+  assert.ok(u18.flowRefs.some(ref => ref.flowKey === 'enterprise-airgap-delivery' && ref.stepKey === 'dual-repo-bundle'))
+
+  assert.deepEqual(AIRGAP_AUDIT_CHECKS.map(check => check.id), ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7'])
+  for (const check of AIRGAP_AUDIT_CHECKS) {
+    assert.ok(check.contract.trim().length > 0)
+    assert.ok(check.title.trim().length > 0)
+    assert.ok(check.summary.trim().length > 0)
+    verifyDomainsAndFlows(check.id, check.domainKey, check.relatedDomainKeys, check.flowRefs)
+  }
 })

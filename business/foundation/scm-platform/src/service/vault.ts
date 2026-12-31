@@ -3,7 +3,6 @@
 import {
   CONNECTION_CONNECTOR_EXTENSION_POINT,
   CONNECTION_CONNECTOR_SPI_VERSION,
-  ConnectorRegistry,
   isValidConnectorId,
   isValidVaultKeyId,
   type ConnectorAccessibleRepository,
@@ -20,6 +19,7 @@ import {
   type ConnectorSystemDescriptor,
   type VaultCredentialRecord,
 } from '@icode-teams/plugin-sdk/foundation/connection-vault'
+import { ConnectorRegistry } from './connector-registry.js'
 import { params, tableName } from '@icode-teams/plugin-sdk/host'
 import type { ExtensionProviderEntry, PluginExtensionRegistry } from '@icode-teams/plugin-sdk/host'
 import type { PluginDatabase, PluginDatabaseTransaction, ServerPluginScm } from '@icode-teams/plugin-sdk/host'

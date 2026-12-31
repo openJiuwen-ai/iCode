@@ -25,7 +25,7 @@ import { readNativeProfiles, saveBuiltinAgent, type ConfigurationProfileSource }
 import { availableConfigurationParser, NativeConfigurationParserError, type NativeConfigurationParser } from './native-parser.js'
 import type { ChrysConfigurationIssue } from '@icode-teams/internal-agent-domain/chrys-configuration'
 import { agentModelProfileId, assertProtectedAgentFields } from '../../shared/chrys-agent.js'
-import { skillFrontmatter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document'
+import { skillFrontmatter } from '@icode-teams/plugin-sdk/node/skill-source'
 import { nativeSkillRootId, type NativeSkillReader, type NativeSkillCatalog } from './native-skills.js'
 import { scanSkillFiles, skillFile, skillDiscoveryDepth } from './skill-files.js'
 import { sameConfigurationPath } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'

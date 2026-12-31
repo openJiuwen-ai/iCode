@@ -15,6 +15,54 @@ import { createOtlpRelay } from '../../../telemetry/src/adapters/core/otlp-relay
 import { decodeOtlpBodyBuffer } from '../../../telemetry/src/otlp.js'
 import { startCore } from '../../../../framework/client/core/src/runtime.js'
 
+caseTest('task entry batches retain bounded capacity in direct and merged OTLP delivery', {
+  category: 'trace-contract', reason: 'Ordinary load must leave space for entry evidence within the shared rolling limit.',
+}, async t => {
+  let now = 0
+  const budget = createNodeOtlpBudget(() => now)
+  for (let i = 0; i < 108; i++) assert.equal(budget.admit(), undefined)
+  let direct = 0
+  const telemetry = setupTelemetry({ serviceName: 'budget-test', otlp: {
+    budget, scheduledDelayMillis: 60_000, async sendTraces() { direct++ },
+  } })
+  let forwarded = 0
+  const remote = createServer(async (req, res) => {
+    for await (const chunk of req) void chunk
+    forwarded++
+    res.writeHead(200).end()
+  }).listen(0, '127.0.0.1')
+  await once(remote, 'listening')
+  try {
+    await telemetry.observe.run('ordinary', { 'entry.scope': 'project' }, () => {})
+    await telemetry.flush()
+    assert.equal(telemetry.state().failed, 1)
+    await telemetry.observe.run('entry', { 'entry.scope': 'task' }, () => {})
+    await telemetry.flush()
+    assert.equal(direct, 1)
+    const relay = createOtlpRelay('http://127.0.0.1:' + (remote.address() as { port: number }).port, 'fixture', 16, budget)
+    const send = (scope: string) => relay.enqueue(Buffer.from(JSON.stringify({
+      resourceSpans: [{ scopeSpans: [{ spans: [{ attributes: [{ key: 'entry.scope', value: { stringValue: scope } }] }] }] }],
+    })), 'traces')
+    const release = holdTimeout(t, 1250)
+    send('project')
+    await release.armed()
+    send('task')
+    await release()
+    await relay.settle()
+    assert.equal(relay.health.forwarded, 2)
+    assert.equal(forwarded, 1)
+    for (let i = 0; i < 10; i++) assert.equal(budget.admit(true), undefined)
+    assert.match(budget.admit(true)!, /budget exhausted/)
+    now = 60_000
+    assert.equal(budget.admit(), undefined)
+    budget.rejected(429, '5')
+    assert.match(budget.admit(true)!, /429/)
+  } finally {
+    await telemetry.shutdown()
+    remote.close()
+  }
+})
+
 caseTest('A refused reverse trace batch is reported without changing the remote operation or retrying it', {
   category: 'trace-contract', reason: 'Desktop delivery is optional evidence and must not fail the remote business operation or claim a receipt on disconnect.',
 }, async () => {
@@ -394,7 +442,10 @@ caseTest('Core shares one node allowance across SDK and relay and resumes after 
     await Promise.all(burst)
     assert.equal(requests, initial + 3, 'busy producers share a single request across separate HTTP turns')
     assert.equal(relay.health.forwarded, 11)
-    for (let i = 0; i < 79; i++) assert.equal(budget.admit(), undefined)
+    for (let i = 0; i < 67; i++) assert.equal(budget.admit(), undefined)
+    assert.match(budget.admit()!, /general request budget exhausted/)
+    for (let i = 0; i < 12; i++) assert.equal(budget.admit(true), undefined)
+    assert.match(budget.admit(true)!, /node request budget exhausted/)
     assert.match(budget.admit()!, /budget exhausted/)
     now += 60_000
     assert.equal(budget.admit(), undefined)

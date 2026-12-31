@@ -10,6 +10,7 @@ import { createClientInstallPlan } from './client-installation-selection.js'
 import type { ReinstallComponent } from '../../../../../framework/client/installation/contracts/install-plan.js'
 import type { ReleaseCatalogSnapshot } from '../../../../../engineering/release/contracts/catalog.js'
 import { compareReleaseVersions } from '../../../../../engineering/release/contracts/release-versions.js'
+import { releaseHost } from '../../../../../engineering/release/contracts/release-dependencies.js'
 import { releaseAllowed, type DeploymentEnvironment } from '../../contracts/deployment-policy.js'
 import { sha256 } from '../../../../../engineering/release/src/releases.js'
 import { isClientInstallMaterial } from '../../../../../engineering/release/contracts/client-platform.js'
@@ -102,13 +103,14 @@ export async function bootstrapInstallPlan(snapshot: ReleaseCatalogSnapshot, env
       product.members.some(member => member.componentId === release.componentId && member.version === release.version && member.sha256 === release.sha256)
       || isTrustedTeamsFeedRelease(release))
     : releases
-  const installComponentIds = new Set(installReleases.map(release => release.componentId))
-  const policyCatalogReleases = product
-    ? [
-      ...installReleases,
-      ...catalogReleases.filter(release => release.type === 'feature' && !installComponentIds.has(release.componentId)),
-    ]
-    : catalogReleases
+  const eligibleServiceReleases = catalogReleases.filter(release =>
+    release.type === 'feature'
+    && (release.businessScope?.role === 'server' || releaseHost(release.hostApi) === 'service')
+    && (release.publisher === 'icode-teams-official' || isTrustedTeamsFeedRelease(release))
+    && (!snapshot.productionConfirmation
+      || (isTrustedTeamsFeedRelease(release) && !release.version.includes('-'))
+      || snapshot.productionConfirmation.versions[release.componentId] === release.version))
+  const policyCatalogReleases = [...installReleases, ...eligibleServiceReleases]
   const policy = transportOnly ? resolveEnvironmentPlugins(plugins) : resolveEnvironmentPlugins(plugins, policyCatalogReleases)
   const components = transportOnly ? { schemaVersion: 2 as const, environment, platform, version, artifacts: [], planId: '' } : await createClientInstallPlan({ environment, platform, version, bootstrap: contract, releases: installReleases, runtimes: [], defaultComponentIds: policy.defaultClientComponents, disabledComponentIds: policy.disabledComponents, ...(reinstall ? { installed: reinstall.components, retirements: coreRetirements } : {}) })
   const retiredIds = new Set((components.retirements ?? []).map(item => item.componentId))

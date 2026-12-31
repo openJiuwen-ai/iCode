@@ -2,7 +2,7 @@
 
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { create } from 'tar'
+import { createTarArchive as create } from '../../../../framework/shared/archive/safe-tar.js'
 import { createHash } from 'node:crypto'
 
 export async function writeDockerImageArchive(file: string, architecture = 'amd64', layout: 'legacy' | 'blobs' = 'legacy'): Promise<void> {

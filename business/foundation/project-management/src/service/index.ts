@@ -29,6 +29,12 @@ interface StoredProjectRow {
   document: Project
 }
 
+function mainBranchConfiguration(repositories: Project['repositories']) {
+  return canonicalJson(Object.fromEntries(repositories
+    .filter(repo => repo.mainBranch !== undefined)
+    .map(repo => [repo.repositoryId, { identity: repo.identity, mainBranch: repo.mainBranch }])))
+}
+
 const normalizeStored = (project: Project, ownerTeamId: string): Project => {
   const { repository, ...rest } = project as Project & { repository?: unknown }
   const overviewConfig = project.overviewConfig === undefined ? undefined : checkedOverviewConfig(project.overviewConfig)
@@ -481,9 +487,9 @@ export default async function projectManagement(ctx: Context, config: ServerPlug
                 extensions: config.extensions,
               })
               if (!auth.capabilities.includes('project.manage')) return fail(403, 'forbidden', 'project.manage capability is required')
-              if (current.businessOwnerId !== principal.subject && normalizedRepositories.some(
-                repo => repo.mainBranch !== current.repositories.find(old => old.repositoryId === repo.repositoryId)?.mainBranch,
-              )) return fail(403, 'forbidden', '仅业务 Owner 可修改主干配置')
+              if (current.businessOwnerId !== principal.subject && mainBranchConfiguration(normalizedRepositories) !== mainBranchConfiguration(current.repositories)) {
+                return fail(403, 'forbidden', '仅业务 Owner 可修改主干配置')
+              }
               if (request.definition.businessOwnerId !== current.businessOwnerId && current.businessOwnerId !== principal.subject) {
                 return fail(403, 'forbidden', 'only current project business owner can transfer ownership')
               }

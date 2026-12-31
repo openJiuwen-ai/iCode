@@ -779,6 +779,13 @@
       "win32"
     ]
   },
+  "engineering/tests/unit/architecture/sdk-contract-guards.test.ts": {
+    "platforms": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
   "engineering/tests/unit/architecture/stage2-guards.test.ts": {
     "platforms": [
       "linux",

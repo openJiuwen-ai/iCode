@@ -2,13 +2,15 @@
 
 import { releaseVersions } from "./project-release-data.js";
 import { chrysReleaseVersions } from "./project-chrys-release-data.js";
-import { isTaskDraftIntent } from "@icode-teams/plugin-sdk/ui/workspace";
 import {
   isRecord,
   isStringArray,
 } from "@icode-teams/plugin-sdk/ui/workspace";
-import { createDemoSessions } from "@icode-teams/plugin-sdk/ui/workspace";
-import type { DemoTaskDraft } from "@icode-teams/plugin-sdk/ui/workspace";
+import {
+  createDemoSessions,
+  isTaskDraftIntent,
+  type DemoTaskDraft,
+} from "./demo-contract.js";
 import { initialTasks, chrysTasks } from "./project-demo-data.js";
 export interface DemoState {
   lastCloseDetails?: number;

@@ -24,6 +24,7 @@
           "point": "agent.adapter",
           "version": 1,
           "id": "opencode",
+          "capabilities": ["instance-probe-installation"],
           "metadata": {
             "order": 30
           }

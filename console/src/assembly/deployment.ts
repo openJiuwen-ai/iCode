@@ -207,6 +207,7 @@ export function createControlDeployment(runtime: ControlContext) {
   }
   const clientUpdates = createClientUpdateDelivery({ purpose: deploymentPolicy.purpose,
     productRelease: loadProductRelease,
+    disabledComponentIds: () => resolveEnvironmentPlugins(environmentPlugins()).disabledComponents,
     validationNodeIds: deploymentPolicy.mainValidationNodeIds ?? [], excludedNodeIds: [...(deploymentPolicy.mainValidationNodeIds ?? []), ...(deploymentPolicy.mainSideValidationNodeIds ?? [])],
     now, state, admit: deployments.admitClientUpdate,
     archive: { read: id => readClientUpdateArchive(dataFile, id), readTarget: id => readClientUpdateTargetArchive(dataFile, id), write: row => writeClientUpdateArchive(dataFile, row) },
@@ -324,7 +325,7 @@ export function createControlDeployment(runtime: ControlContext) {
   const routes = {
     deployment: createAuditedRoute('deployment', securityAudit, deploymentAdmin, scopedAdmin =>
       createDeploymentRoutes({ environmentPlugins, deployments: adminDeployments, mainAdmission, clientRollouts, clientUpdates, withStore: readStore, sessionForAdmin: scopedAdmin })),
-    heartbeat: createHeartbeatRoutes({ withStore, readStore, nodeForCredential, state, save, requestTelemetry, deployments, clientUpdates, coordinatedServerComponents, productRelease: id => findProductRelease(id, false) }),
+    heartbeat: createHeartbeatRoutes({ withStore, readStore, nodeForCredential, state, save, requestTelemetry, deployments, clientUpdates, coordinatedServerComponents, productRelease: id => findProductRelease(id, false), disabledComponentIds: () => resolveEnvironmentPlugins(environmentPlugins()).disabledComponents }),
     remoteRuntimeManifest: (() => {
       let latestCatalogReleases: ReleaseManifest[] | undefined
       return createRemoteRuntimeManifestRoutes({
@@ -347,7 +348,7 @@ export function createControlDeployment(runtime: ControlContext) {
           if (!latestCatalogReleases?.length) return resolveEnvironmentPlugins(policy).disabledComponents
           const dynamic = dynamicPluginCatalogFromReleases(latestCatalogReleases)
           const knownIds = new Set(dynamic.map(entry => entry.id))
-          const activeMissing = [...policy.defaults, ...Object.keys(policy.config), ...Object.keys(policy.secrets ?? {})]
+          const activeMissing = [...Object.keys(policy.config), ...Object.keys(policy.secrets ?? {})]
             .filter(id => !knownIds.has(id))
             .map(id => ({ id, client: id.endsWith('-server') ? undefined : id, service: id.endsWith('-server') ? id : `${id}-server` }))
           return resolveEnvironmentPlugins(policy, [...dynamic, ...activeMissing]).disabledComponents
@@ -368,11 +369,12 @@ export function createControlDeployment(runtime: ControlContext) {
         if (!server || server.phase !== 'completed') throw new HttpError(409, 'original server deployment has not completed')
         const components = await coordinatedServerComponents()
         const installation = { release, deploymentId }
-        if (productVersionState(installation, components).status !== 'verified') throw new HttpError(409, 'installed server differs from product baseline')
+        const disabledComponentIds = resolveEnvironmentPlugins(environmentPlugins()).disabledComponents
+        if (productVersionState(installation, components, { disabledComponentIds }).status !== 'verified') throw new HttpError(409, 'installed server differs from product baseline')
         const before = serverProductBaseline(components, record.execution!.plan.hosts.find(host => host.nodeId === 'server')!.components)
         await withStore(async () => {
           if (state.current.serverProductInstallation?.release.id !== release.id) state.current.previousServerProductInstallation = [state.current.serverProductInstallation, state.current.previousServerProductInstallation]
-            .find(candidate => candidate && productVersionState(candidate, before).status === 'verified')
+            .find(candidate => candidate && productVersionState(candidate, before, { disabledComponentIds }).status === 'verified')
           state.current.serverProductInstallation = installation
           await save()
         })

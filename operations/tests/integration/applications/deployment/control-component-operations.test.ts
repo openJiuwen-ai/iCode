@@ -34,7 +34,7 @@ async function fixture(flow: Flow) {
   let client = new RemoteBusinessHost(service.url, serviceOptions.token)
   const options = { dataFile, releaseDir: join(root, 'releases'), observationEnabled: true, baselineComponents: [], deploymentPrepareTimeoutMs: 0, ...archive.options }
   const transport = () => new Proxy(client, { get(target, key) { const value = Reflect.get(target, key); return typeof value === 'function' ? (...args: unknown[]) => Reflect.apply(Reflect.get(target, key), target, args) : value } })
-  let control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, ...options, businessRuntime: transport() })
+  let control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, ...options, businessRuntime: transport() })
   const http = controlFlow(flow, () => control)
   let token = ''
   const post = (body: unknown, credential = token): RequestInit => ({ method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${credential}` }, body: JSON.stringify(body) })
@@ -45,7 +45,7 @@ async function fixture(flow: Flow) {
   const settled = (id: string, phase = 'completed') => until(disk, value => value.deployments.find(item => item.plan.id === id)?.hosts.find(host => host.nodeId === 'server')?.phase === phase)
   const inspect = (check: (assert: Assertions, executions: StoredDeploymentExecution[]) => Promise<void> | void) => http.request('/api/deployments', { headers: { authorization: `Bearer ${token}` } }, { status: 200, event: 'control.deployment.snapshot' }, async (assert: Assertions, response) => { const value = await readDeploymentPageRecords(await response.json(), async id => { const record = await fetch(`${control.url}/api/deployments/${id}/record`, { headers: { authorization: `Bearer ${token}` } }); assert.equal(record.status, 200); return record.json() }); await check(assert, value.executions) })
   return { root, dataFile, http, post, preview, start, disk, settled, inspect, get token() { return token }, get client() { return client }, get control() { return control },
-    async restart(serviceToo = false) { await control.close(); if (serviceToo) { await service.close(); service = await createBusinessHost(serviceOptions) }; client = new RemoteBusinessHost(service.url, serviceOptions.token); control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, ...options, businessRuntime: transport() }) },
+    async restart(serviceToo = false) { await control.close(); if (serviceToo) { await service.close(); service = await createBusinessHost(serviceOptions) }; client = new RemoteBusinessHost(service.url, serviceOptions.token); control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, ...options, businessRuntime: transport() }) },
     async close() { await control.close(); await service.close(); await archive.close(); await rm(root, { recursive: true, force: true }) },
   }
 }

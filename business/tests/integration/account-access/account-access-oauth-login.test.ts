@@ -687,8 +687,12 @@ test('shared enterprise login opens one safe visitor tab and handles blocked tab
       callback.searchParams.set('code', 'visitor-code'); callback.searchParams.set('state', url.searchParams.get('state')!)
       response.setHeader('content-type', 'text/html; charset=utf-8'); response.end(`<a href="${callback.href.replaceAll('&', '&amp;')}">完成验证</a>`); return
     }
-    if (url.pathname === '/api/bundles/account-access/call') {
+    if (url.pathname === '/api/bundles/account-access/call' || url.pathname === '/api/bundles/account-access/call-bound') {
       const command = JSON.parse(await readBody(request))
+      if (command.action === 'profile-get') {
+        assert.equal(url.pathname, '/api/bundles/account-access/call-bound')
+        assert.equal(JSON.parse(String(request.headers['x-icode-expected-identity'])).subject, 'enterprise-user')
+      }
       let result: unknown
       if (command.action === 'login-methods') result = [{ id: 'oauth', kind: 'oauth2', name: 'UniPortal', ...(!local ? { browserMode: 'manual' } : {}) }]
       else if (command.action === 'oauth-login') {

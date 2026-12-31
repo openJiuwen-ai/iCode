@@ -20,7 +20,7 @@ import type { WorkflowDiagram, WorkflowManifest, ValidationResult } from '../../
 import { canonical, sha256 } from '../../../domain/collaboration-workflow/src/shared/source.js'
 import { validateUiContribution } from '../../../../framework/client/ui/src/contracts/ui-contributions.js'
 import { accountIdentityState } from '../../../foundation/account-access/src/contract.js'
-import { workflowAssistantPage } from '@icode-teams/plugin-sdk/foundation/assistant'
+import { workflowAssistantPage } from '@icode-teams/internal-collab-ui/assistant-pages'
 
 caseTest('client artifact loads source and renders neutral geometry without an execution workflow plugin', { category: 'unit', reason: 'Real client Worker load proves the parser bundle, source loading, portable contract and shared layout entry are usable.' }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'collaboration-workflow-client-'))

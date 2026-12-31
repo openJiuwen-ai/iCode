@@ -15,7 +15,6 @@ import { loadDeploymentState, deploymentFields } from '../../../../../console/sr
 interface Fault { id: string; match: string; kind: 'hold' | 'disconnect' | 'truncate' | 'corrupt' | 'status' | 'drop-response' | 'delay'; status?: number; ms?: number; times?: number; sourceIps?: string[]; sessionId?: string; scope?: 'control'; report?: { targetId: string; phase: string } }
 
 export const labEnvironmentPlugins = {
-  defaults: ['account-access', 'client-configuration'],
   disabled: [] as string[],
   config: {},
 }

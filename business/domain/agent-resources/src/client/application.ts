@@ -1,9 +1,9 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { checkedResourceApplyResult, type ConfigurationCatalog } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
+import type { ConfigurationCatalog } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 import type { UnapplyResult } from '@icode-teams/plugin-sdk/foundation/agent-runtime/application-outcome-contract'
 import type { CallClientPlugin } from '@icode-teams/plugin-sdk/host'
-import { checkedApplicationRecordRequest, type AccountCleanup, type CascadeUnappliedEntry, type CascadeUnapplyStep, type LocalApplyResult, type RemoveCascadeResult } from '../shared/local-resource-contract.js'
+import { checkedApplicationRecordRequest, checkedResourceApplyResult, type AccountCleanup, type CascadeUnappliedEntry, type CascadeUnapplyStep, type LocalApplyResult, type RemoveCascadeResult } from '../shared/local-resource-contract.js'
 import type { localResourceLibrary } from './local.js'
 
 export async function applyLocalResource(

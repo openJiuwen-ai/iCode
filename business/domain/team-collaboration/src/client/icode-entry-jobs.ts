@@ -47,14 +47,41 @@ async function readConcurrency(dataDir: string) {
 export class ICodeEntryJobs {
   private readonly lifetime = new AsyncResource('icode-entry-jobs')
   private readonly queue = new Map<string, Job>()
-  private readonly active = new Set<string>()
+  private readonly active = new Map<string, Job>()
+  private readonly waiting = new Map<string, Set<() => void>>()
+  private waitingCount = 0
   private maxConcurrent = defaultConcurrency
   private readonly stop = new AbortController()
   private readonly coordinator: ICodeEntryCoordinator
   constructor(private readonly config: ClientPluginConfig, private readonly report: (error: unknown) => void, private readonly observe: ObserveJob = (_command, run) => run()) {
     this.coordinator = new ICodeEntryCoordinator(config)
   }
-  dispose() { this.stop.abort(); this.queue.clear(); this.lifetime.emitDestroy() }
+  dispose() {
+    this.stop.abort()
+    this.queue.clear()
+    for (const file of this.waiting.keys()) this.notify(file)
+    this.lifetime.emitDestroy()
+  }
+  private notify(file: string) {
+    this.waiting.get(file)?.forEach(wake => wake())
+  }
+  private waitForUpdate(file: string) {
+    if (this.waitingCount >= 32) throw new Error('会话状态等待队列已满')
+    const listeners = this.waiting.get(file) ?? new Set<() => void>()
+    this.waiting.set(file, listeners)
+    return new Promise<void>(resolve => {
+      const wake = () => {
+        clearTimeout(timer)
+        listeners.delete(wake)
+        this.waitingCount--
+        if (!listeners.size) this.waiting.delete(file)
+        resolve()
+      }
+      const timer = setTimeout(wake, 750)
+      listeners.add(wake)
+      this.waitingCount++
+    })
+  }
   private async write(file: string, job: Job) {
     const bytes = JSON.stringify(job)
     if (Buffer.byteLength(bytes) > 128 * 1024) throw new Error('会话后台任务记录超过容量上限')
@@ -101,12 +128,20 @@ export class ICodeEntryJobs {
     return job.command
   }
   async call(command: ICodeEntryCommand, call: CallClientPlugin): Promise<ICodeEntryResult> {
-    if (!command || command.sourceRequestId !== undefined && (command.mode !== 'default' || typeof command.sourceRequestId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(command.sourceRequestId)) || !['icode.entry.open', 'icode.entry.check', 'icode.entry.status'].includes(command.action) || typeof command.operationId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(command.operationId) || !['new', 'default'].includes(command.mode) || !command.scope || Object.keys(command.scope).some(key => !['projectId', 'taskId', 'nodeId'].includes(key)) || Object.entries(command.scope).some(([, value]) => typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value)) || !command.scope.projectId || command.scope.nodeId && !command.scope.taskId || Object.keys(command).some(key => !['action', 'operationId', 'scope', 'mode', 'previewProof', 'sourceRequestId'].includes(key)) || command.previewProof !== undefined && !/^[a-f0-9]{64}$/.test(command.previewProof)) throw new Error('Invalid iCode background command')
+    if (!command || typeof command !== 'object' || 'waitForUpdate' in command && (command.action !== 'icode.entry.status' || command.waitForUpdate !== true) || command.sourceRequestId !== undefined && (command.mode !== 'default' || typeof command.sourceRequestId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(command.sourceRequestId)) || !['icode.entry.open', 'icode.entry.check', 'icode.entry.status'].includes(command.action) || typeof command.operationId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(command.operationId) || !['new', 'default'].includes(command.mode) || !command.scope || Object.keys(command.scope).some(key => !['projectId', 'taskId', 'nodeId'].includes(key)) || Object.entries(command.scope).some(([, value]) => typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value)) || !command.scope.projectId || command.scope.nodeId && !command.scope.taskId || Object.keys(command).some(key => !['action', 'operationId', 'scope', 'mode', 'previewProof', 'sourceRequestId', 'waitForUpdate'].includes(key)) || command.previewProof !== undefined && !/^[a-f0-9]{64}$/.test(command.previewProof)) throw new Error('Invalid iCode background command')
     if (this.stop.signal.aborted || !this.config.device?.nodeId || this.config.device.pending || !this.config.businessUrl || !this.config.dependencies || !this.config.dispatch) throw new Error('会话后台执行器不可用')
     const identity = checkedClientRequestIdentity(await call('account-access', { action: 'request-identity' }))
     const directory = join(this.config.dataDir, 'icode-entry-jobs', digest([identity, this.config.device?.nodeId]))
     const file = join(directory, digest(command.operationId) + '.json')
     if (command.action === 'icode.entry.status') {
+      const current = this.active.get(file) ?? this.queue.get(file)
+      if (command.waitForUpdate && current) {
+        if (digest(current.identity) !== digest(identity) || intentKey(current.command) !== intentKey(command)) throw new Error('会话请求身份或内容已变化')
+        await this.waitForUpdate(file)
+        if (this.stop.signal.aborted) throw new Error('会话后台执行器已停止')
+        const after = checkedClientRequestIdentity(await call('account-access', { action: 'request-identity' }))
+        if (digest(after) !== digest(identity)) throw new Error('会话后台任务身份已变化')
+      }
       const trackedBeforeRead = this.active.has(file) || this.queue.has(file)
       let job = await this.read(file)
       if (trackedBeforeRead && job && job.state !== 'finished' && !this.active.has(file) && !this.queue.has(file)) {
@@ -164,7 +199,7 @@ export class ICodeEntryJobs {
     const item = this.queue.entries().next().value as [string, Job] | undefined
     if (!item) return
     const [file, job] = item
-    this.queue.delete(file); this.active.add(file)
+    this.queue.delete(file); this.active.set(file, job)
     const call: CallClientPlugin = async (target, command) => {
       if (this.stop.signal.aborted) throw new Error('会话后台执行器已停止')
       if (target === 'account-access' && (command as { action?: string }).action === 'request-identity') {
@@ -180,6 +215,7 @@ export class ICodeEntryJobs {
             ? RESTORING_SESSION_PROGRESS
             : CREATING_SESSION_PROGRESS
         await this.write(file, job)
+        this.notify(file)
         return this.config.dispatch!.call(target, command, { timeoutMs: 300_000, signal: this.stop.signal })
       }
       return this.config.dependencies!.call(target, command)
@@ -202,7 +238,7 @@ export class ICodeEntryJobs {
       this.report(error)
     } finally {
       job.state = 'finished'
-      try { await this.write(file, job) } finally { this.active.delete(file); void this.drain().catch(this.report) }
+      try { await this.write(file, job) } finally { this.active.delete(file); this.notify(file); void this.drain().catch(this.report) }
     }
   }
 }

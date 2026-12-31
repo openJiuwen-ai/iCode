@@ -28,7 +28,7 @@ flowTest('release catalogs distinguish an empty installation from corrupt or unr
   const releaseDir = join(root, 'releases')
   const releasePublicKey = generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }).toString()
   const records: TelemetryRecord[] = []
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir, releasePublicKey, recordTelemetry: record => { records.push(record) } })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir, releasePublicKey, recordTelemetry: record => { records.push(record) } })
   const observed = bindObservedOperation(flow, () => records, { name: 'control.http.request', componentId: 'teams-server', terminal: 'error', checkpoints: {
     rejected: { event: 'http.request.result', attributes: { 'url.path': '/api/platform-releases', 'http.response.status_code': 422, outcome: 'rejected' } },
   } })

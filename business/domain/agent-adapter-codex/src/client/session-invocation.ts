@@ -10,7 +10,7 @@ import type { CallClientPlugin } from '@icode-teams/plugin-sdk/host'
 import { checkedPluginCliBinding } from '@icode-teams/plugin-sdk/host'
 import { TEAMS_ENV_VAR_PATTERN, type AuthCommand, type ResolveEnvResult } from '@icode-teams/plugin-sdk/foundation/auth'
 import { checkedBusinessInvocationContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/cli-scope'
-import type { CodexInstallation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import type { CodexInstallation } from '../shared/protocol-contract.js'
 
 export type CodexSessionInvocation = Record<string, string>
 

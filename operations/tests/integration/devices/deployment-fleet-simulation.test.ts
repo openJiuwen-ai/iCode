@@ -31,7 +31,7 @@ flowTest('300 simulated devices prepare with bounded concurrency, manual switch 
   const [a1, a2, a3, b1, b2] = await Promise.all([release('alpha', '1.0.0'), release('alpha', '1.1.0'), release('alpha', '1.2.0'), release('beta', '1.0.0'), release('beta', '1.1.0')])
   const installed = (release: ReleaseManifest): ComponentState => ({ id: release.componentId, type: 'feature', version: release.version, health: 'healthy',
     installation: { version: release.version, digest: sha256(Buffer.from(`simulated-native:${release.sha256}`)), artifactSha256: release.sha256, enabled: true } })
-  const control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir, baselineComponents: [], deploymentPrepareTimeoutMs: 0, ...archive.options })
+  const control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir, baselineComponents: [], deploymentPrepareTimeoutMs: 0, ...archive.options })
   const http = controlFlow(flow, () => control)
   const post = (body: unknown, token: string) => ({ method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) })
   const plain = async <T>(path: string, body: unknown, token: string): Promise<T> => {

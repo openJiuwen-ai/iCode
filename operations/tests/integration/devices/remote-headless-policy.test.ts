@@ -281,7 +281,7 @@ caseTest('remote headless heartbeat validation, suppression, rollout 409 rejecti
     artifactArchiveDir: archiveDir,
     artifactArchiveOrigin: 'https://artifacts.example',
     artifactArchiveSigningKey: signingKey,
-    environmentPlugins: { defaults: [], disabled: [], config: {} },
+    environmentPlugins: { disabled: [], config: {} },
     initialAdmin: { username: 'admin', password: 'admin-password' },
     localReleaseSource: {
       catalog: async () => structuredClone(catalog),
@@ -689,7 +689,7 @@ caseTest('automatic rollout selectors and Control Clients UI model exclude remot
         id: hash('preview-1'),
         ownerUserId: actor.userId,
         createdAt: new Date().toISOString(),
-        selection: { requestKey: state.current.mainRollouts[0]!.clientUpdate!.input.requestKey, requestExpiresAt: state.current.mainRollouts[0]!.clientUpdate!.input.requestExpiresAt, nodeIds: ['desktop-1'], targets: [{ componentId: 'client-core', version: '2.0.0' }], installedOnly: true },
+        selection: { requestKey: state.current.mainRollouts[0]!.clientUpdate!.input.requestKey, requestExpiresAt: state.current.mainRollouts[0]!.clientUpdate!.input.requestExpiresAt, nodeIds: ['desktop-1'], targets: [{ componentId: 'client-core', version: '2.0.0' }] },
         releases: [],
         releaseSnapshotId: hash('snap'),
         catalogRevision: candidate.catalog.revision,

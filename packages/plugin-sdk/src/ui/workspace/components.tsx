@@ -16,7 +16,7 @@ import {
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { Button, ConfigProvider, Drawer, theme } from "antd";
-import { reactRootIdentifierPrefix } from "../../../../../framework/client/ui/src/contracts/react-root.js";
+import { createReactMountHost, reactRootIdentifierPrefix } from "../../../../../framework/client/ui/src/contracts/react-root.js";
 import {
   prefersReducedMotion,
   type UiMountContext,
@@ -208,16 +208,17 @@ export function Detail({
     <Drawer
       zIndex={zIndex}
       panelRef={panel}
+      autoFocus={modal}
       afterOpenChange={(visible) => {
         if (visible && modal)
-          panel.current?.querySelector<HTMLButtonElement>("button")?.focus();
+          panel.current?.focus({ preventScroll: true });
       }}
       title={title}
       open={open}
       onClose={onClose}
       size={width}
       mask={modal}
-      focusable={{ trap: modal }}
+      focusable={{ trap: modal, focusTriggerAfterClose: modal }}
       aria-modal={modal}
       getContainer={portal ? undefined : false}
       styles={{
@@ -492,9 +493,7 @@ export function mountReact(
   children: ReactNode,
   options: { surface?: "inherit"; stretch?: boolean } = {},
 ) {
-  const host = document.createElement('div');
-  host.style.display = 'contents';
-  container.append(host);
+  const { host, remove } = createReactMountHost(container);
   const root = createRoot(host, { identifierPrefix: reactRootIdentifierPrefix() });
   root.render(
     <DemoUiBoundary context={context}>
@@ -513,7 +512,7 @@ export function mountReact(
     if (disposed) return;
     disposed = true;
     root.unmount();
-    host.remove();
+    remove();
     context.setDirty(false);
   };
   context.signal.addEventListener("abort", dispose, { once: true });

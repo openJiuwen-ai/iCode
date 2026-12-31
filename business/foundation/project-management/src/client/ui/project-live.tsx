@@ -29,7 +29,7 @@ import { recordProjectVisit } from './project-visits.js'
 type BlueprintAiRuleResource = Extract<ProjectResource, { kind: 'agents' | 'repository-skill' | 'shared-skill' }>
 const projectAssistantDependencies = [teamSelectionState] as const
 interface Route { teamId?: string; projectId?: string; page: ExperiencePage; dynamicTab?: string; guideQuery?: string; sessionId?: string; domain?: string; taskId?: string; nodeId?: string; templateId?: string; templateVersion?: string }
-export function icodeScope(route: Route): import('@icode-teams/plugin-sdk/ui/workspace').ICodeScope {
+export function icodeScope(route: Route): import('@icode-teams/plugin-sdk/ui/workspace').WorkSessionScope {
   if (!['workspace', 'tasks'].includes(route.page) || !route.taskId) return { kind: 'project' }
   return route.nodeId ? { kind: 'node', taskId: route.taskId, nodeId: route.nodeId } : { kind: 'task', taskId: route.taskId }
 }
@@ -223,7 +223,6 @@ const projectLiveCss = `
 .pm-set-row:first-child{padding-top:4px}
 .pm-set-row:last-of-type{border-bottom:0}
 .pm-set-label{font-size:13.5px;font-weight:600;color:var(--ui-color-text);line-height:1.45;padding-top:5px}
-.pm-set-help{font-size:12px;color:var(--ui-color-muted);margin-top:2px;font-weight:400}
 .pm-set-control{min-width:0;display:grid;gap:6px}
 .pm-repo-item{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 12px;border-radius:8px;background:var(--ui-color-surface-sunken);border:1px solid var(--ui-color-divider)}
 @media(max-width:760px){.pm-set-row{grid-template-columns:minmax(0,1fr);gap:8px}.pm-set-label{padding-top:0}}
@@ -512,8 +511,23 @@ function ProjectInformationForm({ context, informationContext, principal, view, 
   view: LiveWorkspace['view']; project: ReturnType<typeof experienceProject>; roster: ExperienceMember[]; onSaved(): void
 }) {
   const [ownerId, setOwner] = useState(view.project.businessOwnerId)
-  const canTransferOwner = principal === view.project.businessOwnerId
-  return <CommandForm context={informationContext} principal={principal} scope={`project-settings:${project.id}:${view.project.revision}`} label="保存项目信息" onSaved={onSaved} send={(data, operationId, signal) => ownerCall(context, 'project-management', { action: 'project.update', projectId: project.id, expectedRevision: view.project.revision, operationId, definition: { ...view.project, repositories: view.project.repositories.map(r => { const branchValue = textField(data, 'default-branch-' + r.repositoryId) || undefined; return { ...r, defaultBranch: branchValue, ...(canTransferOwner ? { mainBranch: branchValue } : {}) } }), projectId: undefined, teamId: undefined, ownerTeamId: undefined, revision: undefined, createdAt: undefined, updatedAt: undefined, name: textField(data, 'name'), description: textField(data, 'description'), businessOwnerId: canTransferOwner ? ownerId : view.project.businessOwnerId, visibility: view.project.visibility } }, signal)}>
+  const isBusinessOwner = principal === view.project.businessOwnerId
+  return <CommandForm context={informationContext} principal={principal} scope={`project-settings:${project.id}:${view.project.revision}`} label="保存项目信息" onSaved={onSaved} send={(data, operationId, signal) => ownerCall(context, 'project-management', {
+    action: 'project.update', projectId: project.id, expectedRevision: view.project.revision, operationId,
+    definition: {
+      name: textField(data, 'name'),
+      description: textField(data, 'description'),
+      businessOwnerId: isBusinessOwner ? ownerId : view.project.businessOwnerId,
+      visibility: view.project.visibility,
+      resources: view.project.resources,
+      overviewConfig: view.project.overviewConfig,
+      repositories: view.project.repositories.map(r => ({
+        ...r,
+        defaultBranch: textField(data, `default-branch-${r.repositoryId}`) || undefined,
+        ...(isBusinessOwner ? { mainBranch: textField(data, `main-branch-${r.repositoryId}`) || undefined } : {}),
+      })),
+    },
+  }, signal)}>
     <div className="pm-set-row">
       <div className="pm-set-label">项目名称</div>
       <div className="pm-set-control"><Input aria-label="项目名称" name="name" defaultValue={project.name} required style={{ maxWidth: 460 }} /></div>
@@ -524,26 +538,36 @@ function ProjectInformationForm({ context, informationContext, principal, view, 
     </div>
     <div className="pm-set-row">
       <div className="pm-set-label">
-        <Space size={6}><span>业务 Owner</span>{!canTransferOwner && <Tooltip title="仅当前业务 Owner 可转让项目负责人"><InfoCircleOutlined style={{ color: 'var(--ui-color-muted)' }} /></Tooltip>}</Space>
+        <Space size={6}><span>业务 Owner</span>{!isBusinessOwner && <Tooltip title="仅当前业务 Owner 可转让项目负责人"><InfoCircleOutlined style={{ color: 'var(--ui-color-muted)' }} /></Tooltip>}</Space>
       </div>
       <div className="pm-set-control">
-        <Select aria-label="项目业务 Owner" showSearch filterOption={filterPersonOption} placeholder="按姓名或工号选择" disabled={!canTransferOwner} value={ownerId} options={personOptions(roster)} onChange={setOwner} style={{ width: '100%', maxWidth: 320 }} />
+        <Select aria-label="项目业务 Owner" showSearch filterOption={filterPersonOption} placeholder="按姓名或工号选择" disabled={!isBusinessOwner} value={ownerId} options={personOptions(roster)} onChange={setOwner} style={{ width: '100%', maxWidth: 320 }} />
       </div>
     </div>
     {view.project.repositories.map(r => (
       <div key={r.repositoryId} className="pm-set-row">
-        <div className="pm-set-label">
-          <div>{view.project.repositories.length === 1 ? '主干分支' : `${r.identity} 主干分支`}</div>
-          <div className="pm-set-help">留空自动识别远端默认分支</div>
-        </div>
-        <div className="pm-set-control">
-          <Input
-            aria-label={`${r.identity} 主干分支（留空自动识别远端默认分支）`}
-            name={`default-branch-${r.repositoryId}`}
-            defaultValue={r.defaultBranch ?? r.mainBranch ?? ''}
-            placeholder="main"
-            style={{ maxWidth: 300, fontFamily: 'var(--ui-font-family-mono)' }}
-          />
+        <div className="pm-set-label" style={{ overflowWrap: 'anywhere' }}>{r.identity}</div>
+        <div className="pm-set-control" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: 'var(--ui-space-inner)' }}>
+          <label className="pm-set-control">
+            <span>主干分支 {!isBusinessOwner && <Tooltip title="仅业务 Owner 可修改主干分支"><InfoCircleOutlined style={{ color: 'var(--ui-color-muted)' }} /></Tooltip>}</span>
+            <Input
+              aria-label={`${r.identity} 主干分支（留空自动识别远端默认分支）`}
+              name={`main-branch-${r.repositoryId}`}
+              defaultValue={r.mainBranch ?? ''}
+              disabled={!isBusinessOwner}
+              placeholder="自动识别远端默认分支"
+              style={{ fontFamily: 'var(--ui-font-family-mono)' }}
+            />
+          </label>
+          <label className="pm-set-control">
+            <span>默认分支</span>
+            <Input
+              aria-label={`${r.identity} 默认分支`}
+              name={`default-branch-${r.repositoryId}`}
+              defaultValue={r.defaultBranch ?? ''}
+              style={{ fontFamily: 'var(--ui-font-family-mono)' }}
+            />
+          </label>
         </div>
       </div>
     ))}
@@ -650,10 +674,10 @@ function projectOverviewAiReadiness(
     label: '质量与门禁',
     status: qualityReady ? 'ready' : 'pending',
     detail: qualityReady
-      ? `蓝图已声明 ${guardrailCount} 条架构红线，点击进入质量交付查看测试资产与门禁`
+      ? `蓝图已声明 ${guardrailCount} 条架构红线，点击进入质量看护查看测试资产与门禁`
       : available.blueprint
-        ? '尚未在蓝图声明架构红线，点击进入质量交付完善质量看护'
-        : '点击进入质量交付查看测试资产与门禁',
+        ? '尚未在蓝图声明架构红线，点击进入质量看护完善质量看护'
+        : '点击进入质量看护查看测试资产与门禁',
     targetPage: 'testing',
   }
 
@@ -731,7 +755,7 @@ function LiveProjectBody({ context, loaded, index, route, navigate, reload, onSe
   const [visibilityTarget, setVisibilityTarget] = useState<'public' | 'team' | null>(null)
   const [directorySetup, setDirectorySetup] = useState(false), [directorySavedAt, setDirectorySavedAt] = useState<typeof loaded>()
   const [directorySetupPurpose, setDirectorySetupPurpose] = useState<'launch-icode' | 'configure-only'>('launch-icode')
-  const [pendingScope, setPendingScope] = useState<{ scope: import('@icode-teams/plugin-sdk/ui/workspace').ICodeScope; mode?: 'default' | 'new' }>()
+  const [pendingScope, setPendingScope] = useState<{ scope: import('@icode-teams/plugin-sdk/ui/workspace').WorkSessionScope; mode?: 'default' | 'new' }>()
   const project = useMemo(() => experienceProject(view, team?.name ?? '', loaded.localPath), [view, team?.name, loaded.localPath])
   projectAssistant.usePage({ ...context, route: context.navigation?.current() ?? context.route }, route.page === 'settings' ? {
     capability: 'project-management.project-reading', key: `project-settings:${project.id}`, title: `${project.name} · 项目设置`, kind: 'configuration',
@@ -742,6 +766,7 @@ function LiveProjectBody({ context, loaded, index, route, navigate, reload, onSe
   const hasBlueprintRegion = useRegionPresent(context, 'project.blueprint')
   const hasArchitectureRegion = useRegionPresent(context, 'project.architecture')
   const hasTestingRegion = useRegionPresent(context, 'project.testing')
+  const hasCicdRegion = useRegionPresent(context, 'project.cicd')
   const hasEnvironmentsRegion = useRegionPresent(context, 'project.environments')
   const hasSessionsRegion = useRegionPresent(context, 'project.sessions')
   const hasSessionAssistantRegion = useRegionPresent(context, 'project.session-assistant')
@@ -751,8 +776,9 @@ function LiveProjectBody({ context, loaded, index, route, navigate, reload, onSe
     blueprint: hasBlueprintRegion,
     architecture: hasArchitectureRegion,
     testing: hasTestingRegion,
+    cicd: hasCicdRegion,
     environments: hasEnvironmentsRegion,
-  }), [hasAiGuideRegion, hasBlueprintRegion, hasArchitectureRegion, hasTestingRegion, hasEnvironmentsRegion])
+  }), [hasAiGuideRegion, hasBlueprintRegion, hasArchitectureRegion, hasTestingRegion, hasCicdRegion, hasEnvironmentsRegion])
   const extensionTabs = useMemo<ProjectHeaderExtensionTab[]>(() => [
     ...projectExtensionTabs
       .filter(item => extensionAvailability[item.key] !== false)
@@ -815,7 +841,7 @@ function LiveProjectBody({ context, loaded, index, route, navigate, reload, onSe
   const launchICode = useCallback((mode: 'default' | 'new' = 'default') => {
     if (access === 'public' || effectivePage === 'templates') return
     const scope = icodeScope({ ...route, page: effectivePage })
-    if (effectivePage === 'settings' || effectivePage === 'environments' || effectivePage === 'testing' || effectivePage === 'architecture' || effectivePage === 'blueprint' || activeDynamicTab) navigate({ projectId: project.id, page: 'workspace' })
+    if (effectivePage === 'settings' || effectivePage === 'environments' || effectivePage === 'testing' || effectivePage === 'cicd' || effectivePage === 'architecture' || effectivePage === 'blueprint' || activeDynamicTab) navigate({ projectId: project.id, page: 'workspace' })
     setCommand({ id: Date.now(), type: 'icode', scope, mode })
   }, [access, activeDynamicTab, effectivePage, navigate, project.id, route])
   const onIntent = useCallback((value: unknown) => {
@@ -895,7 +921,7 @@ function LiveProjectBody({ context, loaded, index, route, navigate, reload, onSe
       },
       onPage: (page: ExperiencePage) => { setCommand(undefined); setTaskFilterRequest(undefined); navigate({ projectId: project.id, page }) },
       onICode: launchICode,
-      onAssistant: () => { if (access === 'public') return; if (effectivePage === 'environments' || effectivePage === 'testing' || effectivePage === 'architecture' || effectivePage === 'blueprint' || activeDynamicTab) navigate({ projectId: project.id, page: 'sessions' }); else setCommand({ id: Date.now(), type: 'sessions' }) },
+      onAssistant: () => { if (access === 'public') return; if (effectivePage === 'environments' || effectivePage === 'testing' || effectivePage === 'cicd' || effectivePage === 'architecture' || effectivePage === 'blueprint' || activeDynamicTab) navigate({ projectId: project.id, page: 'sessions' }); else setCommand({ id: Date.now(), type: 'sessions' }) },
     }
   }, [index.teams, index.projects, project, view.project.repositories, effectivePage, extensionTabs, activeDynamicTab, access, navigate, context, launchICode])
   useLiveProjectHeader(headerView)
@@ -983,6 +1009,8 @@ function LiveProjectBody({ context, loaded, index, route, navigate, reload, onSe
     ? access === 'public' ? <Empty description="架构蓝图仅项目成员可用" /> : <Region context={regionContext} target="project.architecture" input={{ projectId: project.id, teamId: project.teamId, requestIdentity: index.requestIdentity, revision: view.project.revision, repositories: view.project.repositories, status: architectureStatus }} />
     : effectivePage === 'testing'
     ? <Region context={regionContext} target="project.testing" input={{ projectId: project.id, teamId: project.teamId, members: roster, requestIdentity: index.requestIdentity, revision: view.project.revision, repositories: view.project.repositories }} />
+    : effectivePage === 'cicd'
+    ? <Region context={regionContext} target="project.cicd" input={{ projectId: project.id, teamId: project.teamId, members: roster, requestIdentity: index.requestIdentity, revision: view.project.revision, repositories: view.project.repositories }} />
     : effectivePage === 'environments'
     ? <Region context={regionContext} target="project.environments" input={{ projectId: project.id, requestIdentity: index.requestIdentity }} />
     : effectivePage === 'sessions'

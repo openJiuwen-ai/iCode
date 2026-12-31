@@ -11,7 +11,7 @@ import { mkdtemp, writeFile, readFile, rm, mkdir, realpath, chmod, readdir } fro
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CommandAgentToolProvider } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
-import { AgentAdapterRegistry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
+import { AgentAdapterRegistry } from '../../../foundation/agent-execution/contracts/adapter-registry.js'
 import { resolvePiCommand } from '../../../domain/agent-adapter-pi/src/shared/pi-command.js'
 import { launchCliTerminal, resolveCliEntry } from '@icode-teams/plugin-sdk/node/local-terminal'
 import { packAgentAdapterOpenCode } from '../../../domain/agent-adapter-opencode/pack.js'

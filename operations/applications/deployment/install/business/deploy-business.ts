@@ -308,14 +308,14 @@ export async function deployBusiness(action: 'plan' | 'apply' | 'verify', specFi
         const actual = plan?.initialized === false ? { overview: { components: [] }, clients: [] } : await remote('inspect')
         if (actual.installation?.transactions.length) throw new Error(`original server installation requires recovery before deployment: ${actual.installation.transactions.map((item: { transaction: string; phase: string }) => `${item.transaction}/${item.phase}`).join(',')}`)
         if (catalogUpdate && !actual.overview.deploymentCapabilities?.catalogDeployment) throw new Error('installed Control cannot consume the catalog/materials contract; complete a supported published Control Host transition before selecting this catalog')
-        if (plan?.initialized !== false && (spec.deployment.defaultPlugins !== undefined && !actual.overview.deploymentCapabilities?.environmentPlugins
+        if (plan?.initialized !== false && (spec.deployment.disabledPlugins !== undefined && !actual.overview.deploymentCapabilities?.environmentPlugins
           || Object.keys(spec.deployment.settings).length && !actual.overview.deploymentCapabilities?.runtimeConfiguration)) throw new Error('installed Control cannot execute the environment policy; upgrade its published Host before deploying this candidate')
         const installedReferences = ((actual.overview.components ?? []) as Array<{ id: string; version?: string; installation?: { version?: string; artifactSha256?: string } }>)
           .filter(item => item.version && item.installation?.artifactSha256)
           .map(item => ({ componentId: item.id, version: item.version! }))
         const installedCatalog = installedReferences.length ? await fetchCandidateCatalog(registry, candidate, { includeCurrent: false, releases: installedReferences }) : undefined
         const installedReleases = installedCatalog ? Object.values(installedCatalog.catalog.releases).flatMap(versions => Object.values(versions) as ReleaseManifest[]) : []
-        const checked = await preflightMainEnvironment({ candidate, policy: { defaults: spec.deployment.defaultPlugins ?? [], disabled: spec.deployment.disabledPlugins ?? [], config: {} },
+        const checked = await preflightMainEnvironment({ candidate, policy: { disabled: spec.deployment.disabledPlugins ?? [], config: {} },
           releases: mainPreflightReleases(catalog.catalog.releases as Record<string, Record<string, ReleaseManifest>>, installedReleases, installedCatalog?.catalog.withdrawn ?? [], spec.environment), catalogRevision: catalog.catalog.revision,
           server: actual.overview.components, ...(plan?.initialized === false ? {} : { validationNodeIds: values.ICODE_MAIN_VALIDATION_NODE_IDS?.split(',') }), clients: [] })
         input.targets = checked.targets

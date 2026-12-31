@@ -194,7 +194,7 @@ export function ExtensionManager({ revision = 0, view = 'manage', openId, openPa
     inventoryRequest.current.controller = controller
     setError(''); setLoading(true)
     try {
-      const response = await tracedFetch('ui.extensions.list', '/api/extensions', { headers: { accept: 'application/json' }, signal: controller.signal })
+      const response = await tracedFetch('ui.extensions.list', '/api/extensions', { cache: 'no-store', headers: { accept: 'application/json' }, signal: controller.signal })
       const value = await response.json()
       if (sequence !== inventoryRequest.current.sequence) return
       if (!response.ok) throw new Error(value?.error ?? `Extension request failed (${response.status})`)

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { caseTest, checkpoint } from '../../../../../engineering/testing/flow-test.js'
-import { waitFor } from '../../../../../engineering/testing/async.js'
+import { holdTimeout, waitFor } from '../../../../../engineering/testing/async.js'
 import { sha256 } from '../../../../../engineering/release/src/releases.js'
 import type { TelemetryRecord } from '../../../../../observability/telemetry/contracts/evidence.js'
 import { setupTelemetry } from '../../../../../observability/telemetry/src/telemetry.js'
@@ -1044,14 +1044,15 @@ caseTest('schedules update on plugin apply upgrade, clear on removeMarket uninst
 
 caseTest('persisted dynamic schedules wake dormant on-demand plugins across BundleHost restart and clear on disable', {
   category: 'unit',
-  reason: 'Verifies end-to-end BundleHost persistence of dynamic schedules across restart, dormant wakeup, idle eviction, and cleanup on disable.',
+  reason: 'Verifies persistence across restart, renewal during Worker startup, subsequent ticks after idle eviction, and cleanup on disable.',
   timeout: 20_000,
-}, async () => {
+}, async t => {
   const root = await mkdtemp(join(tmpdir(), 'icode-lazy-sched-restart-'))
   const tickLog = join(root, 'ticks.jsonl')
   const startLog = join(root, 'starts.jsonl')
   const records1: TelemetryRecord[] = []
   const records2: TelemetryRecord[] = []
+  const renewal = { id: 'persisted-tick', intervalMs: 12_345, action: 'tick.run', payload: { round: 2 } }
   const readTicks = async () => {
     try {
       return (await readFile(tickLog, 'utf8')).trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { scheduleId: string; payload?: unknown })
@@ -1076,8 +1077,11 @@ caseTest('persisted dynamic schedules wake dormant on-demand plugins across Bund
         files: {
           'business.mjs': `import { appendFileSync } from 'node:fs';
             export const version = '1.0.0';
-            export default (ctx, config) => {
+            export default async (ctx, config) => {
               appendFileSync(${JSON.stringify(startLog)}, 'started\\n');
+              if ((await config.schedules.list()).some(job => job.id === 'persisted-tick')) {
+                await config.schedules.register(${JSON.stringify(renewal)});
+              }
               ctx.provide('dyn-restart-plugin', {
                 version,
                 health: () => true,
@@ -1105,6 +1109,7 @@ caseTest('persisted dynamic schedules wake dormant on-demand plugins across Bund
     await waitFor(readTicks, ticks => ticks.length >= 1, 'initial dynamic schedule must fire', 2_000)
     await h1.close()
 
+    const fireRenewal = holdTimeout(t, renewal.intervalMs)
     const h2 = createHostHarness(root, records2, 150)
     try {
       const startsBeforeRestart = (await readStarts()).length
@@ -1118,8 +1123,25 @@ caseTest('persisted dynamic schedules wake dormant on-demand plugins across Bund
 
       await waitFor(() => h2.host.loaded.has('dyn-restart-plugin'), loaded => !loaded, 'plugin must be idle-evicted after tick', 3_000)
       checkpoint.equal(h2.host.scheduler.list('dyn-restart-plugin').length, 1, 'schedule remains armed after idle eviction')
+      const updated = JSON.parse(await readFile(join(root, 'plugin-schedules.json'), 'utf8'))
+      checkpoint.deepEqual(updated.plugins['dyn-restart-plugin'], [renewal])
+      for (let i = 0; i < 2; i++) {
+        checkpoint.equal(fireRenewal.pending(), 1)
+        await fireRenewal()
+        await h2.host.scheduler.drainPlugin('dyn-restart-plugin', 3_000)
+      }
+      await h2.telemetry.flush()
+      const triggers = records2.filter(r => r.kind === 'span' && r.name === 'plugin.schedule.trigger' && r.attributes?.componentId === 'dyn-restart-plugin')
+      checkpoint.deepEqual(records2.filter(r => r.name === 'plugin.schedule.skipped').map(r => r.attributes?.reason), [])
+      checkpoint.deepEqual(triggers.map(r => r.status), ['ok', 'ok', 'ok'])
+      checkpoint.deepEqual((await readTicks()).slice(ticksBeforeRestart), [
+        { scheduleId: renewal.id, payload: { round: 1 } },
+        { scheduleId: renewal.id, payload: renewal.payload },
+        { scheduleId: renewal.id, payload: renewal.payload },
+      ])
 
       await h2.host.disable('dyn-restart-plugin')
+      checkpoint.equal(fireRenewal.pending(), 0)
       checkpoint.deepEqual(h2.host.scheduler.list('dyn-restart-plugin'), [])
       const persisted = JSON.parse(await readFile(join(root, 'plugin-schedules.json'), 'utf8')) as { version: number; plugins: Record<string, unknown> }
       checkpoint.equal(persisted.version, 1)

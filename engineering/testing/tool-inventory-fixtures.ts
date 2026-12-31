@@ -3,7 +3,7 @@
 import { generateKeyPairSync } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { create as tarCreate } from 'tar'
+import { createTarArchive as tarCreate } from '../../framework/shared/archive/safe-tar.js'
 
 import { sha256, signRelease } from '../release/src/releases.js'
 

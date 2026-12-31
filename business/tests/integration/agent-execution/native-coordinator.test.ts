@@ -698,6 +698,7 @@ caseTest('progress reporting preserves business success when optional native ass
   category: 'unit', reason: 'Exercises the shared CLI boundary with deterministic transports: session metadata must not enter the business payload, and association failures cannot turn an acknowledged write into an unknown write.',
 }, async () => {
   const { withProgressSession } = await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
+  const { progressScope } = await import('../../../domain/team-collaboration/src/client/progress-scope.js')
   const identity = { contractVersion: 1, subject: 'actor', serviceBindingId: 'sha256:' + 'a'.repeat(64) }
   const source = { sessionId: 'session', cwd: '/workspace', owner: { adapterId: 'chrys', instanceId: '/icode', environment: 'local' } }
   const input = { action: 'progress.add', values: { session: JSON.stringify(source), 'operation-id': 'progress-1' } }
@@ -717,26 +718,26 @@ caseTest('progress reporting preserves business success when optional native ass
     observe(command); writes++
     return { status: 'ok' as const, value: receipt }
   }
-  const partial = await withProgressSession(input, 'https://service.test/', call, execute)
+  const partial = await withProgressSession(input, 'https://service.test/', call, execute, progressScope)
   artifactAssert.equal(partial.status, 'ok')
   artifactAssert.deepEqual((partial as any).value.result, receipt.result)
   artifactAssert.equal((partial as any).value.sessionAssociation.status, 'failed')
   fail = false
-  const retried = await withProgressSession(input, 'https://service.test/', call, execute)
+  const retried = await withProgressSession(input, 'https://service.test/', call, execute, progressScope)
   artifactAssert.equal((retried as any).value.operationId, 'progress-1')
   artifactAssert.equal((retried as any).value.sessionAssociation.status, 'saved')
   artifactAssert.equal(writes, 2, 'the same business operation is replayed for server-side idempotency')
   artifactAssert.equal(associationCalls, 2)
   const refused = await withProgressSession(input, 'https://service.test/', call, async (_value, observe) => {
     observe(command); return { status: 'rejected', error: { code: 'permission-denied', message: 'denied' } }
-  })
+  }, progressScope)
   artifactAssert.equal(refused.status, 'rejected')
   artifactAssert.equal(associationCalls, 2)
   const plain = await withProgressSession({ action: 'progress.add', values: {} }, undefined, async () => { throw new Error('no association dependency allowed') }, async (_value, observe) => {
     observe(command); return { status: 'ok', value: receipt }
-  })
+  }, progressScope)
   artifactAssert.deepEqual((plain as any).value, receipt)
-  const invalid = await withProgressSession({ ...input, values: { ...input.values, session: '{"sessionId":"latest"}' } }, 'https://service.test/', call, execute)
+  const invalid = await withProgressSession({ ...input, values: { ...input.values, session: '{"sessionId":"latest"}' } }, 'https://service.test/', call, execute, progressScope)
   artifactAssert.equal(invalid.status, 'rejected')
   artifactAssert.equal(writes, 2)
 })

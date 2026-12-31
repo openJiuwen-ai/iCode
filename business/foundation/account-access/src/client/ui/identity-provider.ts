@@ -25,9 +25,21 @@ export function installAccountIdentity(config: UiPluginConfig) {
     return value
   })
   const call = async (action: 'status' | 'request-identity', signal: AbortSignal) => {
-    const { response, value } = await config.observation.tracedJson<{ result?: unknown; error?: string; code?: string }>('account-access.identity', '/api/bundles/account-access/call', {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action }), signal: AbortSignal.any([signal, config.signal, AbortSignal.timeout(10_000)]),
-    })
+    const timeout = AbortSignal.timeout(10_000)
+    let response: Response
+    let value: { result?: unknown; error?: string; code?: string }
+    try {
+      const reply = await config.observation.tracedJson<{ result?: unknown; error?: string; code?: string }>('account-access.identity', '/api/bundles/account-access/call', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action }), signal: AbortSignal.any([signal, config.signal, timeout]),
+      })
+      response = reply.response
+      value = reply.value
+    } catch (cause) {
+      if (timeout.aborted && !signal.aborted && !config.signal.aborted) {
+        throw new Error('读取账号身份超时，请检查网络后重试', { cause })
+      }
+      throw cause
+    }
     signal.throwIfAborted(); config.signal.throwIfAborted()
     if (!response.ok) {
       if (response.status === 503 && value.code === 'core-starting') throw withDiagnosticId(new CoreStartingError(value.error ?? 'Core is starting and initializing plugins'), response)

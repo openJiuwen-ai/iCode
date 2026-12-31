@@ -2,8 +2,8 @@
 
 import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
 import { ui } from '@icode-teams/plugin-sdk/ui'
-import type { AgentCategory, AgentConfigurationController, AgentUiAdapterContext } from '@icode-teams/plugin-sdk/ui/agent'
-import { mountHookEntries } from '@icode-teams/plugin-sdk/ui/agent'
+import type { AgentCategory, AgentConfigurationController, AgentUiAdapterContext } from '@icode-teams/plugin-sdk/foundation/agent-runtime/ui-contract'
+import { mountHookEntries } from '@icode-teams/internal-agent-adapter-ui'
 import type { ClaudeCodeCategory, ClaudeCodeConfiguration, ClaudeCodeConfigurationDocument } from '../configuration-contract.js'
 
 const nativeCategories: Array<'hook' | 'plugin'> = ['hook', 'plugin']

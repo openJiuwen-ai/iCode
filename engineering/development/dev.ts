@@ -273,7 +273,7 @@ try {
   }
   const marketMode = Boolean(process.env.ICODE_NPM_REGISTRY?.trim())
   const server = run('server', { ICODE_ADMIN_USERNAME: username, ICODE_ADMIN_PASSWORD: password, ICODE_SERVER_DATA: `${dataDir}/server.json`, ICODE_BUSINESS_URL: businessUrl, ICODE_BUSINESS_TOKEN: businessToken,
-    ICODE_PLUGIN_POLICY: process.env.ICODE_PLUGIN_POLICY ?? JSON.stringify({ defaults: pluginCatalog.map(p => p.id), disabled: [], config: {} }),
+    ICODE_PLUGIN_POLICY: process.env.ICODE_PLUGIN_POLICY ?? JSON.stringify({ disabled: [], config: {} }),
     ...(marketMode ? { ICODE_NPM_CACHE: process.env.ICODE_NPM_CACHE ?? `${dataDir}/npm-cache`, NO_PROXY: process.env.NO_PROXY ?? '127.0.0.1' } : {}) },
     marketMode ? [] : ['--local-releases', `${dataDir}/releases`])
   await Promise.race([

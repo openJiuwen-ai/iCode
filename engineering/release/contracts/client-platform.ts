@@ -5,7 +5,7 @@ import { compareReleaseVersions } from './release-versions.js'
 
 export const clientPlatformFiles = {
   'client-daemon': ['daemon/index.js'],
-  'client-core': ['core/index.js', 'core/plugin-worker.js', 'core/pnpm.mjs', 'core/windows-usage.exe'],
+  'client-core': ['core/index.js', 'core/plugin-worker.js', 'core/windows-usage.exe'],
   'client-web-gateway': ['ui/server.js'],
   'client-ui': ['ui/app.js', 'ui/style.css'],
   'client-cli': ['cli/index.js'],

@@ -806,7 +806,7 @@ function summaryFixture() {
     { ...node, nodeId: 'retired', active: false, round: { ...node.round, roundId: 'retired-round', state: 'completed',decisionId:'complete-retired' } },
   ];
   for(const item of view.nodes) if(item.round.decisionId) f.decisions.set(item.round.decisionId,{decisionId:item.round.decisionId,active:true,actorId:'alice',createdAt:'now',body:{resultRefs:[],requirementRevision:1}});
-  f.decisions.set('skip-decision',{decisionId:'skip-decision',active:true,actorId:'alice',createdAt:'now',body:{verification:'owner-attested',verdict:'not-applicable',sources:[],requirementRevision:1,flowRevision:1}});
+  f.decisions.set('skip-decision',{decisionId:'skip-decision',active:true,actorId:'alice',createdAt:'now',body:{verification:'owner-attested',verdict:'not-applicable',sources:[],requirementRevision:1,flowRevision:1,policyRevision:1}});
   view.flow.nodes = view.nodes.filter(item => item.active).map(item => ({ ...view.flow.nodes[0], nodeId: item.nodeId, title: item.nodeId, required: item.required }));
   const results = [
     { id: 'current', nodeId: 'n', roundId: 'r' },
@@ -1432,6 +1432,29 @@ caseTest('enterprise source adoption preserves the fixed owner reference and ret
   f.calls.length = 0; f.view.access = 'public'; await controller.refresh(f.view.task.taskId); assert.equal(f.calls.some(call => call.action === 'task.source.list' || call.action === 'task.source.get'), false);
 });
 
+caseTest('retained flow shows stale applicability until the current policy is attested', { category: 'unit', reason: 'The UI controller projects persisted owner decisions against the current snapshot and rejects outdated drafts.' }, async () => {
+  const f = conditionalFixture(), target = f.typed.nodes[1];
+  const controller = new LiveExperienceController(input, f.call);
+  const state = () => controller.getSnapshot().tasks[0].nodes.find(node => node.id === target.nodeId)!.applicability?.state;
+  const body = { verification: 'owner-attested', verdict: 'applicable', requirementRevision: 1, flowRevision: 1, sources: [] };
+  target.round.applicabilityDecisionId = 'original';
+  f.decisions.set('original', { active: true, body: { ...body, policyRevision: 1 } });
+  await controller.select('t', 'n');
+  assert.equal(state(), 'current');
+  const draft = controller.applicabilityBasis('t', 'n');
+  f.typed.task.revision++;
+  f.typed.policy.revision = f.typed.task.policyRevision = 2;
+  await controller.refresh('t');
+  assert.equal(state(), 'stale');
+  assert.match(formatExperienceError(new Error('business request failed (409): applicability decision is no longer current')), /适用性判断已失效/);
+  await assert.rejects(controller.decideApplicability(draft, 'applicable', { 'condition-edge': 'true' }, 'Old draft'), /依据已变更/);
+  target.round.applicabilityDecisionId = 'reassessed';
+  target.revision++;
+  f.decisions.set('reassessed', { active: true, body: { ...body, policyRevision: 2 } });
+  await controller.refresh('t');
+  assert.equal(state(), 'current');
+});
+
 caseTest('owner applicability commands pin manual declarations and preserve the original operation after an unknown result', { category: 'unit', reason: 'Real UI controller validates owner-only command shape, immutable source basis, operation replay and separate not-applicable projection; backend policy is exercised by TaskKernel flows.' }, async () => {
   const f = conditionalFixture(), writes: Record<string, unknown>[] = []; let unknown = true;
   const controller = new LiveExperienceController(input, async command => {
@@ -1439,7 +1462,7 @@ caseTest('owner applicability commands pin manual declarations and preserve the 
     writes.push(structuredClone(command)); if (unknown) { unknown = false; throw new Error('decision response lost'); }
     const value = command.input as Record<string, unknown>, source = f.typed.nodes[0], target = f.typed.nodes[1];
     target.round.state = 'not-applicable'; target.round.decisionId = null; target.round.applicabilityDecisionId = String(value.decisionId); target.revision++; f.typed.task.revision++;
-    f.decisions.set(String(value.decisionId), { decisionId: value.decisionId, active: true, actorId: 'alice', body: { verification: 'owner-attested', verdict: 'not-applicable', reason: value.reason, requirementRevision: 1, flowRevision: 1, sources: [{ predecessor: { nodeId: source.nodeId, roundId: source.round.roundId, nodeRevision: source.revision, state: 'completed', decisionId: source.round.decisionId } }] } });
+    f.decisions.set(String(value.decisionId), { decisionId: value.decisionId, active: true, actorId: 'alice', body: { verification: 'owner-attested', verdict: 'not-applicable', reason: value.reason, requirementRevision: 1, flowRevision: 1, policyRevision: 1, sources: [{ predecessor: { nodeId: source.nodeId, roundId: source.round.roundId, nodeRevision: source.revision, state: 'completed', decisionId: source.round.decisionId } }] } });
     return { contractVersion: 1, state: 'committed', operationId: command.operationId };
   });
   await controller.select('t', 'n'); const basis = controller.applicabilityBasis('t', 'n');
@@ -1618,7 +1641,14 @@ async function runStartupScenario(scenario: 'launch' | 'recovery' | 'polling') {
       if(interrupted && command.action==='icode.entry.check')interrupted=false;
       if(missingAdmission && command.action==='icode.entry.check'){assert.deepEqual(command,{...recovery,action:'icode.entry.check'});missingAdmission=false;await route.fulfill({json:{result:{status:'attention',recovery:'retry-open',message:'请求尚未开始，请重试。'}}});return}
       if(uncertain && command.action==='icode.entry.status'){assert.deepEqual(command,{...recovery,action:'icode.entry.status'});recoveryChecks++;await route.fulfill({json:{result:{status:'attention',recovery:'verify',message:'结果尚未确认'}}});return}
-      if(command.action==='icode.entry.check'||command.action==='icode.entry.status'){assert.deepEqual(command,{...recovery,action:command.action});await route.fulfill({json:{result:++recoveryChecks===1?{status:'pending',message:waitingMessage}:{status:'opened',message:'已恢复'}}});return}
+      if (command.action === 'icode.entry.check' || command.action === 'icode.entry.status') {
+        const afterPending = recoveryChecks === 1 && recovery.scope.taskId
+        const expected = afterPending ? { ...recovery, action: 'icode.entry.status', waitForUpdate: true } : { ...recovery, action: command.action }
+        assert.deepEqual(command, expected)
+        const result = ++recoveryChecks === 1 ? { status: 'pending', message: waitingMessage } : { status: 'opened', message: '已恢复' }
+        await route.fulfill({ json: { result } })
+        return
+      }
       if (conflictingOperation && command.action === 'icode.entry.open') {
         recovery = conflictingOperation;
         conflictingOperation = undefined;
@@ -2212,7 +2242,7 @@ caseTest('complex multi-stage workflow renders stage headers, edge badges, neigh
     const decisionId = state === 'completed' ? `d-${nodeId}` : null;
     const applicabilityDecisionId = state === 'not-applicable' ? `ad-${nodeId}` : null;
     if (decisionId) f.decisions.set(decisionId, { decisionId, kind: 'node.complete', actorId: 'alice', createdAt: 'now', body: { resultId: `res-${nodeId}` } });
-    if (applicabilityDecisionId) f.decisions.set(applicabilityDecisionId, { decisionId: applicabilityDecisionId, kind: 'node.applicability', actorId: 'alice', createdAt: 'now', body: { verification: 'owner-attested', verdict: 'not-applicable', reason: '公有云免专网', requirementRevision: 1, flowRevision: 1, sources: [] } });
+    if (applicabilityDecisionId) f.decisions.set(applicabilityDecisionId, { decisionId: applicabilityDecisionId, kind: 'node.applicability', actorId: 'alice', createdAt: 'now', body: { verification: 'owner-attested', verdict: 'not-applicable', reason: '公有云免专网', requirementRevision: 1, flowRevision: 1, policyRevision: 1, sources: [] } });
     return {
       nodeId, title, ownerId: 'alice', required: true, active: true, revision: 1,
       round: { roundId: `r-${nodeId}`, roundNo: 1, cycle: 1, state, decisionId, applicabilityDecisionId },
@@ -3781,7 +3811,7 @@ caseTest('Track D browser: multi-node default focus, downstream materials, compl
         f.view.nodes[0].round.applicabilityDecisionId = 'dec-app-1';
         f.decisions.set('dec-app-1', {
           decisionId: 'dec-app-1', nodeId: '01-develop', roundId: 'r-dev', kind: 'node-applicability', actorId: 'alice', createdAt: '2026-11-27T01:10:00.000Z',
-          body: { verification: 'owner-attested', verdict: 'applicable', reason: '需要开发实现', requirementRevision: f.view.requirement.revision, flowRevision: 1, sources: [] },
+          body: { verification: 'owner-attested', verdict: 'applicable', reason: '需要开发实现', requirementRevision: f.view.requirement.revision, flowRevision: 1, policyRevision: 1, sources: [] },
         });
         f.view.readSequence += 1;
         f.view.snapshotCursor = `cursor-${f.view.readSequence}`;

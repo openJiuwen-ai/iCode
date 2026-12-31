@@ -1,15 +1,18 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, stat, mkdir, mkdtemp, open, readdir, readFile, rm, symlink, writeFile, type FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { create as createTar } from 'tar'
+import { Readable } from 'node:stream'
+import { gzipSync, gunzipSync } from 'node:zlib'
+import { paxPath, tarHeader } from '../../../../../engineering/testing/tar-fixtures.js'
 import { Context } from '@deepseek-ai/cordis'
 import { createPluginIsolationObservation } from '../../../../../observability/telemetry/src/adapters/plugin-isolation.js'
 import { setupTelemetry } from '../../../../../observability/telemetry/src/telemetry.js'
 import { caseTest } from '../../../../../engineering/testing/flow-test.js'
-import { extractTarSafely } from '../../../../shared/archive/safe-tar.js'
+import { createTarArchive as createTar, extractTarSafely, readTarGzipFiles } from '../../../../shared/archive/safe-tar.js'
+import { visitTar } from '../../../../shared/archive/tar-reader.js'
 import { BundleHost } from '../../../../client/plugins/src/bundle-host.js'
 import { createClientInstallationServices } from '../../../../client/plugins/src/installation-services.js'
 import { checkedLocalPluginManifestPointer, prepareLocalPlugin } from '../../../../client/plugins/src/local-plugin-package.js'
@@ -192,6 +195,38 @@ caseTest('local plugin provenance cannot collide with market plugins or pass cor
   await nextHost.close()
 })
 
+caseTest('archive writes drain bounded flushes before installation and clean up a failing last batch', {
+  category: 'unit', reason: 'A late synchronization error must close all staged files and prevent publication of earlier batches.',
+}, async test => {
+  const root = await mkdtemp(join(tmpdir(), 'teams-tar-flush-'))
+  test.after(() => rm(root, { recursive: true, force: true }))
+  const file = join(root, 'input.tgz'), cwd = join(root, 'out')
+  const headers = Array.from({ length: 11 }, (_, i) => tarHeader({ path: 'item-' + i }))
+  await writeFile(file, gzipSync(Buffer.concat([...headers, Buffer.alloc(1024)])))
+  await mkdir(cwd)
+  const probe = await open(file, 'r')
+  const prototype: FileHandle = Object.getPrototypeOf(probe)
+  await probe.close()
+  const sync = prototype.sync, handles: FileHandle[] = []
+  let active = 0, peak = 0
+  test.mock.method(prototype, 'sync', async function (this: FileHandle) {
+    handles.push(this)
+    peak = Math.max(peak, ++active)
+    try {
+      if (handles.length === 10) throw new Error('fixture sync failure')
+      await sync.call(this)
+    } finally {
+      active--
+    }
+  })
+  await assert.rejects(extractTarSafely({ file, cwd, label: 'flush' }), /fixture sync failure/)
+  assert.equal(active, 0)
+  assert.ok(peak > 1 && peak <= 8)
+  assert.equal(new Set(handles).size, headers.length)
+  assert.ok(handles.every(handle => handle.fd === -1))
+  assert.deepEqual(await readdir(cwd), [])
+})
+
 caseTest('extractTarSafely rejects symlinks, hardlinks, traversal, prefix escapes, and budget overflows while permitting scoped ancestor dirs', {
   category: 'unit',
   reason: 'Verifies the shared fail-closed archive seam against CVE-2026-140238/140244/140246 symlink, hardlink, path-escape, and entry-budget attack vectors.',
@@ -299,4 +334,105 @@ caseTest('extractTarSafely rejects symlinks, hardlinks, traversal, prefix escape
     /escapes/,
   )
   assert.deepEqual(await readdir(traversalDest), [])
+})
+
+caseTest('portable archives reproduce ordered PAX names, executable files and exact binary contents', {
+  category: 'unit', reason: 'Exercises SDK archive creation and extraction on disk across multiple stream chunks.',
+}, async test => {
+  const root = await mkdtemp(join(tmpdir(), 'teams-portable-tar-'))
+  test.after(() => rm(root, { recursive: true, force: true }))
+  const name = 'package/' + '路径'.repeat(30) + '.bin'
+  const bytes = Buffer.alloc(1024 * 1024 + 17, 0xa5)
+  await mkdir(join(root, 'package'))
+  await writeFile(join(root, name), bytes)
+  await chmod(join(root, name), 0o755)
+  const file = join(root, 'one.tgz'), other = join(root, 'two.tgz')
+  for (const target of [file, other]) {
+    await createTar({ cwd: root, file: target, portable: true, mtime: new Date(0), gzip: { level: 1 } }, [name])
+  }
+  const packed = await readFile(file)
+  assert.deepEqual(packed, await readFile(other))
+  assert.deepEqual(readTarGzipFiles(packed, [name], bytes.length + 4096).get(name), bytes)
+  assert.throws(() => readTarGzipFiles(packed, [name, 'missing'], bytes.length + 4096), /incomplete archive/)
+  const cwd = join(root, 'extracted')
+  await mkdir(cwd)
+  assert.deepEqual(await extractTarSafely({ file, cwd, label: 'PAX' }), { entries: 1, extractedBytes: bytes.length })
+  assert.deepEqual(await readFile(join(cwd, name)), bytes)
+  if (process.platform !== 'win32') assert.equal((await stat(join(cwd, name))).mode & 0o777, 0o755)
+  await assert.rejects(createTar({ cwd: root, file, gzip: true }, [name, 'missing']), { code: 'ENOENT' })
+  assert.deepEqual(await readFile(file), packed)
+  assert.deepEqual((await readdir(root)).sort(), ['extracted', 'one.tgz', 'package', 'two.tgz'])
+})
+
+caseTest('legacy feed archives accept V7 files while rejecting bad checksums and unrecognized formats', {
+  category: 'unit', reason: 'Preserves signed feed tarballs with no USTAR extension without accepting arbitrary header layouts.',
+}, async () => {
+  const name = 'package/artifact.json'
+  const header = tarHeader({ path: name, size: 2 })
+  header.fill(0, 257)
+  const checksum = () => {
+    header.fill(32, 148, 156)
+    header.write(header.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, '0') + '\0 ', 148)
+  }
+  const packed = () => gzipSync(Buffer.concat([header, Buffer.from('{}'), Buffer.alloc(510 + 1024)]))
+  const read = () => readTarGzipFiles(packed(), [name], 2048)
+  checksum()
+  assert.deepEqual(read().get(name), Buffer.from('{}'))
+  await assert.rejects(visitTar(packed(), { label: 'market', portable: true }, () => {}), /unknown format/)
+  header[100] ^= 1
+  assert.throws(read, /Invalid tar header/)
+  header.write('other', 257)
+  checksum()
+  assert.throws(read, /unknown format/)
+})
+
+caseTest('archive validation rejects malformed framing, ambiguous paths and interrupted writes before installing files', {
+  category: 'unit', reason: 'Verifies an invalid tail, unpacking failure or cancellation leaves staging clean and existing filesystem targets untouched.',
+}, async test => {
+  const root = await mkdtemp(join(tmpdir(), 'teams-tar-invalid-'))
+  test.after(() => rm(root, { recursive: true, force: true }))
+  const file = join(root, 'input'), cwd = join(root, 'extracted')
+  await mkdir(cwd)
+  const member = (path: string) => tarHeader({ path, size: 0 })
+  const first = member('package/first'), end = Buffer.alloc(1024)
+  const corrupt = Buffer.from(first)
+  corrupt[0] ^= 1
+  const original = gzipSync(Buffer.concat([first, end]))
+  for (const invalid of [
+    [first, first, end], [first, member('package/FIRST'), end], [first, member('package/first/child'), end],
+    [first, paxPath('package/é'), member('one'), paxPath('package/e\u0301'), member('two'), end], [first, paxPath('../escape'), member('decoy'), end],
+    [first, end, member('package/hidden'), end], [first, Buffer.alloc(512)], [first, corrupt, end],
+    [first, tarHeader({ path: 'package/truncated', size: 1025 }), end], [first, paxPath('package/orphan'), end],
+    [original.subarray(0, -1)], [gzipSync(original)],
+  ]) {
+    await writeFile(file, Buffer.concat(invalid))
+    await assert.rejects(extractTarSafely({ file, cwd, label: 'invalid' }))
+    assert.deepEqual(await readdir(cwd), [])
+  }
+  await writeFile(file, gunzipSync(original))
+  await assert.rejects(extractTarSafely({ file, cwd, label: 'cancel', signal: AbortSignal.abort() }), { name: 'AbortError' })
+  assert.deepEqual(await readdir(cwd), [])
+  await symlink(root, join(cwd, 'package'), 'junction')
+  await assert.rejects(extractTarSafely({ file, cwd, label: 'existing link' }), /real directory/)
+  await assert.rejects(stat(join(root, 'first')), { code: 'ENOENT' })
+})
+
+caseTest('streaming archive reads span fragmented PAX headers and stop on abort', {
+  category: 'unit', reason: 'Checks framing and resource limits with a one-byte prefix and backpressure during cancellation.',
+}, async () => {
+  const path = 'package/' + '路径'.repeat(32)
+  const data = Buffer.concat([paxPath(path), tarHeader({ path: 'placeholder', size: 3 }), Buffer.from('abc'), Buffer.alloc(509 + 1024)])
+  const input = () => Readable.from(Array.from(data, byte => Buffer.from([byte])))
+  const chunks: Buffer[] = []
+  const result = await visitTar(input(), { label: 'fragmented', maxEntries: 1, maxExtractedBytes: 3 }, entry => {
+    assert.equal(entry.path, path)
+    return bytes => { chunks.push(bytes) }
+  })
+  assert.deepEqual(result, { entries: 1, extractedBytes: 3 })
+  assert.equal(Buffer.concat(chunks).toString(), 'abc')
+  await assert.rejects(visitTar(data, { label: 'metadata', maxMetadataBytes: 20 }, () => {}), /metadata/)
+  const abort = new AbortController()
+  const source = input()
+  await assert.rejects(visitTar(source, { label: 'cancel', signal: abort.signal }, () => () => abort.abort()), { name: 'AbortError' })
+  assert.ok(source.destroyed)
 })

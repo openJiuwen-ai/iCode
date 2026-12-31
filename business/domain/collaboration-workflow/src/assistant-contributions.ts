@@ -1,6 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { assistantCliScopeResolver, assistantContribution, workflowAssistantPage } from '@icode-teams/plugin-sdk/foundation/assistant'
+import { assistantCliScopeResolver, assistantContribution } from '@icode-teams/plugin-sdk/host/assistant'
+import { workflowAssistantPage } from '@icode-teams/internal-collab-ui/assistant-pages'
 
 export const workflowAssistantContributions = [
   assistantContribution('collaboration-workflow.project-authoring', workflowAssistantPage, {

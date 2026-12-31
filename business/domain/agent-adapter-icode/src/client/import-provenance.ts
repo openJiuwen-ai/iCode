@@ -2,7 +2,7 @@
 
 import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { checkedSessionImportProvenance, sessionImportProvenanceFile, sessionImportProvenanceMaxBytes } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-provenance'
+import { checkedSessionImportProvenance, sessionImportProvenanceFile, sessionImportProvenanceMaxBytes } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-baseline'
 import { readImportRecord } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 
 export async function readSessionImportProvenance(sessionDirectory: string, nativeSessionId: string) {

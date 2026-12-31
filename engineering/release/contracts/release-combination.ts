@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import type { ReleaseSource } from './releases.js'
-import type { NpmArtifactRef, FrozenNpmLock } from './artifacts.js'
+import type { NpmArtifactRef, LegacyNpmLock } from './artifacts.js'
 import type { ClientInstallPlatform } from './client-install.js'
 
 export interface CombinationMember {
@@ -18,7 +18,7 @@ export interface CombinationMember {
 }
 
 export interface ReleaseCombination {
-  npmLocks?: FrozenNpmLock[]
+  npmLocks?: LegacyNpmLock[]
   schemaVersion: 1 | 2
   id: string
   channel?: 'test' | 'prod'

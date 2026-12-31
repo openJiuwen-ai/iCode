@@ -24,7 +24,7 @@ import { installManagedSkill } from '@icode-teams/plugin-sdk/node/agent-runtime-
 import { readSkillFile } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { workLaunch } from '../../../domain/agent-adapter-icode/src/client/work-launch.js'
 import { codexWorkLaunch } from '../../../domain/agent-adapter-codex/src/client/work-launch.js'
-import type { CodexInstallation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import type { CodexInstallation } from '../../../domain/agent-adapter-codex/src/shared/protocol-contract.js'
 import { disposeReadonlyConfigAcps } from '../../../domain/agent-adapter-icode/src/client/configuration/acp.js'
 import type { ChrysInstallation } from '../../../domain/agent-adapter-icode/src/client/discovery.js'
 

@@ -21,7 +21,25 @@ const ps = (script: string, timeout = 120_000) => exec('powershell.exe', ['-NoPr
 })
 
 flowTest('Windows ordinary user installs, covers, rolls back and uninstalls a full Node-managed client', {
-  category: 'business', timeout: 600_000,
+  category: 'business',
+  caseId: 'dlv-win-native-node-cli',
+  quality: {
+    title: 'Windows 普通用户零提权 Node 托管安装、覆盖回退与 CLI 验收',
+    summary: '验证 Windows 普通用户零注册表写入安装 Node 托管客户端与 CLI 包装器、覆盖升级、故障自动回退与彻底卸载。',
+    domainKey: 'plat-client',
+    relatedDomainKeys: ['mod-framework-client', 'ops-deployment-devices'],
+    flowRefs: [
+      { flowKey: 'product-release-delivery', stepKey: 'install-deploy' },
+      { flowKey: 'product-release-delivery', stepKey: 'recovery-rollback' },
+    ],
+    actors: ['user', 'system'],
+    steps: [
+      '以普通用户身份执行 install.ps1 安装 Node 托管客户端，核验零注册表写入与 CLI 包装器就绪',
+      '执行覆盖安装与故障候选激活回退，验证配置状态保留与服务健康',
+      '执行 uninstall.ps1 彻底清理并核验实例快捷方式与命令包装移除',
+    ],
+  },
+  timeout: 600_000,
   skip: process.env.ICODE_RUN_PLATFORM_INSTALL_TESTS !== 'true' && 'requires an explicitly isolated Windows filesystem environment',
 }, async (flow, t) => {
   const workspace = await realpath(await mkdtemp(join(tmpdir(), 'icode-win-node-install-')))

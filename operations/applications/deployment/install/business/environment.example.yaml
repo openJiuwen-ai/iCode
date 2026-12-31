@@ -32,15 +32,6 @@ artifacts:
   #     publicKeyFile: /opt/icode-teams/test-secrets/acme-pub.pem
   #     tokenFile: /opt/icode-teams/test-secrets/acme-npm-token
 plugins:
-  defaults:
-    - account-access
-    - auth-management
-    - team-groups
-    - agent-adapter-icode
-    - agent-management
-    - agent-resources
-    - workflow-designer
-    - data-access
   disabled: []
   config: {}
   # secrets:

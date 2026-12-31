@@ -2347,7 +2347,7 @@ caseTest('Control client update API keeps selection, preview, authorization and 
   const api = createClientUpdatesApi({
     async request<T>(path: string, init?: RequestInit) {
       calls.push({ path, method: init?.method, signal: init?.signal, ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) as Record<string, unknown> } : {}) })
-      if (path === '/api/deployments/client-update-selection') return { nodeIds: ['n1'], targets: [], installedOnly: true } as T
+      if (path === '/api/deployments/client-update-selection') return { nodeIds: ['n1'], targets: [] } as T
       if (path === '/api/deployments/client-updates') return [result] as T
       if (path === '/api/deployments/client-update-preview') return result as T
       if (path === '/api/deployments/client-update') return { ...result, authorizedAt: '2026-01-01T00:00:00.000Z', outcome: 'pending' } as T
@@ -2355,7 +2355,7 @@ caseTest('Control client update API keeps selection, preview, authorization and 
     },
   })
   const frozen = await api.select({ groupId: 'g1', targets: [], allLatest: true }, signal)
-  assert.deepEqual(frozen, { nodeIds: ['n1'], targets: [], installedOnly: true })
+  assert.deepEqual(frozen, { nodeIds: ['n1'], targets: [] })
   const input = newClientUpdateRequest(frozen)
   assert.match(input.requestKey, /^[a-f0-9]{64}$/)
   assert.ok(Date.parse(input.requestExpiresAt) > Date.now())

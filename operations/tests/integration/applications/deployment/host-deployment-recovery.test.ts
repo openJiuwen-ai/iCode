@@ -30,7 +30,7 @@ flowTest('restart fences a historical rolled-back owner and updater confirms can
   process.env.ICODE_COMPONENT_VERSION = initial.releases.control.version
   process.env.ICODE_COMPONENT_SHA256 = initial.releases.control.sha256
   const dataFile = join(root, 'control.json')
-  const options = { environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, releaseDir: join(root, 'releases'), hostToken: 'host-token', baselineComponents: [], recordTelemetry: (record: TelemetryRecord) => records.push(record),
+  const options = { environmentPlugins: { disabled: [], config: {} }, dataFile, releaseDir: join(root, 'releases'), hostToken: 'host-token', baselineComponents: [], recordTelemetry: (record: TelemetryRecord) => records.push(record),
     businessRuntime: businessRuntimeIdentity(initial.releases.business.version, initial.releases.business.sha256), ...archive.options }
   let control: Awaited<ReturnType<typeof createTeamsServer>> | undefined
   try {

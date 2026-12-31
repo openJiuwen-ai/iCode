@@ -17,7 +17,7 @@
       "concernKey": "mod-ops-deployment",
       "method": "system",
       "stages": ["real-env-acceptance"],
-      "scope": "Docker 容器升级矩阵 U01–U18、异常恢复、断连重连与账号令牌轮换可靠性验收。",
+      "scope": "Docker 容器升级矩阵、异常恢复、断连重连与账号令牌轮换可靠性验收。",
       "conditions": ["Docker 升级实验台或独立集成测试环境"],
       "limits": ["跨版本容器升级矩阵须在受控实验台执行，不以单测推导全矩阵通过。"]
     },
@@ -241,32 +241,32 @@
       "dimension": "rel",
       "group": "安装升级",
       "tags": ["平台"],
-      "title": "Docker 容器升级矩阵（U01–U18）",
-      "summary": "在隔离容器实验台验证客户端/服务端全量升级、部分组件升级、失败回滚、断网恢复、数据目录无损迁移与版本收敛。",
+      "title": "Docker 容器升级矩阵",
+      "summary": "在隔离容器实验台验证客户端/服务端全量升级、部分组件升级、双仓两跳自举、断网双仓离线包、失败回滚、断网恢复、数据目录无损迁移与版本收敛。",
       "actors": ["system"],
       "sourcePath": "operations/tests/system/applications/deployment/client-upgrade.test.ts",
       "assets": ["operations/tests/system/applications/deployment/client-upgrade.test.ts"],
       "rerunCommand": "gh workflow run main-upgrade-lab.yml -f cases=all",
       "measurement": [
-        { "label": "实验矩阵", "value": "U01–U18（18 项升级与故障恢复用例）" },
+        { "label": "实验矩阵", "value": "容器升级与异常恢复全矩阵（按场景清单动态统计）" },
         { "label": "运行环境", "value": "Docker 容器升级实验台" }
       ],
       "budgets": [
-        { "key": "matrixPassRate", "label": "U01–U18 通过率", "description": "通过的容器升级场景数占全部 18 个场景的比例。全部执行且通过才达标，漏跑或跳过不算通过。", "budget": "100%（18/18）", "unit": "%" },
+        { "key": "matrixPassRate", "label": "矩阵通过率", "description": "通过的容器升级场景数占全部已登记场景的比例。全部执行且通过才达标，漏跑或跳过不算通过。", "budget": "100%（全矩阵通过）", "unit": "%" },
         { "key": "rollbackDataLoss", "label": "回滚/升级数据丢失数", "description": "升级或回滚后，与操作前相比丢失的业务数据项数。即使版本切换成功，数据丢失也算失败。", "budget": { "operator": "=", "value": 0 }, "unit": "项" },
         { "key": "convergenceFailedNodes", "label": "升级后未收敛节点数", "description": "升级流程结束时，仍未达到预期版本或运行状态的节点数。", "budget": { "operator": "=", "value": 0 }, "unit": "台" }
       ],
       "stages": [
         {
           "id": "upgrade-matrix-exec",
-          "title": "执行 U01–U18 容器升级与异常恢复矩阵",
-          "goal": "确保发布候选在全量、灰度、断连与回滚场景下可稳定收敛。",
+          "title": "执行容器升级与异常恢复全矩阵",
+          "goal": "确保发布候选在全量、灰度、断连、回滚与断网双仓场景下可稳定收敛。",
           "mode": "automated",
           "cli": ["gh workflow run main-upgrade-lab.yml -f cases=all"],
           "steps": [
-            { "id": "run-u01-u06", "action": "执行常规全量/增量与插件组合升级用例", "expect": "版本原子切换且业务接口持续可用" },
-            { "id": "run-u07-u12", "action": "执行异常中断、校验失败回滚与二次续跑恢复用例", "expect": "失败安全回滚，恢复后状态完整一致" },
-            { "id": "run-u13-u15", "action": "验证本地插件保留、终态重试与默认插件补装", "expect": "拒绝不兼容升级，允许自助重试，保留显式停用状态" }
+            { "id": "run-group-1-baseline", "action": "执行基础升级与服务端兼容分组场景（热升级、冷启动、多跳直升、保数据/混跑/创世跳升）", "expect": "版本原子切换、PG 迁移兼容且业务接口持续可用" },
+            { "id": "run-group-2-rollout", "action": "执行灰度与双仓推演分组场景（撤回覆盖回退、多设备/双 UID 隔离、全量滚动补装、双仓两跳自举）", "expect": "批次与能力门控严格生效，状态完整收敛" },
+            { "id": "run-group-3-4-recovery-airgap", "action": "执行故障恢复与断网交付分组场景（下载续传、断网自愈、自动回退、本地插件看护、自助重试与纯断网双仓包验签）", "expect": "失败安全回滚无死循环，离线双仓包验签与幂等导入闭环通过" }
           ]
         }
       ]

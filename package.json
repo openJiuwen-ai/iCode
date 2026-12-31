@@ -26,7 +26,7 @@
     "test:system": "node engineering/testing/run-tests.mjs --suite system",
     "test:deployment": "node engineering/testing/run-tests.mjs --suite deployment",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint business packages/internal-data-tools/src packages/internal-session-ui/src packages/internal-collab-ui/src packages/internal-agent-domain/src framework/client operations/applications/deployment/src/remote-service-deployment.ts observability/telemetry/src/adapters observability/telemetry/src/observe-local.ts observability/diagnostics/ui/client console/src/ui/app.tsx console/src/ui/production-clients-page.tsx console/src/ui/production-server-page.tsx console/src/ui/production-business-page.tsx console/src/ui/production-dependencies-page.tsx console/src/ui/production-versions-page.tsx console/src/ui/shell console/src/ui/data console/src/ui/pages console/src/ui-assets.ts console/src/ui-dev-assets.ts",
+    "lint": "eslint business packages/internal-data-tools/src packages/internal-session-ui/src packages/internal-collab-ui/src packages/internal-agent-domain/src packages/internal-agent-adapter-ui/src framework/client operations/applications/deployment/src/remote-service-deployment.ts observability/telemetry/src/adapters observability/telemetry/src/observe-local.ts observability/diagnostics/ui/client console/src/ui/app.tsx console/src/ui/production-clients-page.tsx console/src/ui/production-server-page.tsx console/src/ui/production-business-page.tsx console/src/ui/production-dependencies-page.tsx console/src/ui/production-versions-page.tsx console/src/ui/shell console/src/ui/data console/src/ui/pages console/src/ui-assets.ts console/src/ui-dev-assets.ts",
     "lint:style": "node engineering/architecture/check-style-tokens.mjs",
     "lint:ui": "npm run lint && npm run lint:style",
     "benchmark:observe": "node --expose-gc --import tsx observability/tests/integration/telemetry/observability.ts",
@@ -52,18 +52,16 @@
     "@opentelemetry/resources": "2.12.2",
     "@opentelemetry/sdk-logs": "0.223.3",
     "@opentelemetry/sdk-trace": "2.12.2",
+    "acorn": "8.18.0",
     "antd": "^6.6.3",
     "cron-parser": "^5.9.0",
     "css-tree": "3.2.1",
     "highlight.js": "11.13.0",
     "js-yaml": "5.4.1",
     "jsonc-parser": "3.3.1",
-    "libnpmpublish": "11.2.0",
-    "make-fetch-happen": "15.0.6",
     "mysql2": "^3.27.0",
     "parse5": "8.1.1",
     "pg": "^8.23.0",
-    "pnpm": "11.19.0",
     "react": "19.1.1",
     "react-dom": "19.1.1",
     "rehype-react": "8.0.0",
@@ -72,7 +70,7 @@
     "remark-rehype": "11.1.2",
     "semver": "7.8.6",
     "smol-toml": "1.9.0",
-    "tar": "8.1.8",
+    "tar-stream": "3.2.0",
     "undici": "6.29.2",
     "unified": "11.0.5",
     "ws": "8.23.2",
@@ -85,8 +83,6 @@
     "@opentelemetry/sdk-trace-web": "2.12.0",
     "@types/css-tree": "3.2.0",
     "@types/hast": "3.0.4",
-    "@types/libnpmpublish": "11.2.0",
-    "@types/make-fetch-happen": "10.0.4",
     "@types/mdast": "4.0.4",
     "@types/node": "24.3.0",
     "@types/pg": "^8.23.1",
@@ -104,15 +100,18 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "express": "4.22.3",
     "fflate": "0.8.4",
-    "pacote": "21.5.3",
     "playwright": "1.63.0",
     "tsx": "4.20.5",
     "typescript": "5.9.2",
     "typescript-eslint": "^8.70.0",
-    "verdaccio": "6.10.3"
+    "verdaccio": "6.10.3",
+    "verdaccio-htpasswd": "file:engineering/release/registry/htpasswd"
   },
   "overrides": {
-    "@verdaccio/core@8.3.0 || 8.4.3": "8.4.3",
+    "@verdaccio/core@8.3.0 || 8.4.3": {
+      ".": "8.4.3",
+      "minimatch@11.0.10": "file:./engineering/release/registry/matcher"
+    },
     "compression@1.8.1 || 1.8.2": "1.8.2",
     "express@4.22.2 || 4.22.3": "$express",
     "glob@13 || 14.0.6": "14.0.6",
@@ -120,6 +119,6 @@
     "js-yaml@5.2.2 || 5.4.1": "$js-yaml",
     "minimatch@10 || 11.0.10": "11.0.10",
     "semver@7.8.5 || 7.8.6": "$semver",
-    "tar@7 || 8.1.8": "$tar"
+    "verdaccio-htpasswd": "$verdaccio-htpasswd"
   }
 }

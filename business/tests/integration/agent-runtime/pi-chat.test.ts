@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { PiChat } from '../../../domain/agent-adapter-pi/src/client/chat.js'
-import { checkedCommand } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import { checkedPiCommand as checkedCommand } from '../../../domain/agent-adapter-pi/src/shared/protocol-contract.js'
 
 async function fixture(mode = 'normal', timeoutMs = 5_000, observe?: import('@deepseek-ai/cordis').Context['observe'], viaScript = false) {
   const dir = await mkdtemp(join(tmpdir(), 'pi-chat-'))

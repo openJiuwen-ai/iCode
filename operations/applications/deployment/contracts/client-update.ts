@@ -23,7 +23,6 @@ export interface ClientUpdateInput {
   targets: Array<{ componentId: string; version: string }>
   validation?: true
   testRetirements?: PluginRetirement[]
-  installedOnly?: true
 }
 export type ClientUpdateSelection = { targets: ClientUpdateInput['targets']; allLatest?: boolean } & ({ nodeIds: string[]; groupId?: never } | { groupId: string; nodeIds?: never })
 export interface ClientUpdateRetryRecord {

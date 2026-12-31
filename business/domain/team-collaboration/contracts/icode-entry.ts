@@ -4,6 +4,7 @@ import type { SessionOwner } from '@icode-teams/plugin-sdk/foundation/agent-runt
 export interface ICodeEntryScope { projectId: string; taskId?: string; nodeId?: string }
 export interface ICodeEntryCommand {
   action: 'icode.entry.open' | 'icode.entry.check' | 'icode.entry.status'
+  waitForUpdate?: true
   scope: ICodeEntryScope
   operationId: string
   mode: 'default' | 'new'

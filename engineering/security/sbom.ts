@@ -5,27 +5,15 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
+import { resolveDependencyPath, type PackageLockEntry } from './delivery-dependencies.js'
 import { writeJsonAtomic } from './atomic-io.js'
+
+export type { PackageLockEntry } from './delivery-dependencies.js'
 
 export const dependencyRoots = {
   main: '.',
   registry: 'engineering/release/registry',
 } as const
-
-export interface PackageLockEntry {
-  readonly name?: string
-  readonly version?: string
-  readonly resolved?: string
-  readonly integrity?: string
-  readonly dev?: boolean
-  readonly optional?: boolean
-  readonly license?: string
-  readonly dependencies?: Record<string, string>
-  readonly optionalDependencies?: Record<string, string>
-  readonly peerDependencies?: Record<string, string>
-  readonly devDependencies?: Record<string, string>
-  readonly link?: boolean
-}
 
 export interface PackageLockDocument {
   readonly name?: string
@@ -151,25 +139,6 @@ function parseIntegrityHashes(integrity?: string): CycloneDxHash[] {
     hashes.push({ alg: algMap[match[1]!]!, content: hex })
   }
   return hashes
-}
-
-function resolveDependencyPath(
-  packages: Record<string, PackageLockEntry>,
-  ownerPath: string,
-  depName: string,
-): string | undefined {
-  let cursor = ownerPath
-  while (true) {
-    const candidate = cursor ? `${cursor}/node_modules/${depName}` : `node_modules/${depName}`
-    if (Object.hasOwn(packages, candidate)) return candidate
-    if (!cursor) return undefined
-    const parentIdx = cursor.lastIndexOf('/node_modules/')
-    if (parentIdx === -1) {
-      cursor = ''
-    } else {
-      cursor = cursor.slice(0, parentIdx)
-    }
-  }
 }
 
 function licenseFields(value: string | undefined): Pick<CycloneDxComponent, 'licenses'> {

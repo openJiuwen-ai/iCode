@@ -185,7 +185,17 @@ const resourceState = {signal:resourceStateLifetime.signal,read(ref){if(ref.id!=
 
 export const applicationFixtureHandler = `${resourceUiStateFixture}
 let fixtureLocal;
+const fixtureAdapters = { adapters: [
+  { id: 'chrys', name: 'iCode', uiBundleId: 'agent-adapter-icode', actions: [] },
+  { id: 'codex', name: 'Codex', uiBundleId: 'agent-adapter-codex', actions: [] },
+  { id: 'opencode', name: 'OpenCode', uiBundleId: 'agent-adapter-opencode', actions: [] },
+  { id: 'pi', name: 'Pi', uiBundleId: 'agent-adapter-pi', actions: [] },
+  { id: 'dsh', name: 'DeepSeek Harness', uiBundleId: 'agent-adapter-dsh', actions: [] },
+  { id: 'claude-code', name: 'Claude Code', uiBundleId: 'agent-adapter-claude-code', actions: [] },
+  { id: 'agy', name: 'Antigravity CLI', uiBundleId: 'agent-adapter-agy', actions: [] },
+] };
 const fixtureHandle=async(body)=>{
+ if(body.action==='local.adapters')return fixtureAdapters;
  if(body.action==='local.content-check')return window.__resourceApplicationFixture(body,undefined,fixtureLocal);
  // Existing fixture handles describe full inventories, not production transports. Map each new read explicitly to its fixture data source.
  const sourceAction={'catalog.page':'catalog.list','catalog.owners':'catalog.list','publication.page':'publication.list','publication.detail':'publication.list','local.page':'local.list','local.detail':'local.list','local.names':'local.list','local.publication-versions':'local.list'}[body.action];

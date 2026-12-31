@@ -11,7 +11,7 @@ caseTest('stored artifact JSON retains JSON grammar, escapes, duplicate keys and
   const file = join(root, 'artifact.json')
   try {
     const documents = [
-      JSON.stringify({ componentId: 'client-core', version: '2.0.0', dependencies: [{ componentId: 'client-daemon', range: '^2.0.0' }], files: { 'core/pnpm.mjs': 'AAAA'.repeat(50_000) + 'Zg==' }, unknown: ['a\\b\"c\n', '中文😀', null, true, 1.2e-10] }),
+      JSON.stringify({ componentId: 'client-core', version: '2.0.0', dependencies: [{ componentId: 'client-daemon', range: '^2.0.0' }], files: { 'core/index.js': 'AAAA'.repeat(50_000) + 'Zg==' }, unknown: ['a\\b\"c\n', '中文😀', null, true, 1.2e-10] }),
       '{"componentId":"wrong","componentId":"client-core","files":{"same":"old","same":"\\u005a\\u0067=="},"unused":{"__proto__":"value"}}',
       '{' + ' '.repeat(65533) + '"中文":"unicode key split at a read boundary"}',
       '{"files":{"a":"' + 'A'.repeat(65520) + '\\u0041AAAA"}}',

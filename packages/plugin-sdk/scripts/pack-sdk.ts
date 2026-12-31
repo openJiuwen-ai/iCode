@@ -2,17 +2,22 @@
 
 import { execFileSync } from 'node:child_process'
 import { statSync } from 'node:fs'
-import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { build, type Plugin } from 'esbuild'
 import ts from 'typescript'
+import { checkDeliveryInputs } from '../../../engineering/release/build/delivery-check.js'
+import { deliveryPolicy } from '../../../engineering/security/delivery-dependencies.js'
 import { writePackageLicenses } from '../../../engineering/release/build/package-licenses.js'
 import { assertSdkOutputs, inspectSdkExports } from './sdk-exports.js'
 
 const SDK_ROOT = resolve(import.meta.dirname, '..')
 const REPO_ROOT = resolve(SDK_ROOT, '../..')
 const SDK_SRC_DIR = join(SDK_ROOT, 'src')
+const sdkFiles = ['dist', 'types', 'LICENSE', 'NOTICE']
+const bundleDependencies = ['yaml']
 
 async function stageYamlPackage(stageDir: string, version: string): Promise<string> {
   const source = dirname(fileURLToPath(import.meta.resolve('yaml/package.json')))
@@ -210,7 +215,6 @@ export async function buildPluginSdkPackage(outDir: string): Promise<BuiltSdkPac
   const fileSet = new Set(allFiles)
   const selfResolve = createSdkSelfResolvePlugin(fileSet)
   const { dependencies, peerDependencies } = sourcePkg
-  const bundleDependencies = ['yaml']
 
   const uiEntries = allFiles.filter(file => toPosixRelative(SDK_SRC_DIR, file).startsWith('ui/'))
   const portableEntries = allFiles.filter(file => {
@@ -275,10 +279,12 @@ export async function buildPluginSdkPackage(outDir: string): Promise<BuiltSdkPac
       })
       : undefined,
     stageYamlPackage(stageDir, dependencies.yaml),
-    emitSdkDeclarations(allFiles, typesDir),
+    emitSdkDeclarations([...allFiles, join(REPO_ROOT, 'framework/shared/archive/tar-stream.d.ts')], typesDir),
   ])
 
-  await writePackageLicenses(stageDir, [ui, portable, node].flatMap(result => result ? [result.metafile] : []), [yamlDir])
+  const metafiles = [ui, portable, node].flatMap(result => result ? [result.metafile] : [])
+  await checkDeliveryInputs(metafiles)
+  await writePackageLicenses(stageDir, metafiles, [yamlDir])
   assertSdkOutputs(plan.outputs, path => statSync(join(stageDir, path), { throwIfNoEntry: false })?.isFile() === true)
   const peerDependenciesMeta = Object.fromEntries(
     Object.keys(peerDependencies).map(name => [name, { optional: true }]),
@@ -291,7 +297,7 @@ export async function buildPluginSdkPackage(outDir: string): Promise<BuiltSdkPac
     private: false,
     type: sourcePkg.type ?? 'module',
     sideEffects: sourcePkg.sideEffects ?? false,
-    files: ['dist', 'types', 'LICENSE', 'NOTICE'],
+    files: sdkFiles,
     exports: plan.staged,
     dependencies,
     bundleDependencies,
@@ -310,16 +316,33 @@ export async function buildPluginSdkPackage(outDir: string): Promise<BuiltSdkPac
   }
 }
 
+async function packStagedSdk(stageDir: string, destination: string) {
+  const root = await mkdtemp(join(tmpdir(), 'icode-sdk-pack-'))
+  try {
+    for (const name of ['package.json', ...sdkFiles, ...bundleDependencies.map(dep => join('node_modules', dep))]) {
+      await cp(join(stageDir, name), join(root, name), { recursive: true })
+    }
+    for (const entry of await readdir(root, { recursive: true, withFileTypes: true })) {
+      if (entry.isDirectory()) continue
+      const path = join(entry.parentPath, entry.name)
+      if (!entry.isFile()) throw new Error(`Unexpected SDK package entry: ${path}`)
+      await chmod(path, statSync(path).mode & 0o111 ? 0o755 : 0o644)
+    }
+    return execFileSync('npm', ['pack', '--ignore-scripts', '--pack-destination', destination, '--json'], {
+      cwd: root, encoding: 'utf8',
+    })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+}
+
 export async function packPluginSdkTarball(outDir: string): Promise<PackedSdkTarball> {
   const destination = resolve(outDir)
   const stageDir = join(destination, 'stage')
   await mkdir(destination, { recursive: true })
   const built = await buildPluginSdkPackage(stageDir)
-  const stdout = execFileSync(
-    'npm',
-    ['pack', '--ignore-scripts', '--pack-destination', destination, '--json'],
-    { cwd: stageDir, encoding: 'utf8' },
-  )
+  deliveryPolicy(REPO_ROOT).checkInstalled(stageDir)
+  const stdout = await packStagedSdk(stageDir, destination)
   const parsed = JSON.parse(stdout) as Array<{ filename?: string }>
   const filename = parsed[0]?.filename
   if (!filename) {

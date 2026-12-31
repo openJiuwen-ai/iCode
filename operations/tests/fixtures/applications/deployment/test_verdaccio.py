@@ -41,6 +41,10 @@ class DeploymentTests(unittest.TestCase):
         self.spec_file = self.root / 'spec.json'
         self.spec_file.write_text(json.dumps(self.config))
         self.bundle = self.root / 'bundle.tar.gz'
+        self.enterContext(patch.object(remote, 'NODE_FILES', {
+            'bin/node': hashlib.sha256(b'controlled-runtime-fixture').hexdigest(),
+            'LICENSE': hashlib.sha256(b'Node license fixture').hexdigest(),
+        }))
         self.write_bundle()
         self.units = self.root / 'units'
         self.units.mkdir()
@@ -55,10 +59,18 @@ class DeploymentTests(unittest.TestCase):
         self.enterContext(patch.object(remote.platform, 'machine', return_value='x86_64'))
         self.enterContext(patch.object(remote.subprocess, 'check_output', side_effect=self.check_output))
 
-    def write_bundle(self, include_storage=True):
-        entries = [('node_modules/verdaccio/package.json', json.dumps({'version': remote.VERSION}).encode()),
+    def write_bundle(self, include_storage=True, extra=None):
+        sbom = {'bomFormat': 'CycloneDX', 'components': [
+            {'name': 'node', 'version': remote.NODE, 'hashes': [{'alg': 'SHA-256', 'content': remote.NODE_FILES['bin/node']}]},
+            {'name': 'Node.js LICENSE', 'hashes': [{'alg': 'SHA-256', 'content': remote.NODE_FILES['LICENSE']}]},
+        ]}
+        entries = [('LICENSE', b'project license'), ('NOTICE', b'Node license fixture'), ('sbom.cdx.json', json.dumps(sbom).encode()),
+                   (f'node-v{remote.NODE}-linux-x64/LICENSE', b'Node license fixture'),
+                   ('node_modules/verdaccio/package.json', json.dumps({'version': remote.VERSION}).encode()),
                    ('plugins/verdaccio-teams-publish-guard/index.cjs', (ROOT / 'engineering/release/registry/plugins/verdaccio-teams-publish-guard/index.cjs').read_bytes()),
                    (f'node-v{remote.NODE}-linux-x64/bin/node', b'controlled-runtime-fixture')]
+        if extra:
+            entries.append((f'node-v{remote.NODE}-linux-x64/{extra}', b'unexpected'))
         if include_storage:
             path = 'plugins/verdaccio-teams-local-storage/index.cjs'
             entries.append((path, (ROOT / 'engineering/release/registry' / path).read_bytes()))
@@ -182,6 +194,24 @@ class DeploymentTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, 'authentication file missing'):
                 self.execute(action)
         self.assertFalse(authentication.exists())
+
+    def test_bundled_tools_and_modified_license_never_activate(self):
+        for member in ('lib/node_modules/npm/index.js', 'bin/npx', 'include/node/node.h', 'LICENSE'):
+            with self.subTest(member=member):
+                self.write_bundle(extra=member)
+                with self.assertRaisesRegex(SystemExit, 'unexpected Node|Node runtime file checksum'):
+                    self.execute('install')
+                self.assertFalse((Path(self.config['program_dir']) / 'current').exists())
+
+    def test_reused_program_checks_sbom_and_installed_binary(self):
+        self.execute('install')
+        current = Path(self.config['program_dir']) / 'current'
+        (current/'sbom.cdx.json').write_text('{"bomFormat":"CycloneDX","components":[]}')
+        with self.assertRaisesRegex(SystemExit, 'SBOM checksum mismatch'):
+            self.execute('update')
+        (current/f'node-v{remote.NODE}-linux-x64/bin/node').write_bytes(b'wrong executable')
+        with self.assertRaisesRegex(SystemExit, 'Node runtime file checksum mismatch'):
+            self.execute('install')
 
     def test_wrong_node_and_bundle_digest_never_activate(self):
         self.node_version = 'v20.0.0'

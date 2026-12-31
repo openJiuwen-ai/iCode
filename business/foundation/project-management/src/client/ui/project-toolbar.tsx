@@ -16,7 +16,7 @@ import {
   projectPages,
   type ProjectPage,
 } from "@icode-teams/plugin-sdk/ui/workspace";
-import type { DemoWorkContext } from "@icode-teams/plugin-sdk/ui/workspace";
+import type { DemoWorkContext } from "./demo-state.js";
 import type { ProjectICodeSession } from "./project-icode-state.js";
 import { projects } from "./demo-data.js";
 

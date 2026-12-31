@@ -501,3 +501,51 @@ caseTest('version refresh PR body excludes identicalPluginOutput noise from requ
     checkpoint.equal(capturedBody.includes('未连接质量服务'), false)
   } finally { await test.cleanup() }
 })
+
+caseTest('version refresh PR body hoists shared build inputs and stays within GitHub PR body limit on full-fleet refreshes', {
+  category: 'harness',
+  reason: 'Prevents gh pr create from failing when shared base changes touch all components and expanded changedFiles would exceed GitHub 65536-char limit.',
+}, async () => {
+  const tiers = await loadComponentTiers()
+  const allComponentIds = Object.keys(tiers.components)
+  const sharedFiles = Array.from({ length: 16 }, (_, index) => `framework/shared/plugin-contracts/shared-contract-${String(index).padStart(2, '0')}.ts`)
+  const components = allComponentIds.map((componentId, idx) => {
+    const ownFiles = idx % 3 === 0
+      ? []
+      : Array.from({ length: 80 }, (_, fileIdx) => `business/components/${componentId}/src/module-${String(fileIdx).padStart(3, '0')}.ts`)
+    return {
+      componentId,
+      from: '1.0.0',
+      to: '1.0.1',
+      status: 'changed' as const,
+      baselineCommit: 'a'.repeat(40),
+      changedFiles: [...sharedFiles, ...ownFiles],
+    }
+  })
+  const plan = {
+    sourceCommit: 'b'.repeat(40),
+    catalogRevision: 'c'.repeat(64),
+    declarations: {
+      schemaVersion: 1 as const,
+      deliveryVersion: '1.1.80',
+      clientVersion: '1.1.72',
+      serverVersion: '1.1.76',
+      components: Object.fromEntries(allComponentIds.map(id => [id, '1.0.1'])),
+    },
+    components,
+    assembly: [{ componentId: 'bootstrap', changedFiles: ['engineering/release/build/package.ts'] }],
+    delivery: { from: '1.1.79', to: '1.1.80' },
+  }
+  const body = versionRefreshBody(plan)
+  checkpoint.ok(body.length <= 60_000, `expected body <= 60000 chars, got ${body.length}`)
+  checkpoint.ok(body.includes('## 关联任务'))
+  checkpoint.ok(body.includes('## 业务变更摘要'))
+  checkpoint.ok(body.includes('## 变更说明'))
+  checkpoint.ok(body.includes('## 开发调测说明'))
+  checkpoint.ok(body.includes('### 共享构建输入变化（影响 ≥10 个组件，共 16 个文件）'))
+  checkpoint.ok(body.includes('其余 4 个共享输入文件已省略'))
+  checkpoint.ok(body.includes('仅共享构建输入变化（16 个文件）'))
+  checkpoint.ok(body.includes('等 80 个文件（另含 16 个共享输入）'))
+  const repeatedSharedCount = body.split('shared-contract-00.ts').length - 1
+  checkpoint.equal(repeatedSharedCount, 1)
+})

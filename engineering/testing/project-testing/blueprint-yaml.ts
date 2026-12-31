@@ -19,7 +19,7 @@ import {
   type ProjectBlueprintRelationKind,
   type ProjectBlueprintRepoMapping,
   type ProjectBlueprintTopology,
-} from '@icode-teams/plugin-sdk/foundation/workspace'
+} from './blueprint-schema.js'
 
 export interface ParseBlueprintYamlDefaults {
   sourceId?: string

@@ -14,7 +14,7 @@ import {
   type ExtensionRegistrySnapshot,
 } from '@icode-teams/plugin-sdk/host'
 import { AGENT_ADAPTER_EXTENSION_POINT, AGENT_ADAPTER_SPI_VERSION, DEFAULT_WORK_EXECUTION_TARGET, HOOK_WRITER_EXTENSION_POINT, HOOK_WRITER_SPI_VERSION, checkedWorkInvocationContext, resolveWorkScope } from '@icode-teams/plugin-sdk/foundation/agent-runtime'
-import { AgentAdapterRegistry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
+import { AgentAdapterRegistry } from '../../../foundation/agent-execution/contracts/adapter-registry.js'
 ;(globalThis as { BUNDLE_VERSION?: string }).BUNDLE_VERSION = '1.0.0'
 const { default: agentManagement } = await import('../../../foundation/agent-management/src/client/index.js')
 const { default: agentExecution } = await import('../../../foundation/agent-execution/src/client/index.js')

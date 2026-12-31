@@ -24,8 +24,110 @@ import {
 
 const execFileAsync = promisify(execFile)
 
+export type AirgapAuditCheckId = 'P1' | 'P2' | 'P3' | 'P4' | 'P5' | 'P6' | 'P7'
+
+export interface AirgapAuditFlowRef {
+  flowKey: string
+  stepKey: string
+}
+
+export interface AirgapAuditCheckDefinition {
+  id: AirgapAuditCheckId
+  contract: string
+  title: string
+  summary: string
+  domainKey: string
+  relatedDomainKeys: readonly string[]
+  flowRefs: readonly AirgapAuditFlowRef[]
+}
+
+export const AIRGAP_AUDIT_CHECKS: readonly AirgapAuditCheckDefinition[] = [
+  {
+    id: 'P1',
+    contract: 'Authenticated upstream feed export',
+    title: 'P1 · 上游受保护扩展源认证导出',
+    summary: '验证无认证导出上游企业 Verdaccio 扩展源被 401 拒绝，配置 Basic 凭据后成功打包主仓与签名外部插件及推广包。',
+    domainKey: 'eng-release',
+    relatedDomainKeys: ['ops-deployment-devices', 'plat-control'],
+    flowRefs: [{ flowKey: 'enterprise-airgap-delivery', stepKey: 'dual-repo-bundle' }],
+  },
+  {
+    id: 'P2',
+    contract: 'Offline Verdaccio authenticated feed import',
+    title: 'P2 · 离线 Verdaccio 认证导入与幂等复导',
+    summary: '验证离线单角色 Verdaccio 首次校验 SHA256SUMS 导入双仓包与 Ed25519 公钥并提交目录，二次重导零重复写入。',
+    domainKey: 'ops-deployment-devices',
+    relatedDomainKeys: ['eng-release', 'mod-ops-deployment'],
+    flowRefs: [{ flowKey: 'enterprise-airgap-delivery', stepKey: 'dual-repo-bundle' }],
+  },
+  {
+    id: 'P3',
+    contract: 'Enterprise multi-role Verdaccio feed import',
+    title: 'P3 · 企业多角色 ACL Verdaccio 扩展源导入',
+    summary: '验证企业多角色 Verdaccio 拒绝主仓单令牌直写扩展包（403），配置分角色 plugins/promotions 凭据后幂等导入。',
+    domainKey: 'ops-deployment-devices',
+    relatedDomainKeys: ['eng-release', 'mod-ops-deployment', 'plat-control'],
+    flowRefs: [{ flowKey: 'enterprise-airgap-delivery', stepKey: 'dual-repo-bundle' }],
+  },
+  {
+    id: 'P4',
+    contract: 'Cross-origin main-signed feed verification in intranet dev and prod Control',
+    title: 'P4 · 内网 dev/prod Control 跨源主签扩展验签',
+    summary: '验证内网镜像地址配合 signedRegistry 在 dev 与 prod 模式下通过 Ed25519 验签合并目录，错误签名源显式拒收。',
+    domainKey: 'plat-control',
+    relatedDomainKeys: ['eng-release', 'ops-deployment-devices'],
+    flowRefs: [
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'dual-repo-bundle' },
+      { flowKey: 'product-release-delivery', stepKey: 'publish-sign' },
+    ],
+  },
+  {
+    id: 'P5',
+    contract: 'Enterprise delivery.ts dual-repo feed merge, push deploymentFile forwarding, and cross-repo commit isolation',
+    title: 'P5 · delivery.ts 双仓合并、推送配置透传与跨仓提交隔离',
+    summary: '验证企业交付编排解析站点扩展源、push 阶段透传 production.yaml 并将外部源与主仓 Git 祖先校验隔离。',
+    domainKey: 'ops-deployment-devices',
+    relatedDomainKeys: ['mod-ops-deployment', 'eng-release', 'plat-control'],
+    flowRefs: [
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'dual-repo-bundle' },
+      { flowKey: 'product-release-delivery', stepKey: 'install-deploy' },
+    ],
+  },
+  {
+    id: 'P6',
+    contract: 'Offline compose.offline.yaml feed/CA mounts and strict HTTPS feed verification alongside internal registry',
+    title: 'P6 · 离线 Compose 密钥/CA 挂载与严格 HTTPS 扩展源验签',
+    summary: '验证 compose.offline.yaml 只读挂载实例配置、公钥与 CA 而不暴露私钥，阻断明文内部地址外泄并在自签 TLS 下仅信任显式 CA。',
+    domainKey: 'ops-deployment-devices',
+    relatedDomainKeys: ['mod-ops-deployment', 'plat-service', 'plat-client'],
+    flowRefs: [
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'offline-bootstrap' },
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'airgap-isolation' },
+    ],
+  },
+  {
+    id: 'P7',
+    contract: 'Online mirror sync includes signed external plugin feeds with multi-role auth',
+    title: 'P7 · 在线镜像同步含多角色签名外部扩展源',
+    summary: '验证主仓扫描跳过私有扩展作用域，在线镜像同步按多角色凭据增量同步扩展源与推广记录并可在目标侧 prod 验签合并。',
+    domainKey: 'eng-release',
+    relatedDomainKeys: ['ops-deployment-devices', 'plat-control'],
+    flowRefs: [{ flowKey: 'enterprise-airgap-delivery', stepKey: 'dual-repo-bundle' }],
+  },
+] as const
+
+const AIRGAP_AUDIT_CHECK_MAP = new Map<AirgapAuditCheckId, AirgapAuditCheckDefinition>(
+  AIRGAP_AUDIT_CHECKS.map(item => [item.id, item]),
+)
+
+function buildAuditCheck(id: AirgapAuditCheckId, status: 'passed' | 'failed', evidence: string): AirgapAuditCheck {
+  const def = AIRGAP_AUDIT_CHECK_MAP.get(id)
+  if (!def) throw new Error(`Unknown airgap audit check: ${id}`)
+  return { id: def.id, contract: def.contract, status, evidence }
+}
+
 export interface AirgapAuditCheck {
-  id: 'P1' | 'P2' | 'P3' | 'P4' | 'P5' | 'P6' | 'P7'
+  id: AirgapAuditCheckId
   contract: string
   status: 'passed' | 'failed'
   evidence: string
@@ -119,14 +221,13 @@ export async function runAirgapDualRepoReadinessAudit(repoRoot = resolve('.')): 
         }],
       })
       const packagesCount = exported.feeds?.[0]?.packagesCount ?? 0
-      checks.push({
-        id: 'P1',
-        contract: 'Authenticated upstream feed export',
-        status: unauthExportRejected && exported.feedsCount === 1 && packagesCount === 2 ? 'passed' : 'failed',
-        evidence: `unauthRejected=${unauthExportRejected}; feedsCount=${exported.feedsCount}; packagesCount=${packagesCount}`,
-      })
+      checks.push(buildAuditCheck(
+        'P1',
+        unauthExportRejected && exported.feedsCount === 1 && packagesCount === 2 ? 'passed' : 'failed',
+        `unauthRejected=${unauthExportRejected}; feedsCount=${exported.feedsCount}; packagesCount=${packagesCount}`,
+      ))
     } catch (error) {
-      checks.push({ id: 'P1', contract: 'Authenticated upstream feed export', status: 'failed', evidence: (error as Error).message })
+      checks.push(buildAuditCheck('P1', 'failed', (error as Error).message))
     }
 
     const offlineTarget = await startRealOfflineVerdaccio(join(work, 'offline-target'), { repoRoot })
@@ -157,14 +258,13 @@ export async function runAirgapDualRepoReadinessAudit(repoRoot = resolve('.')): 
         && secondOffline.step1.versionsImportedCount === 0
         && secondOffline.step1.versionsSkipped >= 3
         && !secondOffline.step2.committed
-      checks.push({
-        id: 'P2',
-        contract: 'Offline Verdaccio authenticated feed import',
-        status: p2Passed ? 'passed' : 'failed',
-        evidence: `imported=${firstOffline.step1.versionsImportedCount}; feedImported=${firstOffline.feedsImported?.[0]?.packagesImported ?? 0}; keysWritten=${keysWritten}; repeatSkipped=${secondOffline.step1.versionsSkipped}`,
-      })
+      checks.push(buildAuditCheck(
+        'P2',
+        p2Passed ? 'passed' : 'failed',
+        `imported=${firstOffline.step1.versionsImportedCount}; feedImported=${firstOffline.feedsImported?.[0]?.packagesImported ?? 0}; keysWritten=${keysWritten}; repeatSkipped=${secondOffline.step1.versionsSkipped}`,
+      ))
     } catch (error) {
-      checks.push({ id: 'P2', contract: 'Offline Verdaccio authenticated feed import', status: 'failed', evidence: (error as Error).message })
+      checks.push(buildAuditCheck('P2', 'failed', (error as Error).message))
     }
 
     const enterpriseTarget = await startRealEnterpriseVerdaccio(join(work, 'enterprise-target'), { repoRoot, serviceName: 'icode-intranet' })
@@ -260,19 +360,13 @@ export async function runAirgapDualRepoReadinessAudit(repoRoot = resolve('.')): 
         && secondEnt.step1.failuresCount === 0
         && secondEnt.step1.versionsImportedCount === 0
         && secondEnt.step1.versionsSkipped >= 3
-      checks.push({
-        id: 'P3',
-        contract: 'Enterprise multi-role Verdaccio feed import',
-        status: p3Passed ? 'passed' : 'failed',
-        evidence: `mainPut=${putPluginsStatus}/${putPromosStatus}; singleRoleRejected=${singleRoleRejected}; feedImported=${firstEnt.feedsImported?.[0]?.packagesImported ?? 0}; repeatSkipped=${secondEnt.step1.versionsSkipped}`,
-      })
+      checks.push(buildAuditCheck(
+        'P3',
+        p3Passed ? 'passed' : 'failed',
+        `mainPut=${putPluginsStatus}/${putPromosStatus}; singleRoleRejected=${singleRoleRejected}; feedImported=${firstEnt.feedsImported?.[0]?.packagesImported ?? 0}; repeatSkipped=${secondEnt.step1.versionsSkipped}`,
+      ))
     } catch (error) {
-      checks.push({
-        id: 'P3',
-        contract: 'Enterprise multi-role Verdaccio feed import',
-        status: 'failed',
-        evidence: `${(error as Error).message}; mainPut=${putPluginsStatus}/${putPromosStatus}`,
-      })
+      checks.push(buildAuditCheck('P3', 'failed', `${(error as Error).message}; mainPut=${putPluginsStatus}/${putPromosStatus}`))
     }
 
     const confirmationId = 'f'.repeat(64)
@@ -336,12 +430,11 @@ export async function runAirgapDualRepoReadinessAudit(repoRoot = resolve('.')): 
     } catch {
       wrongSignedRegistryRejected = true
     }
-    checks.push({
-      id: 'P4',
-      contract: 'Cross-origin main-signed feed verification in intranet dev and prod Control',
-      status: !devError && !prodError && wrongSignedRegistryRejected ? 'passed' : 'failed',
-      evidence: `dev=${devError ?? 'ok'}; prod=${prodError ?? 'ok'}; wrongSignedRegistryRejected=${wrongSignedRegistryRejected}`,
-    })
+    checks.push(buildAuditCheck(
+      'P4',
+      !devError && !prodError && wrongSignedRegistryRejected ? 'passed' : 'failed',
+      `dev=${devError ?? 'ok'}; prod=${prodError ?? 'ok'}; wrongSignedRegistryRejected=${wrongSignedRegistryRejected}`,
+    ))
 
     const deliverySrc = await readFile(join(repoRoot, 'operations/applications/deployment/delivery.ts'), 'utf8')
     const resolvesSiteFeeds = deliverySrc.includes('resolveSiteReleases(') && deliverySrc.includes('createPluginFeeds(site.artifacts.feeds')
@@ -352,12 +445,11 @@ export async function runAirgapDualRepoReadinessAudit(repoRoot = resolve('.')): 
     const isolatesFeedsFromGitAncestry = deliverySrc.includes('verifiedSiteReleases(')
       && !deliverySrc.slice(0, deliverySrc.indexOf('async function resolveSiteReleases')).includes('createPluginFeeds(')
     const p5Passed = resolvesSiteFeeds && passesValidationFeeds && pushPassesDeployment && isolatesFeedsFromGitAncestry
-    checks.push({
-      id: 'P5',
-      contract: 'Enterprise delivery.ts dual-repo feed merge, push deploymentFile forwarding, and cross-repo commit isolation',
-      status: p5Passed ? 'passed' : 'failed',
-      evidence: `resolvesSiteFeeds=${resolvesSiteFeeds}; passesValidationFeeds=${passesValidationFeeds}; pushPassesDeployment=${pushPassesDeployment}; isolatesFeedsFromGitAncestry=${isolatesFeedsFromGitAncestry}`,
-    })
+    checks.push(buildAuditCheck(
+      'P5',
+      p5Passed ? 'passed' : 'failed',
+      `resolvesSiteFeeds=${resolvesSiteFeeds}; passesValidationFeeds=${passesValidationFeeds}; pushPassesDeployment=${pushPassesDeployment}; isolatesFeedsFromGitAncestry=${isolatesFeedsFromGitAncestry}`,
+    ))
 
     const offlineDir = join(repoRoot, 'operations/applications/deployment/install/server/offline')
     const composeRaw = await readFile(join(offlineDir, 'compose.offline.yaml'), 'utf8')
@@ -481,12 +573,11 @@ console.log(JSON.stringify({ version: merged.releases['code-attribution-server']
       && tlsUntrustedRejected
       && tlsTrustedProdVersion === '1.2.0'
       && !p6RuntimeError
-    checks.push({
-      id: 'P6',
-      contract: 'Offline compose.offline.yaml feed/CA mounts and strict HTTPS feed verification alongside internal registry',
-      status: p6Passed ? 'passed' : 'failed',
-      evidence: `mounts=${mountsInstanceConfig}/${mountsFeedKeys}/${mountsControlCa}/${mountsBusinessCa}; noTlsKey=${noTlsKeyInApp}; nginxHost=${nginxForwardsHost}; bootstrapCa=${bootstrapWiresCa}; plainHttpBlocked=${plaintextDockerHttpBlocked}; tlsUntrustedRejected=${tlsUntrustedRejected}; prodTlsVersion=${tlsTrustedProdVersion ?? p6RuntimeError ?? 'none'}`,
-    })
+    checks.push(buildAuditCheck(
+      'P6',
+      p6Passed ? 'passed' : 'failed',
+      `mounts=${mountsInstanceConfig}/${mountsFeedKeys}/${mountsControlCa}/${mountsBusinessCa}; noTlsKey=${noTlsKeyInApp}; nginxHost=${nginxForwardsHost}; bootstrapCa=${bootstrapWiresCa}; plainHttpBlocked=${plaintextDockerHttpBlocked}; tlsUntrustedRejected=${tlsUntrustedRejected}; prodTlsVersion=${tlsTrustedProdVersion ?? p6RuntimeError ?? 'none'}`,
+    ))
 
     const skipsMainScanPrivate = isSkippedUpstreamPackage('@teams-private-extensions/plugins')
       && isSkippedUpstreamPackage('@teams-private-extensions/promotions')
@@ -566,19 +657,13 @@ console.log(JSON.stringify({ version: merged.releases['code-attribution-server']
         && secondMirror.step1.versionsSyncedCount === 0
         && secondMirror.feedsSynced?.[0]?.versionsSkipped === 2
         && Boolean(mirrorMerged.releases['code-attribution-server']?.['1.2.0'])
-      checks.push({
-        id: 'P7',
-        contract: 'Online mirror sync includes signed external plugin feeds with multi-role auth',
-        status: p7Passed ? 'passed' : 'failed',
-        evidence: `skipsMainScanPrivate=${skipsMainScanPrivate}; synced=${firstMirror.feedsSynced?.[0]?.versionsSyncedCount ?? 0}; repeatSkipped=${secondMirror.feedsSynced?.[0]?.versionsSkipped ?? 0}; prodMerged=${Boolean(mirrorMerged.releases['code-attribution-server']?.['1.2.0'])}`,
-      })
+      checks.push(buildAuditCheck(
+        'P7',
+        p7Passed ? 'passed' : 'failed',
+        `skipsMainScanPrivate=${skipsMainScanPrivate}; synced=${firstMirror.feedsSynced?.[0]?.versionsSyncedCount ?? 0}; repeatSkipped=${secondMirror.feedsSynced?.[0]?.versionsSkipped ?? 0}; prodMerged=${Boolean(mirrorMerged.releases['code-attribution-server']?.['1.2.0'])}`,
+      ))
     } catch (error) {
-      checks.push({
-        id: 'P7',
-        contract: 'Online mirror sync includes signed external plugin feeds with multi-role auth',
-        status: 'failed',
-        evidence: (error as Error).message,
-      })
+      checks.push(buildAuditCheck('P7', 'failed', (error as Error).message))
     }
 
     const passedCount = checks.filter(item => item.status === 'passed').length

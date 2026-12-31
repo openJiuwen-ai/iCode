@@ -9,12 +9,12 @@ import { createHash } from 'node:crypto'
 import { runtimeContextDigest } from '@icode-teams/plugin-sdk/node/local-terminal'
 import { acquireFileLock } from '@icode-teams/plugin-sdk/node/file-lock'
 import { checkedNativeConfiguration } from '@icode-teams/plugin-sdk/foundation/agent-runtime/native-configuration'
-import { agentFiles } from '@icode-teams/plugin-sdk/node/configuration-files'
+import { agentFiles } from '@icode-teams/internal-agent-adapter-ui/agent-files-node'
 import { checkedDirectory } from '@icode-teams/plugin-sdk/node/configuration-files'
 import { piConfigurationRoot, piConfigurationSources, validatePiConfiguration } from './configuration-files.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { join } from 'node:path'
-import { checkedCommand } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import { checkedPiCommand } from '../shared/protocol-contract.js'
 import { resolvePiCommand } from '../shared/pi-command.js'
 import { piInvocation, piVersionProbe, piProbeFailure, requirePiVersion, type PiInvocation } from './probe.js'
 import { AgentEnvironment, AgentEnvironmentBusyError } from '@icode-teams/plugin-sdk/node/local-terminal'
@@ -262,7 +262,7 @@ export default function piAdapter(ctx: Context, _config?: ClientPluginConfig, en
               if(await rootIdentity()!==originalRoot || (await invocation()).binding!==current.binding || await verifiedVersion(current)!==version)throw new Error('Pi 程序、配置目录或运行环境已变化，请重新读取配置；当前草稿保留')
             }
             if(command.action==='config.native.save')delegating()
-            const result=await agentFiles({...command,...(command.action==='config.native.save'?{expectedRevision}:{}),action:command.action.replace('config.native.','agent.files.'),target:{tool:'pi'}} as import('@icode-teams/plugin-sdk/foundation/agent-runtime/agent-file-contract').AgentFileCommand,{target:{tool:'pi'},root,version},runtime=>piConfigurationSources(runtime,command.action==='config.native.list'?undefined:command.key),undefined,(_document,content)=>validatePiConfiguration(content))
+            const result=await agentFiles({...command,...(command.action==='config.native.save'?{expectedRevision}:{}),action:command.action.replace('config.native.','agent.files.'),target:{tool:'pi'}} as import('@icode-teams/internal-agent-adapter-ui/agent-file-contract').AgentFileCommand,{target:{tool:'pi'},root,version},runtime=>piConfigurationSources(runtime,command.action==='config.native.list'?undefined:command.key),undefined,(_document,content)=>validatePiConfiguration(content))
             if('document' in result&&result.document){
               const native=result.document.revision,visible=createHash('sha256').update(JSON.stringify([binding,native])).digest('hex')
               revisions.set(result.document.key,{native,visible,binding})
@@ -272,7 +272,7 @@ export default function piAdapter(ctx: Context, _config?: ClientPluginConfig, en
           }
           finally {await release?.()}
         }
-        const command = checkedCommand(raw)
+        const command = checkedPiCommand(raw)
         if (command.action === 'pi.config') {
           const current = await invocation(); await verifiedVersion(current)
           return { configuration: await readPiConfiguration({category:command.category,environment:snapshot.env,invocation:{command:current.command,args:current.args}}) }

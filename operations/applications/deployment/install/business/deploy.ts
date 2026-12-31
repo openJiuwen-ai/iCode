@@ -7,6 +7,7 @@ import type { PluginRetirement } from '../../../../../engineering/release/contra
 import { acquireFileLock } from '../../../../../framework/shared/file-lock/file-lock.js'
 import { pluginInstallSelection } from '../../src/runtime/plugin-selection.js'
 import { dynamicPluginCatalogFromReleases, type DynamicPluginEntry } from '../../src/environment-plugins.js'
+import type { EnvironmentPlugins } from '../../contracts/environment-plugins.js'
 import { pluginCatalog } from '../../../../../engineering/release/contracts/plugin-catalog.generated.js'
 import { loadDeploymentCandidate, candidateCatalog } from '../../src/candidate-admission.js'
 import { fetchCandidateCatalog } from '../../src/candidate-catalog.js'
@@ -68,9 +69,22 @@ function resolveDeploymentPlugin(id: string, dynamicCatalog: readonly DynamicPlu
   return staticEntry
 }
 
-export function assertArchivedPluginSelection(defaults: string[], releases: ReleaseManifest[], catalogReleases?: ReleaseManifest[]) {
+export function assertArchivedPluginSelection(
+  policy: EnvironmentPlugins,
+  releases: ReleaseManifest[],
+  catalogReleases?: ReleaseManifest[],
+) {
   const dynamic = dynamicPluginCatalogFromReleases(catalogReleases ?? releases)
-  for (const id of defaults) {
+  const disabledSet = new Set(policy.disabled)
+  for (const plugin of dynamic) {
+    if (disabledSet.has(plugin.id) || (plugin.service !== undefined && disabledSet.has(plugin.service))) continue
+    if (plugin.service && !releases.some(release => release.componentId === plugin.service)) {
+      throw new Error(`enabled server component has no archived version: ${plugin.service}`)
+    }
+  }
+  const configuredIds = [...new Set([...Object.keys(policy.config), ...Object.keys(policy.secrets ?? {})])]
+  for (const id of configuredIds) {
+    if (disabledSet.has(id)) continue
     const plugin = resolveDeploymentPlugin(id, dynamic)
     if (!plugin) throw new Error(`unknown environment plugin: ${id}`)
     if (plugin.service && !releases.some(release => release.componentId === plugin.service)) {
@@ -84,7 +98,7 @@ export async function compileBusinessYaml(config: BusinessYaml, root: string, ex
   const policy = checkedDeploymentPolicy(config.environment, config.purpose ? { purpose: config.purpose, candidateFile: config.candidateFile, productionArchive: config.productionArchive, ...(config.mainValidationNodeIds ? { mainValidationNodeIds: config.mainValidationNodeIds } : {}), ...(config.mainSideValidationNodeIds ? { mainSideValidationNodeIds: config.mainSideValidationNodeIds } : {}) } : undefined)
   await mkdir(root, { recursive: true, mode: 0o700 }); await chmod(root, 0o700)
   if (archived && policy.purpose === 'main' && archived.some(item => item.version.includes('-'))) throw new Error('MAIN archived releases require stable versions')
-  if (archived) assertArchivedPluginSelection(config.plugins.defaults, archived, catalogReleases)
+  if (archived) assertArchivedPluginSelection(config.plugins, archived, catalogReleases)
   const candidate = await loadDeploymentCandidate(policy)
   const retirements = candidate?.retirements ?? testRetirements ?? []
   const catalogUpdate = candidate?.combination.scope === 'catalog' || Boolean(archived && !config.bootstrap)
@@ -97,12 +111,6 @@ export async function compileBusinessYaml(config: BusinessYaml, root: string, ex
     const resolved = resolveDeploymentPlugin(id, dynamicCatalog)
     if (resolved) return resolved.service
     return id.endsWith('-server') ? id : `${id}-server`
-  }
-  for (const id of config.plugins.defaults) {
-    const plugin = resolveDeploymentPlugin(id, dynamicCatalog)
-    const client = plugin?.client ?? id
-    const service = plugin ? plugin.service : (id.endsWith('-server') ? id : `${id}-server`)
-    if (retirements.some(item => item.componentId === client || (service !== undefined && item.componentId === service))) throw new Error(`default plugin conflicts with deployment retirement: ${id}`)
   }
   const environment = config.environment, profile = serverInstallationProfile(environment, policy.purpose), prefix = `/opt/icode-teams/${profile}-secrets`
   const identityFile = join(root, 'identity.json'), identity = JSON.stringify({ instance: config.instance, target: config.server.ssh, environment })
@@ -206,18 +214,34 @@ export async function compileBusinessYaml(config: BusinessYaml, root: string, ex
   const businessPort = previous?.ICODE_BUSINESS_BIND_PORT ?? (environment === 'test' ? '46840' : '46810')
   const retired = new Set(retirements.filter(item => item.host === 'service').map(item => item.componentId))
   const url = new URL(config.access.url)
-  const enabledServices = Object.entries(config.domains).flatMap(([name, value]) => {
-    if (!value.enabled) return []
-    const component = serviceComponentFor(name)
-    return component && !retired.has(component) ? [component] : []
-  })
+  const disabledSet = new Set(config.plugins.disabled)
   const disabledServices = [...new Set([
+    ...config.plugins.disabled.flatMap(id => {
+      const component = serviceComponentFor(id)
+      return component ? [component] : []
+    }),
     ...Object.entries(config.domains).flatMap(([name, value]) => {
       if (value.enabled) return []
       const component = serviceComponentFor(name)
       return component ? [component] : []
     }),
     ...retired,
+  ])]
+  const disabledServiceSet = new Set(disabledServices)
+  const catalogServices = dynamicCatalog.length
+    ? dynamicCatalog.flatMap(plugin => plugin.service && !disabledSet.has(plugin.id) && !disabledServiceSet.has(plugin.service) ? [plugin.service] : [])
+    : pluginCatalog.flatMap(plugin => plugin.service && !disabledSet.has(plugin.id) && !disabledServiceSet.has(plugin.service) ? [plugin.service] : [])
+  const explicitTargetServices = config.deployment.strategy === 'explicit'
+    ? Object.keys(config.deployment.targets ?? {}).filter(componentId => componentId.endsWith('-server') && !disabledServiceSet.has(componentId))
+    : []
+  const enabledServices = [...new Set([
+    ...catalogServices,
+    ...explicitTargetServices,
+    ...Object.entries(config.domains).flatMap(([name, value]) => {
+      if (!value.enabled) return []
+      const component = serviceComponentFor(name)
+      return component && !disabledServiceSet.has(component) ? [component] : []
+    }),
   ])]
   let objectStorage: BusinessDeploymentSpec['objectStorage']
   if (config.storage !== undefined || previous?.ICODE_OBJECT_STORAGE_CONFIG_FILE) {
@@ -255,7 +279,7 @@ export async function compileBusinessYaml(config: BusinessYaml, root: string, ex
     ICODE_CONTROL_BIND_PORT: controlPort, ICODE_BUSINESS_BIND_PORT: businessPort,
     ICODE_CONTROL_URL: `http://127.0.0.1:${controlPort}`, ICODE_BUSINESS_MANAGEMENT_URL: `http://127.0.0.1:${businessPort}`,
     ICODE_BUSINESS_HEALTH_URL: `http://127.0.0.1:${businessPort}/health`,
-    ICODE_PLUGIN_POLICY: JSON.stringify({ defaults: config.plugins.defaults, disabled: config.plugins.disabled, config: {} }),
+    ICODE_PLUGIN_POLICY: JSON.stringify({ disabled: config.plugins.disabled, config: {} }),
     ICODE_PLUGIN_SECRETS_FILE: pluginSecretsTarget,
     ICODE_PLUGIN_FEED_FILE: pluginFeedTarget,
     ICODE_PLUGIN_FEED_KEYS_DIRECTORY: pluginFeedKeysDirectory,
@@ -313,7 +337,7 @@ export async function compileBusinessYaml(config: BusinessYaml, root: string, ex
       ...(config.access.updaterCaFile ? { updaterCaFile: config.access.updaterCaFile } : {}), site: existing.site ?? `teams-${config.instance}`, hostname: url.hostname, port: Number(url.port || 443), certificate: config.access.certificate, certificateKey: config.access.privateKey, ...((config.access.previousSha256 ?? existing.siteSha256) ? { previousSha256: config.access.previousSha256 ?? existing.siteSha256 } : {}) },
     controlCli: { prefix: join(root, 'control-cli'), version: cliVersion },
     plugins: config.deployment.strategy === 'explicit' ? Object.entries(config.deployment.targets!).filter(([componentId]) => componentId.endsWith('-server')).filter(([componentId]) => !retired.has(componentId)).map(([componentId, version]) => ({ componentId, version })) : [],
-    deployment: { strategy: config.deployment.strategy, defaultPlugins: config.plugins.defaults, disabledPlugins: config.plugins.disabled, components: enabledServices,
+    deployment: { strategy: config.deployment.strategy, disabledPlugins: config.plugins.disabled, components: enabledServices,
       disabled: disabledServices, settings },
   })
 }
@@ -402,15 +426,19 @@ export async function deployYaml(action: 'prepare' | 'plan' | 'apply' | 'verify'
       : catalog.catalog
     const allCatalogReleases = eligibleCatalogReleases(mergedCatalog, config.environment)
     const dynamicCatalog = dynamicPluginCatalogFromReleases(allCatalogReleases)
+    const disabledSet = new Set(config.plugins.disabled)
+    const enabledPluginIds = dynamicCatalog
+      .filter(plugin => !disabledSet.has(plugin.id) && !(plugin.service !== undefined && disabledSet.has(plugin.service)))
+      .map(plugin => plugin.id)
     const archived = frozen ?? (!candidate && config.environment === 'test' ? selectServerReleases(mergedCatalog, { purpose: config.purpose === 'main' ? 'main' : 'dev',
-      componentIds: [config.bootstrap ? 'server-install' : 'server-deployment', ...config.plugins.defaults.flatMap(id => {
+      componentIds: [config.bootstrap ? 'server-install' : 'server-deployment', ...enabledPluginIds.flatMap(id => {
         const plugin = resolveDeploymentPlugin(id, dynamicCatalog)
         return plugin ? (plugin.service ? [plugin.service] : []) : [id.endsWith('-server') ? id : `${id}-server`]
       }), ...Object.keys(config.deployment.targets ?? {})],
       ...(config.deployment.strategy === 'explicit' ? { versions: { ...config.deployment.targets, ...(config.bootstrap ? { 'server-install': config.bootstrap.version } : {}) } } : {}) }) : undefined)
     const releases = archived ?? (candidate ? candidate.components.map(item => item.release) : allCatalogReleases)
     const publishedCheckReleases = candidate ? releases : allCatalogReleases
-    if (!archived && config.plugins.defaults.length) await pluginInstallSelection(config.plugins.defaults, releases, config.plugins, { clientOnly: false, serverOnly: true, services: [] })
+    if (!archived && enabledPluginIds.length) await pluginInstallSelection(enabledPluginIds, releases, config.plugins, { clientOnly: false, serverOnly: true, services: [] })
     if (candidate && candidate.combination.scope !== 'catalog' && !releases.some(item => item.componentId === 'server-install' && item.version === config.bootstrap?.version)) throw new Error('bootstrap is outside main candidate')
     for (const domain of Object.keys(config.domains)) {
       const plugin = resolveDeploymentPlugin(domain, dynamicCatalog)

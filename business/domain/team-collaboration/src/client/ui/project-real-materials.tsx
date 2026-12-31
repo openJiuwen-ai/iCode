@@ -4,7 +4,7 @@ import { failureMessage, withDiagnosticId } from '@icode-teams/plugin-sdk/ui/obs
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { UiMountContext } from "@icode-teams/plugin-sdk/ui";
 import type { DeliveryArtifact, InputReference, TaskNodeRef, ResourceVersion, AdoptionRecord, TaskNodeDefinition } from "../../../contracts/contract.js";
-import type { CollaborationIntakeCommand } from "@icode-teams/plugin-sdk/foundation/intake-collaboration";
+import type { ExternalIntakeInputGetCommand } from "../../shared/external-intake.js";
 import { Action, Link, s, Section } from "@icode-teams/plugin-sdk/ui/workspace";
 import { contextIdentity, ownerCall, ReadView, record, useRead } from "@icode-teams/plugin-sdk/ui/workspace";
 import { FormSelect } from "@icode-teams/plugin-sdk/ui/workspace";
@@ -103,7 +103,7 @@ function SourceMaterial({ context, projectId, input }: { context: UiMountContext
   const hasIntakeRegion = useRegionPresent(context, "task.intake", true);
   const query = useRead(context, `source:${projectId}:${input.id}:${input.digest}:${hasIntakeRegion ? "enabled" : "disabled"}`, async signal => {
     if (!hasIntakeRegion) return null;
-    const command: CollaborationIntakeCommand = { contractVersion: 1, projectId, action: "collaboration.input.get", input: { sourceId: input.scope!.sourceId, inputId: input.id, digest: input.digest } };
+    const command: ExternalIntakeInputGetCommand = { contractVersion: 1, projectId, action: "collaboration.input.get", input: { sourceId: input.scope!.sourceId, inputId: input.id, digest: input.digest } };
     const value = record(await ownerCall(context, "requirement-intake", command, signal));
     if (value.projectId !== projectId || value.externalVersion !== input.revision || typeof value.title !== "string" || typeof value.text !== "string" || record(value.ref).digest !== input.digest) throw new Error("原始输入版本或内容身份不匹配");
     return { title: value.title, text: value.text };

@@ -735,7 +735,7 @@ caseTest('built-in template discussion pins a readable version and never grants 
     const discussed=await fixture.launch(assistant.sessions,target,{basis})
     const plan=fixture.plans.get(discussed.requestId)
     assert.deepEqual(plan.manifest.preparationPresentation,{kind:'workflow-overview-v1',materialId:'workflow-overview',readOnly:true})
-    const {checkWorkflowPreparationPlan}=await import('@icode-teams/plugin-sdk/foundation/agent-runtime')
+    const {checkWorkflowPreparationPlan}=await import('@icode-teams/internal-collab-ui/configuration-session')
     checkWorkflowPreparationPlan(plan,'collaboration-workflow')
     assert.throws(()=>checkWorkflowPreparationPlan(plan,'enterprise-connections'),/authorized configuration scene/)
     for(const mutate of [(p:any)=>{delete p.businessContextId;p.projectId='project'},(p:any)=>{p.manifest.inlineContext.value.businessContext.target.scene='task'},(p:any)=>{p.manifest.materials[0].reference.requestId='another-request'},(p:any)=>{p.manifest.materials[0].reference.templateId='another-template'},(p:any)=>{p.manifest.preparationPresentation.readOnly=false}]){

@@ -15,7 +15,7 @@ import { BrowserObservationProvider } from '../../../../framework/client/ui/src/
 import { collaborationAssistant } from '../../../domain/team-collaboration/src/client/ui/assistant-page.js'
 import { taskAssistantContributions, taskConfigurationAssistantPage } from '../../../domain/team-collaboration/src/assistant-contributions.js'
 import { taskConfigurationPage } from '../../../domain/team-collaboration/src/client/ui/assistant-configuration.js'
-import { collaborationAssistantPage } from '@icode-teams/plugin-sdk/foundation/assistant'
+import { collaborationAssistantPage } from '@icode-teams/internal-collab-ui/assistant-pages'
 import { accountIdentityState } from '../../../foundation/account-access/src/contract.js'
 import { teamSelectionState } from '../../../foundation/team-groups/src/contract.js'
 import { projectSelectionState } from '@icode-teams/plugin-sdk/foundation/workspace'
@@ -37,8 +37,8 @@ import { mountProjectAiGuidePage, mountProjectOverviewAiGuide } from '../../../f
 import { mountWorkflowLibrary } from '../../../domain/collaboration-workflow/src/client/ui/workflow-library.js'
 import { mountProjectExperience } from '../../../domain/team-collaboration/src/client/ui/project-experience.js'
 import { experienceController } from '../../../domain/team-collaboration/src/client/ui/experience-model.js'
-import { assistantCapabilities } from '@icode-teams/plugin-sdk/foundation/assistant'
-import { discoverAssistantObjects } from '@icode-teams/plugin-sdk/foundation/assistant'
+import { assistantCapabilities } from '@icode-teams/plugin-sdk/host/assistant'
+import { discoverAssistantObjects } from '../../../domain/teams-assistant/src/client/discovery.js'
 import { workflowAssistant } from '../../../domain/collaboration-workflow/src/client/ui/assistant-page.js'
 import { mountSharedWorkflowLibrary } from '../../../domain/collaboration-workflow/src/client/ui/shared-workflow-library.js'
 import { mountAssistantTaskConfiguration } from '../../../domain/team-collaboration/src/client/ui/assistant-configuration.js'
@@ -100,7 +100,7 @@ export async function mountLiveProjectFixture(options: { hostContribution?: bool
     if (target === 'project.overview.ai-guide' || target === 'project.overview.domains' || target === 'project.overview.quality' || target === 'project.overview.environments') {
       return Boolean(options.overviewRegions || searchParams.get('overviewRegions') === '1')
     }
-    return ['project.ai-guide', 'project.blueprint', 'project.architecture', 'project.testing', 'project.environments', 'project.sessions', 'project.session-assistant', 'project.workflow-library', 'project.task-configuration', 'project.repository-picker', 'project.template-library', 'shared.workflow-library', liveFixtureRegion].includes(target)
+    return ['project.ai-guide', 'project.blueprint', 'project.architecture', 'project.testing', 'project.cicd', 'project.environments', 'project.sessions', 'project.session-assistant', 'project.workflow-library', 'project.task-configuration', 'project.repository-picker', 'project.template-library', 'shared.workflow-library', liveFixtureRegion].includes(target)
   }
   ;(window as any).fixtureRegions = {
     setDisabled(targets: string[]) {
@@ -150,9 +150,9 @@ export async function mountLiveProjectFixture(options: { hostContribution?: bool
       if (disabledRegions.has(request.target)) throw new Error(`Region ${request.target}: expected one provider, found 0`)
       const child = { ...context, ...request.context, regionInput: request.input, emitIntent: request.onIntent, ...([liveFixtureRegion,'project.task-configuration'].includes(request.target)?{state:configs['team-collaboration'].state}:['project.workflow-library','shared.workflow-library'].includes(request.target)?{state:configs['collaboration-workflow'].state}:{}) }
       if (request.target === 'project.ai-guide') return mountProjectAiGuidePage(container, child)
-      if (request.target === 'project.blueprint' || request.target === 'project.architecture' || request.target === 'project.testing') {
+      if (request.target === 'project.blueprint' || request.target === 'project.architecture' || request.target === 'project.testing' || request.target === 'project.cicd') {
         const section = document.createElement('section')
-        const title = request.target === 'project.blueprint' ? '业务蓝图' : request.target === 'project.architecture' ? '架构蓝图' : '质量交付'
+        const title = request.target === 'project.blueprint' ? '业务蓝图' : request.target === 'project.architecture' ? '架构蓝图' : request.target === 'project.cicd' ? 'CI/CD' : '质量看护'
         section.setAttribute('aria-label', title)
         section.dataset.regionInput = JSON.stringify(request.input)
         section.textContent = title

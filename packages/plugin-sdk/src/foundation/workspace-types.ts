@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import type { ProjectOverviewConfig } from './workspace-overview.js'
-export type * from './workspace-blueprint.js'
+export type * from '../../../../business/foundation/project-management/contracts/workspace-types.js'
 
 export type SpaceGrantGranteeKind = 'team' | 'user'
 

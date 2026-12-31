@@ -942,7 +942,22 @@ setInterval(() => {}, 1000);`)
   }
 })
 
-flowTest('Windows installs isolated full clients with real tasks, ACLs, Workers and lifecycle commands', { category: 'business',
+flowTest('Windows installs isolated full clients with real tasks, ACLs, Workers and lifecycle commands', {
+  category: 'business',
+  caseId: 'dlv-win-native-fresh-install',
+  quality: {
+    title: 'Windows 原生首次安装、ACL 隔离与生命周期验收',
+    summary: '在真实 Windows 主机验证全新隔离安装客户端（含原生任务、私有 ACL、Worker 启动与生命周期命令）。',
+    domainKey: 'plat-client',
+    relatedDomainKeys: ['mod-framework-client', 'ops-deployment-devices'],
+    flowRefs: [{ flowKey: 'product-release-delivery', stepKey: 'install-deploy' }],
+    actors: ['user', 'system'],
+    steps: [
+      '在隔离 Windows 目录执行原生安装脚本并校验启动产物与私有 ACL 绑定',
+      '验证 Daemon/Core/Gateway 与业务 Worker 正常就绪并响应健康检查',
+      '执行原生生命周期启停与卸载清理命令，确认无残留进程与句柄',
+    ],
+  },
   timeout: 600_000,
   skip: process.env.ICODE_RUN_PLATFORM_INSTALL_TESTS !== 'true' && 'requires an explicitly isolated Windows service and filesystem environment',
 }, async (flow, t) => { await windowsClientInstallScenario(flow, t, 'lifecycle') })

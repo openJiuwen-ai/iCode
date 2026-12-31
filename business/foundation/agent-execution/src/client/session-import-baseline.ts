@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 import type { ClientPluginConfig } from '@icode-teams/plugin-sdk/host'
 import { checkedClientRequestIdentity, type CallClientPlugin, type ClientRequestIdentity } from '@icode-teams/plugin-sdk/host'
-import type { AgentAdapterRegistry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
+import type { AgentAdapterRegistry } from '../../contracts/adapter-registry.js'
 import type { AgentInstallation } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter'
 import type { SessionInstance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/native-session'
 import type { SessionImportReceipt } from '@icode-teams/plugin-sdk/foundation/agent-runtime/session-import'

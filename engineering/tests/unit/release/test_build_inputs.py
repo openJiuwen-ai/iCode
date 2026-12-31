@@ -408,7 +408,7 @@ class TargetBuilderIsolation(unittest.TestCase):
             source, _ = self.copy_snapshot(directory, sample)
             baseline = {c: v['sha256'] for c, v in component_identities(source, self.graph, sample).items()}
             cases = [
-                ('engineering/release/build/pnpm-licenses/NOTICE', {'client-core'}),
+                ('engineering/release/build/targets/client-core.ts', {'client-core'}),
                 ('engineering/release/build/licenses/Go.txt', {'client-core', 'client-installer'}),
                 ('engineering/release/build/targets/client-installer.ts', {'client-installer'}),
                 ('engineering/release/build/targets/control-host.ts', {'control-host'}),
@@ -579,6 +579,8 @@ case "$1 $2" in
   'buildx imagetools') printf 'sha256:%064d\\n' 0 ;;
   'image inspect') echo "$IMAGE_PLATFORM" ;;
   'image save') : > "$4" ;;
+  'create --pull=never'|'rm -v') ;;
+  'cp '*) mkdir "$3" ;;
   'build --platform'|'push '*|'tag '*) ;;
   *) exit 99 ;;
 esac
@@ -607,6 +609,8 @@ esac
                 result, calls = self.invoke(client, daemon)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertTrue(any(call.startswith('build --platform ') for call in calls))
+                inspection = next(i for i, call in enumerate(calls) if ':/usr/local ' in call)
+                self.assertLess(inspection, next(i for i, call in enumerate(calls) if call.startswith('push ')))
 
     def test_wrong_client_or_engine_stops_before_image_build(self):
         for client, daemon in [('20.10.25+dfsg1', '20.10.24'), ('20.10.24', '20.10.23'),
@@ -957,19 +961,21 @@ await builtinSkillGuidance('teams-configuration')
         )
         allowed_shared_contracts = {
             'business/foundation/account-access/src/contract.ts',
-            'packages/plugin-sdk/src/foundation/agent-runtime/work-invocation.ts',
             'business/foundation/account-access/src/contract/service-call.ts',
             'business/foundation/team-groups/src/contract.ts',
-            'packages/plugin-sdk/src/foundation/agent-runtime/chrys-skill.ts',
+            'business/foundation/agent-execution/contracts/native-session.ts',
+            'business/foundation/agent-execution/contracts/session-snapshot.ts',
+            'business/foundation/agent-execution/contracts/work-invocation.ts',
+            'business/foundation/agent-management/contracts/configuration-contract.ts',
+            'business/foundation/agent-management/contracts/mcp-distribution.ts',
+            'business/foundation/agent-management/contracts/skill-document.ts',
+            'business/foundation/agent-management/contracts/skill-path.ts',
+            'packages/plugin-sdk/src/foundation/agent-runtime/work-invocation.ts',
             'packages/plugin-sdk/src/foundation/agent-runtime/cli-scope.ts',
             'packages/plugin-sdk/src/foundation/agent-runtime/linux-guidance.ts',
             'packages/plugin-sdk/src/foundation/agent-runtime/native-session.ts',
             'packages/plugin-sdk/src/foundation/agent-runtime/session-snapshot.ts',
-            'packages/plugin-sdk/src/foundation/agent-runtime/agent-files.ts',
             'packages/plugin-sdk/src/foundation/agent-runtime/configuration-contract.ts',
-            'packages/plugin-sdk/src/foundation/agent-runtime/chrys-configuration.ts',
-            'packages/plugin-sdk/src/foundation/agent-runtime/chrys-skill-contract.ts',
-            'packages/plugin-sdk/src/foundation/agent-runtime/configuration-fields.ts',
         }
         project_contract_consumers = {
             'enterprise-connections-server',
@@ -992,10 +998,11 @@ await builtinSkillGuidance('teams-configuration')
         }
         reviewed_shared_runtime = {
             'LICENSE': javascript_distributions,
+            'engineering/release/build/delivery-check.ts': javascript_distributions,
             'engineering/release/build/package-licenses.ts': javascript_distributions,
             'engineering/security/atomic-io.ts': javascript_distributions,
+            'engineering/security/delivery-dependencies.ts': javascript_distributions,
             'packages/plugin-sdk/src/foundation/workspace.ts': project_contract_consumers,
-            'packages/plugin-sdk/src/foundation/workspace-blueprint.ts': project_contract_consumers,
             'packages/plugin-sdk/src/foundation/workspace-overview.ts': project_contract_consumers,
             'packages/plugin-sdk/src/foundation/workspace-repository.ts': project_contract_consumers,
             'packages/plugin-sdk/src/ui/workspace/components.tsx': project_ui_consumers,

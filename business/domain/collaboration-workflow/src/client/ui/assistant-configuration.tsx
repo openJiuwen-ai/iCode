@@ -4,7 +4,7 @@ import { failureMessage } from '@icode-teams/plugin-sdk/ui/observation'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Alert, Button, Empty, Space, Tag, Tooltip } from 'antd'
 import type { UiMountContext } from '@icode-teams/plugin-sdk/ui'
-import type { AssistantRegionInput } from '@icode-teams/plugin-sdk/foundation/assistant'
+import type { AssistantRegionInput } from '@icode-teams/plugin-sdk/host/assistant'
 import type { WorkflowAuthoringBasis, WorkflowDraft } from '../../../contracts/authoring.js'
 import {
   ConfigurationSessionPanel,

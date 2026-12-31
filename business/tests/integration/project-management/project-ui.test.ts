@@ -13,7 +13,7 @@ import {
   returnSessionDraft,
   unfinishedCount,
 } from "../../../foundation/project-management/src/client/ui/project-icode-state.js";
-import { workKey, createDemoSessions } from "@icode-teams/plugin-sdk/ui/workspace";
+import { workKey, createDemoSessions } from "../../../foundation/project-management/src/client/ui/demo-state.js";
 import { getReleaseVersions } from "../../../domain/team-collaboration/src/client/ui/project-release-model.js";
 import { pathToFileURL } from "node:url";
 import { importFixtureModule } from "../../../../engineering/testing/fixture-module.js";
@@ -38,7 +38,7 @@ import {
   taskNodes,
   type DemoState,
 } from "../../../domain/team-collaboration/src/client/ui/project-demo-state.js";
-import { isTaskDraftIntent } from "@icode-teams/plugin-sdk/ui/workspace";
+import { isTaskDraftIntent } from "../../../domain/team-collaboration/src/client/ui/demo-contract.js";
 import { validateUiContribution } from "../../../../framework/client/ui/src/contracts/ui-contributions.js";
 import { build } from "esbuild";
 import type { Page } from "playwright"

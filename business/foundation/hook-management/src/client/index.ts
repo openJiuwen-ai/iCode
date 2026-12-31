@@ -11,7 +11,7 @@ import type { ClientPluginCaller, ClientPluginConfig, ClientPluginLauncher } fro
 import type { PluginExtensionRegistry } from '@icode-teams/plugin-sdk/host'
 import { checkedHookManagementRequest, managementActions, checkedHookDeliveryRequest, checkedNativeHookDeclarationRequest, checkedNativeHookEditorRequest, checkedNativeHookRequest, hookDeliveryActions, nativeHookDeclarationActions, nativeHookEditorActions, type HookManagementRequest, type HookDeliveryRequest, type NativeHookCapabilities, type NativeHookDeclarationRequest, type NativeHookEditorRequest, type NativeHookRequest } from '../contract.js'
 import { AGENT_ADAPTER_EXTENSION_POINT, AGENT_ADAPTER_SPI_VERSION, HOOK_WRITER_EXTENSION_POINT, HOOK_WRITER_SPI_VERSION } from '@icode-teams/plugin-sdk/foundation/agent-runtime/work-invocation'
-import { HookWriterRegistry, remoteHookWriter, type HookWriter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-registry'
+import { HookWriterRegistry, remoteHookWriter, type HookWriter } from './native/hook-writer-registry.js'
 import type { HookWriterDescription } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-contract'
 import { createHookRuntime } from './native/runtime.js'
 import { compositeIcodeWriter, declareIcodeConfigRoot, previewIcodeRotation, probeIcodeConfigRoot } from './native/declared-icode.js'
@@ -140,7 +140,7 @@ const dispatch = async (request: NativeHookRequest, dataDir: string, clientDataD
   }
   if (!capabilities.operations.register) throw new Error(capabilities.reason)
   if (request.action === 'hooks.plan-deliveries' && caller) {
-    const preview = await previewIcodeRotation(request.target, dataDir)
+    const preview = await previewIcodeRotation(request.target, dataDir, writer)
     if (preview) return await ownedHooks(request, dataDir, nativeHookFile(writer, target, preview), caller, clientDataDir, launcher, false)
   }
   await assertNativeHookTarget(callPlugin, request.target, writer)
@@ -175,8 +175,7 @@ const dispatchEditor = async (request: NativeHookEditorRequest, dataDir: string,
   return await removeNativeHooks(request, dataDir, writer, writerTarget)
 }
 const declareHookTargets = async (request: NativeHookDeclarationRequest, callPlugin: CallClientPlugin | undefined, dataDir: string, extensions?: PluginExtensionRegistry): Promise<unknown> => {
-  if (request.action === 'hook.targets.probe') return await probeIcodeConfigRoot(request.configRoot)
-  if (request.tool === 'git') {
+  if (request.action === 'hook.targets.declare' && request.tool === 'git') {
     const writer = await resolveWriter(callPlugin, 'git', dataDir, extensions)
     if (!writer.repositories) throw new Error('The git Hook provider has no repository declaration channel')
     return { repositories: await writer.repositories(request.repositories) }
@@ -189,7 +188,9 @@ const declareHookTargets = async (request: NativeHookDeclarationRequest, callPlu
   }
   const icodeProvider = icodeProviders[0]
   if (!icodeProvider) throw new Error('Native Hook tool is not registered in this installation')
-  return await declareIcodeConfigRoot(request, dataDir, async () => await remoteHookWriter(channel(callPlugin), icodeProvider.componentId).targets())
+  const remote = remoteHookWriter(channel(callPlugin), icodeProvider.componentId)
+  if (request.action === 'hook.targets.probe') return await probeIcodeConfigRoot(request.configRoot, remote)
+  return await declareIcodeConfigRoot(request, dataDir, remote)
 }
 export default async function hookManagement(ctx: Context, config: ClientPluginConfig) {
   if (!config?.dataDir) throw new Error('Hook management storage is unavailable')

@@ -8,9 +8,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { clientPlatformIds } from '../../../release/contracts/client-platform.js'
-import { createFrozenNpmLock, publishNpmArtifact, verifyFrozenNpmLock, type FrozenNpmLock } from '../../../release/src/npm-artifacts.js'
+import { verifyNpmCombination } from '../../../release/npm-publication.js'
+import { publishNpmArtifact } from '../../../release/src/npm-artifacts.js'
 import { commitNpmReleaseCatalog, fetchNpmReleaseCatalog, eligibleCatalogReleases } from '../../../release/src/npm-release-catalog.js'
-import { latestComponentReleases, releaseHost } from '../../../release/contracts/release-dependencies.js'
+import { latestComponentReleases } from '../../../release/contracts/release-dependencies.js'
 import { validateReleaseSet } from '../../../release/validation/release-set.js'
 import { checkedReleaseCombination, releaseMetadataSha256, releaseSnapshotBytes, combinationId } from '../../../release/src/release-combination.js'
 import type { CombinationMember, ReleaseCombination } from '../../../release/contracts/release-combination.js'
@@ -159,25 +160,16 @@ export async function produceClientPublication(output: string, assembly: 'platfo
     const latest = latestComponentReleases(eligibleCatalogReleases(catalog, 'test'), compareReleaseVersions)
       .sort((left, right) => left.componentId.localeCompare(right.componentId))
     validateReleaseSet(latest)
-    const lockStarted = performance.now()
-    const locks: Partial<Record<'core' | 'service', FrozenNpmLock>> = {}
-    await forEachReleaseItem(['core', 'service'] as const, async host => {
-      const roots = latest.filter(release => releaseHost(release.hostApi) === host).map(release => release.npmArtifact!)
-      if (roots.length) {
-        const lock = await createFrozenNpmLock(config, host, roots, config.cache)
-        await verifyFrozenNpmLock(config, lock, config.cache)
-        locks[host] = lock
-      }
-    })
-    const lockSeconds = (performance.now() - lockStarted) / 1000
-    const npmLocks = [locks.core, locks.service].filter((lock): lock is FrozenNpmLock => lock !== undefined)
     const createdAt = (await promisify(execFile)('git', ['show', '-s', '--format=%cI', sourceCommit])).stdout.trim()
     const members: CombinationMember[] = latest.map(release => ({ componentId: release.componentId, version: release.version, sha256: release.sha256,
       metadataSha256: releaseMetadataSha256(release), source: release.source!, builtAt: release.builtAt!, hostApi: release.hostApi!,
       dependencies: release.dependencies ?? [], npmArtifact: release.npmArtifact! })).sort((left, right) => left.componentId.localeCompare(right.componentId))
     const content: Omit<ReleaseCombination, 'id'> = { schemaVersion: 1, channel: 'test', version: '18.0.0-test.1', source: { ref: `ci/${assembly}-upgrade-fixture`, commit: sourceCommit },
-      scope: `${assembly}-upgrade-fixture`, operationKey: sha256(Buffer.from(JSON.stringify({ sourceCommit, members }))), projectDefault: false, createdAt, members, runtimes: [], npmLocks }
+      scope: `${assembly}-upgrade-fixture`, operationKey: sha256(Buffer.from(JSON.stringify({ sourceCommit, members }))), projectDefault: false, createdAt, members, runtimes: [] }
     const combination = checkedReleaseCombination({ ...content, id: combinationId(content) })
+    const verificationStarted = performance.now()
+    await verifyNpmCombination(config, combination, catalog, join(root, 'verified'))
+    const verificationSeconds = (performance.now() - verificationStarted) / 1000
     catalog.combinations[combination.id] = combination
     const committed = await commitNpmReleaseCatalog(config, { catalog })
     const verified = await fetchNpmReleaseCatalog(config)
@@ -186,8 +178,8 @@ export async function produceClientPublication(output: string, assembly: 'platfo
     const exportStarted = performance.now()
     await exportClientUpdatePublication(storage, output, sourceCommit, { registry, catalogRevision: committed.catalog.revision, catalogVersion: committed.reference.version })
     console.log(JSON.stringify({ registry, catalogRevision: committed.catalog.revision, components: Object.keys(catalog.releases).length,
-      artifacts: Object.values(catalog.releases).reduce((count, versions) => count + Object.keys(versions).length, 0), locks: npmLocks.length,
-      timing: { preparationSeconds, publicationSeconds, lockSeconds, exportSeconds: (performance.now() - exportStarted) / 1000 }, output }))
+      artifacts: Object.values(catalog.releases).reduce((count, versions) => count + Object.keys(versions).length, 0),
+      timing: { preparationSeconds, publicationSeconds, verificationSeconds, exportSeconds: (performance.now() - exportStarted) / 1000 }, output }))
   } finally {
     if (!registryClosed) await server?.close()
     await oidc.close()

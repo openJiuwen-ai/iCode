@@ -7,9 +7,9 @@ import { open } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import type { ClientPluginConfig } from '@icode-teams/plugin-sdk/host'
 import { checkedClientRequestIdentity, type CallClientPlugin } from '@icode-teams/plugin-sdk/host'
-import type { AgentAdapterRegistry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
+import type { AgentAdapterRegistry } from '../../contracts/adapter-registry.js'
 import type { SessionInstance } from '@icode-teams/plugin-sdk/foundation/agent-runtime/native-session'
-import { checkWorkflowPreparationPlan, contextPackageLimits, type ContextPackageCommand, type ContextPackageEntry, type ContextPackagePlan, type ContextPackageReceipt } from '@icode-teams/plugin-sdk/foundation/agent-runtime/context-package'
+import { checkPreparationPresentationPlan, contextPackageLimits, type ContextPackageCommand, type ContextPackageEntry, type ContextPackagePlan, type ContextPackageReceipt } from '@icode-teams/plugin-sdk/foundation/agent-runtime/context-package'
 import { preparationReader } from './preparation-reader.js'
 import { ContextPackages, allOriginalContextRecords, originalContextRecords, type NativeContextCallbacks, type NativeContextPreparationBasis } from './context-package.js'
 import { packagePreparationContext, packagePreparationPrompt } from './preparation-prompt.js'
@@ -147,7 +147,7 @@ export class ContextPackageCoordinator {
       const guidance = reference && builtinSkills.find(pin => pin.componentId === reference.componentId)
       if (reference && !guidance) throw new Error('固定的官方指导版本未应用到所选 iCode。')
       const hash = (v: unknown) => createHash('sha256').update(JSON.stringify(v)).digest('hex')
-      checkWorkflowPreparationPlan(plan, businessComponentId)
+      checkPreparationPresentationPlan(plan, businessComponentId)
       const preparation = { ...(plan.manifest.preparationPresentation ? { presentation: plan.manifest.preparationPresentation } : {}), key: hash([authority.serviceBinding, authority.subject, authority.deviceId, businessComponentId, requestId]), digest: hash([manifestSha256, cwd, plan.owner, plan.configuration, preflight.requestSha256, ...(input.resume ? [input.resume] : [])]), cwd, role, model, ...(input.resume ? { sessionId: input.resume.sessionId } : {}), proof: preflight.configurationProof, ...(builtinSkills.length ? { skills: builtinSkills } : {}), ...(guidance ? { guidance } : {}) }
       const verifyDirectory = async () => { if (await directory(plan, cwd) !== cwd) throw new Error('Context work directory changed') }
       const recheck = async () => { await Promise.all([authorize(plan.projectId ?? plan.sessionShareId ?? plan.businessContextId!, businessComponentId, plan), verifyDirectory()]) }

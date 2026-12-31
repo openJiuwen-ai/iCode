@@ -6,7 +6,8 @@ import { unified } from 'unified'
 import remarkParse from 'remark-parse'
 import type { RootContent } from 'mdast'
 import { createStreamingSecretScanner, scanTextForSecrets, type SecretFinding } from '../security/secret-scanner.js'
-import { skillFrontmatter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document'
+import { skillFrontmatter } from './skill-frontmatter.js'
+export { skillFrontmatter } from './skill-frontmatter.js'
 import { skillPathV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
 
 export const skillPrimaryMaximumBytes = 256 * 1024

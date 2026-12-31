@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { colors, Link, s, Tag } from "@icode-teams/plugin-sdk/ui/workspace";
-import type { DemoTaskDraft } from "@icode-teams/plugin-sdk/ui/workspace";
+import type { DemoTaskDraft } from "./demo-contract.js";
 import {
   nodeNames,
   nodeStage,

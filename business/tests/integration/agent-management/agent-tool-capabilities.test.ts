@@ -9,7 +9,7 @@ import { createServer } from 'node:http'
 import { launchTestBrowser, assertLocatorInnerText } from '../../../../engineering/testing/browser.js'
 import { startCore } from '../../../../framework/client/core/src/runtime.js'
 import { packAgentAdapterOpenCode } from '../../../domain/agent-adapter-opencode/pack.js'
-import { AgentAdapterRegistry } from '@icode-teams/plugin-sdk/foundation/agent-runtime/adapter-registry'
+import { AgentAdapterRegistry } from '../../../foundation/agent-execution/contracts/adapter-registry.js'
 
 caseTest('Packaged OpenCode adapter routes through the common registry and unload denies subsequent calls', {category:'unit',reason:'Real Core plugin host loads the independent bundle, routes native describe and verifies unload removes the adapter service.',timeout:30000},async()=>{
   const root=await mkdtemp(join(tmpdir(),'teams-opencode-host-'));let core:Awaited<ReturnType<typeof startCore>>|undefined

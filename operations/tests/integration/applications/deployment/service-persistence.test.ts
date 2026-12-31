@@ -1324,7 +1324,7 @@ flowTest('Service keeps an unrecovered failed deployment blocking business after
 flowTest('Service operation evidence reaches Control under its durable identity without changing failed results', { category: 'business' }, async flow => {
   const { createTeamsServer } = await import('../../../../../console/src/server.js')
   const root = await mkdtemp(join(tmpdir(), 'icode-service-operation-evidence-'))
-  const control = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), businessToken: 'management-test' })
+  const control = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), businessToken: 'management-test' })
   const app = await createBusinessHost({ dataDir: join(root, 'service'), token: 'management-test', callToken: 'business-test', pg: testPgOptions(), controlUrl: control.url })
   const client = new RemoteBusinessHost(app.url, 'management-test')
   let closed = false

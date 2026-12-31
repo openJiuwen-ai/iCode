@@ -6,7 +6,7 @@ import { context as otelContext, SpanStatusCode, trace } from '@opentelemetry/ap
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { readFile, rm } from 'node:fs/promises'
 import { createServer,type IncomingMessage,type Server,type ServerResponse } from 'node:http'
-import { basename,dirname,isAbsolute,join,resolve } from 'node:path'
+import { basename,dirname,isAbsolute,join } from 'node:path'
 import { monitorEventLoopDelay } from 'node:perf_hooks'
 import type { Duplex } from 'node:stream'
 import { isClientPlatformId } from '../../../../engineering/release/contracts/client-platform.js'
@@ -1049,7 +1049,6 @@ export async function startCore(options: { port?: number, credential: string, co
           if (request.method === 'GET' && url.pathname === '/api/extensions') return json(response, 200, { extensions: extensions.list() })
           if (request.method === 'GET' && url.pathname === '/api/bundles/contributions') return json(response, 200, { bundles: bundles.contributions() })
           if (url.pathname.startsWith('/api/plugin-market') && await handlePluginMarketRoute(request, response, url, { device, account: accountAccess, bundles, nodeId: options.nodeId, dataDir,
-            pnpm: process.env.ICODE_PNPM_EXECUTABLE ?? resolve(import.meta.dirname, import.meta.filename.endsWith('.ts') ? '../../../../node_modules/pnpm/dist/pnpm.mjs' : 'pnpm.mjs'),
             onChanged: bundlesChanged, allComponents })) return
           if (url.pathname.startsWith('/api/local-plugins') && await handleLocalPluginRoute(request, response, url, {
             bundles, dataDir, onChanged: bundlesChanged, allComponents,

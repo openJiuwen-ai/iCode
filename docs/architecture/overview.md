@@ -72,6 +72,8 @@ Service 依赖初始化由宿主按完整制品声明装配，只在启动及候
 
 发布撤回与 npm 制品下载由工程的 `release/src/routes/publication.ts` 接入，Control 只装配管理授权及目录缓存失效通知。撤回核对精确版本与 catalog revision，仍通过工程发布目录的原提交点生效，不进入 Control 状态保存，也不取消已有部署。工程的 `artifact-delivery.ts` 持有归档路径和下载签名密钥，维护制品复制、摘要核对与归档提交；运维目录只取得 `ArtifactDelivery` 合同中的交付能力及必要的配置结果，保留部署准入、Manifest 验证和安装规划。撤回后原制品保持可供恢复使用，下载仍验证签名和不可变摘要。
 
+工程发布与插件市场通过共享 HTTP 模块向指定 Registry 提交标准 npm 包。工程发布先验证独占写入契约，提交后回读精确版本并比对 SHA-512。镜像同步保留上游版本元数据，遇到版本冲突时单独核对已存摘要。Registry 请求拒绝跳转，生产归档不携带 Registry 令牌。元数据和精确包按目标及身份隔离缓存，每次在线复验，Control 限额读取不落缓存。Go 工具链按固定 SHA-256 验证，离线出包前需将校验过的压缩包以摘要为文件名放入 `ICODE_GO_TOOLCHAIN_CACHE` 指定的目录。
+
 H5／MiniApp 的下载、安装、更新、启停和 `extensions/inventory.json` 提交由客户端 `plugins` 的 `CustomExtensionManager` 维护，宿主通过 `CustomExtensionInstallation` 合同调用。声明与资源路径校验使用框架的共同扩展合同，框架 `CustomExtensionHost` 保留页面生命周期、Native 运行投影、资源响应与 Bridge 校验。Native 投影继续消费 BundleHost 的唯一安装库存，不写入 H5／MiniApp 库存文件。每个扩展的修改队列和全库存的持久化队列仍在原提交顺序中协作，rename 成功后才发布内存状态；读取或解析整个库存失败仍中止恢复，单条损坏记录仅按已有登记场景隔离并报告。
 
 客户端账号状态查询、市场凭据保护、身份变化广播与远端委托能力由基础平台插件在 `manifest.json` 中通过 `hostOnlyActions`、`remoteDelegatedActions`、`hostIdentity`、`remoteDelegation` 自声明，Core 由 [host-identity.ts](../../framework/client/core/src/host-identity.ts) 严格按已验证的官方平台清单发现并消费，缺失、重复或越权声明均 fail-closed 拒绝。通用请求层在调用前执行授权检查，仅在插件调用成功后触发缓存失效与 `x-icode-identity-changed` 通知；失败调用不触发身份变化通知，现有 403 响应及插件使用范围校验保持。

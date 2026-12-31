@@ -2,7 +2,7 @@
 
 import type { CallClientPlugin } from '@icode-teams/plugin-sdk/host'
 import type { HookWriterRepositoryInspection, HookWriterTarget } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-contract'
-import type { HookWriter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-registry'
+import type { HookWriter } from './hook-writer-registry.js'
 import type { AdapterHookTarget, GitHookTarget, HookBindingState, NativeHookTarget, NativeHookTargetView, NativeHookTool } from '../../contract.js'
 
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)

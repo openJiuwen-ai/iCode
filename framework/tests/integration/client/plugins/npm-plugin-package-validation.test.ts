@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict'
 import { caseTest } from '../../../../../engineering/testing/flow-test.js'
-import { Header } from 'tar'
+import { tarHeader } from '../../../../../engineering/testing/tar-fixtures.js'
 import { gzipSync } from 'node:zlib'
 import { readTarGzipTextFiles } from '../../../../shared/archive/safe-tar.js'
 import { checkedNpmPluginPackage, publishNpmPlugin } from '../../../../client/plugins/src/npm-plugin-package.js'
@@ -23,9 +23,8 @@ caseTest('standard npm plugin package points to a contained Native manifest and 
 
 const member = (path: string, value: unknown) => {
   const bytes = Buffer.from(JSON.stringify(value))
-  const header = new Header({ path, type: 'File', mode: 0o644, size: bytes.length })
-  header.encode()
-  return Buffer.concat([Buffer.from(header.block!), bytes, Buffer.alloc((512 - bytes.length % 512) % 512)])
+  const header = tarHeader({ path, type: 'File', mode: 0o644, size: bytes.length })
+  return Buffer.concat([header, bytes, Buffer.alloc((512 - bytes.length % 512) % 512)])
 }
 
 caseTest('npm archive text selection validates every member and retains nested notices', {

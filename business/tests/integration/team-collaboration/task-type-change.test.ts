@@ -2,7 +2,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { flowTest, type Assertions } from '../../../../engineering/testing/flow-test.js'
-import type { TaskReceipt, TaskView, TaskTypePreview } from '../../../domain/team-collaboration/contracts/task-kernel.js'
+import type { TaskNodeContext, TaskReceipt, TaskView, TaskTypePreview } from '../../../domain/team-collaboration/contracts/task-kernel.js'
 import { defaultTaskTypes } from '../../../domain/team-collaboration/contracts/default-task-types.js'
 import { taskTypeChangeFixture } from '../../support/team-collaboration/task-type-change-fixture.js'
 
@@ -136,4 +136,183 @@ flowTest('pending tasks with results, sessions, decisions or node operations req
     await f.invoke('task.type.change', { scope, ...adoption(preview) }, async (a: Assertions, run) => { await a.rejects(run, rejected('confirmation-required')) }, 'type-owner', 'error')
     await f.invoke('task.type.change', { scope, ...adoption(preview, true) }, async (a: Assertions, run) => { a.equal((await run() as TaskReceipt).data.task.status, 'not-started') })
   }
+})
+
+async function conditionalTask(f: Awaited<ReturnType<typeof taskTypeChangeFixture>>, requiredTail: 'next' | 'hold') {
+  const scope = { projectId: f.projectId, taskId: randomUUID() }
+  let view!: TaskView
+  const check = (inspect: (a: Assertions, current: TaskView) => void) => f.invoke<TaskView>('task.view.get', { scope }, async (a: Assertions, run) => {
+    view = await run()
+    inspect(a, view)
+  })
+  const node = (id: string) => view.nodes.find(item => item.nodeId === id)!
+  const command = <T extends object>(id: string, input: T) => ({
+    scope: { ...scope, nodeId: id }, operationId: randomUUID(), input,
+    expected: { ...expected(view), nodeRevision: node(id).revision, roundId: node(id).round.roundId },
+  })
+  const write = async (action: string, request: Record<string, unknown>, subject = 'type-owner') => {
+    await f.invoke<TaskReceipt>(action, request, async (a: Assertions, run) => { a.equal((await run()).state, 'committed') }, subject)
+    await check((a: Assertions, current) => a.equal(current.task.taskId, scope.taskId))
+  }
+  const stale = (action: string, request: Record<string, unknown>) => f.invoke(action, request, async (a: Assertions, run) => {
+    await a.rejects(run, { status: 409, code: 'basis-changed' })
+  }, 'type-owner', 'error')
+  await write('task.create', { scope, operationId: randomUUID(), input: { title: 'Branch policy', goal: 'Check the active branch', scope: 'Conditional flow', completionCriteria: 'Verified', typeKey: 'default' } })
+  const root = view.nodes[0], source = root.nodeId
+  const extra = ['branch', 'next', 'hold'].map(nodeId => ({ nodeId, title: nodeId, required: nodeId === 'branch' || nodeId === requiredTail, ownerId: 'type-owner', impact: 'keep' }))
+  await write('task.flow.apply', { scope, operationId: randomUUID(), expected: expected(view), input: {
+    reason: 'Route by the owner declaration', expectedNodes: [{ nodeId: source, nodeRevision: root.revision, roundId: root.round.roundId }],
+    nodes: [...view.flow.nodes, ...extra], edges: [
+      { id: 'choose', from: source, to: 'branch', kind: 'conditional', condition: { nodeId: source, output: 'enabled', equals: true } },
+      { id: 'follow', from: 'branch', to: 'next', kind: 'dependency' },
+      { id: 'wait', from: source, to: 'hold', kind: 'dependency' },
+    ],
+  } })
+  const resultId = (id: string) => `result-${id}-${node(id).round.roundNo}`
+  const submit = (id: string) => write('result.submit', { scope: { ...scope, nodeId: id }, operationId: randomUUID(), input: {
+    resultId: resultId(id), roundId: node(id).round.roundId, text: 'Verified', requirementRevision: view.task.requirementRevision, flowRevision: view.task.flowRevision,
+  } })
+  const complete = (id: string, final = false) => command(id, {
+    reason: 'Checked', resultRefs: [{ resultId: resultId(id), version: 1 }], ...(final ? { taskGoalAchieved: true } : {}),
+    ...(view.flow.nodes.find(n => n.nodeId === id)?.nodeType === 'task-analysis' ? { analysisConfirmation: { flowRevision: view.task.flowRevision } } : {}),
+  })
+  await submit(source)
+  await write('node.complete', complete(source))
+  const decide = (id: 'branch' | 'next', applicable: boolean) => {
+    const from = node(id === 'branch' ? source : 'branch'), edgeId = id === 'branch' ? 'choose' : 'follow'
+    const { roundId, decisionId, applicabilityDecisionId } = from.round
+    return command(id, {
+      decisionId: randomUUID(), verdict: applicable ? 'applicable' : 'not-applicable', reason: 'Checked the current branch',
+      prerequisites: [{ edgeId, roundId, nodeRevision: from.revision, decisionId: decisionId ?? applicabilityDecisionId }],
+      assessments: id === 'branch' ? [{ edgeId, sourceRoundId: roundId, sourceNodeRevision: from.revision, sourceDecisionId: decisionId, declaredValue: applicable }] : [],
+      ...(id === 'next' && requiredTail === 'next' ? { taskGoalAchieved: true } : {}),
+    })
+  }
+  const retype = async (typeKey = 'bug') => {
+    const before = view
+    await f.invoke<TaskReceipt>('task.type.change', { scope, ...change(view, typeKey) }, async (a: Assertions, run) => { a.equal((await run()).data.task.typeKey, typeKey) })
+    await check((a: Assertions, after) => {
+      a.deepEqual(after.flow, before.flow)
+      a.equal(after.task.policyRevision, before.task.policyRevision + 1)
+    })
+  }
+  return { scope, command, node, submit, complete, decide, write, stale, retype, check }
+}
+
+flowTest('a fresh policy revision 2 assessment allows start, completion and unconditional downstream work', { category: 'business', timeout: 120000 }, async (flow, t) => {
+  const f = await taskTypeChangeFixture(flow); t.after(() => f.close())
+  const task = await conditionalTask(f, 'next')
+  await task.retype()
+  await task.write('node.applicability.decide', task.decide('branch', true))
+  await task.write('node.start', task.command('branch', {}))
+  await task.check((a: Assertions) => a.equal(task.node('branch').round.state, 'in-progress'))
+  await task.submit('branch')
+  const requestId = randomUUID()
+  await task.write('node.action.request', task.command('branch', { ...task.complete('branch').input, kind: 'complete', requestId }), 'type-member')
+  await task.write('node.action.decide', task.command('branch', { requestId, decision: 'accept', reason: 'Verified the active branch' }))
+  await task.check((a: Assertions) => a.equal(task.node('branch').round.state, 'completed'))
+  await task.submit('next')
+  await task.write('node.complete', task.complete('next', true))
+  await task.check((a: Assertions, view) => { a.equal(view.task.status, 'completed'); a.equal(view.task.policyRevision, 2) })
+})
+
+flowTest('a fresh inapplicability decision propagates to a required successor and closes the retained flow', { category: 'business', timeout: 120000 }, async (flow, t) => {
+  const f = await taskTypeChangeFixture(flow); t.after(() => f.close())
+  const task = await conditionalTask(f, 'next')
+  await task.retype()
+  await task.write('node.applicability.decide', task.decide('branch', false))
+  await task.write('node.applicability.decide', task.decide('next', false))
+  await task.check((a: Assertions, view) => {
+    a.equal(view.task.status, 'completed')
+    a.equal(view.summary.notApplicableRequiredNodeCount, 2)
+  })
+  await f.invoke('task.decision.get', { scope: task.scope, input: { decisionId: task.node('next').round.applicabilityDecisionId } }, async (a: Assertions, run) => {
+    const { decision } = await run() as { decision: { body: { policyRevision: number; sources: { predecessor: { decisionId: string } }[] } } }
+    a.equal(decision.body.policyRevision, 2)
+    a.equal(decision.body.sources[0].predecessor.decisionId, task.node('branch').round.applicabilityDecisionId)
+  })
+})
+
+flowTest('retained branches reject earlier assessments for start and completion until the owner reassesses', { category: 'business', timeout: 120000 }, async (flow, t) => {
+  const f = await taskTypeChangeFixture(flow); t.after(() => f.close())
+  const task = await conditionalTask(f, 'next')
+  await task.write('node.applicability.decide', task.decide('branch', true))
+  const oldId = task.node('branch').round.applicabilityDecisionId
+  await task.retype()
+  await task.stale('node.start', task.command('branch', {}))
+  await task.submit('branch')
+  await task.stale('node.complete', task.complete('branch'))
+  const reassess = task.decide('branch', true)
+  await Promise.all([0, 1].map(() => f.invoke<TaskReceipt>('node.applicability.decide', reassess, async (a: Assertions, run) => {
+    a.equal((await run()).data.node!.round.applicabilityDecisionId, reassess.input.decisionId)
+  })))
+  await f.invoke('task.decision.get', { scope: task.scope, input: { decisionId: oldId } }, async (a: Assertions, run) => {
+    const { decision } = await run() as { decision: { active: boolean; body: { policyRevision: number } } }
+    a.equal(decision.active, false)
+    a.equal(decision.body.policyRevision, 1)
+  })
+  await task.retype('feature')
+  await task.stale('node.complete', task.complete('branch'))
+  await task.write('node.applicability.decide', task.decide('branch', true))
+  await task.write('node.complete', task.complete('branch'))
+  await task.check((a: Assertions, view) => { a.equal(view.task.policyRevision, 3); a.equal(task.node('branch').round.state, 'completed') })
+})
+
+flowTest('old inapplicability cannot supply evidence for a successor after a retained type change', { category: 'business', timeout: 120000 }, async (flow, t) => {
+  const f = await taskTypeChangeFixture(flow); t.after(() => f.close())
+  const task = await conditionalTask(f, 'next')
+  await task.write('node.applicability.decide', task.decide('branch', false))
+  await task.retype()
+  await task.stale('node.applicability.decide', task.decide('next', false))
+  await task.write('node.applicability.decide', task.decide('branch', false))
+  await task.write('node.applicability.decide', task.decide('next', false))
+  await task.check((a: Assertions, view) => a.equal(view.task.status, 'completed'))
+})
+
+flowTest('an old required inapplicability decision cannot silently close the task via the last unconditional node', { category: 'business', timeout: 120000 }, async (flow, t) => {
+  const f = await taskTypeChangeFixture(flow); t.after(() => f.close())
+  const task = await conditionalTask(f, 'hold')
+  await task.write('node.applicability.decide', task.decide('branch', false))
+  await task.retype()
+  await task.submit('hold')
+  await task.stale('node.complete', task.complete('hold', true))
+  await task.check((a: Assertions, view) => {
+    a.equal(view.task.status, 'in-progress')
+    a.equal(view.nodes.find(n => n.nodeId === 'hold')!.round.state, 'pending')
+  })
+  await task.write('node.applicability.decide', task.decide('branch', false))
+  await task.write('node.complete', task.complete('hold', true))
+  await task.check((a: Assertions, view) => a.equal(view.task.status, 'completed'))
+})
+
+flowTest('retained policy changes stop stale conditional handoff until a new assessment', { category: 'business', timeout: 120000 }, async (flow, t) => {
+  const f = await taskTypeChangeFixture(flow); t.after(() => f.close())
+  const task = await conditionalTask(f, 'next')
+  const upstream = (count: number) => f.invoke<TaskNodeContext>('node.context.get', { scope: { ...task.scope, nodeId: 'branch' } }, async (a: Assertions, run) => {
+    a.equal((await run()).work.upstreamResults!.length, count)
+  })
+  await task.write('node.applicability.decide', task.decide('branch', true))
+  await upstream(1)
+  await task.retype()
+  await upstream(0)
+  await task.write('node.applicability.decide', task.decide('branch', true))
+  await upstream(1)
+})
+
+flowTest('completed conditional work needs explicit reopening when its assessment predates the policy', { category: 'business', timeout: 120000 }, async (flow, t) => {
+  const f = await taskTypeChangeFixture(flow); t.after(() => f.close())
+  const task = await conditionalTask(f, 'hold')
+  await task.write('node.applicability.decide', task.decide('branch', true))
+  await task.submit('branch')
+  await task.write('node.complete', task.complete('branch'))
+  await task.retype()
+  await task.submit('hold')
+  await task.stale('node.complete', task.complete('hold', true))
+  await task.stale('node.start', task.command('next', {}))
+  await task.write('node.reopen', task.command('branch', { reason: 'Reassess for the new policy' }))
+  await task.write('node.applicability.decide', task.decide('branch', true))
+  await task.submit('branch')
+  await task.write('node.complete', task.complete('branch'))
+  await task.write('node.complete', task.complete('hold', true))
+  await task.check((a: Assertions, view) => a.equal(view.task.status, 'completed'))
 })

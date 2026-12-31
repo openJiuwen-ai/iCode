@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import type { DemoWorkDraft } from "@icode-teams/plugin-sdk/ui/workspace";
+import type { DemoWorkDraft } from "./demo-contract.js";
 import { DeliveryGraph } from "./project-delivery-graph.js";
 import {
   DeliveryTaskList,

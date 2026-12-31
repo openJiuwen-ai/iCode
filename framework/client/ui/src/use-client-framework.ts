@@ -24,7 +24,11 @@ import { subscribeSharedClientEvents } from './shared-client-events.js'
 import type { DevelopmentUiPreview } from './contracts/development-ui.js'
 import { developmentUiBundles, developmentUiMode, selectDevelopmentUiPreview } from './development-ui.js'
 import { LOCAL_ENDPOINT_ID } from './contracts/remote-endpoints.js'
+import { formatClientServiceError } from './client-service-error.js'
 import { formatBusinessFailureSummary } from '../../../shared/plugin-contracts/calls.js'
+
+const CLIENT_REQUEST_TIMEOUT_MS = 8_000
+const TRANSIENT_STATE_RETRY_MS = 3_000
 
 class DevelopmentUiLoadError extends Error {}
 
@@ -360,7 +364,7 @@ export function useClientFramework(
       setRecoveryMessage(value.forced ? 'Core 未正常退出，已强制重启。请检查未完成操作的状态。' : 'Core 已重新启动。')
       await refresh()
     } catch (cause) {
-      setRecoveryMessage(`恢复未完成：${cause instanceof Error ? cause.message : String(cause)}`)
+      setRecoveryMessage(`恢复未完成：${formatClientServiceError(cause, '重启 Core 超时，请检查客户端状态后重试')}`)
     } finally { setRecovering(false) }
   }
 
@@ -372,13 +376,13 @@ export function useClientFramework(
         refreshStatePending.current = false
         const recoveryRefresh = refreshRecovery()
         try {
-          const { response, value } = await tracedJson<any>('ui.refresh.state', '/api/local-state', { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(3_000) })
+          const { response, value } = await tracedJson<any>('ui.refresh.state', '/api/local-state', { cache: 'no-store', headers: { accept: 'application/json' }, signal: AbortSignal.timeout(CLIENT_REQUEST_TIMEOUT_MS) })
           if (!response.ok) throw new Error(value?.error ?? `Core request failed (${response.status})`)
           commitUpdates(value.updates)
           commitState(normalizeLocalState(value))
           commitStateError('')
         } catch (cause) {
-          if (!updateRestartingRef.current) commitStateError(cause instanceof Error ? cause.message : String(cause))
+          if (!updateRestartingRef.current) commitStateError(formatClientServiceError(cause))
         }
         await recoveryRefresh
       } while (refreshStatePending.current)
@@ -388,10 +392,10 @@ export function useClientFramework(
   async function readDevelopmentPreview() {
     if (previewId === null) return undefined
     try {
-      const response = await observation.tracedFetch('ui.development.previews', '/development-ui/previews.json', { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(3_000) })
+      const response = await observation.tracedFetch('ui.development.previews', '/development-ui/previews.json', { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(CLIENT_REQUEST_TIMEOUT_MS) })
       if (!response.ok) throw new Error(`开发预览配置读取失败 (${response.status})`)
       return selectDevelopmentUiPreview(await response.json(), previewId)
-    } catch (cause) { throw new DevelopmentUiLoadError(cause instanceof Error ? cause.message : String(cause), { cause }) }
+    } catch (cause) { throw new DevelopmentUiLoadError(formatClientServiceError(cause, '读取开发预览配置超时，请检查网络或重试'), { cause }) }
   }
 
   async function refresh(includeState = true) {
@@ -404,11 +408,11 @@ export function useClientFramework(
     try {
       const isRemoteView = activeEndpointId !== LOCAL_ENDPOINT_ID
       const [bundleResult, localBundleResult, extensionResult, development] = await Promise.all([
-        tracedJson<any>('ui.refresh.bundles', '/api/bundles/contributions', { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(3_000) }),
+        tracedJson<any>('ui.refresh.bundles', '/api/bundles/contributions', { cache: 'no-store', headers: { accept: 'application/json' }, signal: AbortSignal.timeout(CLIENT_REQUEST_TIMEOUT_MS) }),
         isRemoteView && localObservation
-          ? localObservation.tracedJson<any>('ui.refresh.bundles.local', '/api/bundles/contributions', { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(3_000) })
+          ? localObservation.tracedJson<any>('ui.refresh.bundles.local', '/api/bundles/contributions', { cache: 'no-store', headers: { accept: 'application/json' }, signal: AbortSignal.timeout(CLIENT_REQUEST_TIMEOUT_MS) })
           : Promise.resolve(undefined),
-        tracedJson<any>('ui.refresh.extensions', '/api/extensions', { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(3_000) }),
+        tracedJson<any>('ui.refresh.extensions', '/api/extensions', { cache: 'no-store', headers: { accept: 'application/json' }, signal: AbortSignal.timeout(CLIENT_REQUEST_TIMEOUT_MS) }),
         readDevelopmentPreview(),
       ])
       if (development) setDevelopmentPreview(development)
@@ -476,7 +480,7 @@ export function useClientFramework(
       } finally { commitBundlesReady(true) }
     } catch (cause) {
       if (cause instanceof DevelopmentUiLoadError) commitDevelopmentError(cause.message)
-      else if (!updateRestartingRef.current) commitError(cause instanceof Error ? cause.message : String(cause))
+      else if (!updateRestartingRef.current) commitError(formatClientServiceError(cause))
     } finally {
       await stateRefresh
       commitRefreshSettled(true)
@@ -494,7 +498,45 @@ export function useClientFramework(
     void Promise.allSettled([refreshRecovery(true), refresh()]).finally(() => setCloudReconnecting(false))
   }
   const refreshRef = useRef(refresh)
-  useEffect(() => { refreshRef.current = refresh })
+  const refreshStateRef = useRef(refreshState)
+  useEffect(() => {
+    refreshRef.current = refresh
+    refreshStateRef.current = refreshState
+  })
+  const retryableLocalError = Boolean(stateError || (error && activeEndpointId === LOCAL_ENDPOINT_ID))
+  useEffect(() => {
+    if (noticesSuspended || coreAvailability === 'unavailable' || !retryableLocalError) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const schedule = () => {
+      clearTimeout(timer)
+      if (cancelled || document.visibilityState === 'hidden') return
+      timer = setTimeout(attempt, TRANSIENT_STATE_RETRY_MS)
+    }
+    const attempt = () => {
+      clearTimeout(timer)
+      if (cancelled || document.visibilityState === 'hidden') return
+      const run = errorRef.current && activeEndpointId === LOCAL_ENDPOINT_ID
+        ? refreshRef.current(true)
+        : refreshStateRef.current()
+      void run.finally(() => {
+        if (!cancelled && (stateErrorRef.current || (errorRef.current && activeEndpointId === LOCAL_ENDPOINT_ID))) {
+          schedule()
+        }
+      })
+    }
+    const onVisibility = () => {
+      clearTimeout(timer)
+      if (!cancelled && document.visibilityState !== 'hidden') attempt()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    schedule()
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [retryableLocalError, noticesSuspended, coreAvailability, activeEndpointId])
   useEffect(() => {
     commitEventTerminal(false)
     commitEventError('')

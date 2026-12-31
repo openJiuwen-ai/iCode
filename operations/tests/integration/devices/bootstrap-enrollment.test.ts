@@ -48,7 +48,7 @@ flowTest('explicit unattended enrollment installs an administrator-frozen offici
   await writeFile(join(installerDir, 'uninstall.ps1'), 'Write-Host uninstall\n')
 
   const archive = await createArtifactArchive(join(root, 'archive'))
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir, installerDir, deploymentPrepareTimeoutMs: 0, enrollmentToken: 'enroll-once', ...archive.options })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'server.json'), releaseDir, installerDir, deploymentPrepareTimeoutMs: 0, enrollmentToken: 'enroll-once', ...archive.options })
   const http = controlFlow(flow, () => app)
   const check = <T>(path: string, status: number, event: string | undefined, attributes: Record<string, string | number | boolean>, invoke: (assert: Assertions, headers: Record<string, string>) => Promise<T>) => controlInvocation(flow, app, path, 'POST', { status, event, attributes }, invoke)
   const post = <T>(path: string, body: unknown, token?: string, trace?: Record<string, string>) => {
@@ -113,7 +113,7 @@ flowTest('explicit unattended enrollment installs an administrator-frozen offici
 flowTest('explicit unattended enrollment remains idempotent across Control restart', { category: 'business' }, async flow => {
   const root = await mkdtemp(join(tmpdir(), 'icode-enrollment-'))
   const dataFile = join(root, 'control.json')
-  let app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, enrollmentToken: 'enroll' })
+  let app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, enrollmentToken: 'enroll' })
   const http = controlFlow(flow, () => app)
   const post = (path: string, body: unknown, status: number, token = 'enroll', event?: string, attributes?: Record<string, string | number | boolean>, verify?: (assert: Assertions, value: any) => Promise<void> | void) =>
     http.request(path, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) }, { status, event, attributes }, async (assert: Assertions, response) => {
@@ -131,7 +131,7 @@ flowTest('explicit unattended enrollment remains idempotent across Control resta
     const nodeId = enrolled.body.nodeId
     const port = Number(new URL(app.url).port)
     await app.close()
-    app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile, enrollmentToken: 'enroll', port })
+    app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile, enrollmentToken: 'enroll', port })
     const committed = await readFile(dataFile, 'utf8')
     await Promise.all([input, { ...input, requestId: input.requestId.toUpperCase() }].map(body => post('/api/nodes/enroll', body, 200, 'enroll', 'control.node.enrolled', { replay: true, nodes: 1, 'target.nodeId': nodeId }, async (assert: Assertions, result) => {
       assert.deepEqual(result, { status: 200, body: { nodeId, credential: input.credential } })
@@ -159,7 +159,7 @@ flowTest('installer does not require or create a management identity', { categor
   const root = await mkdtemp(join(tmpdir(), 'icode-management-install-'))
   const dataDir = join(root, 'state')
   await mkdir(dataDir)
-  const app = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json') })
+  const app = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json') })
   const initialState = await readFile(app.dataFile, 'utf8')
   const output = join(dataDir, 'client.env')
   const trace = processTrace(flow, root, { name: 'client.bootstrap.configuration', terminal: 'ok', checkpoints: { configuration: { event: 'client.bootstrap.configuration.committed', attributes: { registered: false, reused: false } } } })

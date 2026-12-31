@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { randomBytes } from 'node:crypto'
 import type { Server } from 'node:http'
 import { runServer } from 'verdaccio'
-import { create } from 'tar'
+import { createTarArchive as create } from '../../../../../framework/shared/archive/safe-tar.js'
 import { describePlugin } from '../../../../../engineering/release/plugin-release.js'
 import { publishNpmArtifact } from '../../../../../engineering/release/src/npm-artifacts.js'
 import { releaseSnapshotBytes } from '../../../../../engineering/release/src/release-combination.js'
@@ -15,8 +15,46 @@ import { sha256 } from '../../../../../engineering/release/src/releases.js'
 import type { ReleaseManifest, ReleaseTool } from '../../../../../engineering/release/contracts/releases.js'
 import { setupTelemetry } from '../../../../../observability/telemetry/src/telemetry.js'
 import type { TelemetryRecord } from '../../../../../observability/telemetry/contracts/evidence.js'
-import { bootstrapComponentIds, prepareBootstrapCandidates, readBootstrapCandidates } from '../../../../applications/deployment/install/server/bootstrap-candidates.js'
+import { bootstrapComponentIds, prepareBootstrapCandidates, readBootstrapCandidates, requiredBootstrapCandidates } from '../../../../applications/deployment/install/server/bootstrap-candidates.js'
 import { productionBootstrapPolicy } from '../../../../applications/deployment/install/server/production-admission.js'
+
+caseTest('bootstrap orders present providers and permits only absent optional dependencies', {
+  category: 'unit', reason: 'Runs the installer on a verified installation inventory with a service that is separately distributed.',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bootstrap-dependencies-'))
+  const provider = 'separate-server'
+  const write = async (componentId: string, dependencies: ReleaseManifest['dependencies'] = []) => {
+    const bytes = Buffer.from(JSON.stringify({ componentId, version: '1.0.0', dependencies, hostApi: 'server-v2', sourceKind: 'teams',
+      featureId: componentId, entry: 'server.js', contract: 'contract.js', files: { 'server.js': 'export {}', 'contract.js': 'export {}' } }))
+    const release = describePlugin(bytes, { artifact: 'artifact.json', publisher: 'icode-teams-official' })
+    await writeFile(join(root, 'bootstrap', componentId + '.json'), bytes)
+    await writeFile(join(root, 'bootstrap', componentId + '.release.json'), JSON.stringify(release))
+  }
+  const inventory = (additional: string[]) => writeFile(join(root, 'server-install.json'), JSON.stringify({
+    schemaVersion: 2, initialization: ['control-host', 'business-host', ...bootstrapComponentIds, ...additional],
+  }))
+  try {
+    await mkdir(join(root, 'bootstrap'))
+    await inventory([])
+    const [consumer, ...others] = bootstrapComponentIds
+    for (const id of others) await write(id)
+    const dependency = { componentId: provider, range: '>=1.0.0-0 <2.0.0-0' }
+    await write(consumer, [{ ...dependency, optional: true }])
+    const absent = await readBootstrapCandidates(root)
+    assert.deepEqual(requiredBootstrapCandidates(absent).map(item => item.release.componentId), [...bootstrapComponentIds])
+    await write(consumer, [dependency])
+    await assert.rejects(readBootstrapCandidates(root), /requires separate-server.*missing/)
+    await write(provider)
+    await inventory([provider])
+    await write(consumer, [{ ...dependency, optional: true }])
+    assert.deepEqual(requiredBootstrapCandidates(await readBootstrapCandidates(root)).map(item => item.release.componentId),
+      [provider, ...bootstrapComponentIds])
+    await write(consumer, [{ ...dependency, optional: true, range: '>=2.0.0-0 <3.0.0-0' }])
+    await assert.rejects(readBootstrapCandidates(root), /requires separate-server.*latest 1.0.0/)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 caseTest('bootstrap keeps every failed resource window while limiting anonymous details', {
   category: 'unit', reason: 'Missing files exercise production read failures, the journal record contract and its per-process detail budget.',
@@ -44,7 +82,7 @@ caseTest('bootstrap keeps every failed resource window while limiting anonymous 
 })
 
 caseTest('production full replacement installs frozen optional versions and dependencies without retaining foreign or corrupt bytes', { category: 'unit', reason: 'Exercises stopped-state preparation and real npm downloads in an isolated registry; does not claim native deployment or business acceptance.' }, async () => {
-  const environmentPlugins = { defaults: [], disabled: [], config: {} }
+  const environmentPlugins = { disabled: [], config: {} }
   const root = await mkdtemp(join(tmpdir(), 'production-bootstrap-'))
   const batches: TelemetryRecord[] = []
   const telemetry = setupTelemetry({ serviceName: 'production-bootstrap-test', record: record => { if (record.name === 'resource.window') batches.push(record) } })

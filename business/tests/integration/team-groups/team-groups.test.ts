@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { importFixtureModule } from '../../../../engineering/testing/fixture-module.js'
-import { checkedAdministrators, checkedGroupPage } from '../../../foundation/team-groups/src/contract.js'
+import { checkedAdministrators, checkedGroupPage } from '../../../foundation/team-groups/src/client/response-guards.js'
 import { caseTest, checkpoint, flowTest, type Assertions } from '../../../../engineering/testing/flow-test.js'
 import { bindObservedOperation } from '../../../../engineering/testing/observed-operation-flow.js'
 import { traceHeaders } from '../../../../observability/telemetry/src/telemetry.js'
@@ -99,7 +99,7 @@ flowTest('Daemon rejects retired group directory routes without touching Control
   checkpoint.deepEqual(new Set(artifact.manifest.contributions.map(item => item.slot)), new Set(['page', 'region']))
   checkpoint.equal(typeof (await importFixtureModule(`data:text/javascript;base64,${Buffer.from(artifact.files['ui.js']).toString('base64')}`)).mount, 'function')
 
-  const server = await createTeamsServer({ environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'server.json'), baselineComponents: [] })
+  const server = await createTeamsServer({ environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'server.json'), baselineComponents: [] })
   const post = <T>(path: string, body: unknown, accessToken?: string) => requestJson<T>(`${server.url}${path}`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}) }, body: JSON.stringify(body),
   })

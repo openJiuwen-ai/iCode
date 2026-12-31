@@ -307,7 +307,7 @@
         {
           "id": "team-collaboration.task-work",
           "point": {
-            "id": "teams-assistant.capabilities",
+            "id": "host.assistant.capabilities",
             "version": 1
           },
           "state": {
@@ -845,7 +845,7 @@
         {
           "id": "team-collaboration.task-configuration",
           "point": {
-            "id": "teams-assistant.capabilities",
+            "id": "host.assistant.capabilities",
             "version": 1
           },
           "state": {

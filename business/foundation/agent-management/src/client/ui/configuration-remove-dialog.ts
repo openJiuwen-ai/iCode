@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { mountUiOverlay, ui } from '@icode-teams/plugin-sdk/ui'
-import { configurationErrorMessage } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-issues'
+import { configurationErrorMessage } from './configuration-messages.js'
 
 let removalDialogSequence = 0
 

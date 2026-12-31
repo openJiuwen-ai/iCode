@@ -10,7 +10,7 @@ import {
   type RegionName, type ScriptPart,
 } from '../../../domain/workflow-designer/src/client/script-model.js'
 import {
-  checkAdmission, ensureWindowsCurrentUserOwner, parseWindowsUserSid, resolveGlobalWorkflowsDir, spliceRegions, writeScriptFile,
+  checkAdmission, ensureWindowsCurrentUserOwner, parseWindowsOwnerSid, parseWindowsUserSid, resolveGlobalWorkflowsDir, spliceRegions, writeScriptFile,
   type WindowsCommandRunner,
 } from '../../../domain/workflow-designer/src/client/script-save.js'
 import { resolveSessionsRoot } from '../../../domain/workflow-designer/src/client/sessions.js'
@@ -281,35 +281,72 @@ caseTest('spliceRegions refuses a duplicated region and a change for an unknown 
 })
 
 
-caseTest('parseWindowsUserSid extracts TokenUser SID from whoami CSV and rejects malformed output', { category: 'unit', reason: 'Elevated Windows accounts create files owned by BUILTIN\\Administrators while Chrys requires TokenUser SID ownership; SID parsing must stay locale-independent and fail loudly on unexpected output.' }, () => {
+caseTest('parseWindowsUserSid and parseWindowsOwnerSid extract SIDs and reject malformed output', { category: 'unit', reason: 'Elevated Windows accounts create files owned by BUILTIN\\Administrators while Chrys requires TokenUser SID ownership; SID parsing must stay locale-independent and fail loudly on unexpected output.' }, () => {
   assert.equal(parseWindowsUserSid('"ecs-a984\\administrator","S-1-5-21-3879402450-1421330806-1236426811-500"\r\n'), 'S-1-5-21-3879402450-1421330806-1236426811-500')
   assert.equal(parseWindowsUserSid('"CORP\\测试 ""用户""","S-1-5-21-100-200-300-1005"\n'), 'S-1-5-21-100-200-300-1005')
   assert.throws(() => parseWindowsUserSid(''), /无法从 whoami 输出解析/)
   assert.throws(() => parseWindowsUserSid('ERROR: invalid output'), /无法从 whoami 输出解析/)
+  assert.equal(parseWindowsOwnerSid('S-1-5-21-3879402450-1421330806-1236426811-1005\r\n'), 'S-1-5-21-3879402450-1421330806-1236426811-1005')
+  assert.equal(parseWindowsOwnerSid('S-1-5-32-544\n'), 'S-1-5-32-544')
+  assert.throws(() => parseWindowsOwnerSid(''), /无法解析 Windows 文件属主 SID/)
+  assert.throws(() => parseWindowsOwnerSid('BUILTIN\\Administrators'), /无法解析 Windows 文件属主 SID/)
 })
 
-caseTest('ensureWindowsCurrentUserOwner queries whoami SID and assigns NTFS owner via icacls without swallowing failures', { category: 'unit', reason: 'Workflow scripts on Windows must be owned by the current TokenUser SID before Chrys validates or runs them; any whoami or icacls failure must propagate explicitly.' }, async () => {
+caseTest('ensureWindowsCurrentUserOwner skips icacls when already owned by TokenUser SID and aligns via icacls when mismatched', { category: 'unit', reason: 'Standard non-elevated Windows users own newly created files and lack SeRestorePrivilege for icacls /setowner, while elevated administrators create files owned by BUILTIN\\Administrators and must align ownership without swallowing failures.' }, async () => {
+  const sameOwnerCalls: Array<{ binary: string; args?: string[]; pathEnv?: string }> = []
+  const sameOwnerRunner: WindowsCommandRunner = async (binary, options) => {
+    sameOwnerCalls.push({ binary, args: options?.args, pathEnv: options?.env?.ICODE_WORKFLOW_OWNER_PATH })
+    if (binary.endsWith('whoami.exe')) {
+      return { code: 0, stdout: '"ecs-a984\\icode-e2e","S-1-5-21-1-2-3-1005"\r\n', stderr: '', truncated: false, timedOut: false }
+    }
+    if (binary.endsWith('powershell.exe')) {
+      return { code: 0, stdout: 'S-1-5-21-1-2-3-1005\r\n', stderr: '', truncated: false, timedOut: false }
+    }
+    throw new Error(`unexpected binary: ${binary}`)
+  }
+  await ensureWindowsCurrentUserOwner('C:\\repo\\协作验收\\.chrys\\workflows\\demo.py', { runner: sameOwnerRunner, systemRoot: 'C:\\Windows' })
+  assert.equal(sameOwnerCalls.length, 2)
+  assert.equal(sameOwnerCalls.some(c => c.binary.endsWith('icacls.exe')), false)
+  assert.equal(sameOwnerCalls.find(c => c.binary.endsWith('powershell.exe'))?.pathEnv, 'C:\\repo\\协作验收\\.chrys\\workflows\\demo.py')
+
   const calls: Array<{ binary: string; args?: string[] }> = []
   const okRunner: WindowsCommandRunner = async (binary, options) => {
     calls.push({ binary, args: options?.args })
     if (binary.endsWith('whoami.exe')) {
       return { code: 0, stdout: '"ecs-a984\\administrator","S-1-5-21-1-2-3-500"\r\n', stderr: '', truncated: false, timedOut: false }
     }
+    if (binary.endsWith('powershell.exe')) {
+      return { code: 0, stdout: 'S-1-5-32-544\r\n', stderr: '', truncated: false, timedOut: false }
+    }
     return { code: 0, stdout: 'processed 1 files', stderr: '', truncated: false, timedOut: false }
   }
   await ensureWindowsCurrentUserOwner('C:\\repo\\.chrys\\workflows\\demo.py', { runner: okRunner, systemRoot: 'C:\\Windows' })
-  assert.deepEqual(calls, [
-    { binary: join('C:\\Windows', 'System32', 'whoami.exe'), args: ['/user', '/fo', 'csv', '/nh'] },
-    { binary: join('C:\\Windows', 'System32', 'icacls.exe'), args: ['C:\\repo\\.chrys\\workflows\\demo.py', '/setowner', '*S-1-5-21-1-2-3-500', '/Q'] },
+  assert.deepEqual(calls.map(c => c.binary), [
+    join('C:\\Windows', 'System32', 'whoami.exe'),
+    join('C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    join('C:\\Windows', 'System32', 'icacls.exe'),
   ])
+  assert.deepEqual(calls[2], { binary: join('C:\\Windows', 'System32', 'icacls.exe'), args: ['C:\\repo\\.chrys\\workflows\\demo.py', '/setowner', '*S-1-5-21-1-2-3-500', '/Q'] })
 
-  const failRunner: WindowsCommandRunner = async binary => (
-    binary.endsWith('whoami.exe')
-      ? { code: 0, stdout: '"ecs-a984\\administrator","S-1-5-21-1-2-3-500"\r\n', stderr: '', truncated: false, timedOut: false }
-      : { code: 5, stdout: '', stderr: 'Access is denied', truncated: false, timedOut: false }
-  )
+  const failRunner: WindowsCommandRunner = async binary => {
+    if (binary.endsWith('whoami.exe')) {
+      return { code: 0, stdout: '"ecs-a984\\administrator","S-1-5-21-1-2-3-500"\r\n', stderr: '', truncated: false, timedOut: false }
+    }
+    if (binary.endsWith('powershell.exe')) {
+      return { code: 0, stdout: 'S-1-5-32-544\r\n', stderr: '', truncated: false, timedOut: false }
+    }
+    return { code: 5, stdout: '', stderr: 'Access is denied', truncated: false, timedOut: false }
+  }
   const err = await capture(() => ensureWindowsCurrentUserOwner('C:\\repo\\.chrys\\workflows\\demo.py', { runner: failRunner, systemRoot: 'C:\\Windows' }))
   assert.match(err.message, /设置 Windows 脚本属主失败（退出码 5/)
+
+  const ownerQueryFailRunner: WindowsCommandRunner = async binary => (
+    binary.endsWith('whoami.exe')
+      ? { code: 0, stdout: '"ecs-a984\\icode-e2e","S-1-5-21-1-2-3-1005"\r\n', stderr: '', truncated: false, timedOut: false }
+      : { code: 1, stdout: '', stderr: 'Get-Acl failed', truncated: false, timedOut: false }
+  )
+  const ownerErr = await capture(() => ensureWindowsCurrentUserOwner('C:\\repo\\.chrys\\workflows\\demo.py', { runner: ownerQueryFailRunner, systemRoot: 'C:\\Windows' }))
+  assert.match(ownerErr.message, /查询 Windows 脚本属主失败（退出码 1/)
 })
 
 caseTest('writeScriptFile applies owner alignment to the temporary file before publishing and cleans up on failure', { category: 'unit', reason: 'Setting owner before link/rename guarantees target files never appear with BUILTIN\\Administrators ownership and prevents partial artifacts when ownership assignment fails.' }, async () => {

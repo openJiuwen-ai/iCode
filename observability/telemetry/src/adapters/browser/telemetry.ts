@@ -6,8 +6,8 @@ import { CompositePropagator, ExportResultCode, W3CBaggagePropagator, W3CTraceCo
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http'
 import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http'
 import { resourceFromAttributes } from '@opentelemetry/resources'
-import { BatchSpanProcessor, StackContextManager, TracerProvider, type ReadableSpan, type SpanExporter, type SpanProcessor } from '@opentelemetry/sdk-trace'
-import { BatchLogRecordProcessor, LoggerProvider, type LogRecordExporter, type ReadableLogRecord } from '@opentelemetry/sdk-logs'
+import { BatchSpanProcessor, StackContextManager, TracerProvider, type ReadableSpan, type SpanProcessor } from '@opentelemetry/sdk-trace'
+import { BatchLogRecordProcessor, LoggerProvider, type ReadableLogRecord } from '@opentelemetry/sdk-logs'
 import { safeText, safeAttributes, errorEvidence } from '../../telemetry-record.js'
 import type { TelemetryHealth, TelemetryRecord } from '../../../contracts/evidence.js'
 
@@ -78,23 +78,36 @@ function finishExport(count: number, result: ExportResult) {
   if (/timeout|timed out|deadline|aborted/i.test(message)) health.timedOut += count
 }
 
-class HealthSpanExporter implements SpanExporter {
-  constructor(private readonly exporter: SpanExporter) {}
-  export(spans: ReadableSpan[], done: (result: ExportResult) => void) {
-    health.inFlight += spans.length
-    this.exporter.export(spans, result => { finishExport(spans.length, result); done(result) })
+class HealthBatchExporter<T> {
+  private readonly pending = new Set<Promise<void>>()
+  constructor(
+    private readonly exporter: { export(items: T[], done: (result: ExportResult) => void): void; forceFlush?(): Promise<void>; shutdown(): Promise<void> },
+    private readonly timeoutMs: number,
+  ) {}
+  export(items: T[], done: (result: ExportResult) => void) {
+    health.inFlight += items.length
+    let settled!: () => void
+    const delivery = new Promise<void>(resolve => { settled = resolve })
+    this.pending.add(delivery)
+    let completed = false
+    const finish = (result: ExportResult) => {
+      if (completed) return
+      completed = true
+      clearTimeout(deadline)
+      finishExport(items.length, result)
+      try { done(result) } finally { this.pending.delete(delivery); settled() }
+    }
+    const deadline = setTimeout(() => {
+      finish({ code: ExportResultCode.FAILED, error: new Error('OTLP export deadline exceeded') })
+    }, this.timeoutMs)
+    try {
+      this.exporter.export(items, finish)
+    } catch (error) {
+      finish({ code: ExportResultCode.FAILED, error: error instanceof Error ? error : new Error('浏览器观测上传失败') })
+    }
   }
+  settle() { return Promise.all([...this.pending]).then(() => undefined) }
   forceFlush() { return this.exporter.forceFlush?.() ?? Promise.resolve() }
-  shutdown() { health.closed = true; return this.exporter.shutdown() }
-}
-
-class HealthLogExporter implements LogRecordExporter {
-  constructor(private readonly exporter: LogRecordExporter) {}
-  export(records: ReadableLogRecord[], done: (result: ExportResult) => void) {
-    health.inFlight += records.length
-    this.exporter.export(records, result => { finishExport(records.length, result); done(result) })
-  }
-  forceFlush() { return this.exporter.forceFlush() }
   shutdown() { health.closed = true; return this.exporter.shutdown() }
 }
 
@@ -113,6 +126,8 @@ export function createBrowserObservation(options: BrowserObservationOptions = {}
   let logger: ReturnType<LoggerProvider['getLogger']> | undefined
   let tracerProvider: TracerProvider | undefined
   let loggerProvider: LoggerProvider | undefined
+  let spanExporter: HealthBatchExporter<ReadableSpan> | undefined
+  let logExporter: HealthBatchExporter<ReadableLogRecord> | undefined
   const spanOperationIds = new WeakMap<Span, string>()
   let errorWindowStart = 0
   let errorWindowCount = 0
@@ -129,11 +144,13 @@ export function createBrowserObservation(options: BrowserObservationOptions = {}
     if (tracer) return tracer
     const version = (resolved.version ?? browserVersion)()
     const resource = resourceFromAttributes({ 'service.name': resolved.serviceName, 'service.version': version, 'icode.node.id': resolved.nodeId })
+    spanExporter = new HealthBatchExporter<ReadableSpan>(new OTLPTraceExporter({ url: otlpUrl('traces'), headers: exporterHeaders, timeoutMillis: limits.exportTimeoutMillis, concurrencyLimit: 1 }), limits.exportTimeoutMillis)
+    logExporter = new HealthBatchExporter<ReadableLogRecord>(new OTLPLogExporter({ url: otlpUrl('logs'), headers: exporterHeaders, timeoutMillis: limits.exportTimeoutMillis, concurrencyLimit: 1 }), limits.exportTimeoutMillis)
     const provider = tracerProvider = new TracerProvider({ resource, spanProcessors: [
       new TestHookSpanProcessor(resolved),
-      new BatchSpanProcessor({ ...limits, exporter: new HealthSpanExporter(new OTLPTraceExporter({ url: otlpUrl('traces'), headers: exporterHeaders, timeoutMillis: limits.exportTimeoutMillis, concurrencyLimit: 1 })) }),
+      new BatchSpanProcessor({ ...limits, exporter: spanExporter }),
     ] })
-    const logs = loggerProvider = new LoggerProvider({ resource, processors: [new BatchLogRecordProcessor({ ...limits, exporter: new HealthLogExporter(new OTLPLogExporter({ url: otlpUrl('logs'), headers: exporterHeaders, timeoutMillis: limits.exportTimeoutMillis, concurrencyLimit: 1 })) })] })
+    const logs = loggerProvider = new LoggerProvider({ resource, processors: [new BatchLogRecordProcessor({ ...limits, exporter: logExporter })] })
     logger = logs.getLogger(resolved.componentId, version)
     trace.setGlobalTracerProvider(provider)
     propagation.setGlobalPropagator(new CompositePropagator({
@@ -310,7 +327,10 @@ export function createBrowserObservation(options: BrowserObservationOptions = {}
     tracedJson,
     async forceFlush() {
       browserTracer()
-      await Promise.all([tracerProvider!.forceFlush(), loggerProvider!.forceFlush()])
+      const results = await Promise.allSettled([tracerProvider!.forceFlush(), loggerProvider!.forceFlush()])
+      await Promise.all([spanExporter!.settle(), logExporter!.settle()])
+      const rejected = results.find((result): result is PromiseRejectedResult => result.status === 'rejected')
+      if (rejected) throw rejected.reason
     },
   }
 }

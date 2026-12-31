@@ -3,10 +3,10 @@
 import { opendir } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
 import {
-  inspectSkillLocation, sameSkillLocation, verifySkillLocation, withinSkillDirectory, compareSkillPaths,
+  checkSkillPathsV2, inspectSkillLocation, sameSkillLocation, verifySkillLocation, withinSkillDirectory, compareSkillPaths,
   type CheckedSkillLocation, type SkillSourceCheck, type SkillSourceInput,
 } from '@icode-teams/plugin-sdk/node/skill-source'
-import { checkSkillPathsV2, reservedSkillPart, skillDirectoryPartV2, skillFilePartV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
+import { reservedSkillPart, skillDirectoryPartV2, skillFilePartV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
 import type { SkillChoice, SkillListingLimit } from './skill-selection-model.js'
 
 export interface SkillListingBudget {

@@ -7,7 +7,7 @@ import sdkNode from './engineering/architecture/sdk-node-policy.json' with { typ
 
 const frontendRoots = [
   'business/domain', 'business/foundation', 'packages/plugin-sdk/src/ui',
-  'packages/internal-data-tools/src', 'packages/internal-session-ui/src', 'packages/internal-collab-ui/src',
+  'packages/internal-data-tools/src', 'packages/internal-session-ui/src', 'packages/internal-collab-ui/src', 'packages/internal-agent-adapter-ui/src',
   'framework/client',
   'operations/applications/deployment/src',
   'observability/diagnostics/ui', 'observability/telemetry/src',
@@ -163,6 +163,7 @@ export default tseslint.config(
       'packages/internal-session-ui/src/session-records/**/*.{ts,tsx}',
       'packages/internal-collab-ui/src/workflow/**/*.{ts,tsx}',
       'packages/internal-collab-ui/src/assistant/**/*.{ts,tsx}',
+      'packages/internal-agent-adapter-ui/src/**/*.{ts,tsx}',
     ],
     plugins: { teams: teamsPlugin },
     rules: {

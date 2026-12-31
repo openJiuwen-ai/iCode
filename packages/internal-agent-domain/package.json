@@ -37,6 +37,14 @@
     "./icode-hooks": {
       "types": "./src/icode-hooks.ts",
       "default": "./src/icode-hooks.ts"
+    },
+    "./linux-guidance": {
+      "types": "./src/linux-guidance.ts",
+      "default": "./src/linux-guidance.ts"
+    },
+    "./resource-entry-navigation": {
+      "types": "./src/resource-entry-navigation.ts",
+      "default": "./src/resource-entry-navigation.ts"
     }
   }
 }

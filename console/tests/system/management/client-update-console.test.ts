@@ -65,7 +65,7 @@ caseTest('production React client workspace lists, pushes, recovers and revokes 
     const built = await buildControlBrowserAssets()
     const assets = createControlAssets(built.manifest, built.files)
     control = await createTeamsServer({
-      environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: releases,
+      environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'), releaseDir: releases,
       baselineComponents: [], controlAssets: assets, ...archive.options,
     })
     const post = async <T>(path: string, body: unknown, credential = ''): Promise<T> => {
@@ -690,7 +690,7 @@ caseTest('client diagnosis keeps the device and window across evidence, Trace, l
   try {
     const { manifest, files } = await buildControlBrowserAssets()
     control = await createTeamsServer({
-      environmentPlugins: { defaults: [], disabled: [], config: {} }, dataFile: join(root, 'control.json'),
+      environmentPlugins: { disabled: [], config: {} }, dataFile: join(root, 'control.json'),
       baselineComponents: [], controlAssets: createControlAssets(manifest, files),
     })
     const origin = control.url
@@ -974,7 +974,7 @@ caseTest('Control UI pulls and downloads sanitized client logs via Daemon + FsSt
     const built = await buildControlBrowserAssets()
     const assets = createControlAssets(built.manifest, built.files)
     control = await createTeamsServer({
-      environmentPlugins: { defaults: [], disabled: [], config: {} },
+      environmentPlugins: { disabled: [], config: {} },
       dataFile: join(root, 'control.json'),
       baselineComponents: [],
       controlAssets: assets,

@@ -16,7 +16,7 @@ import {
 import { resolveDshLaunch } from '../../../domain/agent-adapter-dsh/src/client/launch.js'
 import { dumpDshConfigIsolated, mergeDshEnvironment, type DshRuntimeInspection } from '../../../domain/agent-adapter-dsh/src/client/runtime.js'
 import { dshConfigurationPort } from '../../../domain/agent-adapter-dsh/src/client/ui/configuration-port.js'
-import { configurationTransport } from '@icode-teams/plugin-sdk/ui/agent'
+import { configurationTransport } from '../../../foundation/agent-management/contracts/configuration-transport.js'
 import { answerConfigurationApplication } from '@icode-teams/plugin-sdk/node/agent-runtime-utils'
 import { ConfigurationOperations, configurationSaveRead, configurationSaveScope } from '../../../foundation/agent-management/src/client/configuration-operations.js'
 

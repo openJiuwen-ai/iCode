@@ -2,15 +2,15 @@
 
 import { caseTest, checkpoint } from '../../../../../engineering/testing/flow-test.js'
 import { execFile, execFileSync } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import type { Server } from 'node:http'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { gzipSync } from 'node:zlib'
 import { load as parseYaml } from 'js-yaml'
-import { Header } from 'tar'
+import { tarHeader } from '../../../../../engineering/testing/tar-fixtures.js'
 import { runServer } from 'verdaccio'
 import { fetchNpmReleaseCatalog } from '../../../../../engineering/release/src/npm-release-catalog.js'
 import { exportOfflineReleaseBundle, importOfflineReleaseBundle, verifyOfflineReleaseBundle } from '../../../../../engineering/release/src/offline-release-bundle.js'
@@ -29,9 +29,11 @@ import {
 } from '../../../../applications/deployment/install/server/offline/registry-entrypoint.mjs'
 import { runAirgapDualRepoReadinessAudit } from '../../../support/applications/deployment/airgap-dual-repo-readiness-audit.js'
 import {
+  basicAuthHeader,
   buildSignedExtensionFeedArtifact,
   publishDirectPackageToVerdaccio,
   seedRealMainComponentAndCatalog,
+  startRealEnterpriseVerdaccio,
   startRealOfflineVerdaccio,
   startSelfSignedTlsReverseProxy,
 } from '../../../support/applications/deployment/real-registry-harness.js'
@@ -56,16 +58,15 @@ interface ComposeDocument {
 }
 
 function tarBlock(headerOptions: { path: string; size?: number; mode?: number; type?: 'File' | 'SymbolicLink'; linkpath?: string }, payload = Buffer.alloc(0)): Buffer {
-  const header = new Header({
+  const header = tarHeader({
     path: headerOptions.path,
     size: payload.length,
     mode: headerOptions.mode ?? 0o644,
     type: headerOptions.type ?? 'File',
     ...(headerOptions.linkpath ? { linkpath: headerOptions.linkpath } : {}),
   })
-  header.encode()
   const padding = payload.length % 512 === 0 ? 0 : 512 - (payload.length % 512)
-  return Buffer.concat([header.block!, payload, Buffer.alloc(padding)])
+  return Buffer.concat([header, payload, Buffer.alloc(padding)])
 }
 
 function sha256Hex(bytes: Buffer): string {
@@ -141,14 +142,29 @@ caseTest('compose.offline.yaml and companion templates satisfy enterprise air-ga
   checkpoint.match(nginxRaw, /proxy_pass http:\/\/business:45840;/)
   checkpoint.match(nginxRaw, /proxy_set_header X-Forwarded-Host \$http_host;/)
 
-  checkpoint.match(dockerfileRaw, /^FROM node:22\.23\.5-bookworm-slim@sha256:/m)
-  checkpoint.match(dockerfileRaw, /^USER node$/m)
+  for (const dockerfile of [dockerfileRaw, await readFile(join(offlineDir, '../Dockerfile.prebuilt'), 'utf8')]) {
+    checkpoint.match(dockerfile, /^FROM node:22\.23\.5-bookworm-slim@sha256:[a-f0-9]{64} AS build$/m)
+    checkpoint.match(dockerfile, /ldd \/usr\/local\/bin\/node/)
+    checkpoint.match(dockerfile, /cp -L --parents \/usr\/local\/bin\/node \/usr\/local\/LICENSE/)
+    checkpoint.match(dockerfile, /\/etc\/ssl\/certs\/ca-certificates\.crt/)
+    const final = dockerfile.split('\nFROM scratch\n')
+    checkpoint.equal(final.length, 2)
+    checkpoint.match(final[1]!, /^COPY --from=build \/runtime\/ \/$/m)
+    checkpoint.match(final[1]!, /^USER node$/m)
+    checkpoint.doesNotMatch(final[1]!, /^(?:FROM|RUN) |\b(?:npm|npx|yarn|corepack)\b/m)
+  }
+  checkpoint.match(dockerfileRaw, /RUN npm ci --ignore-scripts/)
   checkpoint.match(dockerfileRaw, /^EXPOSE 4873$/m)
   checkpoint.match(dockerfileRaw, /\/var\/lib\/icode-teams\/registry/)
   checkpoint.match(dockerfileRaw, /\/etc\/icode-teams\/registry/)
-  checkpoint.match(dockerfileRaw, /write-notices\.mjs \. \/usr\/local/)
+  checkpoint.match(dockerfileRaw, /write-notices\.mjs \. \/runtime\/usr\/local 22\.23\.5/)
   const registryPrepare = await readFile('engineering/release/registry/prepare.sh', 'utf8')
   checkpoint.match(registryPrepare, /write-notices\.mjs/)
+  checkpoint.match(registryPrepare, /cp .*\/htpasswd" "\$work\/build\/htpasswd"[\s\S]+npm ci --ignore-scripts/)
+  checkpoint.match(registryPrepare, /^tar .* htpasswd /m)
+  checkpoint.match(dockerfileRaw, /COPY .*registry\/htpasswd \.\/htpasswd\n[\s\S]*?RUN npm ci --ignore-scripts/)
+  const ignored = await readFile(join(offlineDir, 'Dockerfile.registry.dockerignore'), 'utf8')
+  checkpoint.match(ignored, /^!engineering\/release\/registry\/htpasswd\/\*\*$/m)
   checkpoint.match(registryPrepare, /^tar .* LICENSE NOTICE node_modules/m)
 
   checkpoint.match(bootstrapRaw, /^#!\/usr\/bin\/env bash$/m)
@@ -169,31 +185,181 @@ caseTest('registry distributions preserve installed package notices and reject m
   const root = await mkdtemp(join(tmpdir(), 'icode-registry-licenses-'))
   try {
     const runtime = join(root, 'node')
-    const tar = join(root, 'node_modules/tar')
-    const spdx = join(runtime, 'lib/node_modules/npm/node_modules/spdx-exceptions')
+    const tar = join(root, 'node_modules/tar-stream')
     await mkdir(tar, { recursive: true })
-    await mkdir(spdx, { recursive: true })
-    await mkdir(join(runtime, 'include/node'), { recursive: true })
-    await writeFile(join(runtime, 'include/node/node_version.h'), '#define NODE_MAJOR_VERSION 22\n#define NODE_MINOR_VERSION 23\n#define NODE_PATCH_VERSION 5\n')
-    await writeFile(join(runtime, 'LICENSE'), 'Node.js license fixture')
-    await writeFile(join(spdx, 'package.json'), JSON.stringify({ name: 'spdx-exceptions', version: '2.5.0', license: 'CC-BY-3.0' }))
-    const pkg = { name: 'tar', version: '8.1.8', license: 'BlueOak-1.0.0' }
+    await mkdir(join(root, 'plugins/verdaccio-teams-local-storage'), { recursive: true })
+    await copyFile('engineering/release/registry/plugins/verdaccio-teams-local-storage/package.json',
+      join(root, 'plugins/verdaccio-teams-local-storage/package.json'))
+    await mkdir(join(runtime, 'bin'), { recursive: true })
+    await copyFile(process.execPath, join(runtime, 'bin/node'))
+    await writeFile(join(runtime, 'LICENSE'), 'Node.js license fixture\nembedded library license')
+    const pkg = { name: 'tar-stream', version: '3.2.0', license: 'MIT' }
     await writeFile(join(tar, 'package.json'), JSON.stringify(pkg))
-    await writeFile(join(root, 'package-lock.json'), JSON.stringify({ packages: { '': {}, 'node_modules/tar': pkg } }))
-    const license = await readFile('node_modules/tar/LICENSE.md', 'utf8')
-    await writeFile(join(tar, 'LICENSE.md'), license)
-    const build = () => execFileSync(process.execPath, ['engineering/release/registry/write-notices.mjs', root, runtime], { stdio: 'pipe' })
+    const license = await readFile('node_modules/tar-stream/LICENSE', 'utf8')
+    await writeFile(join(tar, 'LICENSE'), license)
+    const build = (version = process.versions.node) => execFileSync(process.execPath, ['engineering/release/registry/write-notices.mjs', root, runtime, version], { stdio: 'pipe' })
+    await writeFile(join(root, 'package-lock.json'), '{}')
+    checkpoint.throws(build, /Missing registry package-lock.json root/)
+    await writeFile(join(root, 'package-lock.json'), JSON.stringify({ packages: { '': { dependencies: { 'tar-stream': pkg.version } }, 'node_modules/tar-stream': pkg } }))
     build()
     checkpoint.equal(await readFile(join(root, 'LICENSE'), 'utf8'), await readFile('LICENSE', 'utf8'))
     const notice = await readFile(join(root, 'NOTICE'), 'utf8')
     checkpoint.ok(notice.includes(license))
-    checkpoint.match(notice, /tar@8\.1\.8 +BlueOak-1\.0\.0/)
-    checkpoint.match(notice, /spdx-exceptions@2\.5\.0 +CC-BY-3\.0/)
-    checkpoint.match(notice, /Copyright © 2010-2015 Linux Foundation/)
-    checkpoint.match(notice, /Node\.js license fixture/)
-    await rm(join(tar, 'LICENSE.md'))
-    checkpoint.throws(build, /Missing BlueOak-1\.0\.0 text for tar/)
+    checkpoint.match(notice, /tar-stream@3\.2\.0 +MIT/)
+    checkpoint.match(notice, /verdaccio-teams-local-storage@1\.0\.0/)
+    checkpoint.doesNotMatch(notice, /Package managers|node_modules\/npm\//)
+    checkpoint.match(notice, /Node\.js license fixture\nembedded library license/)
+    const sbom = JSON.parse(await readFile(join(root, 'sbom.cdx.json'), 'utf8'))
+    checkpoint.deepEqual(sbom.components.map((item: { name: string }) => item.name),
+      ['node', 'Node.js LICENSE', 'verdaccio-teams-local-storage', 'tar-stream'])
+    checkpoint.equal(sbom.components[0].hashes[0].content, sha256Hex(await readFile(process.execPath)))
+    checkpoint.throws(() => build('0.0.0'), /Node runtime version mismatch/)
+    await mkdir(join(runtime, 'lib/node_modules/npm'), { recursive: true })
+    checkpoint.throws(build, /Unexpected Node runtime contents/)
+    await rm(join(runtime, 'lib'), { recursive: true })
+    await writeFile(join(runtime, 'LICENSE'), '')
+    checkpoint.throws(build, /Empty registry notice source/)
+    await writeFile(join(runtime, 'LICENSE'), 'Node.js license fixture')
+    for (const [dir, name] of [['matcher', 'caniuse-lite'], ['plugins/verdaccio-teams-local-storage', 'eslint'], ['htpasswd', 'c8']] as const) {
+      const extra = join(root, dir, 'node_modules', name)
+      await mkdir(extra, { recursive: true })
+      await writeFile(join(extra, 'package.json'), JSON.stringify({ name, version: '1.0.0', license: 'MIT' }))
+      checkpoint.throws(build, new RegExp('Development dependency in delivery: ' + name))
+      await rm(extra, { recursive: true })
+    }
+    const staleMap = join(tar, 'bundle.js.map')
+    await writeFile(staleMap, JSON.stringify({ sources: ['../src/crypt3.ts'] }))
+    checkpoint.throws(build, /Unexpected legacy authentication code/)
+    await rm(staleMap)
+    await rm(join(tar, 'LICENSE'))
+    checkpoint.throws(build, /Missing MIT text for tar-stream/)
   } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+caseTest('enterprise package permissions isolate private feeds, market tokens and default publishers', {
+  category: 'harness',
+  reason: 'Uses the rendered remote.py rules and actual Verdaccio authorization for metadata, tarball, publish and unpublish requests.',
+  skip: process.platform === 'win32' && 'remote.py renders POSIX deployment paths',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'registry-package-acl-'))
+  const owner = `Bearer ${randomBytes(32).toString('base64url')}`
+  const member = `Bearer ${randomBytes(32).toString('base64url')}`
+  const market = ['user', 'group'].map(scope => `@teams-${scope}-${randomUUID()}/probe`)
+  const control = createServer(async (request, response) => {
+    let body = ''
+    for await (const bytes of request) body += bytes
+    const { name, action } = JSON.parse(body)
+    const token = request.headers.authorization
+    const allowed = request.url === '/api/plugin-market/registry-authorize' && market.includes(name)
+      && (token === owner || (token === member && action === 'read'))
+    response.writeHead(allowed ? 200 : 403).end()
+  })
+  try {
+    await new Promise<void>((done, reject) => { control.once('error', reject); control.listen(0, '127.0.0.1', done) })
+    const address = control.address()
+    if (!address || typeof address === 'string') throw new Error('control fixture did not bind TCP')
+    const registry = await startRealEnterpriseVerdaccio(root, { controlUrl: `http://127.0.0.1:${address.port}` })
+    try {
+      const { baseUrl, credentials } = registry
+      const main = `Bearer ${credentials.mainPublisher.token}`
+      const publisher = `Bearer ${credentials.extPublisher.token}`
+      const promoter = `Bearer ${credentials.extPromoter.token}`
+      const reader = `Bearer ${credentials.extReader.token}`
+      const bytes = Buffer.from('registry-permission-probe')
+      const publish = (name: string, auth: string) => publishDirectPackageToVerdaccio(baseUrl, auth, name, '1.0.0', bytes)
+      const check = async (name: string, auth: string, status: number, action: 'read' | 'download' | 'unpublish' = 'read') => {
+        const suffix = action === 'unpublish' ? '/-rev/1-probe' : action === 'download' ? `/-/${name.split('/').at(-1)}-1.0.0.tgz` : ''
+        const response = await fetch(baseUrl + encodeURIComponent(name) + suffix, {
+          method: action === 'unpublish' ? 'DELETE' : 'GET', headers: auth ? { authorization: auth } : {},
+        })
+        const payload = Buffer.from(await response.arrayBuffer())
+        checkpoint.equal(response.status, status, `${action} ${name}`)
+        if (action === 'download' && status === 200) checkpoint.deepEqual(payload, bytes)
+      }
+      for (const [name, writer, other] of [
+        ['@teams-private-extensions/plugins', publisher, promoter],
+        ['@teams-private-extensions/promotions', promoter, publisher],
+      ] as const) {
+        for (const auth of [main, reader, other]) await checkpoint.rejects(publish(name, auth), /\(403\)/)
+        await publish(name, writer)
+        await check(name, '', 401)
+        await check(name, main, 403, 'download')
+        await check(name, reader, 200, 'download')
+        await check(name, other, writer === publisher ? 200 : 403)
+        await check(name, reader, 403, 'unpublish')
+        await check(name, other, 403, 'unpublish')
+        await check(name, writer, 201, 'unpublish')
+        await check(name, reader, 404)
+      }
+      for (const name of ['@teams-private-other/plugins', '@teams-private-extensions/plugins-extra']) {
+        await check(name, main, 403)
+        await checkpoint.rejects(publish(name, main), /\(403\)/)
+      }
+      for (const name of ['@other/probe', 'plain-probe']) {
+        await checkpoint.rejects(publish(name, publisher), /\(403\)/)
+        await publish(name, main)
+        await check(name, '', 200, 'download')
+        await check(name, publisher, 403, 'unpublish')
+        await check(name, main, 201, 'unpublish')
+      }
+      for (const name of market) {
+        await check(name, '', 401)
+        await checkpoint.rejects(publish(name, member), /\(403\)/)
+        await publish(name, owner)
+        await check(name, member, 200, 'download')
+        await check(name, owner, 405, 'unpublish')
+        await check(name, owner, 200)
+      }
+    } finally {
+      registry.server.closeAllConnections()
+      await registry.close()
+    }
+  } finally {
+    control.closeAllConnections()
+    await new Promise<void>(done => control.close(() => done()))
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+caseTest('private offline plugin publication and download require a valid bcrypt login with registration disabled', {
+  category: 'harness',
+  reason: 'Exercises the real authentication loader, protected private package routes and tarball bytes on loopback without upstreams.',
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'offline-bcrypt-'))
+  const username = 'local-publisher'
+  const password = randomUUID()
+  const registry = await startRealOfflineVerdaccio(root, { username, password })
+  try {
+    const file = join(root, 'data', 'htpasswd')
+    const initial = await readFile(file, 'utf8')
+    checkpoint.match(initial, /^local-publisher:\$2[aby]\$10\$/)
+    const signup = await fetch(registry.baseUrl + '-/user/org.couchdb.user:intruder', {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'intruder', password: randomUUID() }),
+    })
+    checkpoint.equal(signup.status, 409)
+    checkpoint.equal(Object.hasOwn(await signup.json() as object, 'token'), false)
+    const signed = await buildSignedExtensionFeedArtifact(join(root, 'signed'))
+    const publish = (authorization: string) => publishDirectPackageToVerdaccio(
+      registry.baseUrl, authorization, signed.pluginsPkgName, signed.extVer, signed.extTgz, { teamsPlugin: signed.teamsPlugin },
+    )
+    const wrong = basicAuthHeader(username, randomUUID())
+    await checkpoint.rejects(publish(wrong), /failed \(40[13]\)/)
+    await publish('Bearer ' + registry.token)
+    const tarball = registry.baseUrl + signed.pluginsPkgName + '/-/plugins-' + signed.extVer + '.tgz'
+    for (const authorization of [undefined, wrong]) {
+      const response = await fetch(tarball, { headers: authorization ? { authorization } : {} })
+      checkpoint.ok([401, 403].includes(response.status))
+      await response.arrayBuffer()
+    }
+    const download = await fetch(tarball, { headers: { authorization: basicAuthHeader(username, password) } })
+    checkpoint.equal(download.status, 200)
+    checkpoint.deepEqual(Buffer.from(await download.arrayBuffer()), signed.extTgz)
+    checkpoint.equal(await readFile(file, 'utf8'), initial)
+  } finally {
+    await registry.close()
     await rm(root, { recursive: true, force: true })
   }
 })
@@ -444,13 +610,46 @@ caseTest('buildOfflineRegistryConfig boots real Verdaccio publish-guard and allo
 
 caseTest('exportInfraBundle and verifyInfraBundle enforce manifest schema, checksums, tamper detection and path safety', {
   category: 'unit',
+  caseId: 'dlv-airgap-infra-bundle-verify',
+  quality: {
+    title: '离线基础设施包导出校验、篡改阻断与路径安全看护',
+    summary: '验证含/不含内置 PostgreSQL 的离线镜像包导出与解包校验，阻断外层/镜像层单字节篡改、缺校验文件及路径穿越与符号链接。',
+    domainKey: 'ops-deployment-devices',
+    relatedDomainKeys: ['mod-ops-deployment', 'plat-service'],
+    flowRefs: [
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'offline-bootstrap' },
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'airgap-isolation' },
+    ],
+    actors: ['admin', 'system'],
+    steps: [
+      '分别导出包含与不包含 PostgreSQL 的离线基础设施包并校验清单与文件摘要',
+      '对归档外层与镜像 tar 注入单字节篡改及移除 SHA256SUMS，确认显式拒收',
+      '构造路径穿越与符号链接恶意压缩包，验证校验流程 fail-closed 拦截',
+    ],
+  },
   reason: 'Verifies offline infra bundle export/verify roundtrips with injectable Docker runner, optional PostgreSQL inclusion, 1-byte tamper detection, and tar path-traversal/symlink rejection.',
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'icode-infra-bundle-test-'))
   try {
     const dockerCalls: string[][] = []
+    let contaminated = false
     const mockDocker: DockerCommandRunner = async args => {
       dockerCalls.push([...args])
+      if (args[0] === 'create' || args[0] === 'rm') return
+      if (args[0] === 'cp') {
+        const dir = args[2]!
+        await mkdir(dir)
+        if (args[1]!.endsWith(':/opt/icode-teams')) {
+          await mkdir(join(dir, 'registry'))
+          await writeFile(join(dir, 'registry/package-lock.json'), JSON.stringify({ packages: { '': {} } }))
+        } else if (contaminated) {
+          const dependency = join(dir, 'node_modules/npm/node_modules/eslint')
+          await mkdir(dependency, { recursive: true })
+          await writeFile(join(dir, 'node_modules/npm/package.json'), JSON.stringify({ name: 'npm', version: '1.0.0' }))
+          await writeFile(join(dependency, 'package.json'), JSON.stringify({ name: 'eslint', version: '10.0.0' }))
+        }
+        return
+      }
       if (args[0] === 'save' && args[1] === '-o' && args[2] && args[3]) {
         const mockContent = Buffer.from(`mock-docker-image:${args[3]}\n`)
         await writeFile(args[2], mockContent)
@@ -478,7 +677,9 @@ caseTest('exportInfraBundle and verifyInfraBundle enforce manifest schema, check
     checkpoint.equal(exported.manifest.bundledPostgres, true)
     checkpoint.deepEqual(exported.manifest.images.map(image => image.role), ['runtime', 'registry', 'postgres', 'nginx'])
     checkpoint.deepEqual(Object.keys(exported.manifest.files).sort(), [...INFRA_BUNDLE_REQUIRED_FILES].sort())
-    checkpoint.equal(dockerCalls.length, 4)
+    checkpoint.equal(dockerCalls.filter(call => call[0] === 'save').length, 4)
+    checkpoint.deepEqual(dockerCalls.filter(call => call[0] === 'create').map(call => call.at(-1)),
+      ['icode-teams-runtime:1.2.0', 'icode-teams-registry:1.2.0'])
 
     const extractDir = join(root, 'extracted')
     const verified = await verifyInfraBundle({ bundlePath: exported.bundlePath, extractDir })
@@ -500,6 +701,14 @@ caseTest('exportInfraBundle and verifyInfraBundle enforce manifest schema, check
     checkpoint.deepEqual(exportedNoPg.manifest.images.map(image => image.role), ['runtime', 'registry', 'nginx'])
     const verifiedNoPg = await verifyInfraBundle({ bundlePath: exportedNoPg.bundlePath })
     checkpoint.equal(verifiedNoPg.manifest.bundledPostgres, false)
+
+    contaminated = true
+    const before = dockerCalls.length
+    await checkpoint.rejects(exportInfraBundle({
+      infraVersion: '1.2.2', outputDir: outNoPg, runtimeImage: 'icode-teams-runtime:1.2.2',
+      registryImage: 'icode-teams-registry:1.2.2', runDocker: mockDocker,
+    }), /Development dependency in delivery: eslint/)
+    checkpoint.deepEqual(dockerCalls.slice(before).map(call => call[0]), ['create', 'cp', 'cp', 'rm'])
 
     const tamperedOuterPath = join(root, 'tampered-outer', 'icode-teams-infra-1.2.0.tar.gz')
     await mkdir(join(root, 'tampered-outer'), { recursive: true })
@@ -732,6 +941,23 @@ caseTest('offline release bundle exports, verifies, and idempotently imports mai
 
 caseTest('private plugin feed enforces strict custom CA TLS trust via NODE_EXTRA_CA_CERTS and rejects tampered signatures over HTTPS', {
   category: 'unit',
+  caseId: 'dlv-airgap-strict-https-ca-feed',
+  quality: {
+    title: '私有插件源严格自定义 CA HTTPS 信任与 Ed25519 验签看护',
+    summary: '验证自签 HTTPS 内网插件源在未配置 NODE_EXTRA_CA_CERTS 时 fail-closed 拒绝，注入自定义 CA 后正常验签并拦截错误公钥签名。',
+    domainKey: 'ops-deployment-devices',
+    relatedDomainKeys: ['mod-ops-deployment', 'plat-control', 'eng-release'],
+    flowRefs: [
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'airgap-isolation' },
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'dual-repo-bundle' },
+    ],
+    actors: ['admin', 'system'],
+    steps: [
+      '在真实 Verdaccio 前架设自签 TLS 反向代理并发布签名扩展包',
+      '验证未注入自定义 CA 时拉取插件源直接失败，不降级关闭证书校验',
+      '注入 NODE_EXTRA_CA_CERTS 后核验正确公钥合并成功、错误公钥触发签名校验失败',
+    ],
+  },
   skip: process.platform === 'win32' && 'OpenSSL certificate generation requires POSIX test runner',
   reason: 'Ensures offline HTTPS plugin feeds fail closed without custom CA trust, succeed strictly with NODE_EXTRA_CA_CERTS, and reject tampered Ed25519 signatures without disabling certificate verification.',
 }, async () => {
@@ -805,6 +1031,24 @@ console.log(JSON.stringify({ version: merged.releases['code-attribution-server']
 
 caseTest('airgap dual-repo readiness audit locks all P1 through P7 enterprise air-gap contracts', {
   category: 'harness',
+  caseId: 'dlv-airgap-dual-repo-readiness-audit',
+  quality: {
+    title: '企业断网双仓就绪审计闭环（P1–P7 全契约锁死）',
+    summary: '基于真实单角色与企业多角色 Verdaccio 执行 P1–P7 全部七项双仓断网交付契约审计，确保认证导出导入、跨源验签、delivery 合并、Compose CA 挂载与镜像同步全部达标。',
+    domainKey: 'ops-deployment-devices',
+    relatedDomainKeys: ['mod-ops-deployment', 'eng-release', 'plat-control', 'plat-service'],
+    flowRefs: [
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'dual-repo-bundle' },
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'offline-bootstrap' },
+      { flowKey: 'enterprise-airgap-delivery', stepKey: 'airgap-isolation' },
+    ],
+    actors: ['admin', 'system'],
+    steps: [
+      '运行 runAirgapDualRepoReadinessAudit 执行 P1–P7 真实双仓与断网契约校验',
+      '断言检查项完整覆盖 P1 至 P7 且全部状态为 passed（failedCount=0）',
+      '核验每项检查均产出可追溯的实际执行证据',
+    ],
+  },
   skip: process.platform === 'win32' && 'Enterprise remote.py Verdaccio config audit runs on Linux',
   reason: 'Locks all 7 real-Verdaccio dual-repo readiness contracts (P1 authenticated upstream export, P2 offline authenticated import, P3 enterprise multi-role import, P4 cross-origin signedRegistry verification, P5 delivery.ts dual-repo guard, P6 offline compose feed/CA mounts + strict HTTPS feed verification, and P7 authenticated online mirror feed sync) as permanent regressions.',
 }, async () => {

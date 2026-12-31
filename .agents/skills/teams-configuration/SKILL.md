@@ -5,8 +5,8 @@ description: Inspect or change Teams enterprise connections, project workflow te
 
 Put `business <subcommand> ...` FIRST and options (`--json`, `--project`, `--file`, etc.) AFTER the command path.
 
-**CLI invocation (unified across all iCode sessions)**:
-- Any iCode session (regardless of launch entry) exposes the full installed business CLI.
+**CLI invocation (unified across all Agent sessions)**:
+- Any Agent session (regardless of launch entry) exposes the full installed business CLI.
 - Entry: `ICODE_TEAMS_CLI`/user choice, then `ICODE_TEAMS_STANDALONE_CLI`, then official PATH `icode-teams` (installer default; `icode-teams-main`/`icode-teams-test` coexist). Keep its configured connection/focus. Without a default, use a sole named entry or ask among several. Fail explicitly; never try another environment, guess URLs, scan HOME/private `state.json`.
 - Launch context supplies default focus (`project`, `team`). Omit `--context` (passing `--context` through Windows `.cmd` mangles quotes). Commands accept optional `--project <id>` to explicitly target or override the focused project; if neither default focus nor `--project` is available, match the workspace once with `<cli> business projects binding match --path . --json`.
 - On Windows PowerShell, pass JSON via `--input-file <$env:TEMP utf8 no-BOM file>` (removed in `finally`).

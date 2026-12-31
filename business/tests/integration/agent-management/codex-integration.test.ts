@@ -79,8 +79,8 @@ caseTest('Codex MCP reload targets owning threads and never promotes query succe
   assert.equal((await refreshCodexMcp(change,'unknown',[target])).state,'unconfirmed')
   calls.length=0;const newer=await refreshCodexMcp(change,'0.175.0',[{...target,engineVersion:'0.175.0'}]);assert.equal(newer.state,'pending');assert.equal(calls.length,2)
   calls.length=0;const incompatible=await refreshCodexMcp(change,'0.160.1',[{...target,engineVersion:'0.154.0'}]);assert.equal(incompatible.state,'unconfirmed');assert.equal(calls.length,0)
-  assert.throws(()=>loadingResult(change,'verified','query succeeded'),/加载证据/)
-  assert.throws(()=>loadingResult(change,'verified','wrong revision',[{processId:'process',sessionId:'thread',revision:'old',checkedAt:new Date().toISOString(),method:'read'}]),/加载证据/)
+  assert.throws(()=>loadingResult(change,'verified','query succeeded'),/Load evidence/)
+  assert.throws(()=>loadingResult(change,'verified','wrong revision',[{processId:'process',sessionId:'thread',revision:'old',checkedAt:new Date().toISOString(),method:'read'}]),/Load evidence/)
 })
 import { inspectCodex, resolveCodexNpmEngine } from '../../../domain/agent-adapter-codex/src/client/installation.js'
 import { CodexChat } from '../../../domain/agent-adapter-codex/src/client/chat.js'

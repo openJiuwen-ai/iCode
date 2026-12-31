@@ -1,6 +1,6 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-import { codeHookCandidates, type CodeHook } from '@icode-teams/plugin-sdk/foundation/agent-runtime/hook-code'
+import { codeHookCandidates, type CodeHook } from '@icode-teams/internal-agent-adapter-ui/hook-code'
 import { createHash } from 'node:crypto'
 import { runtimeContextDigest } from '@icode-teams/plugin-sdk/node/local-terminal'
 import { readdir, realpath } from 'node:fs/promises'
@@ -8,12 +8,11 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve, relative } from 'node:path'
 import { applyEdits, modify, parseTree, findNodeAtLocation } from 'jsonc-parser'
 import { checkedDirectory, readBoundedFile } from '@icode-teams/plugin-sdk/node/configuration-files'
-import type { AgentFilesRuntime, Source } from '@icode-teams/plugin-sdk/node/configuration-files'
-import type { AgentFileDocument } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-file-contract'
-import { isPlainObject as object } from '@icode-teams/plugin-sdk/foundation/agent-runtime/agent-files'
-import { configurationIssue } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-issues'
+import type { AgentFilesRuntime, Source } from '@icode-teams/internal-agent-adapter-ui/agent-files-node'
+import type { AgentFileDocument } from '@icode-teams/internal-agent-adapter-ui/agent-file-contract'
+import { isPlainObject as object } from '@icode-teams/internal-agent-adapter-ui/agent-file-parse'
+import { localizedConfigurationIssue as configurationIssue, unverifiedVersionReadOnlyReason } from '@icode-teams/internal-agent-adapter-ui/configuration-messages'
 import { openCodeCategories, openCodeFileDialect, openCodeVersionDialect, parseOpenCodeConfiguration, skillMetadata, validateOpenCodeConfiguration, type OpenCodeCategory, type OpenCodeConfiguration } from './configuration-contract.js'
-import { unverifiedVersionReadOnlyReason } from '@icode-teams/plugin-sdk/foundation/agent-runtime/verified-versions'
 import { isVerifiedOpenCodeVersion } from '../shared/verified-version.js'
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export const configurationBinding = (runtime: AgentFilesRuntime & { launchBinding: string }, entry: string, target: string) => runtimeContextDigest({ adapterId: 'opencode', entry, target, launchBinding: runtime.launchBinding, configRoot: runtime.root, version: runtime.version })

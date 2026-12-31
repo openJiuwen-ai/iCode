@@ -6,8 +6,8 @@ import { mcpContentMaximumBytes, mcpMaximumFiles } from '@icode-teams/plugin-sdk
 import { createHash } from 'node:crypto'
 import { nativeTemplate } from './native-template.js'
 import { clientPackageMaximumBytes, isSharedResourceCategory, packageObjectKey, type PublishManifest, type ResourcePackage } from '@icode-teams/internal-agent-domain/agent-resources'
-import { skillFrontmatter } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document'
-import { checkSkillPathsV2, extendedSkillPaths, portableSkillPath, skillPathV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
+import { checkSkillPathsV2, skillFrontmatter } from '@icode-teams/plugin-sdk/node/skill-source'
+import { extendedSkillPaths, portableSkillPath, skillPathV2 } from '@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path'
 
 const key = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
 export const sha256 = (value: string) => createHash('sha256').update(value).digest('hex')

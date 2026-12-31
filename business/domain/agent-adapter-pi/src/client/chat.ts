@@ -1,7 +1,7 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import type { PiChatState } from '@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract'
+import type { PiChatState } from '../shared/protocol-contract.js'
 import type { Context } from '@deepseek-ai/cordis'
 import { resolvePiCommand, type PiCommand } from '../shared/pi-command.js'
 

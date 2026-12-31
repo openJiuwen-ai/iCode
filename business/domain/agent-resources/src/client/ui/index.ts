@@ -23,13 +23,13 @@ import { UI_BUNDLE_UPLOAD_API_VERSION, actionWarning, confirmAction as confirmUi
 import { requireUiState, type UiPluginConfig } from '@icode-teams/plugin-sdk/ui/state'
 import { accountIdentityState, classifyBusinessFailure } from '@icode-teams/plugin-sdk/foundation/identity'
 import { resourceInteractionState, refreshResourceResult, StaleResourceInteraction, type InteractionScope } from './interaction-state.js'
-import { USER_SHARED_SKILLS_TARGET, checkedConfigurationTarget, checkedSharedSkillDiscovery, type SharedSkillDiscovery, configurationApplicationKey, checkedResourceApplyView, type ResourceApplyView, type ResourceApplyTarget, type ResourceApplyRow, checkedConfigurationLibraryStatus, type ConfigurationLibraryStatus } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
-import { checkedLocalApplyResult, checkedAcquisitionResult, checkedSquareAcquisitionPage, checkedMarketAcquisitionPage, type AcquisitionResult, type PendingSync, type MarketAcquisitionPage, type SquareAcquisitionPage, checkedLocalResourcePage, checkedPublication, checkedRemovalResult, checkedRemoveCascadeResult, checkedUpdateCheck, checkedLocalCopyResult, checkedPublishPreparation, checkedPublishReceipt, copyNameError, type CascadeUnapplyStep, type LocalResourcePage, type UpdateBasis, type PublishPreparation, type PublishTarget, type PublishReceipt } from '../../shared/local-resource-contract.js'
-import { pathTooltip } from '@icode-teams/plugin-sdk/ui/agent'
+import { USER_SHARED_SKILLS_OWNER, USER_SHARED_SKILLS_TARGET, checkedConfigurationTarget, type SharedSkillDiscovery, configurationApplicationKey, type ResourceApplyView, type ResourceApplyTarget, type ResourceApplyRow, checkedConfigurationLibraryStatus, type ConfigurationLibraryStatus } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
+import { checkedSharedSkillDiscovery, checkedResourceApplyView, checkedLocalApplyResult, checkedAcquisitionResult, checkedSquareAcquisitionPage, checkedMarketAcquisitionPage, type AcquisitionResult, type PendingSync, type MarketAcquisitionPage, type SquareAcquisitionPage, checkedLocalResourcePage, checkedPublication, checkedRemovalResult, checkedRemoveCascadeResult, checkedUpdateCheck, checkedLocalCopyResult, checkedPublishPreparation, checkedPublishReceipt, copyNameError, type CascadeUnapplyStep, type LocalResourcePage, type UpdateBasis, type PublishPreparation, type PublishTarget, type PublishReceipt } from '../../shared/local-resource-contract.js'
+import { pathTooltip } from './path-tooltip.js'
 import { LocalResourceInfo, ResourceDescription } from './resource-description.js'
 import { resourceAddMenu } from './resource-add-menu.js'
-import { agentConfigurationLink, myResourcesLink } from '@icode-teams/plugin-sdk/ui/agent'
-import { configurationSaveLabel, configurationChangeDetails } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
+import { agentConfigurationLink, myResourcesLink } from '@icode-teams/internal-agent-domain/resource-entry-navigation'
+import { configurationSaveLabel, configurationChangeDetails } from './configuration-messages.js'
 import { parseChrysApplicationNativeId } from '@icode-teams/internal-agent-domain/chrys-configuration'
 
 import { modelProviders, modelDefaults, modelFormat, modelApiKeyReference, maskModel, normalizeModelValues } from '@icode-teams/internal-agent-domain/chrys-model'
@@ -40,7 +40,6 @@ import { checkedRestoreHistoryPage, type RestoreHistoryRow, checkedPublicationMa
 import type { ResourceRemovalPlan, UnapplyPlan, UnapplyResult } from '@icode-teams/plugin-sdk/foundation/agent-runtime/application-outcome-contract'
 import { describeUnapplyEffects, describeUnapplyPlan, describeUnapplyResult, runApplicationUnapply, unapplyConfirmation } from './application-unapply.js'
 import { supportsStructuredModelEditor } from '../../shared/native-template.js'
-import { retiredApplicationTargets, staticAdapterDescriptors } from '@icode-teams/plugin-sdk/foundation/agent-runtime/static-descriptors'
 
 declare const BUNDLE_VERSION: string
 export const version = BUNDLE_VERSION
@@ -62,8 +61,7 @@ const applicationTargetLabel = (target: ApplyTarget, row?: ResourceApplyRow) => 
 type CatalogResource = LocalState['catalog']['resources'][number]
 const labels: Record<string, string> = { agent: 'Agent', model: 'Model', skill: 'Skill', mcp: 'MCP', plugin: 'Agent 插件' }
 const marketLabels: Record<string, string> = { ...labels, plugin: 'Plugin' }
-const registeredAdapters = staticAdapterDescriptors()
-const adapterLabels: Record<string, string> = Object.fromEntries(registeredAdapters.map(adapter => [adapter.id, adapter.name]))
+type AdapterSummary = { id: string; name: string; toolType?: string }
 const CATEGORY_VISUALS: Record<string, { tone: string; icon: 'bot' | 'cpu' | 'sparkles' | 'plug' | 'box' }> = {
   agent: { tone: 'var(--ui-color-cat-4)', icon: 'bot' },
   model: { tone: 'var(--ui-color-cat-3)', icon: 'cpu' },
@@ -102,12 +100,12 @@ function categoryIconTile(doc: Document, category: string, className = 'resource
 const formatObtainPlanEntry = (entry: { resource: PublishedResource; version: string; files: string[] }): string =>
   `${entry.resource.name}@${entry.version}（${entry.files.length > 0 ? `${entry.files.length} 个文件` : `${marketLabels[entry.resource.category] ?? labels[entry.resource.category] ?? '资源'}配置`}）`
 const serializedTargetTuplePattern = /^\["(?:[^"\\]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})+","(?:[^"\\]|\\["\\/bfnrt]|\\u[0-9a-fA-F]{4})+"\]$/
-const formatApplicationTarget = (linkTarget: string, entry?: ApplyTarget): string => {
+const formatApplicationTargetWith = (adapterLabels: Readonly<Record<string, string>>, linkTarget: string, entry?: ApplyTarget): string => {
   if (entry) return `${entry.name}（${entry.owner.adapterId}）`
   if (serializedTargetTuplePattern.test(linkTarget)) {
     const [adapterId, instanceId] = JSON.parse(linkTarget) as [string, string]
-    const adapter = retiredApplicationTargets.get(adapterId)?.name ?? adapterLabels[adapterId]
-    if (adapter) return `${adapter}（${instanceId}）`
+    const adapter = adapterLabels[adapterId] ?? adapterId
+    return `${adapter}（${instanceId}）`
   }
   return ''
 }
@@ -168,20 +166,29 @@ export function mountResourcePage(container: HTMLElement, context: ObservedUiMou
   const localDialogSignal = () => AbortSignal.any([signal, libraryDialogs.signal])
   let libraryEpoch = 0
   let blockedPanel: HTMLElement | undefined
+  let publishActionHost: HTMLElement | undefined
   const previousVisibility = new Map<HTMLElement, boolean>()
+  const restoreBlockedVisibility = () => {
+    for (const [element, hidden] of previousVisibility) element.hidden = hidden
+    previousVisibility.clear()
+  }
   const restoreLibraryPage = () => {
     blockedLibrary = undefined; libraryEpoch++
     blockedPanel?.remove(); blockedPanel = undefined
-    for (const [element, hidden] of previousVisibility) element.hidden = hidden
-    previousVisibility.clear(); redrawIdentity()
+    restoreBlockedVisibility(); redrawIdentity()
   }
   const showBlockedLibrary = (status: Extract<ConfigurationLibraryStatus, { state: 'legacy' }>, expanded = false) => {
     const local = mode === 'local'
     blockedLibrary = status
     blockedPanel?.remove()
-    if (local) for (const element of container.children) if (element instanceof HTMLElement && element.tagName !== 'STYLE') {
-      if (!previousVisibility.has(element)) previousVisibility.set(element, element.hidden)
-      element.hidden = true
+    if (local) {
+      for (const element of container.children) if (element instanceof HTMLElement && element.tagName !== 'STYLE') {
+        if (!previousVisibility.has(element)) previousVisibility.set(element, element.hidden)
+        element.hidden = true
+      }
+    } else if (mode === 'published' && publishActionHost) {
+      if (!previousVisibility.has(publishActionHost)) previousVisibility.set(publishActionHost, publishActionHost.hidden)
+      publishActionHost.hidden = true
     }
     const panel = doc.createElement('section'); panel.className = local ? ui.section : 'resource-upgrade-notice'; panel.setAttribute('data-legacy-library', '')
     const heading = doc.createElement(local ? 'h3' : 'strong')
@@ -220,6 +227,7 @@ export function mountResourcePage(container: HTMLElement, context: ObservedUiMou
   const syncBrowseNotice = (upgrade: unknown) => {
     if (upgrade === undefined) {
       blockedPanel?.remove(); blockedPanel = undefined; blockedLibrary = undefined
+      restoreBlockedVisibility()
       return
     }
     const status = checkedConfigurationLibraryStatus(upgrade)
@@ -453,6 +461,52 @@ export function mountResourcePage(container: HTMLElement, context: ObservedUiMou
       if (error instanceof TypeError || error instanceof SyntaxError) throw withDiagnosticId(new ResourceResultUnconfirmed(`请求未取得有效回复，结果尚未确认：${error.message}；请刷新核实，不要直接重复提交`), error)
       throw error
     }
+  }
+  const adapterLabels: Record<string, string> = {}
+  const adapterList: AdapterSummary[] = []
+  let adaptersLoaded = false
+  let adaptersPromise: Promise<void> | undefined
+  const formatApplicationTarget = (linkTarget: string, entry?: ApplyTarget): string =>
+    formatApplicationTargetWith(adapterLabels, linkTarget, entry)
+  const recordAdapters = (entries: readonly AdapterSummary[]): boolean => {
+    let changed = false
+    for (const entry of entries) {
+      if (!entry.id || !entry.name) continue
+      if (adapterLabels[entry.id] !== entry.name) {
+        adapterLabels[entry.id] = entry.name
+        changed = true
+      }
+      const existing = adapterList.find(item => item.id === entry.id)
+      if (!existing) {
+        adapterList.push({ id: entry.id, name: entry.name, ...(entry.toolType ? { toolType: entry.toolType } : {}) })
+        changed = true
+      } else if (existing.name !== entry.name || (entry.toolType && existing.toolType !== entry.toolType)) {
+        existing.name = entry.name
+        if (entry.toolType) existing.toolType = entry.toolType
+        changed = true
+      }
+    }
+    return changed
+  }
+  const loadAdapters = async (): Promise<boolean> => {
+    if (adaptersLoaded) return false
+    let updated = false
+    adaptersPromise ??= call<{ adapters?: AdapterSummary[] }>({ action: 'local.adapters' }).then(result => {
+      adaptersLoaded = true
+      if (Array.isArray(result?.adapters) && recordAdapters(result.adapters)) {
+        updated = true
+      }
+    }).finally(() => {
+      if (!adaptersLoaded) adaptersPromise = undefined
+    })
+    await adaptersPromise
+    return updated
+  }
+  const ensureAdaptersLoaded = (onUpdate?: () => void) => {
+    if (adaptersLoaded) return
+    void run(async () => {
+      if (await loadAdapters() && !signal.aborted) onUpdate?.()
+    })
   }
   const obtainedMessage = (resourceName: string, pending: PendingSync, warnings: string[] = []) => {
     const base = `「${resourceName}」已获取到我的资源` + (pending.state === 'known' && pending.count ? `。已应用 ${pending.count} 个目标待同步，Agent 在同步前继续使用当前版本。` : '')
@@ -986,8 +1040,21 @@ export function mountResourcePage(container: HTMLElement, context: ObservedUiMou
       const myPubsBtn = button('我的发布', async () => { await context.navigation!.go('#publications') })
       get('[data-head-actions]').append(myPubsBtn)
     }
-    const tool = select([['', '全部工具'], ...registeredAdapters.map(adapter => [adapter.toolType ?? adapter.id, adapter.name] as [string, string])])
+    const tool = select([['', '全部工具']])
     tool.setAttribute('aria-label', '工具筛选')
+    const syncToolOptions = () => {
+      const selected = tool.value
+      tool.replaceChildren(...[['', '全部工具'] as [string, string], ...adapterList.map(adapter => [adapter.toolType ?? adapter.id, adapter.name] as [string, string])].map(([id, name]) => {
+        const option = doc.createElement('option')
+        option.value = id
+        option.textContent = name
+        return option
+      }))
+      tool.value = selected
+    }
+    const loadToolOptions = () => { ensureAdaptersLoaded(syncToolOptions) }
+    tool.addEventListener('pointerdown', loadToolOptions, { once: true, signal })
+    tool.addEventListener('focus', loadToolOptions, { once: true, signal })
     const group = select([['', '全部群组']])
     group.setAttribute('aria-label', '群组筛选')
     const sort = select([['recent', '最近更新'], ['name', '名称']])
@@ -1903,6 +1970,7 @@ export function mountResourcePage(container: HTMLElement, context: ObservedUiMou
     const pubCount = doc.createElement('span'); pubCount.className = 'arc-head-count'; pubCount.dataset.pubCount = ''
     pageLeft.append(pageTitle, pubCount)
     const headActions = doc.createElement('span'); headActions.className = 'arc-page-head-actions'
+    publishActionHost = headActions
     if (context.navigation) {
       const publishBtn = button('发布资源', async () => navigate('#subscriptions'))
       publishBtn.className = ui.buttonPrimary
@@ -3678,7 +3746,7 @@ export function mountResourcePage(container: HTMLElement, context: ObservedUiMou
         const seenNames: string[] = []
         for (const link of links) {
           const entry = targetsOf.find(t => t.target === link.target)
-          const label = entry?.name ?? (link.target === USER_SHARED_SKILLS_TARGET ? (skillDiscovery?.agents[0]?.name ?? 'Shared') : formatApplicationTarget(link.target) ?? link.target)
+          const label = entry?.name ?? (link.target === USER_SHARED_SKILLS_TARGET ? (skillDiscovery?.agents[0]?.name ?? 'Shared') : formatApplicationTarget(link.target) || link.target)
           if (seenNames.includes(label)) continue
           seenNames.push(label)
           const tile = doc.createElement('span')
@@ -3807,6 +3875,9 @@ export function mountResourcePage(container: HTMLElement, context: ObservedUiMou
       if (scope.current()) {
         if (targetGenerations.get(localId) !== generation) throw new StaleResourceInteraction()
         targetErrors.delete(localId); applicationViews.set(localId, view)
+        recordAdapters(view.targets
+          .filter(target => target.owner.adapterId !== USER_SHARED_SKILLS_OWNER.adapterId)
+          .map(target => ({ id: target.owner.adapterId, name: target.name.split(' · ')[0] || target.owner.adapterId })))
       }
       return view
     }).finally(() => { if (targetQueries.get(localId) === query) { targetQueries.delete(localId); targetQueryRevisions.delete(localId) } })
@@ -3857,6 +3928,7 @@ export function mountResourcePage(container: HTMLElement, context: ObservedUiMou
           const discovery = checkedSharedSkillDiscovery(await call<unknown>({ action: 'local.skill-discovery' }))
           if (!current()) return
           skillDiscovery = discovery; skillDiscoveryError = undefined
+          recordAdapters(discovery.agents)
         } catch (error) {
           if (!current()) return
           skillDiscovery = undefined; skillDiscoveryError = `本机 Agent 检测失败：${reasonOf(error)}`
@@ -3909,6 +3981,12 @@ export function mountResourcePage(container: HTMLElement, context: ObservedUiMou
     try {
       const state = checkedLocalResourceListPage(await call({ action: 'local.page', query: listQuery() }, scope.identity ? { identity: scope.identity } : undefined))
       if (!state.applicationView) throw new Error('资源应用状态缺失，请检查插件版本')
+      const needsAdapterLabels = !adaptersLoaded && (
+        Object.values(state.cards).some(card => card.sourceAdapter !== undefined && !adapterLabels[card.sourceAdapter])
+        || (state.mcpInstallations ?? []).some(item => item.agents.some(id => !adapterLabels[id]))
+        || state.catalog.applications.some(link => link.target !== USER_SHARED_SKILLS_TARGET && serializedTargetTuplePattern.test(link.target) && !adapterLabels[(JSON.parse(link.target) as [string, string])[0]])
+      )
+      if (needsAdapterLabels) await loadAdapters()
       if (mode === 'background') await waitForPressEnd(results, current)
       return { state, generation, scope, current }
     } catch (error) {

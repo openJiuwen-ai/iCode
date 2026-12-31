@@ -30,7 +30,7 @@ export interface BusinessDeploymentSpec {
   objectStorage?: { source: string; target: string; sha256: string; keysDirectory?: string }
   ingress: { external?: boolean; backendUrl?: string; updaterCaFile?: string; site: string; hostname: string; port: number; certificate: string; certificateKey: string; previousSha256?: string }
   controlCli: { prefix: string; version: string }
-  deployment?: { strategy: 'latest' | 'explicit'; planId?: string; disablePlanId?: string; defaultPlugins?: string[]; disabledPlugins?: string[]; components: string[]; disabled: string[]; settings: Record<string, Record<string, string | number | boolean>> }
+  deployment?: { strategy: 'latest' | 'explicit'; planId?: string; disablePlanId?: string; disabledPlugins?: string[]; components: string[]; disabled: string[]; settings: Record<string, Record<string, string | number | boolean>> }
   releases?: ReleaseManifest[]
   requestScope?: string
   testRetirements?: PluginRetirement[]
@@ -134,9 +134,8 @@ export function checkedBusinessSpec(value: unknown): BusinessDeploymentSpec {
     plugins.add(plugin.componentId)
   }
   if (s.deployment !== undefined) {
-    const d = object(s.deployment, ['strategy', 'planId', 'disablePlanId', 'defaultPlugins', 'disabledPlugins', 'components', 'disabled', 'settings'])
+    const d = object(s.deployment, ['strategy', 'planId', 'disablePlanId', 'disabledPlugins', 'components', 'disabled', 'settings'])
     if (!['latest', 'explicit'].includes(String(d.strategy)) || !Array.isArray(d.components) || !Array.isArray(d.disabled) || [...d.components, ...d.disabled].some(value => typeof value !== 'string' || !id.test(value)) || new Set([...d.components, ...d.disabled]).size !== d.components.length + d.disabled.length || !d.settings || typeof d.settings !== 'object') throw new Error('invalid managed deployment selection')
-    if (d.defaultPlugins !== undefined && (!Array.isArray(d.defaultPlugins) || new Set(d.defaultPlugins).size !== d.defaultPlugins.length || d.defaultPlugins.some(value => typeof value !== 'string' || !id.test(value)))) throw new Error('invalid default plugin IDs')
     if (d.disabledPlugins !== undefined && (!Array.isArray(d.disabledPlugins) || new Set(d.disabledPlugins).size !== d.disabledPlugins.length || d.disabledPlugins.some(value => typeof value !== 'string' || !id.test(value)))) throw new Error('invalid disabled plugin IDs')
     if (d.disablePlanId !== undefined && (typeof d.disablePlanId !== 'string' || !/^[a-f0-9]{64}$/.test(d.disablePlanId))) throw new Error('invalid disable preview identity')
     if (d.planId !== undefined && (typeof d.planId !== 'string' || !/^[a-f0-9]{64}$/.test(d.planId))) throw new Error('invalid frozen deployment identity')

@@ -79,9 +79,16 @@ export class CliRegistry {
     checkDefinition(command.definition)
     const key = command.definition.path.join(' ')
     if (this.directories.some(item => item.path.join(' ') === key)) throw new Error(`conflicting CLI command: ${key}`)
-    for (const existing of this.commands.keys()) {
+    for (const [existing, entry] of this.commands.entries()) {
       if (key === existing || key.startsWith(`${existing} `) || existing.startsWith(`${key} `)) {
-        throw new Error(`conflicting CLI command: ${key}`)
+        const owners = [
+          entry.owner ? `${entry.owner.componentId}@${entry.owner.version}` : undefined,
+          command.owner ? `${command.owner.componentId}@${command.owner.version}` : undefined,
+        ].filter(Boolean)
+        const conflictDetail = existing !== key
+          ? ` (conflicts with ${existing}${owners.length ? `: ${owners.join(' vs ')}` : ''})`
+          : owners.length ? ` (${owners.join(' vs ')})` : ''
+        throw new Error(`conflicting CLI command: ${key}${conflictDetail}`)
       }
     }
     this.commands.set(key, { definition: structuredClone(command.definition), execute: command.execute, ...(command.documentation === undefined ? {} : { documentation: structuredClone(command.documentation) }), ...(command.owner ? { owner: structuredClone(command.owner) } : {}) })

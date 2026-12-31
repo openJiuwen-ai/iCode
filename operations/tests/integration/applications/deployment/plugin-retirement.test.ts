@@ -29,7 +29,7 @@ import { mainClientTargets } from '../../../../applications/deployment/src/main-
 import type { MainRollout } from '../../../../applications/deployment/src/main-admission.js'
 import { rolloutMainClientComponents } from '../../../../applications/deployment/src/main-client-rollout.js'
 import { isCanonicalBase64, ServiceDeploymentExecutor } from '../../../../applications/deployment/service/src/deployment-executor.js'
-import { hostPreparationId, deploymentPlanId, hostTransactionComponents } from '../../../../applications/deployment/src/runtime/deployment-plan.js'
+import { analyzeDeploymentPlan, hostPreparationId, deploymentPlanId, hostTransactionComponents } from '../../../../applications/deployment/src/runtime/deployment-plan.js'
 import type { FrozenDeploymentPlan, FrozenHostPlan } from '../../../../applications/deployment/contracts/deployment-plan.js'
 import type { StoredDeploymentPreview, StoredDeploymentExecution } from '../../../../applications/deployment/contracts/deployment-records.js'
 import type { ReleaseManifest } from '../../../../../engineering/release/contracts/releases.js'
@@ -43,7 +43,7 @@ import { pluginInstallSelection } from '../../../../applications/deployment/src/
 import { closeTestServer } from '../../../../../engineering/testing/http-server.js'
 
 caseTest('plugin selection expands independent runtime identities and dependency closure while environment disabled remains authoritative', { category: 'unit', reason: 'Exercise the production source projection and existing dependency planner on one eligible catalog.' }, async () => {
-  const policy = { defaults: [], disabled: [], config: {} }
+  const policy = { disabled: [], config: {} }
   const client: ReleaseManifest = { ...release('agent-management', '1.2.0', [], { hostApi: '5' }), businessScope: { id: 'agent-management', role: 'client', owner: 'teams' } }
   const service: ReleaseManifest = { ...release('chrys-release-catalog-server', '3.1.0'), businessScope: { id: 'agent-management', role: 'server', owner: 'teams' } }
   const selected = await pluginInstallSelection(['agent-management'], [client, service], policy)
@@ -76,7 +76,7 @@ caseTest('environment configuration apply automatically starts Control disable a
     components: [active('data-access-server')] }
   const spec = retirementSpecification()
   spec.plugins = []
-  spec.deployment = { strategy: 'latest', components: [], disabled: ['data-access-server'], settings: {}, defaultPlugins: [], disabledPlugins: ['data-access'] }
+  spec.deployment = { strategy: 'latest', components: [], disabled: ['data-access-server'], settings: {}, disabledPlugins: ['data-access'] }
   const input = { staging: root, spec }
   try {
     await writeFile(file, JSON.stringify(state))
@@ -145,7 +145,7 @@ caseTest('environment disable uses authorized existing host lifecycle, retains o
   const core = release('client-core', '1.0.0', [], { type: 'platform', hostApi: 'component-v1' })
   const nodes = [{ id: 'offline', hostname: 'offline', userId: 'owner', credentialHash: 'fixture', platform: 'linux' as const, health: 'offline' as const,
     lastSeenAt: new Date(0).toISOString(), pluginRetirement: true, environmentPluginPolicy: true, concurrentDeploymentPlans: true, components: [component(core), component(client)] }]
-  let services = [component(service)], policy = { defaults: [] as string[], disabled: ['data-access'], config: {} }, mutations = 0
+  let services = [component(service)], policy = { disabled: ['data-access'], config: {} }, mutations = 0
   const current = { nodes, deploymentPreviews: [] as StoredDeploymentPreview[], deployments: [] as StoredDeploymentExecution[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
   const controller = createDeploymentController({ environmentPlugins: () => policy, state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
     prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now, observe: telemetry.observe, runAdvance: work => work(), allowAutoConfirmCore: false,
@@ -192,7 +192,7 @@ caseTest('nondefault client selection reuses a ready shared provider and policy 
   const provider = release('data-access-server', '1.0.0'), newer = release('data-access-server', '2.0.0')
   const client = release('data-access', '0.1.0', [{ componentId: provider.componentId, range: '>=1.0.0 <3.0.0-0', host: 'service' }], { hostApi: '5' })
   const core = release('client-core', '1.0.0', [], { type: 'platform', hostApi: 'component-v1' })
-  let policy = { defaults: [] as string[], disabled: [] as string[], config: {} }
+  let policy = { disabled: [] as string[], config: {} }
   const services = [component(provider)], nodes = [{ id: 'device', hostname: 'device', userId: 'owner', credentialHash: 'fixture', platform: 'linux' as const,
     health: 'healthy' as const, lastSeenAt: new Date().toISOString(), components: [component(core)] }]
   const current = { nodes, deploymentPreviews: [] as StoredDeploymentPreview[], deployments: [] as StoredDeploymentExecution[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
@@ -352,14 +352,14 @@ caseTest('MAIN retirement freezes per-device prerequisites and independently res
     pluginRetirementReports: [] as import('../../../../applications/deployment/contracts/plugin-retirement.js').StoredPluginRetirementReport[] }))
   const current = { nodes, deploymentPreviews: [] as StoredDeploymentPreview[], deployments: [] as StoredDeploymentExecution[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
   let accepted = true, validationNodeIds: string[] = []
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
     prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now, observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false,
     mainInstance: true, mainClientAdmission: async () => ({ candidate: c, accepted, validationNodeIds }), executionReleases: async () => [core, oldCore, server, retired],
     catalog: async () => ({ candidate: c, revision: 'f'.repeat(64), releases: [core, server], baselineReleases: [core, oldCore, server, retired] }),
     serverComponents: async () => [component(server)], artifact: async () => { throw Error('unexpected download') }, toolArtifact: async () => { throw Error('unexpected tool') },
     artifactUrl: () => 'http://127.0.0.1/artifact', business: {}, prepareHosts: async () => 'ready', advanceHosts: async () => 'completed' })
   try {
-    const selection = await controller.preview({ scope: 'client', nodeIds: ['waiting', 'unrelated'], targets: [], allLatest: true, installedOnly: true, mainRollout: true }, 'admin')
+    const selection = await controller.preview({ scope: 'client', nodeIds: ['waiting', 'unrelated'], targets: [], allLatest: true, mainRollout: true }, 'admin')
     assert.ok(selection.plan)
     assert.equal(selection.retirementTargets!.length, 1)
     assert.deepEqual(await controller.retirementInstructions('waiting'), [])
@@ -380,11 +380,11 @@ caseTest('MAIN retirement freezes per-device prerequisites and independently res
     nodes[0]!.pluginRetirement = false
     assert.deepEqual(await controller.retirementInstructions('waiting'), [])
     nodes[0]!.pluginRetirement = true
-    const cancelled = await controller.preview({ scope: 'client', nodeIds: ['withdrawn'], targets: [], allLatest: true, installedOnly: true }, 'admin')
+    const cancelled = await controller.preview({ scope: 'client', nodeIds: ['withdrawn'], targets: [], allLatest: true }, 'admin')
     await controller.start(cancelled.id, 'admin', undefined, 'independent')
     await controller.withdraw(cancelled.id, 'admin')
     assert.deepEqual(await controller.retirementInstructions('withdrawn'), [])
-    const corrupt = await controller.preview({ scope: 'client', nodeIds: ['corrupt'], targets: [], allLatest: true, installedOnly: true }, 'admin')
+    const corrupt = await controller.preview({ scope: 'client', nodeIds: ['corrupt'], targets: [], allLatest: true }, 'admin')
     await controller.start(corrupt.id, 'admin', undefined, 'independent')
     nodes.find(node => node.id === 'corrupt')!.components.find(item => item.id === retired.componentId)!.installation!.artifactSha256 = 'c'.repeat(64)
     await controller.wake()
@@ -435,7 +435,7 @@ caseTest('MAIN retirement freezes per-device prerequisites and independently res
     assert.equal(execution.plan.hosts.find(item => item.nodeId === 'waiting')!.components.find(item => item.release.componentId === retired.componentId)!.enabled, false)
     assert.deepEqual(await controller.retirementInstructions('waiting'), [])
     nodes.push({ ...structuredClone(nodes[0]!), id: 'retirement-only', hostname: 'retirement-only', components: [component(core), component(retired)], pluginRetirementReports: [] })
-    const retirementOnly = await controller.preview({ scope: 'client', nodeIds: ['retirement-only'], targets: [], allLatest: true, installedOnly: true }, 'admin')
+    const retirementOnly = await controller.preview({ scope: 'client', nodeIds: ['retirement-only'], targets: [], allLatest: true }, 'admin')
     await controller.start(retirementOnly.id, 'admin', undefined, 'independent')
     const retirementOnlyExecution = current.deployments.find(item => item.requestId === retirementOnly.id)!
     assert.equal(retirementOnlyExecution.hosts.find(host => host.nodeId === 'retirement-only')!.phase, 'preparing')
@@ -463,14 +463,14 @@ caseTest('MAIN client rollout retires a renamed provider when the instruction re
     components: [component(core), component(oldProvider), component(oldConsumer)],
     pluginRetirementReports: [] as import('../../../../applications/deployment/contracts/plugin-retirement.js').StoredPluginRetirementReport[] }]
   const current = { nodes, deploymentPreviews: [] as StoredDeploymentPreview[], deployments: [] as StoredDeploymentExecution[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
     prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now, observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false,
     mainInstance: true, mainClientAdmission: async () => ({ candidate: c, accepted: true, validationNodeIds: [] }), executionReleases: async () => [core, server, oldProvider, newProvider, newConsumer, oldConsumer],
     catalog: async () => ({ candidate: c, revision: 'f'.repeat(64), releases: [core, server, newProvider, newConsumer], baselineReleases: [core, server, oldProvider, oldConsumer] }),
     serverComponents: async () => [component(server)], artifact: async () => { throw Error('unexpected download') }, toolArtifact: async () => { throw Error('unexpected tool') },
     artifactUrl: () => 'http://127.0.0.1/artifact', business: {}, prepareHosts: async () => 'ready', advanceHosts: async () => 'completed' })
   try {
-    const selection = await controller.preview({ scope: 'client', nodeIds: ['waiting'], targets: [], allLatest: true, installedOnly: true, mainRollout: true }, 'admin')
+    const selection = await controller.preview({ scope: 'client', nodeIds: ['waiting'], targets: [], allLatest: true, mainRollout: true }, 'admin')
     assert.ok(selection.plan)
     assert.equal(selection.retirementTargets!.length, 1)
     assert.deepEqual(selection.retirementTargets![0]!.replacements, { [oldConsumer.componentId]: checkedDependencyDeclarations(newConsumer.dependencies, newConsumer.componentId) })
@@ -498,7 +498,7 @@ caseTest('a MAIN validation client with the retired old adapter stays admissible
   const oldConsumer = release('agent-management', '2.0.0', [{ componentId: oldProvider.componentId, range: '>=1.0.0 <2.0.0-0' }], { hostApi: '5' })
   const newConsumer = release('agent-management', '3.0.0', [{ componentId: newProvider.componentId, range: '>=1.0.0 <2.0.0-0' }], { hostApi: '5' })
   const server = release('current-server'), c = candidate([core, server, newProvider, newConsumer], [declaration(oldProvider.componentId)])
-  const policy = { defaults: [], disabled: [], config: {} }
+  const policy = { disabled: [], config: {} }
   const installed = [component(oldCore), component(oldProvider), component(oldConsumer)]
   try {
     const targets = await mainEnvironmentTargets(c, policy, 'client', installed)
@@ -529,14 +529,14 @@ caseTest('retirement instructions keep the baseline key set when no drift was fr
     components: [component(oldCore), component(retired), component(consumer)],
     pluginRetirementReports: [] as import('../../../../applications/deployment/contracts/plugin-retirement.js').StoredPluginRetirementReport[] }]
   const current = { nodes, deploymentPreviews: [] as StoredDeploymentPreview[], deployments: [] as StoredDeploymentExecution[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
     prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now, observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false,
     mainInstance: true, mainClientAdmission: async () => ({ candidate: c, accepted: true, validationNodeIds: [] }), executionReleases: async () => [core, oldCore, server, retired, consumer],
     catalog: async () => ({ candidate: c, revision: 'f'.repeat(64), releases: [core, server, consumer], baselineReleases: [core, oldCore, server, retired, consumer] }),
     serverComponents: async () => [component(server)], artifact: async () => { throw Error('unexpected download') }, toolArtifact: async () => { throw Error('unexpected tool') },
     artifactUrl: () => 'http://127.0.0.1/artifact', business: {}, prepareHosts: async () => 'ready', advanceHosts: async () => 'completed' })
   try {
-    const selection = await controller.preview({ scope: 'client', nodeIds: ['waiting'], targets: [], allLatest: true, installedOnly: true, mainRollout: true }, 'admin')
+    const selection = await controller.preview({ scope: 'client', nodeIds: ['waiting'], targets: [], allLatest: true, mainRollout: true }, 'admin')
     assert.equal(selection.retirementTargets!.length, 1)
     assert.deepEqual(Object.keys(selection.retirementTargets![0]!).sort(), ['installations', 'nodeId', 'retirements'], 'stored target keeps its own fields')
     await controller.start(selection.id, 'admin', undefined, 'independent')
@@ -560,14 +560,14 @@ caseTest('installed-only client upgrade ships the renamed successor declared by 
     components: [component(oldCore), component(oldProvider), component(oldConsumer)],
     pluginRetirementReports: [] as import('../../../../applications/deployment/contracts/plugin-retirement.js').StoredPluginRetirementReport[] }]
   const current = { nodes, deploymentPreviews: [] as StoredDeploymentPreview[], deployments: [] as StoredDeploymentExecution[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
     prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now, observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false,
     mainInstance: true, mainClientAdmission: async () => ({ candidate: c, accepted: true, validationNodeIds: [] }), executionReleases: async () => [core, oldCore, server, oldProvider, newProvider, newConsumer, oldConsumer],
     catalog: async () => ({ candidate: c, revision: 'f'.repeat(64), releases: [core, server, newProvider, newConsumer], baselineReleases: [core, oldCore, server, oldProvider, oldConsumer] }),
     serverComponents: async () => [component(server)], artifact: async () => { throw Error('unexpected download') }, toolArtifact: async () => { throw Error('unexpected tool') },
     artifactUrl: () => 'http://127.0.0.1/artifact', business: {}, prepareHosts: async () => 'ready', advanceHosts: async () => 'completed' })
   try {
-    const selection = await controller.preview({ scope: 'client', nodeIds: ['waiting'], targets: [], allLatest: true, installedOnly: true, mainRollout: true }, 'admin')
+    const selection = await controller.preview({ scope: 'client', nodeIds: ['waiting'], targets: [], allLatest: true, mainRollout: true }, 'admin')
     assert.ok(selection.plan)
     const host = selection.plan.hosts.find(item => item.nodeId === 'waiting')!
     const planned = host.components.map(item => `${item.release.componentId}@${item.release.version}`)
@@ -593,16 +593,16 @@ caseTest('protocol-2 heartbeats gate the replacements key while baseline clients
     pluginRetirementReports: [] as import('../../../../applications/deployment/contracts/plugin-retirement.js').StoredPluginRetirementReport[] })
   const nodes = [makeNode('baseline', undefined), makeNode('protocol2', 2)]
   const current = { nodes, deploymentPreviews: [] as StoredDeploymentPreview[], deployments: [] as StoredDeploymentExecution[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
     prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now, observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false,
     mainInstance: true, mainClientAdmission: async () => ({ candidate: c, accepted: true, validationNodeIds: [] }), executionReleases: async () => [core, server, oldProvider, newProvider, newConsumer, oldConsumer],
     catalog: async () => ({ candidate: c, revision: 'f'.repeat(64), releases: [core, server, newProvider, newConsumer], baselineReleases: [core, server, oldProvider, newConsumer] }),
     serverComponents: async () => [component(server)], artifact: async () => { throw Error('unexpected download') }, toolArtifact: async () => { throw Error('unexpected tool') },
     artifactUrl: () => 'http://127.0.0.1/artifact', business: {}, prepareHosts: async () => 'ready', advanceHosts: async () => 'completed' })
   try {
-    const selection = await controller.preview({ scope: 'client', nodeIds: ['protocol2'], targets: [], allLatest: true, installedOnly: true, mainRollout: true }, 'admin')
+    const selection = await controller.preview({ scope: 'client', nodeIds: ['protocol2'], targets: [], allLatest: true, mainRollout: true }, 'admin')
     assert.ok(selection.plan)
-    const refusal = await controller.preview({ scope: 'client', nodeIds: ['baseline'], targets: [], allLatest: true, installedOnly: true, mainRollout: true }, 'admin').then(() => undefined, error => error)
+    const refusal = await controller.preview({ scope: 'client', nodeIds: ['baseline'], targets: [], allLatest: true, mainRollout: true }, 'admin').then(() => undefined, error => error)
     assert.match(refusal!.message, /pre-rename core/)
     assert.equal(selection.retirementTargets!.length, 1)
     assert.deepEqual(selection.retirementTargets![0]!.replacements, { [oldConsumer.componentId]: checkedDependencyDeclarations(newConsumer.dependencies, newConsumer.componentId) }, 'protocol-2 clients carry the frozen drift declarations')
@@ -626,14 +626,14 @@ caseTest('a core upgrade defers the rename retirement to the switched core', { c
     components: [component(oldCore), component(oldProvider), component(oldConsumer)],
     pluginRetirementReports: [] as import('../../../../applications/deployment/contracts/plugin-retirement.js').StoredPluginRetirementReport[] }]
   const current = { nodes, deploymentPreviews: [] as StoredDeploymentPreview[], deployments: [] as StoredDeploymentExecution[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
     prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now, observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false,
     mainInstance: true, mainClientAdmission: async () => ({ candidate: c, accepted: true, validationNodeIds: [] }), executionReleases: async () => [core, oldCore, server, oldProvider, newProvider, newConsumer, oldConsumer],
     catalog: async () => ({ candidate: c, revision: 'f'.repeat(64), releases: [core, server, newProvider, newConsumer], baselineReleases: [core, oldCore, server, oldProvider, oldConsumer] }),
     serverComponents: async () => [component(server)], artifact: async () => { throw Error('unexpected download') }, toolArtifact: async () => { throw Error('unexpected tool') },
     artifactUrl: () => 'http://127.0.0.1/artifact', business: {}, prepareHosts: async () => 'ready', advanceHosts: async () => 'completed' })
   try {
-    const selection = await controller.preview({ scope: 'client', nodeIds: ['baseline'], targets: [], allLatest: true, installedOnly: true, mainRollout: true }, 'admin')
+    const selection = await controller.preview({ scope: 'client', nodeIds: ['baseline'], targets: [], allLatest: true, mainRollout: true }, 'admin')
     assert.ok(selection.plan)
     assert.equal(selection.retirementTargets!.length, 1)
     assert.deepEqual(selection.retirementTargets![0]!.replacements, { [oldConsumer.componentId]: checkedDependencyDeclarations(newConsumer.dependencies, newConsumer.componentId) }, 'the core-upgrading request freezes the drift declarations')
@@ -660,7 +660,7 @@ for (const hasHistory of [true, false]) caseTest(hasHistory
   const current = { nodes, deploymentPreviews: [] as StoredDeploymentPreview[], deployments: [] as StoredDeploymentExecution[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
   const catalogQueries: Array<Array<{ componentId: string; version: string }>> = []
   let catalogDrift = false
-  const controller = createDeploymentController({ environmentPlugins: () => ({ defaults: [], disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
+  const controller = createDeploymentController({ environmentPlugins: () => ({ disabled: [], config: {} }), state: { current, withStore: async work => work(), save: async () => {} }, dataDir: root,
     prepareTimeoutMs: 60_000, offlineAfterMs: 30_000, now: Date.now, observe: telemetry.observe, runAdvance: async () => {}, allowAutoConfirmCore: false,
     mainInstance: true, mainClientAdmission: async () => ({ candidate: c, accepted: true, validationNodeIds: [] }), executionReleases: async () => [core, oldCore, server, ...(hasHistory ? [oldProvider] : []), newProvider, newConsumer, oldConsumer],
     catalog: async references => {
@@ -687,12 +687,12 @@ for (const hasHistory of [true, false]) caseTest(hasHistory
   }
   try {
     catalogDrift = true
-    await assert.rejects(controller.preview({ scope: 'client', nodeIds: ['baseline'], targets: [], allLatest: true, installedOnly: true }, 'admin'), error => error instanceof HttpError && error.status === 409 && /catalog changed during retirement baseline capture/.test(error.message))
+    await assert.rejects(controller.preview({ scope: 'client', nodeIds: ['baseline'], targets: [], allLatest: true }, 'admin'), error => error instanceof HttpError && error.status === 409 && /catalog changed during retirement baseline capture/.test(error.message))
     assert.equal(current.deploymentPreviews.length, 0, 'changed catalog metadata cannot freeze an executable preview')
     catalogDrift = false
     await assert.rejects(controller.preview({ scope: 'client', nodeIds: ['baseline'], targets: [{ componentId: core.componentId, version: core.version }] }, 'admin'), error => error instanceof HttpError && error.status === 409 && /enabled consumer prevents retirement/.test(error.message), 'platform-only migration must expose the dependency conflict without bypassing it')
     catalogQueries.length = 0
-    selection = await controller.preview({ scope: 'client', nodeIds: ['baseline'], targets: [], allLatest: true, installedOnly: true, mainRollout: true }, 'admin')
+    selection = await controller.preview({ scope: 'client', nodeIds: ['baseline'], targets: [], allLatest: true, mainRollout: true }, 'admin')
     assert.ok(selection.plan)
     assert.ok(catalogQueries.some(refs => refs.some(ref => ref.componentId === oldProvider.componentId && ref.version === oldProvider.version)), 'retirement explicitly queries the measured old version before deciding whether history exists')
     assert.deepEqual(selection.retirementTargets![0]!.installations[oldProvider.componentId], node().components.find(item => item.id === oldProvider.componentId)!.installation)
@@ -806,7 +806,7 @@ caseTest('MAIN rollout reports retirement waits per device and retains the origi
     phase: host.role === 'server' ? 'completed' : 'preparing', preparationId: hostPreparationId(plan, host.nodeId), updatedAt: createdAt })) }
   const preview: StoredDeploymentPreview = { id, createdBy: 'admin', createdAt: new Date().toISOString(), candidateId: c.id,
     plan, catalogRevision: 'f'.repeat(64), releaseSnapshotId: 'a'.repeat(64), predecessorIds: [], predecessorHosts: [], hostTargets: [], desiredTargets: [],
-    selection: { scope: 'client', nodeIds, targets: [], mainRollout: true, mainValidationNodeIds: ['dedicated'], allLatest: true, installedOnly: true },
+    selection: { scope: 'client', nodeIds, targets: [], mainRollout: true, mainValidationNodeIds: ['dedicated'], allLatest: true },
     retirementTargets: nodeIds.map(nodeId => ({ nodeId, ...retirement })) }
   preview.authorizedAt = createdAt
   const current = { mainRollouts: [{ candidateId: c.id, nodeIds, validationNodeIds: ['dedicated'], previewId: id, status: 'previewed' }] as MainRollout[] }
@@ -849,7 +849,8 @@ caseTest('MAIN rollout reports retirement waits per device and retains the origi
 
 caseTest('environment YAML refuses an unknown retired plugin instead of silently removing requested activation and configuration', { category: 'harness', reason: 'Unknown source plugin IDs require explicit configuration migration before any deployment effects.' }, () => {
   const source = readFileSync(new URL('../../../../applications/deployment/install/business/environment.example.yaml', import.meta.url), 'utf8')
-  assert.throws(() => parseBusinessYaml(source.replace(/plugins:[\s\S]*$/, 'plugins:\n  defaults: [sample-tool-management]\n  disabled: []\n  config: {}\n'), { REGISTRY_TOKEN: 'fixture', CHRYS_ARCHIVE_SIGNING_KEY: 'a'.repeat(43), CHRYS_ARCHIVE_SERVICE_TOKEN: 'fixture-archive-service-token', PG_CONNECTION: 'fixture', ADMIN_PASSWORD: 'fixture' }), /unknown environment plugin/)
+  assert.throws(() => parseBusinessYaml(source.replace(/plugins:[\s\S]*$/, 'plugins:\n  disabled: [sample-tool-management]\n  config: {}\n'), { REGISTRY_TOKEN: 'fixture', CHRYS_ARCHIVE_SIGNING_KEY: 'a'.repeat(43), CHRYS_ARCHIVE_SERVICE_TOKEN: 'fixture-archive-service-token', PG_CONNECTION: 'fixture', ADMIN_PASSWORD: 'fixture' }), /unknown environment plugin/)
+  assert.throws(() => parseBusinessYaml(source.replace(/plugins:[\s\S]*$/, 'plugins:\n  defaults: [account-access]\n  disabled: []\n  config: {}\n'), { REGISTRY_TOKEN: 'fixture', CHRYS_ARCHIVE_SIGNING_KEY: 'a'.repeat(43), CHRYS_ARCHIVE_SERVICE_TOKEN: 'fixture-archive-service-token', PG_CONNECTION: 'fixture', ADMIN_PASSWORD: 'fixture' }), /plugins\.defaults is removed/)
 })
 
 caseTest('Service retirement verifies the real host removal and preserves revision bytes and data across restart', {
@@ -974,7 +975,7 @@ caseTest('isCanonicalBase64 matches strict round-trip validation and ServiceDepl
 caseTest('signed private business releases expand by declared ownership without guessing component suffixes', {
   category: 'unit', reason: 'Exercise dynamic roots, mixed versions and conflicts in the Control deployment planner.',
 }, async () => {
-  const policy = { defaults: [], disabled: [], config: {} }
+  const policy = { disabled: [], config: {} }
   const publisher = '@teams-private-example/plugins'
   const service: ReleaseManifest = { ...release('example-storage', '1.0.0'), publisher, businessScope: { id: 'example-notes', role: 'server' } }
   const client: ReleaseManifest = { ...release('example-desktop', '2.1.0', [
@@ -989,4 +990,144 @@ caseTest('signed private business releases expand by declared ownership without 
   const handedOff = await pluginInstallSelection(['account-access'], [{ ...client, componentId: 'account-access', dependencies: [], businessScope: { id: 'account-access', role: 'client' } }], policy)
   assert.deepEqual(handedOff.targets, [{ componentId: 'account-access', version: '2.1.0' }])
   await assert.rejects(pluginInstallSelection(['missing-plugin'], eligible, policy), /unknown plugin/)
+})
+
+caseTest('explicit server plugin disable resolves isolated installations while non-disable retirement and mismatches still fail closed', {
+  category: 'unit', reason: 'Verifies analyzeDeploymentPlan and the deployment controller allow explicit disable of an isolated server plugin without weakening candidate retirement or installation identity guards.',
+}, async () => {
+  const isolatedServer = release('data-access-server', '0.1.0')
+  const catalogServer = release('data-access-server', '0.2.0')
+  const core = release('client-core', '1.0.0', [], { type: 'platform', hostApi: 'component-v1' })
+  const serverDecl = declaration('data-access-server', 'service')
+  const nowIso = new Date().toISOString()
+  const baseBaselines = [{
+    nodeId: 'server',
+    role: 'server' as const,
+    components: [],
+    isolated: [{
+      componentId: isolatedServer.componentId,
+      version: isolatedServer.version,
+      reason: 'unrecorded server plugin version',
+      installed: {
+        id: isolatedServer.componentId,
+        type: 'feature' as const,
+        version: isolatedServer.version,
+        installation: installation(isolatedServer),
+        dependencies: [],
+      },
+    }],
+  }]
+  const retirementTarget = {
+    nodeId: 'server',
+    retirement: {
+      retirements: [serverDecl],
+      installations: { [isolatedServer.componentId]: installation(isolatedServer) },
+    },
+  }
+  const planned = analyzeDeploymentPlan({
+    catalogRevision: 'f'.repeat(64),
+    releases: [catalogServer, core],
+    baselines: baseBaselines,
+    nodeIds: [],
+    targets: [],
+    scope: 'server',
+    disableTargets: [isolatedServer.componentId],
+    retirementTargets: [retirementTarget],
+    createdBy: 'admin',
+    createdAt: nowIso,
+    prepareTimeoutMs: 60_000,
+  })
+  const serverPlan = planned.plan.hosts.find(host => host.nodeId === 'server')!
+  assert.deepEqual(serverPlan.retirement?.retirements.map(item => item.componentId), [isolatedServer.componentId])
+  assert.equal(serverPlan.isolated?.some(item => item.componentId === isolatedServer.componentId) ?? false, false)
+
+  const serverCandidate = candidate([core], [serverDecl])
+  assert.throws(() => analyzeDeploymentPlan({
+    candidate: serverCandidate,
+    catalogRevision: 'f'.repeat(64),
+    releases: [core],
+    baselines: baseBaselines,
+    nodeIds: [],
+    targets: [],
+    scope: 'server',
+    retirementTargets: [retirementTarget],
+    createdBy: 'admin',
+    createdAt: nowIso,
+    prepareTimeoutMs: 60_000,
+  }), /retirement installation changed/)
+
+  assert.throws(() => analyzeDeploymentPlan({
+    catalogRevision: 'f'.repeat(64),
+    releases: [catalogServer, core],
+    baselines: [{ nodeId: 'server', role: 'server', components: [] }],
+    nodeIds: [],
+    targets: [],
+    scope: 'server',
+    disableTargets: [isolatedServer.componentId],
+    retirementTargets: [retirementTarget],
+    createdBy: 'admin',
+    createdAt: nowIso,
+    prepareTimeoutMs: 60_000,
+  }), /retirement installation changed/)
+
+  assert.throws(() => analyzeDeploymentPlan({
+    catalogRevision: 'f'.repeat(64),
+    releases: [catalogServer, core],
+    baselines: baseBaselines,
+    nodeIds: [],
+    targets: [],
+    scope: 'server',
+    disableTargets: [isolatedServer.componentId],
+    retirementTargets: [{
+      nodeId: 'server',
+      retirement: {
+        retirements: [serverDecl],
+        installations: { [isolatedServer.componentId]: { ...installation(isolatedServer), digest: '0'.repeat(64) } },
+      },
+    }],
+    createdBy: 'admin',
+    createdAt: nowIso,
+    prepareTimeoutMs: 60_000,
+  }), /retirement installation changed/)
+
+  const root = await mkdtemp(join(tmpdir(), 'isolated-server-disable-'))
+  const telemetry = setupTelemetry({ serviceName: 'isolated-server-disable' })
+  let services = [component(isolatedServer)]
+  let disabledCount = 0
+  const current = { nodes: [], deploymentPreviews: [] as StoredDeploymentPreview[], deployments: [] as StoredDeploymentExecution[], deploymentReleaseSnapshots: [], deploymentAuditRecords: [] }
+  const controller = createDeploymentController({
+    environmentPlugins: () => ({ disabled: ['data-access'], config: {} }),
+    state: { current, withStore: async work => work(), save: async () => {} },
+    dataDir: root,
+    prepareTimeoutMs: 60_000,
+    offlineAfterMs: 30_000,
+    now: Date.now,
+    observe: telemetry.observe,
+    runAdvance: work => work(),
+    allowAutoConfirmCore: false,
+    catalog: async () => ({ revision: 'f'.repeat(64), releases: [catalogServer, core], baselineReleases: [catalogServer, core] }),
+    serverComponents: async () => services,
+    artifact: async () => { throw new Error('disable must not download bytes') },
+    toolArtifact: async () => { throw new Error('unexpected tool') },
+    artifactUrl: () => 'https://example/artifact',
+    business: { disable: async id => { disabledCount++; services = services.filter(item => item.id !== id) } },
+    prepareHosts: async () => 'ready',
+    advanceHosts: async () => 'completed',
+  })
+  try {
+    const preview = await controller.preview({ nodeIds: [], targets: [], scope: 'server', pluginIds: ['data-access'], pluginAction: 'disable' }, 'admin')
+    assert.equal(Boolean(preview.blockingReasons?.length), false)
+    assert.equal(preview.retirementTargets?.length, 1)
+    assert.equal(preview.retirementTargets![0]!.nodeId, 'server')
+    await controller.start(preview.id, 'admin')
+    await controller.wake()
+    const execution = current.deployments.find(item => item.requestId === preview.id)!
+    assert.equal(execution.hosts.find(item => item.nodeId === 'server')!.phase, 'completed')
+    assert.equal(disabledCount, 1)
+    assert.deepEqual(services, [])
+  } finally {
+    await controller.close()
+    await telemetry.shutdown()
+    await rm(root, { recursive: true, force: true })
+  }
 })

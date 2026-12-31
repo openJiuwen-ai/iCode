@@ -7,7 +7,7 @@
 | 主题 | 中文 | English |
 | --- | --- | --- |
 | 教程 | [首次启动](zh/tutorial/01-quick-start.md) | [First run](en/tutorial/01-quick-start.md) |
-| 操作 | [运行测试](zh/how-to/run-tests.md) | [Run tests](en/how-to/run-tests.md) |
+| 操作 | [运行测试](zh/how-to/run-tests.md) · [通用质量接入](zh/how-to/quality-onboarding.md) | [Run tests](en/how-to/run-tests.md) · [Quality onboarding](en/how-to/quality-onboarding.md) |
 | 参考 | [安全工具](zh/reference/security-tools.md) · [代码审查](zh/reference/review.md) | [Security tools](en/reference/security-tools.md) · [Review](en/reference/review.md) |
 | 解释 | [信任边界](zh/explanation/trust-boundaries.md) | [Trust boundaries](en/explanation/trust-boundaries.md) |
 

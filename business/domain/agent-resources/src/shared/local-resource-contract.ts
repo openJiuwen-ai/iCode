@@ -3,8 +3,78 @@
 import { checkedResourcePageMeta, type ResourcePageMeta } from './pagination.js'
 import type { PublishedResource, ResourceOwner, ResourceVisibility, ResourcePackage, PublishOwnerChoice } from '@icode-teams/internal-agent-domain/agent-resources'
 import { isSharedResourceCategory } from '@icode-teams/internal-agent-domain/agent-resources'
-import { checkedResourceApplyResult, type ResourceApplyResult } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
+import { checkedConfigurationChange, type ResourceApplyResult, type ResourceApplyView, type SharedSkillDiscovery } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 import type { ConfigurationCatalog, ConfigurationLibraryStatus, LocalApplicationView } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
+
+const applicationRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
+const applicationText = (value: unknown): value is string => typeof value === 'string' && value.length > 0
+const applicationNames = (value: unknown): value is string[] => Array.isArray(value) && value.every(applicationText)
+
+export function checkedSharedSkillDiscovery(value: unknown): SharedSkillDiscovery {
+  if (!applicationRecord(value) || !applicationText(value.directory) || !Array.isArray(value.agents) || !Array.isArray(value.failures)
+    || value.agents.some(agent => !applicationRecord(agent) || !applicationText(agent.id) || !applicationText(agent.name))
+    || value.failures.some(failure => !applicationRecord(failure) || !applicationText(failure.name) || !applicationText(failure.message))) throw new Error('共享 Skill 发现信息无效，请升级组件后重试')
+  return value as unknown as SharedSkillDiscovery
+}
+
+export function checkedResourceApplyResult(value: unknown): ResourceApplyResult {
+  if (!applicationRecord(value) || !applicationText(value.nativeId)) throw new Error('资源应用回复不完整，请重新读取后核对实际状态')
+  if (value.mcpBindingId !== undefined && !applicationText(value.mcpBindingId)) throw new Error('MCP 应用标识无效')
+  if (value.mcpTakeover !== undefined && (!applicationRecord(value.mcpTakeover) || value.overwrite !== true ||
+    !(value.mcpTakeover.foreign === true ? value.mcpTakeover.name === undefined : applicationText(value.mcpTakeover.name)))) throw new Error('MCP 接管信息无效')
+  if (value.targetKey !== undefined && (typeof value.targetKey !== 'string' || !/^[a-f0-9]{64}$/.test(value.targetKey))) throw new Error('覆盖确认依据无效，请重新读取')
+  if (value.warnings !== undefined && (!Array.isArray(value.warnings) || value.warnings.some(item => typeof item !== 'string'))) throw new Error('资源应用警告回复不完整，请核对实际状态')
+  if (value.conflict !== undefined) {
+    const conflict = value.conflict
+    if (!applicationRecord(conflict) || !applicationText(conflict.target) || (conflict.kind === 'unmanaged'
+      ? typeof conflict.actualDigest !== 'string' || !/^[a-f0-9]{64}$/.test(conflict.actualDigest) || conflict.existing !== undefined
+      : !['foreign-managed', 'local-modified'].includes(String(conflict.kind)) || typeof conflict.locallyModified !== 'boolean' || !applicationRecord(conflict.existing) || !applicationText(conflict.existing.resourceId) || !applicationText(conflict.existing.digest)
+        || ['serviceOrigin', 'environmentLabel', 'name', 'version'].some(key => conflict.existing && (conflict.existing as Record<string, unknown>)[key] !== undefined && !applicationText((conflict.existing as Record<string, unknown>)[key])))) throw new Error('Skill 覆盖确认回复不完整，请重新读取后核对实际状态')
+  }
+  if (value.overwrite === true && value.appliedRevision === undefined) return value as unknown as ResourceApplyResult
+  if (value.overwrite === undefined && applicationText(value.appliedRevision) && applicationText(value.target)) {
+    if (value.change !== undefined) checkedConfigurationChange(value.change)
+    return value as unknown as ResourceApplyResult
+  }
+  throw new Error('资源应用回复不完整，请重新读取后核对实际状态')
+}
+
+export function checkedResourceApplyView(value: unknown): ResourceApplyView {
+  const invalid = () => { throw new Error('应用目标回复不符合当前合同，请检查插件版本') }
+  const installation = (entry: unknown) => entry === undefined || applicationRecord(entry) && applicationText(entry.directory)
+    && ['owned', 'local-modified', 'foreign-managed', 'absent', 'unmanaged', 'unverified', 'legacy-address'].includes(String(entry.state))
+    && (entry.message === undefined || applicationText(entry.message))
+  if (!applicationRecord(value) || value.contractVersion !== 2 || !applicationText(value.catalogRevision) || !applicationText(value.resourceRevision)
+    || !applicationRecord(value.eligibility) || ![true, false].includes(value.eligibility.allowed as boolean)
+    || value.eligibility.allowed === false && !applicationText(value.eligibility.reason)
+    || !Array.isArray(value.targets) || !Array.isArray(value.relations)) return invalid()
+  for (const target of value.targets) {
+    if (!installation(target && (target as Record<string, unknown>).sharedInstallation)) return invalid()
+    if (!applicationRecord(target) || !applicationRecord(target.owner) || target.owner.environment !== 'local'
+      || !applicationText(target.owner.adapterId) || !applicationText(target.owner.instanceId) || !applicationText(target.name)
+      || target.target !== undefined && !applicationText(target.target) || !Array.isArray(target.rows)
+      || !applicationNames(target.requiresCredentials) || !applicationNames(target.requiresParameters)) return invalid()
+    const ids = new Set<string>()
+    for (const row of target.rows) {
+      if (!applicationRecord(row) || !applicationText(row.rowId) || ids.has(row.rowId) || !applicationText(row.label)
+        || !['unapplied', 'current', 'outdated', 'ambiguous'].includes(String(row.relationState))
+        || !['apply', 'sync', 'none'].includes(String(row.action)) || !applicationNames(row.applicationKeys)
+        || !applicationNames(row.requiresCredentials) || !applicationNames(row.requiresParameters)
+        || row.applicationTarget !== undefined && !applicationText(row.applicationTarget)
+        || row.expectedBindingId !== undefined && !applicationText(row.expectedBindingId)
+        || row.expectedNativeId !== undefined && !applicationText(row.expectedNativeId)
+        || row.action === 'sync' && !applicationText(row.expectedNativeId)
+        || row.action !== 'none' && !applicationText(target.target)) return invalid()
+      ids.add(row.rowId)
+    }
+  }
+  for (const relation of value.relations) {
+    if (!installation(relation && (relation as Record<string, unknown>).sharedInstallation)) return invalid()
+    if (!applicationRecord(relation) || !['resourceId', 'target', 'category', 'nativeId', 'appliedRevision', 'key', 'label'].every(key => applicationText(relation[key]))
+      || !['current', 'outdated'].includes(String(relation.state))) return invalid()
+  }
+  return value as unknown as ResourceApplyView
+}
 import type { SharedConfigurationResource } from '@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract'
 import type { ResourceRemovalPlan, UnapplyCompleted, UnapplyEffect, UnapplyResult } from '@icode-teams/plugin-sdk/foundation/agent-runtime/application-outcome-contract'
 import type { ClientRequestIdentity } from '@icode-teams/plugin-sdk/host'

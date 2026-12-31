@@ -19,7 +19,7 @@ async function read<Row>(tx: Tx, sql: string, values: unknown[] = [], options?: 
       if (documents.has(key)) row[key] = decodeJson(tx, value)
       if (key === 'members' && Array.isArray(row[key])) row[key].sort((left, right) => String(left.userId ?? left).localeCompare(String(right.userId ?? right)))
       if (instants.has(key)) row[key] = new Date(Number(value))
-      if (booleans.has(key)) row[key] = Boolean(value)
+      if (booleans.has(key) && (value === 0 || value === 1)) row[key] = value === 1
     }
   }
   return result
