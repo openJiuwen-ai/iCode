@@ -153,7 +153,17 @@ const BUSY: &str = "iCode runtime in use; close iCode and retry";
 #[cfg(unix)]
 fn lease(dir: &Path, exclusive: bool) -> Result<File> {
     use std::os::unix::fs::MetadataExt;
-    let handle = File::open(dir)?;
+    // A shared installation may permit traversal without listing. Use its
+    // physical parent in that case: children (even python itself) can vanish
+    // during the very failure being repaired. Resolve .. through symlinks.
+    let parent;
+    let (path, handle) = match File::open(dir) {
+        Err(e) if !exclusive && e.kind() == ErrorKind::PermissionDenied => {
+            parent = dir.join("..");
+            (parent.as_path(), File::open(&parent)?)
+        }
+        result => (dir, result?),
+    };
     let acquired = if exclusive {
         FileExt::try_lock_exclusive(&handle)?
     } else {
@@ -163,7 +173,7 @@ fn lease(dir: &Path, exclusive: bool) -> Result<File> {
     // A concurrent publisher may have renamed the directory between open
     // and flock. Never act on a replacement while holding the previous inode.
     let held = handle.metadata()?;
-    let current = fs::metadata(dir)?;
+    let current = fs::metadata(path)?;
     ensure!(
         (held.dev(), held.ino()) == (current.dev(), current.ino()),
         BUSY
@@ -199,6 +209,13 @@ fn lease(dir: &Path, exclusive: bool) -> Result<File> {
 }
 
 fn install(dir: &Path, replacing: Option<File>) -> Result<()> {
+    // Readers may have different permissions or the mode may have changed.
+    // Check the fallback lease even when we could open the version itself.
+    #[cfg(unix)]
+    let _parent_guard = replacing
+        .as_ref()
+        .map(|_| lease(&dir.join(".."), true))
+        .transpose()?;
     let parent = dir.parent().context("missing installation parent")?;
     fs::create_dir_all(parent)?;
     let stage = tempfile::Builder::new()

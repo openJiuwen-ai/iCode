@@ -97,44 +97,66 @@ def check(binary: Path, home: Path) -> None:
     site = next(python.glob("Lib/site-packages" if os.name == "nt" else "lib/python*/site-packages"))
     hook = site / "hold_test.pth"
     hook.write_text(
-        'import os, sys; os.getenv("HOLD_RUNTIME") and (open("running", "w").close(), sys.stdin.readline())\n',
+        'import os, sys, pathlib; os.getenv("HOLD_RUNTIME") and (pathlib.Path("running").write_text('
+        'os.path.basename(sys.executable), encoding="utf-8"), sys.stdin.readline())\n',
         encoding="ascii",
     )
-    with subprocess.Popen(
-        [binary, "--version"], env=dict(env, HOLD_RUNTIME="1"), cwd=home, stdin=subprocess.PIPE
-    ) as live:
-        try:
-            deadline = time.monotonic() + 60
-            while not (home / "running").exists():
-                if live.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError("interpreter did not start")
-                time.sleep(0.01)
-            # Sharing a cache does not mean sharing an installation. Repair a
-            # second, incomplete directory while the first one is still live.
-            second = home / "second"
-            second.mkdir()
-            (second / ".icode-ready").write_bytes(identity)
-            (second / "partial").touch()
-            other_env = dict(env, PYAPP_INSTALL_DIR_CHRYS=str(second))
-            assert "install" in run("install", "--help", profile_env=other_env)
-            assert (second / interpreter.relative_to(runtime)).is_file()
-            assert len(list(home.glob(".icode-incomplete-*/runtime/partial"))) == 1
 
-            # Conversely, a different cache must not authorize replacing the
-            # same runtime. Restore the entry point before letting Python import it.
-            entry = site / "chrys/app/cli/app.py"
-            saved = entry.rename(home / "saved.py")
+    def check_busy(*search_only: Path) -> None:
+        running = home / "running"
+        running.unlink(missing_ok=True)
+        modes = {path: path.stat().st_mode for path in search_only}
+        for path in modes:
+            path.chmod(0o111)
+        with subprocess.Popen(
+            [binary, "--version"], env=dict(env, HOLD_RUNTIME="1"), cwd=home, stdin=subprocess.PIPE
+        ) as live:
             try:
-                blocked = subprocess.run(
-                    [binary, "--version"], cwd=home, env=other_cache, capture_output=True, timeout=30, check=False
-                )
-                assert blocked.returncode and b"runtime in use" in blocked.stderr, blocked.stderr
-                assert sentinel.exists() and len(list(home.glob(".icode-incomplete-*"))) == 1
+                deadline = time.monotonic() + 60
+                while not running.exists():
+                    if live.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError("interpreter did not start")
+                    time.sleep(0.01)
+                if search_only:
+                    # The repairing launcher can now open the root. It must
+                    # still respect the lock acquired with narrower access.
+                    for path, mode in modes.items():
+                        path.chmod(mode)
+                else:
+                    # Sharing a cache does not mean sharing an installation. Repair a
+                    # second, incomplete directory while the first one is still live.
+                    second = home / "second"
+                    second.mkdir()
+                    (second / ".icode-ready").write_bytes(identity)
+                    (second / "partial").touch()
+                    other_env = dict(env, PYAPP_INSTALL_DIR_CHRYS=str(second))
+                    assert "install" in run("install", "--help", profile_env=other_env)
+                    assert (second / interpreter.relative_to(runtime)).is_file()
+                    assert len(list(home.glob(".icode-incomplete-*/runtime/partial"))) == 1
+
+                # Conversely, a different cache must not authorize replacing the
+                # same runtime, even when the interpreter link itself disappears.
+                entry = interpreter if search_only else site / "chrys/app/cli/app.py"
+                saved = entry.rename(home / "saved")
+                try:
+                    blocked = subprocess.run(
+                        [binary, "--version"], cwd=home, env=other_cache, capture_output=True, timeout=30, check=False
+                    )
+                    assert blocked.returncode and b"runtime in use" in blocked.stderr, blocked.stderr
+                    assert sentinel.exists() and len(list(home.glob(".icode-incomplete-*"))) == 1
+                finally:
+                    saved.rename(entry)
             finally:
-                saved.rename(entry)
-        finally:
-            live.communicate(b"\n", timeout=30)
-    assert live.returncode == 0
+                for path, mode in modes.items():
+                    path.chmod(mode)
+                live.communicate(b"\n", timeout=30)
+        assert live.returncode == 0
+        assert running.read_text(encoding="utf-8") == alias.name
+
+    check_busy()
+    if os.name == "posix":
+        check_busy(runtime)
+        check_busy(runtime, python, interpreter.parent)
     hook.unlink()
 
     # Even a valid marker and a working hard-linked alias must not mask
@@ -165,6 +187,24 @@ def check(binary: Path, home: Path) -> None:
         assert run("--version") == version
         assert os.access(interpreter, os.X_OK) and os.access(alias, os.X_OK)
         assert len(list(home.glob(".icode-incomplete-*"))) == 4
+
+        # HOME/XDG_DATA_HOME isolate the real default layout on Unix. Windows
+        # known folders can ignore environment overrides, so leave them alone.
+        legacy_home = home / "legacy"
+        legacy_env = profile(legacy_home)
+        del legacy_env["PYAPP_INSTALL_DIR_CHRYS"]
+        assert run("--version", profile_env=legacy_env) == version
+        (ready,) = legacy_home.rglob(".icode-ready")
+        legacy = ready.parent
+        ready.unlink()
+        previous = legacy.parent / "0.0.1"
+        previous.mkdir()
+        (previous / "keep").touch()
+        (legacy / "python").rename(legacy_home / "moved-python")
+        assert "install" in run("install", "--help", profile_env=legacy_env)
+        assert ready.read_bytes() == identity and (legacy / interpreter.relative_to(runtime)).is_file()
+        assert (previous / "keep").exists()
+        assert len(list(legacy.parent.glob(".icode-incomplete-*/runtime"))) == 1
     for path in (other, data):
         assert path.read_text(encoding="utf-8") == "preserve"
 
