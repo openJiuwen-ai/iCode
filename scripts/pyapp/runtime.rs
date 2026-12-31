@@ -2,11 +2,10 @@
 
 // Compiled into PyApp. The Python CLI cannot repair its own missing interpreter.
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-#[cfg(unix)]
 use fs4::fs_std::FileExt;
 
 use crate::{app, terminal};
@@ -230,6 +229,172 @@ fn lease(dir: &Path, exclusive: bool) -> Result<File> {
     }
 }
 
+const STAGE: &str = ".icode-stage-";
+const OWNER: &str = ".owner";
+
+// Keep the lease outside the payload, so it stays locked through publication
+// even on Windows. Bind it to this bundle, destination and random wrapper.
+fn stage_id(stage: &Path, dir: &Path) -> Vec<u8> {
+    let mut id = format!("iCode stage v1\n{}\n", app::distribution_id()).into_bytes();
+    id.extend_from_slice(stage.file_name().unwrap_or_default().as_encoded_bytes());
+    id.push(0);
+    id.extend_from_slice(dir.file_name().unwrap_or_default().as_encoded_bytes());
+    id
+}
+
+fn plain_entry(path: &Path) -> io::Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(meta)
+}
+
+fn reclaim(stage: &Path, dir: &Path) -> Result<()> {
+    ensure!(plain_entry(stage)?.is_dir(), "unexpected stage");
+    let owner = stage.join(OWNER);
+    let id = stage_id(stage, dir);
+    let meta = plain_entry(&owner)?;
+    // A newly created file is empty until the writer has the exclusive lock.
+    ensure!(
+        meta.is_file() && meta.len() == id.len() as u64,
+        "unknown stage"
+    );
+    let mut file = File::options().read(true).write(true).open(&owner)?;
+    ensure!(FileExt::try_lock_exclusive(&file)?, BUSY);
+    let mut found = vec![0; id.len()];
+    file.read_exact(&mut found)?;
+    ensure!(found == id, "unrelated stage");
+    // Only the payload is ours to remove recursively. Leave unknown siblings,
+    // unmarked legacy stages and quarantined installations alone.
+    let payload = stage.join("runtime");
+    match plain_entry(&payload) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(payload)?,
+        Ok(_) => bail!("unexpected payload"),
+        Err(e) if e.kind() == ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    fs::remove_file(owner)?;
+    drop(file);
+    fs::remove_dir(stage)?;
+    Ok(())
+}
+
+fn begin_stage(parent: &Path, dir: &Path) -> Result<(tempfile::TempDir, File)> {
+    // Cleanup is best effort. Some installations allow creation but not listing.
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(STAGE.as_bytes())
+                && Some(entry.file_name().as_os_str()) != dir.file_name()
+            {
+                let _ = reclaim(&entry.path(), dir);
+            }
+        }
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(STAGE);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let stage = builder.tempdir_in(parent)?;
+    let mut file = File::create_new(stage.path().join(OWNER))?;
+    ensure!(FileExt::try_lock_exclusive(&file)?, BUSY);
+    file.write_all(&stage_id(stage.path(), dir))?;
+    Ok((stage, file))
+}
+
+#[cfg(target_os = "linux")]
+fn copy_acl(source: &Path, target: &Path, name: &str) -> io::Result<()> {
+    let read = |path: &Path| match xattr::get(path, name) {
+        Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
+        result => result,
+    };
+    let acl = read(source)?;
+    if acl != read(target)? {
+        match acl {
+            Some(value) => xattr::set(target, name, &value)?,
+            None => xattr::remove(target, name)?,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn preserve_owner(old: &fs::Metadata, target: &Path) -> Result<()> {
+    use std::os::unix::fs::{chown, MetadataExt};
+    let new = fs::symlink_metadata(target)?;
+    if old.uid() != new.uid() || old.gid() != new.gid() {
+        chown(target, Some(old.uid()), Some(old.gid()))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn preserve_access(source: &Path, target: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let old = fs::symlink_metadata(source)?;
+    ensure!(
+        old.file_type() == fs::symlink_metadata(target)?.file_type(),
+        "unexpected runtime entry"
+    );
+    preserve_owner(&old, target)?;
+    fs::set_permissions(target, old.permissions())?;
+    #[cfg(target_os = "linux")]
+    copy_acl(source, target, "system.posix_acl_access")?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        let from = CString::new(source.as_os_str().as_encoded_bytes())?;
+        let to = CString::new(target.as_os_str().as_encoded_bytes())?;
+        // SAFETY: both C strings outlive the call. Copy only the ACL, never
+        // the old marker contents or unrelated extended attributes.
+        let flags = libc::COPYFILE_ACL | libc::COPYFILE_NOFOLLOW;
+        if unsafe { libc::copyfile(from.as_ptr(), to.as_ptr(), std::ptr::null_mut(), flags) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+    }
+    let applied = fs::metadata(target)?;
+    ensure!(
+        (applied.uid(), applied.gid(), applied.mode()) == (old.uid(), old.gid(), old.mode()),
+        "could not preserve runtime permissions"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn preserve_runtime_access(dir: &Path, payload: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let marker = dir.join(READY);
+    let staged = payload.join(READY);
+    if marker.try_exists()? {
+        preserve_access(&marker, &staged)?;
+    } else {
+        // Markerless legacy installs had no extra read requirement. Allow
+        // traversal users to read the public bundle ID inside this directory.
+        preserve_owner(&fs::metadata(dir)?, &staged)?;
+        fs::set_permissions(staged, fs::Permissions::from_mode(0o644))?;
+    }
+    preserve_access(dir, payload)
+}
+
 fn install(dir: &Path, replacing: Option<File>) -> Result<()> {
     // Readers may have different permissions or the mode may have changed.
     // Check the fallback lease even when we could open the version itself.
@@ -238,12 +403,23 @@ fn install(dir: &Path, replacing: Option<File>) -> Result<()> {
         .as_ref()
         .map(|_| lease(&dir.join(".."), true))
         .transpose()?;
-    let parent = dir.parent().context("missing installation parent")?;
+    let parent = match dir.parent().context("missing installation parent")? {
+        p if p.as_os_str().is_empty() => Path::new("."), // single-component override
+        p => p,
+    };
     fs::create_dir_all(parent)?;
-    let stage = tempfile::Builder::new()
-        .prefix(".icode-stage-")
-        .tempdir_in(parent)?;
-    unpack(stage.path())?;
+    let (stage, _writer) = begin_stage(parent, dir)?;
+    let payload = stage.path().join("runtime");
+    fs::create_dir(&payload)?;
+    #[cfg(target_os = "linux")]
+    if replacing.is_some() {
+        copy_acl(dir, &payload, "system.posix_acl_default")?;
+    }
+    unpack(&payload)?;
+    #[cfg(unix)]
+    if replacing.is_some() {
+        preserve_runtime_access(dir, &payload).context("cannot preserve runtime access")?;
+    }
 
     // Finish *all* fallible preparation before moving the old tree. Never
     // delete a quarantined tree, even when the final rename or rollback fails.
@@ -262,7 +438,7 @@ fn install(dir: &Path, replacing: Option<File>) -> Result<()> {
         let _ = quarantine.keep();
         previous = Some(old);
     }
-    if let Err(error) = fs::rename(stage.path(), dir) {
+    if let Err(error) = fs::rename(&payload, dir) {
         // Separate cache roots can both start while the target is absent.
         // Never roll back over a concurrent publication. The caller checks
         // the winner under its directory lease before using it.
@@ -282,7 +458,6 @@ fn install(dir: &Path, replacing: Option<File>) -> Result<()> {
         }
         return Err(error.into());
     }
-    let _ = stage.keep();
     Ok(())
 }
 
@@ -353,5 +528,40 @@ fn copy_fallback_preserves_a_concurrently_linked_interpreter() -> Result<()> {
     fs::remove_file(&target)?;
     copy_alias(&source, &target)?;
     assert_eq!(fs::read(&target)?, b"interpreter");
+    Ok(())
+}
+
+#[test]
+fn stage_reclamation_checks_the_lock_and_destination() -> Result<()> {
+    let parent = tempfile::tempdir()?;
+    let dir = parent.path().join("first");
+    let (stage, writer) = begin_stage(parent.path(), &dir)?;
+    let path = stage.keep();
+    let payload = path.join("runtime");
+    fs::create_dir(&payload)?;
+    assert!(reclaim(&path, &dir).is_err());
+    drop(writer);
+    assert!(reclaim(&path, &parent.path().join("other")).is_err());
+    assert!(payload.is_dir());
+    reclaim(&path, &dir)?;
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn stage_reclamation_skips_linked_payloads() -> Result<()> {
+    let parent = tempfile::tempdir()?;
+    let dir = parent.path().join("first");
+    let (stage, writer) = begin_stage(parent.path(), &dir)?;
+    drop(writer);
+    let payload = stage.path().join("runtime");
+    fs::create_dir(&dir)?;
+    std::os::unix::fs::symlink(&dir, &payload)?;
+    assert!(reclaim(stage.path(), &dir).is_err());
+    assert!(payload.is_symlink() && dir.is_dir());
+    fs::remove_dir(&dir)?;
+    assert!(reclaim(stage.path(), &dir).is_err());
+    assert!(payload.is_symlink() && stage.path().join(OWNER).is_file());
     Ok(())
 }

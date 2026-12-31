@@ -45,21 +45,33 @@ def check(binary: Path, home: Path) -> None:
     for path in (other, data):
         path.write_text("preserve", encoding="utf-8")
 
-    def run(*args: str, profile_env: dict[str, str] = env) -> str:
-        return subprocess.check_output([binary, *args], env=profile_env, cwd=home, timeout=360, text=True).strip()
+    def run(*args: str, profile_env: dict[str, str] = env, mask: int = -1) -> str:
+        return subprocess.check_output(
+            [binary, *args],
+            env=profile_env,
+            cwd=home,
+            timeout=360,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            umask=mask if os.name == "posix" else -1,
+        ).strip()
 
     # Kill after unpacking actually starts. No timing guess about how long a
     # particular runner will take, and no pre-created final directory.
-    with subprocess.Popen([binary, "--version"], env=env, cwd=home) as child:
-        try:
-            deadline = time.monotonic() + 60
-            while not any(home.glob(".icode-stage-*/python")):
-                if child.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError("did not observe staged extraction")
-                time.sleep(0.005)
-        finally:
-            child.kill()
-    assert not runtime.exists()
+    def interrupt() -> Path:
+        before = set(home.glob(".icode-stage-*"))
+        with subprocess.Popen([binary, "--version"], env=env, cwd=home, stdin=subprocess.DEVNULL) as child:
+            try:
+                deadline = time.monotonic() + 60
+                while True:
+                    for path in set(home.glob(".icode-stage-*")) - before:
+                        if (path / "runtime/python").is_dir():
+                            return path
+                    if child.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError("did not observe staged extraction")
+                    time.sleep(0.005)
+            finally:
+                child.kill()
 
     def concurrent_starts() -> str:
         with ThreadPoolExecutor(max_workers=3) as workers:
@@ -68,7 +80,31 @@ def check(binary: Path, home: Path) -> None:
         assert versions[0] and len(set(versions)) == 1
         return versions[0]
 
-    version = concurrent_starts()
+    # Hold a real stage lock across another interruption and a successful
+    # retry. Neither a matching name nor a copied marker proves ownership.
+    held = interrupt()
+    assert not runtime.exists()
+    untouched = home / ".icode-stage-custom"
+    (untouched / "runtime").mkdir(parents=True)
+    keep = untouched / "runtime/keep"
+    keep.touch()
+    with (held / ".owner").open("r+b") as lock:
+        identity_bytes = lock.read()
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        abandoned = interrupt()
+        assert keep.exists() and not runtime.exists()
+        (untouched / ".owner").write_bytes(identity_bytes)
+        version = concurrent_starts()
+        assert not abandoned.exists() and (held / "runtime/python").is_dir()
+    assert keep.exists()
     assert marker.is_file() and alias.is_file() and interpreter.is_file()
     assert not list(home.glob(".icode-incomplete-*"))
 
@@ -84,6 +120,7 @@ def check(binary: Path, home: Path) -> None:
     assert interpreter.stat().st_size == original.st_size
     assert alias.is_file() and sentinel.exists() and not marker.exists()
     assert os.path.samestat(original, interpreter.stat())
+    assert held.exists()  # healthy starts do not sweep siblings
 
     # An override previously used for a different bundle stays untouched.
     marker.write_bytes(b"other-release")
@@ -132,6 +169,7 @@ def check(binary: Path, home: Path) -> None:
                     other_env = dict(env, PYAPP_INSTALL_DIR_CHRYS=str(second))
                     assert "install" in run("install", "--help", profile_env=other_env)
                     assert (second / interpreter.relative_to(runtime)).is_file()
+                    assert held.exists()  # same bundle but a different installation
                     assert len(list(home.glob(".icode-incomplete-*/runtime/partial"))) == 1
 
                 # Conversely, a different cache must not authorize replacing the
@@ -161,8 +199,18 @@ def check(binary: Path, home: Path) -> None:
 
     # Even a valid marker and a working hard-linked alias must not mask
     # the loss of just the interpreter in an otherwise complete tree.
+    if os.name == "posix":
+        runtime.chmod(0o750)
+        marker.chmod(0o640)
     interpreter.unlink()
-    assert "install" in run("install", "--help")
+    repair_env = dict(env, PYAPP_INSTALL_DIR_CHRYS=runtime.name) if os.name == "posix" else env
+    assert "install" in run("install", "--help", mask=0o022, profile_env=repair_env)
+    assert not held.exists() and keep.exists()
+    if os.name == "posix":
+        assert runtime.stat().st_mode & 0o777 == 0o750
+        assert marker.stat().st_mode & 0o777 == 0o640
+        runtime.chmod(0o755)
+        marker.chmod(0o644)
     assert interpreter.is_file() and not sentinel.exists()
     assert len(list(home.glob(".icode-incomplete-*/runtime/keep"))) == 1
 
@@ -175,7 +223,10 @@ def check(binary: Path, home: Path) -> None:
         )
     size = library.stat().st_size
     library.write_bytes(b"incomplete")
-    assert "uninstall" in run("uninstall", "--help")
+    assert "uninstall" in run("uninstall", "--help", mask=0o077)
+    if os.name == "posix":
+        assert runtime.stat().st_mode & 0o777 == 0o755
+        assert marker.stat().st_mode & 0o777 == 0o644
     assert library.stat().st_size == size and run("--version") == version
     assert len(list(home.glob(".icode-incomplete-*"))) == 3
     assert len(list(home.glob(".icode-incomplete-*/runtime/keep"))) == 1
@@ -197,6 +248,7 @@ def check(binary: Path, home: Path) -> None:
         (ready,) = legacy_home.rglob(".icode-ready")
         legacy = ready.parent
         ready.unlink()
+        legacy.chmod(0o750)
         previous = legacy.parent / "0.0.1"
         previous.mkdir()
         (previous / "keep").touch()
@@ -214,7 +266,10 @@ def check(binary: Path, home: Path) -> None:
                 finally:
                     legacy.chmod(mode)
             (legacy / "python").rename(legacy_home / "moved-python")
-            assert "install" in run("install", "--help", profile_env=legacy_env)
+            assert "install" in run("install", "--help", profile_env=legacy_env, mask=0o077)
+            assert legacy.stat().st_mode & 0o777 == 0o750
+            assert ready.stat().st_mode & 0o444 == 0o444
+            assert ready.stat().st_gid == legacy.stat().st_gid
         finally:
             legacy.parent.chmod(parent_mode)
         assert ready.read_bytes() == identity and (legacy / interpreter.relative_to(runtime)).is_file()
