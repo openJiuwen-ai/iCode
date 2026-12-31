@@ -22,6 +22,8 @@ If you previously installed an iCode offline package (or uv reports that `icode`
 
 On Intel Macs, Windows on Arm, older Linux distributions, or offline machines, use the prebuilt offline packages from [iCode Releases](https://github.com/openJiuwen-ai/iCode/releases). They bundle Python and all dependencies.
 
+If unpacking stops during the first run, run the same offline package again. iCode checks the bundled runtime and rebuilds an incomplete installation in the default location. If the runtime is in use, close other iCode processes and retry. Your settings, sessions and other versions are preserved during recovery.
+
 **Using the install script** (selects your platform, verifies the download, and installs; rerun the same command to upgrade):
 
 On macOS or Linux:

@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import io
 import re
 import sys
+import tarfile
 import tomllib
 
 import pytest
@@ -443,11 +445,9 @@ def test_pyapp_builds_hide_the_self_commands() -> None:
     assert 'PYAPP_SELF_COMMAND: "none"\n' in cd_workflow
     for text in (build_sh, build_ps1, cd_workflow):
         assert text.count("PYAPP_SELF_COMMAND") == 1
-    # No CI job runs build.ps1, and a variable used before it is set stops the script.
-    assert build_ps1.index("$AppRs") == build_ps1.index("$AppRs = ")
 
 
-def test_pyapp_build_renames_runtime_python_on_process_name_sensitive_platforms() -> None:
+def test_pyapp_builds_share_the_runtime_patch() -> None:
     root = REPO_ROOT
     build_sh = (root / "scripts" / "build.sh").read_text(encoding="utf-8")
     build_ps1 = (root / "scripts" / "build.ps1").read_text(encoding="utf-8")
@@ -455,54 +455,58 @@ def test_pyapp_build_renames_runtime_python_on_process_name_sensitive_platforms(
 
     assert 'WHEEL_SOURCE="dist/icode_tui-${VERSION}-py3-none-any.whl"' in build_sh
     assert 'WHEEL="$(basename "$WHEEL_SOURCE")"' in build_sh
-    assert "BUILD_USES_RUNTIME_ALIAS=true" in build_sh
-    assert "Linux|Darwin|MINGW*|MSYS*|CYGWIN*" in build_sh
-    assert "chrys-runtime.exe" in build_sh
-    assert 'pub const CHRYS_RUNTIME_EXE: \\&str = "chrys-runtime";' in build_sh
-    assert "chrys-runtimew.exe" in build_sh
-    assert 'target_os = "macos"' in build_sh
-    assert 'target_os = "linux"' in build_sh
-    assert "ensure_runtime_aliases" in build_sh
-    assert "runtime_python_path" in build_sh
-    assert "source_pth_path" in build_sh
-    assert "fs::hard_link" in build_sh
-    assert "app::CHRYS_RUNTIME_EXE" in build_sh
     assert 'PYAPP_DISTRIBUTION_PYTHON_PATH="python/python.exe"' in build_sh
-    assert "install_project\\(\\)\\?;.*ensure_runtime_aliases" in build_sh
-
-    assert "Patching PyApp to run Chrys through renamed Python" in build_ps1
     assert '$WheelSource = Join-Path "dist" "icode_tui-$Version-py3-none-any.whl"' in build_ps1
     assert "$Wheel = $WheelFile.Name" in build_ps1
-    assert "chrys-runtime.exe" in build_ps1
-    assert 'pub const CHRYS_RUNTIME_EXE: &str = "chrys-runtime";' in build_ps1
-    assert "chrys-runtimew.exe" in build_ps1
-    assert 'target_os = "macos"' in build_ps1
-    assert 'target_os = "linux"' in build_ps1
-    assert "ensure_runtime_aliases" in build_ps1
-    assert "ensure_windows_runtime_aliases" not in build_ps1
-    assert "runtime_python_path" in build_ps1
-    assert "source_pth_path" in build_ps1
-    assert "fs::hard_link" in build_ps1
-    assert "app::CHRYS_RUNTIME_EXE" in build_ps1
-    assert "AppMacRuntimeAliasPatch" in build_ps1
-    assert "AppLinuxRuntimeAliasPatch" in build_ps1
-    assert "RuntimeAliasAfterInstall" in build_ps1
+    for build in (build_sh, build_ps1.replace("\\", "/"), cd_workflow):
+        patch = build.index("pyapp/patch.py")
+        assert build.index("PYAPP_SKIP_INSTALL") < patch < build.index("cargo build --release")
+    assert 'python repo/scripts/pyapp/check_runtime.py "$binary"' in cd_workflow
 
-    assert (
-        'if [[ "${{ matrix.platform }}" == "windows" || "${{ matrix.platform }}" == "macos" || '
-        '"${{ matrix.platform }}" == "linux" ]]; then'
-    ) in cd_workflow
-    assert "chrys-runtime.exe" in cd_workflow
-    assert 'pub const CHRYS_RUNTIME_EXE: \\&str = "chrys-runtime";' in cd_workflow
-    assert "chrys-runtimew.exe" in cd_workflow
-    assert 'target_os = "macos"' in cd_workflow
-    assert 'target_os = "linux"' in cd_workflow
-    assert "ensure_runtime_aliases" in cd_workflow
-    assert "runtime_python_path" in cd_workflow
-    assert "source_pth_path" in cd_workflow
-    assert "fs::hard_link" in cd_workflow
-    assert "app::CHRYS_RUNTIME_EXE" in cd_workflow
-    assert "install_project\\(\\)\\?;.*ensure_runtime_aliases" in cd_workflow
+
+@pytest.mark.parametrize(
+    ("interpreter", "library", "stdlib"),
+    [
+        ("python.exe", "python314.dll", "Lib"),
+        ("bin/python3.14", "lib/libpython3.14.dylib", "lib/python3.14"),
+        ("bin/python3.14", "lib/libpython3.14.so.1.0", "lib/python3.14"),
+    ],
+)
+def test_offline_launcher_checks_the_bundled_runtime(monkeypatch, tmp_path, interpreter, library, stdlib) -> None:
+    from scripts.pyapp.patch import critical_files
+
+    archive = tmp_path / "offline.tar.gz"
+    monkeypatch.setenv("PYAPP_SKIP_INSTALL", "true")
+    monkeypatch.setenv("PYAPP_PYTHON_VERSION", "3.14")
+    monkeypatch.setenv("PYAPP_DISTRIBUTION_PATH", str(archive))
+    monkeypatch.setenv("PYAPP_DISTRIBUTION_PYTHON_PATH", "python.exe" if stdlib == "Lib" else "bin/python3")
+    required = [
+        interpreter,
+        library,
+        f"{stdlib}/encodings/__init__.py",
+        f"{stdlib}/site-packages/chrys/__init__.py",
+        f"{stdlib}/site-packages/chrys/app/cli/app.py",
+    ]
+    if stdlib == "Lib":
+        required.append("python3.dll")
+    required.append("tail")
+
+    def pack(names: list[str]) -> None:
+        with tarfile.open(archive, "w:gz") as bundle:
+            for name in [*names, "regenerated.pyc"]:
+                entry = tarfile.TarInfo(f"python/{name}")
+                entry.size = len(name)
+                bundle.addfile(entry, io.BytesIO(name.encode()))
+
+    pack(required)
+    assert critical_files() == {f"python/{name}": len(name) for name in required}
+    pack([name for name in required if name != library])
+    with pytest.raises(ValueError, match="Missing or empty offline runtime file"):
+        critical_files()
+
+    monkeypatch.delenv("PYAPP_SKIP_INSTALL")
+    monkeypatch.delenv("PYAPP_DISTRIBUTION_PATH")
+    assert critical_files() == {}
 
 
 def test_icode_is_the_only_command() -> None:

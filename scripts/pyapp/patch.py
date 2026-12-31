@@ -1,0 +1,107 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""Apply the same launcher changes to PyApp in local builds and release jobs."""
+
+import json
+import os
+import shutil
+import tarfile
+from pathlib import Path
+
+
+def replace(path: str, before: str, after: str) -> None:
+    source = Path(path).read_text(encoding="utf-8")
+    if source.count(before) != 1:
+        raise RuntimeError(f"Unsupported PyApp source in {path}, expected exactly one {before!r}")
+    Path(path).write_text(source.replace(before, after), encoding="utf-8", newline="\n")
+
+
+def critical_files() -> dict[str, int]:
+    """Record immutable sizes from this exact archive. Never depend on a machine's Python layout."""
+    if os.environ.get("PYAPP_SKIP_INSTALL") != "true":
+        return {}
+    version = os.environ["PYAPP_PYTHON_VERSION"]
+    with tarfile.open(os.environ["PYAPP_DISTRIBUTION_PATH"], "r|gz") as bundle:
+        files = {entry.name: entry.size for entry in bundle if entry.isfile()}
+    if os.environ["PYAPP_DISTRIBUTION_PYTHON_PATH"] == "python.exe":
+        stdlib = "python/Lib"
+        required = ["python/python.exe", "python/python3.dll", f"python/python{version.replace('.', '')}.dll"]
+    else:
+        stdlib = f"python/lib/python{version}"
+        library = f"python/lib/libpython{version}"
+        required = [
+            f"python/bin/python{version}",
+            library + (".dylib" if library + ".dylib" in files else ".so.1.0"),
+        ]
+    required += [
+        f"{stdlib}/encodings/__init__.py",
+        f"{stdlib}/site-packages/chrys/__init__.py",
+        f"{stdlib}/site-packages/chrys/app/cli/app.py",
+    ]
+    # Older launchers extracted in archive order without a completion marker.
+    # Include the tail so an interruption *after* the interpreter is detected too.
+    tail = next(name for name in reversed(files) if files[name] and not name.endswith(".pyc"))
+    required.append(tail)
+    for name in required:
+        if not files.get(name):
+            raise ValueError(f"Missing or empty offline runtime file: {name}")
+    return {name: files[name] for name in required}
+
+
+def main() -> None:
+    files = critical_files()
+    entries = "".join(f"    ({json.dumps(name, ensure_ascii=False)}, {size}),\n" for name, size in files.items())
+    Path("src/critical.rs").write_text(f"&[\n{entries}]\n", encoding="utf-8")
+    shutil.copyfile(Path(__file__).with_name("runtime.rs"), "src/runtime.rs")
+    replace("src/main.rs", "mod process;", "mod process;\nmod runtime;")
+    replace("src/main.rs", "    distribution::ensure_ready()?;", "    let _usage = distribution::ensure_ready()?;")
+    # fs4 0.13 returns Ok(false) on contention. Check the boolean on all targets.
+    replace("src/fs_utils.rs", "lock_file.try_lock_exclusive().is_err()", "!FileExt::try_lock_exclusive(&lock_file)?")
+    # Reuse the exact rustix already locked by fs4 to preserve the usage lock across Unix exec.
+    replace(
+        "Cargo.toml",
+        "[build-dependencies]",
+        """[target.'cfg(unix)'.dependencies]
+rustix = "=1.0.3"
+
+[build-dependencies]""",
+    )
+    replace("Cargo.lock", ' "reqwest",\n "tar",', ' "reqwest",\n "rustix",\n "tar",')
+    dist = "src/distribution.rs"
+    replace(dist, "pub fn ensure_ready() -> Result<()>", "pub fn ensure_ready() -> Result<Option<fs::File>>")
+    replace(
+        dist,
+        "    if !app::install_dir().is_dir() {",
+        """    if app::full_isolation() && app::skip_install() {
+        return crate::runtime::prepare().map(Some);
+    }
+
+    if !app::install_dir().is_dir() {""",
+    )
+    replace(
+        dist,
+        """    FileExt::unlock(&lock_file)
+        .with_context(|| format!("unable to release lock file {}", lock_path.display()))
+}
+
+pub fn pip_base_command""",
+        """    crate::runtime::ensure_aliases(&app::python_path())?;
+    FileExt::unlock(&lock_file)
+        .with_context(|| format!("unable to release lock file {}", lock_path.display()))?;
+    Ok(None)
+}
+
+pub fn pip_base_command""",
+    )
+    for python in ("python", "pythonw"):
+        call = f"python_command(&app::{python}_path())"
+        prefix = "    let mut " if python == "python" else "            "
+        replace(
+            dist,
+            f"\n{prefix}command = {call};",
+            f"\n{prefix}command = python_command(&crate::runtime::alias(&app::{python}_path()));",
+        )
+
+
+if __name__ == "__main__":
+    main()
