@@ -1,0 +1,36 @@
+{
+  "id": "client-configuration",
+  "client": {
+    "startup": "optional",
+    "id": "client-configuration",
+    "version": "0.0.0-dev",
+    "hostApi": "6",
+    "uiApi": "3",
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "contributions": [
+      {
+        "id": "client-configuration-settings",
+        "slot": "settings",
+        "title": "本地客户端环境"
+      }
+    ],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "client-configuration"
+      ]
+    },
+    "pluginScope": {
+      "layer": "platform",
+      "id": "client-configuration"
+    },
+    "dependencies": [
+      {
+        "componentId": "account-access",
+        "range": ">=1.0.0-0 <2.0.0-0"
+      }
+    ]
+  }
+}

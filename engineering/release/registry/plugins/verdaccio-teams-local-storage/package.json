@@ -1,0 +1,10 @@
+{
+  "name": "verdaccio-teams-local-storage",
+  "version": "1.0.0",
+  "main": "index.cjs",
+  "private": true,
+  "license": "Apache-2.0",
+  "peerDependencies": {
+    "@verdaccio/local-storage-legacy": "11.4.3"
+  }
+}

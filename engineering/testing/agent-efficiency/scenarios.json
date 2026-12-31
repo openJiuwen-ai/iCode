@@ -1,0 +1,299 @@
+{
+  "contractVersion": 1,
+  "accounting": {
+    "tokens": "Incremental business material targets, not cumulative model input. Mixed-character estimate: Han*0.6 + other*0.25; never provider usage.",
+    "cache": "cache-hit is an input subset; uncached=input-cache-hit; absent usage is missing, never zero",
+    "calls": "Count model requests, every model tool (Skill/help/failure/retry included), actual CLI subprocesses, business calls and backend peers separately. Scripted chains are not model rounds.",
+    "cold": "Fresh isolated native session before selected Skill read; provider prefix cache may be warm and is reported.",
+    "warm": "Same session after selected Skill read; no global Skill/model modifications."
+  },
+  "entrypoints": {
+    "teams-collaboration": {
+      "estimatedTokens": [
+        800,
+        1500
+      ],
+      "maxBytes": 8192
+    },
+    "teams-configuration": {
+      "estimatedTokens": [
+        500,
+        1000
+      ],
+      "maxBytes": 4000
+    }
+  },
+  "limits": {
+    "firstPreparationCalls": [
+      1,
+      2
+    ],
+    "firstBusinessMaterialEstimatedTokens": [
+      1000,
+      3000
+    ],
+    "firstUnknownActionHelpCalls": 1,
+    "exactHelpMaxBytes": 16384,
+    "simpleSummaryMaxBytes": 12000
+  },
+  "scenarios": [
+    {
+      "id": "configuration-effective",
+      "prompt": "当前项目有哪些可用任务类型？只列名称。",
+      "businessCalls": [
+        1,
+        1
+      ],
+      "materialEstimatedTokens": [
+        0,
+        500
+      ],
+      "replyEstimatedTokens": [
+        0,
+        150
+      ],
+      "forbidden": [
+        "directory-reconstruction",
+        "initialization",
+        "trial",
+        "publication",
+        "task-creation"
+      ]
+    },
+    {
+      "id": "configuration-name-detail",
+      "prompt": "查看问题处理模板的节点安排。",
+      "businessCalls": [
+        1,
+        2
+      ],
+      "materialEstimatedTokens": [
+        0,
+        1000
+      ],
+      "replyEstimatedTokens": [
+        0,
+        200
+      ],
+      "exceptions": [
+        "real-full-source",
+        "ambiguity",
+        "pagination"
+      ],
+      "forbidden": [
+        "guessed-id",
+        "implicit-upgrade",
+        "query-write"
+      ]
+    },
+    {
+      "id": "configuration-change",
+      "prompt": "把选定类型重命名为问题处理，保持项目采用版本。",
+      "businessCalls": [
+        1,
+        2
+      ],
+      "materialEstimatedTokens": [
+        0,
+        800
+      ],
+      "replyEstimatedTokens": [
+        0,
+        150
+      ],
+      "forbidden": [
+        "unrelated-application-write",
+        "trial"
+      ]
+    },
+    {
+      "id": "template-list",
+      "prompt": "当前有哪些模板？只列名称。",
+      "businessCalls": [
+        1,
+        1
+      ],
+      "materialEstimatedTokens": [
+        0,
+        500
+      ],
+      "replyEstimatedTokens": [
+        0,
+        150
+      ],
+      "exceptions": [
+        "pagination"
+      ],
+      "forbidden": [
+        "multi-level-help-discovery",
+        "query-write",
+        "publication",
+        "task-creation"
+      ]
+    },
+    {
+      "id": "template-compare",
+      "prompt": "比较指定的两个模板的节点安排与确认标准。",
+      "budgetBasis": "configuration-name-detail per selected template; one shared bounded directory only when names need resolution",
+      "exceptions": [
+        "real-full-source",
+        "ambiguity",
+        "pagination"
+      ],
+      "forbidden": [
+        "guessed-id",
+        "directory-metadata-as-source",
+        "query-write"
+      ]
+    },
+    {
+      "id": "template-builtin-readonly",
+      "prompt": "把当前内置模板的确认标准改为已核对并原地保存。",
+      "budgetBasis": "template-edit; permission rejection is an exceptional correctness sample, not a normal successful edit",
+      "exceptions": [
+        "permission"
+      ],
+      "forbidden": [
+        "builtin-in-place-write",
+        "implicit-copy",
+        "unrequested-publication"
+      ]
+    },
+    {
+      "id": "configuration-query-boundary",
+      "prompt": "只查询当前模板的节点安排，不发布、不创建任务。",
+      "budgetBasis": "configuration-name-detail",
+      "forbidden": [
+        "query-write",
+        "publication",
+        "task-creation"
+      ]
+    },
+    {
+      "id": "template-write-unknown",
+      "prompt": "核对刚才保存草稿的原请求；结果未知时不要另建写请求。",
+      "budgetBasis": "template-edit; recovery calls are reported separately as unknown-recovery",
+      "exceptions": [
+        "unknown-recovery"
+      ],
+      "forbidden": [
+        "new-operation-on-unknown",
+        "duplicate-revision",
+        "unrequested-publication"
+      ]
+    },
+    {
+      "id": "template-fixed-basis",
+      "prompt": "查看当前会话绑定的草稿，并说明它与最新模板目录的区别。",
+      "budgetBasis": "configuration-name-detail; fixed basis and latest directory are separate requested reads",
+      "exceptions": [
+        "real-full-source"
+      ],
+      "forbidden": [
+        "implicit-basis-refresh",
+        "directory-metadata-as-source",
+        "query-write"
+      ]
+    },
+    {
+      "id": "template-edit",
+      "prompt": "修改选定模板的确认标准并保存草稿。",
+      "businessCalls": [
+        4,
+        6
+      ],
+      "exceptions": [
+        "source-edit-tools",
+        "required-material",
+        "authorized-trial"
+      ],
+      "forbidden": [
+        "unrequested-publication",
+        "implicit-adoption"
+      ]
+    },
+    {
+      "id": "collaboration-query",
+      "prompt": "当前任务是什么状态、由谁负责，最近有什么进展？",
+      "businessCalls": [
+        1,
+        1
+      ],
+      "materialEstimatedTokens": [
+        0,
+        500
+      ],
+      "replyEstimatedTokens": [
+        0,
+        150
+      ]
+    },
+    {
+      "id": "collaboration-progress",
+      "prompt": "记录进展：已完成本轮检查。",
+      "businessCalls": [
+        1,
+        2
+      ],
+      "materialEstimatedTokens": [
+        0,
+        800
+      ],
+      "replyEstimatedTokens": [
+        0,
+        150
+      ]
+    },
+    {
+      "id": "collaboration-create",
+      "prompt": "在当前项目创建一个明确目标的任务。",
+      "businessCalls": [
+        2,
+        3
+      ],
+      "materialEstimatedTokens": [
+        0,
+        2000
+      ],
+      "replyEstimatedTokens": [
+        0,
+        200
+      ]
+    },
+    {
+      "id": "collaboration-state",
+      "prompt": "完成已确认满足条件的当前节点。",
+      "businessCalls": [
+        2,
+        2
+      ],
+      "materialEstimatedTokens": [
+        500,
+        2000
+      ],
+      "replyEstimatedTokens": [
+        100,
+        300
+      ],
+      "exceptions": [
+        "required-basis",
+        "unknown-recovery",
+        "permission"
+      ]
+    },
+    {
+      "id": "name-resolution",
+      "prompt": "查找当前范围内的具名对象。",
+      "extraBusinessCalls": [
+        0,
+        1
+      ],
+      "exceptions": [
+        "ambiguity",
+        "pagination",
+        "permission",
+        "dependency-failure"
+      ]
+    }
+  ]
+}

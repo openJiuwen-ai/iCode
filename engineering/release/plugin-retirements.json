@@ -1,0 +1,32 @@
+[
+  {
+    "componentId": "chrys-runtime",
+    "host": "core",
+    "action": "disable",
+    "reason": "The original Teams client plugin was replaced by the iCode adapter, now agent-adapter-icode. Preserve the installed data and let agent-management migrate the legacy terminal preference."
+  },
+  {
+    "componentId": "agent-adapter-chrys",
+    "host": "core",
+    "action": "disable",
+    "reason": "The iCode adapter plugin was renamed to agent-adapter-icode; existing installations still run the former component id. Disable it so the renamed component takes over; installed data is migrated by the renamed adapter."
+  },
+  {
+    "componentId": "sample-tool-management",
+    "host": "core",
+    "action": "disable",
+    "reason": "The sample tool plugin has been retired from the Teams product. Preserve installed data."
+  },
+  {
+    "componentId": "sample-tool-management-server",
+    "host": "service",
+    "action": "disable",
+    "reason": "The sample tool plugin has been retired from the Teams product. Preserve installed data."
+  },
+  {
+    "componentId": "agent-adapter-gemini",
+    "host": "core",
+    "action": "disable",
+    "reason": "Gemini CLI support has ended. Disable the installed adapter and preserve local user data."
+  }
+]

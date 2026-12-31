@@ -1,0 +1,475 @@
+{
+  "id": "collaboration-workflow",
+  "client": {
+    "startup": "optional",
+    "id": "collaboration-workflow",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "business": "business.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "business",
+      "id": "collaboration-workflow"
+    },
+    "contributions": [
+      {"id":"project-template-library","slot":"region","title":"项目任务模板","target":"project.template-library"},
+      {
+        "id": "assistant-workflow",
+        "slot": "region",
+        "title": "项目模板处理",
+        "target": "assistant.workflow"
+      },
+      {
+        "id": "assistant-shared-authoring",
+        "slot": "region",
+        "title": "共享模板处理",
+        "target": "assistant.shared-authoring"
+      },
+      {
+        "id": "project-workflow-library",
+        "slot": "region",
+        "title": "任务模板",
+        "target": "project.workflow-library"
+      },
+      {
+        "id": "shared-workflow-library",
+        "slot": "region",
+        "title": "任务模板",
+        "target": "shared.workflow-library"
+      }
+    ],
+    "peerActions": [
+      "shared.template.list",
+      "shared.template.read",
+      "shared.template.publish",
+      "definition.validate",
+      "definition.edit",
+      "template.list",
+      "template.read",
+      "standard.read",
+      "template.publish",
+      "proposal.submit",
+      "proposal.list",
+      "proposal.read",
+      "definition.layout",
+      "operation.get",
+      "work.authorize",
+      "trial.snapshot.create",
+      "trial.snapshot.read",
+      "cli.shared-templates",
+      "cli.shared-template-read",
+      "shared.template.authoring-access",
+      "template.authoring-access",
+      "cli.shared-template-publish",
+      "cli.templates",
+      "cli.template-read",
+      "cli.standard-read",
+      "cli.trial-snapshot-create",
+      "cli.trial-snapshot-read",
+      "cli.proposal-submit",
+      "cli.proposal-list",
+      "cli.proposal-read",
+      "cli.operation",
+      "cli.validate",
+      "cli.layout",
+      "cli.edit",
+      "project.template.list",
+      "project.template.read",
+      "project.template.publish",
+      "project.template.delete",
+      "project.template.set-default",
+      "cli.project-list",
+      "cli.project-read",
+      "cli.project-publish",
+      "cli.project-delete",
+      "cli.project-set-default"
+    ],
+    "hostDispatch": true,
+    "dispatchActions": [
+      "work.authorize",
+      "context.authorize",
+      "context.directory.resolve",
+      "context.material.read"
+    ],
+    "dependencies": [
+      {
+        "componentId": "account-access",
+        "range": ">=1.0.0-0 <2.0.0-0"
+      },
+      {
+        "componentId": "agent-management",
+        "range": ">=2.0.0-0 <3.0.0-0",
+        "actions": [
+          "work.instances",
+          "work.defaults",
+          "work.prepare",
+          "work.start",
+          "work.get",
+          "work.reconcile",
+          "context.prepare",
+          "context.load",
+          "context.get"
+        ]
+      },
+      {
+        "componentId": "project-management",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "actions": [
+          "project.list",
+          "project.access.resolve",
+          "binding.list",
+          "binding.resolve",
+          "project.members.search"
+        ]
+      },
+      {
+        "componentId": "skill-teams-configuration",
+        "range": ">=1.0.0-0 <3.0.0-0",
+        "host": "resource"
+      },
+      {
+        "componentId": "client-cli",
+        "range": ">=1.0.18-0 <2.0.0-0",
+        "host": "core"
+      },
+      {
+        "componentId": "collaboration-workflow-server",
+        "range": ">=1.0.26-0 <2.0.0-0",
+        "host": "service"
+      }
+    ],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "collaboration-workflow"
+      ]
+    },
+    "ui": "ui.js",
+    "uiApi": "11",
+    "uiExtensions": {
+      "provides": [
+        {
+          "id": "collaboration-workflow.assistant-page",
+          "version": 1
+        }
+      ],
+      "consumes": [
+        {
+          "id": "account-access.identity",
+          "version": 1
+        }
+      ],
+      "contributes": [
+        {
+          "id": "collaboration-workflow.project-authoring",
+          "point": {
+            "id": "host.assistant.capabilities",
+            "version": 1
+          },
+          "state": {
+            "id": "collaboration-workflow.assistant-page",
+            "version": 1
+          },
+          "data": {
+            "contractVersion": 1,
+            "kinds": [
+              "template"
+            ],
+            "region": "assistant.workflow",
+            "support": {
+              "view": true,
+              "modify": true,
+              "sessions": true,
+              "records": true,
+              "launch": true
+            },
+            "commands": [
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "authoring-read"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "draft-save"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "shared-templates"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "shared-template-read"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "shared-template-publish"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "templates"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "template-read"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "standard-read"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "trial-snapshot-create"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "trial-snapshot-read"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "proposal-submit"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "proposal-list"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "proposal-read"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "operation"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "validate"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "layout"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "edit"
+              }
+            ],
+            "guidance": {
+              "skill": "teams-configuration",
+              "topics": [
+                "workflow-authoring"
+              ]
+            }
+          }
+        },
+        {
+          "id": "collaboration-workflow.shared-authoring",
+          "point": {
+            "id": "host.assistant.capabilities",
+            "version": 1
+          },
+          "state": {
+            "id": "collaboration-workflow.assistant-page",
+            "version": 1
+          },
+          "data": {
+            "contractVersion": 1,
+            "kinds": [
+              "template"
+            ],
+            "region": "assistant.shared-authoring",
+            "support": {
+              "view": true,
+              "modify": true,
+              "sessions": true,
+              "records": true,
+              "launch": true
+            },
+            "commands": [
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "shared-authoring-read"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "shared-draft-save"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "shared-templates"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "shared-template-read"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "shared-template-publish"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "trial-snapshot-create"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "trial-snapshot-read"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "validate"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "layout"
+              },
+              {
+                "componentId": "collaboration-workflow",
+                "commandId": "edit"
+              }
+            ],
+            "guidance": {
+              "skill": "teams-configuration",
+              "topics": [
+                "workflow-authoring"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "cliScopeResolver": {
+      "contractVersion": 1,
+      "action": "assistant.cli.scope",
+      "commands": [
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "authoring-read"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "draft-save"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "shared-templates"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "shared-template-read"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "shared-template-publish"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "templates"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "template-read"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "standard-read"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "trial-snapshot-create"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "trial-snapshot-read"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "proposal-submit"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "proposal-list"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "proposal-read"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "operation"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "validate"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "layout"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "edit"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "shared-authoring-read"
+        },
+        {
+          "componentId": "collaboration-workflow",
+          "commandId": "shared-draft-save"
+        }
+      ]
+    }
+  },
+  "service": {
+    "componentId": "collaboration-workflow-server",
+    "featureId": "collaboration-workflow",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v2",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "business",
+      "id": "collaboration-workflow"
+    },
+    "database": {
+      "schema": "collaboration_workflow"
+    },
+    "peerActions": [
+      "shared.template.list",
+      "shared.template.read",
+      "shared.template.digest",
+      "shared.template.publish",
+      "definition.validate",
+      "definition.edit",
+      "template.list",
+      "template.read",
+      "standard.read",
+      "operation.get",
+      "trial.snapshot.read",
+      "shared.template.authoring-access",
+      "project.template.list",
+      "project.template.read",
+      "project.template.publish",
+      "project.template.delete",
+      "project.template.set-default"
+    ],
+    "dependencies": [
+      {
+        "componentId": "team-groups-server",
+        "range": ">=1.0.0-0 <3.0.0-0",
+        "actions": [
+          "visible-groups",
+          "can-write"
+        ],
+        "initializationActions": []
+      },
+      {
+        "componentId": "project-management-server",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "actions": [
+          "project.access.resolve",
+          "project.list"
+        ]
+      }
+    ]
+  }
+}

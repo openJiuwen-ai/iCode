@@ -1,0 +1,66 @@
+{
+  "id": "agent-adapter-agy",
+  "deployment": "optional",
+  "client": {
+    "startup": "optional",
+    "id": "agent-adapter-agy",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "business": "business.js",
+    "contract": "contract.js",
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "agents"
+      ]
+    },
+    "pluginScope": {
+      "layer": "business",
+      "id": "agent-management"
+    },
+    "extensions": {
+      "implements": [
+        {
+          "point": "agent.adapter",
+          "version": 1,
+          "id": "agy",
+          "metadata": {
+            "order": 70
+          }
+        }
+      ]
+    },
+    "ui": "ui.js",
+    "uiApi": "7",
+    "contributions": [],
+    "dependencies": [
+      {
+        "componentId": "account-access",
+        "range": ">=1.0.0-0 <2.0.0-0"
+      },
+      {
+        "componentId": "auth-management",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "optional": true,
+        "activation": "on-demand"
+      }
+    ],
+    "peerActions": [
+      "adapter.describe",
+      "adapter.probe",
+      "adapter.skill-discovery",
+      "session.capture.list",
+      "session.capture.text",
+      "session.export.capabilities",
+      "session.export.open",
+      "session.export.read",
+      "session.export.close",
+      "session.snapshot.inspect",
+      "session.snapshot.verify",
+      "session.snapshot.read-messages",
+      "session.snapshot.extract",
+      "session.import.capabilities",
+      "work.invocation.adopt"
+    ]
+  }
+}

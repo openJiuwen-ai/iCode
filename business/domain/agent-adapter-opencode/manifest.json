@@ -1,0 +1,71 @@
+{
+  "id": "agent-adapter-opencode",
+  "deployment": "optional",
+  "client": {
+    "startup": "optional",
+    "id": "agent-adapter-opencode",
+    "version": "0.0.0-dev",
+    "hostApi": "4",
+    "business": "business.js",
+    "contract": "contract.js",
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "agents"
+      ]
+    },
+    "pluginScope": {
+      "layer": "business",
+      "id": "agent-management"
+    },
+    "extensions": {
+      "implements": [
+        {
+          "point": "agent.adapter",
+          "version": 1,
+          "id": "opencode",
+          "capabilities": ["instance-probe-installation"],
+          "metadata": {
+            "order": 30
+          }
+        }
+      ]
+    },
+    "ui": "ui.js",
+    "uiApi": "2",
+    "contributions": [],
+    "dependencies": [
+      {
+        "componentId": "account-access",
+        "range": ">=1.0.0-0 <2.0.0-0"
+      },
+      {
+        "componentId": "auth-management",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "optional": true,
+        "activation": "on-demand"
+      }
+    ],
+    "peerActions": [
+      "adapter.describe",
+      "adapter.probe",
+      "adapter.skill-discovery",
+      "work.invocation.adopt",
+      "session.capture.list",
+      "session.capture.text",
+      "session.export.capabilities",
+      "session.export.open",
+      "session.export.read",
+      "session.export.close",
+      "session.snapshot.inspect",
+      "session.snapshot.verify",
+      "session.snapshot.read-messages",
+      "session.snapshot.extract",
+      "session.import.capabilities",
+      "session.import.prepare",
+      "session.import.load",
+      "session.import.get",
+      "session.import.open"
+    ]
+  }
+}

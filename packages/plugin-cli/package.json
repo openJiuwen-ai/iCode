@@ -1,0 +1,27 @@
+{
+  "name": "@icode-teams/plugin-cli",
+  "license": "Apache-2.0",
+  "version": "1.0.0",
+  "type": "module",
+  "bin": {
+    "teams-plugin": "./dist/teams-plugin.js"
+  },
+  "exports": {
+    ".": "./dist/teams-plugin.js"
+  },
+  "files": [
+    "dist/teams-plugin.js",
+    "dist/LICENSE",
+    "dist/NOTICE"
+  ],
+  "scripts": {
+    "build": "tsx ../../engineering/release/build/build-plugin-cli.ts"
+  },
+  "dependencies": {
+    "esbuild": "0.25.9"
+  },
+  "devDependencies": {
+    "semver": "^7.8.5",
+    "typescript": "^5.9.2"
+  }
+}

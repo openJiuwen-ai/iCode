@@ -1,0 +1,10 @@
+{
+  "id": "test-platform-startup",
+  "version": "0.0.0-test",
+  "hostApi": "4",
+  "uiApi": "3",
+  "business": "business.js",
+  "ui": "ui.js",
+  "contract": "contract.js",
+  "contributions": [{ "id": "platform-startup", "slot": "startup", "title": "Platform test startup" }]
+}

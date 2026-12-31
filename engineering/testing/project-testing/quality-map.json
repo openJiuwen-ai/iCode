@@ -1,0 +1,161 @@
+{
+  "blueprintPath": null,
+  "caseRoot": null,
+  "methodColumns": [
+    {
+      "key": "static-unit",
+      "title": "静态 / 单测",
+      "methods": ["static", "unit"]
+    },
+    {
+      "key": "integration",
+      "title": "集成",
+      "methods": ["integration"]
+    },
+    {
+      "key": "ui",
+      "title": "界面 UI",
+      "methods": ["ui"]
+    },
+    {
+      "key": "system",
+      "title": "系统测试",
+      "methods": ["system"]
+    },
+    {
+      "key": "e2e",
+      "title": "端到端 E2E",
+      "methods": ["e2e"]
+    },
+    {
+      "key": "performance",
+      "title": "性能 / 专项",
+      "methods": ["performance"]
+    }
+  ],
+  "stages": [
+    {
+      "key": "dev-gate",
+      "title": "研发门禁"
+    },
+    {
+      "key": "integration-smoke",
+      "title": "集成冒烟"
+    },
+    {
+      "key": "real-env-acceptance",
+      "title": "真环境验收"
+    },
+    {
+      "key": "reliability-perf",
+      "title": "可靠性与性能"
+    }
+  ],
+  "standaloneConcernOverrides": {
+    "standalone-account-rotation-recovery": "mod-account-access",
+    "standalone-env-lease-relay": "mod-environment-management"
+  },
+  "extraTestPrefixes": {
+    "mod-team-collaboration": [
+      "business/tests/integration/performance/"
+    ],
+    "mod-agent-execution": [
+      "business/tests/integration/agent-runtime/"
+    ],
+    "area-enterprise-connections": [
+      "business/tests/integration/connection-vault/"
+    ],
+    "fnd-scm-platform": [
+      "business/tests/integration/scm-connector/"
+    ],
+    "fnd-client-configuration": [
+      "business/tests/integration/tool-management/"
+    ],
+    "mod-framework-client": [
+      "engineering/tests/integration/performance/client.test.ts",
+      "engineering/tests/integration/performance/daemon.test.ts",
+      "engineering/tests/integration/performance/cli.test.ts"
+    ],
+    "plat-service": [
+      "engineering/tests/integration/performance/service.test.ts"
+    ],
+    "plat-control": [
+      "console/tests/integration/capacity/",
+      "console/tests/system/capacity/",
+      "engineering/tests/integration/performance/control.test.ts",
+      "engineering/tests/integration/performance/control-io.test.ts",
+      "engineering/tests/integration/performance/control-mixed.test.ts"
+    ],
+    "eng-release": [
+      "business/tests/integration/owner-delivery/"
+    ],
+    "mod-eng-architecture": [
+      "engineering/tests/unit/security/"
+    ]
+  },
+  "specialCapabilities": [
+    {
+      "key": "architecture-boundaries",
+      "title": "模块依赖与插件边界",
+      "concernKey": "mod-eng-architecture",
+      "method": "static",
+      "scope": "检查业务插件访问宿主、存储与其他模块的方式，以及模块之间的循环依赖。",
+      "paths": [
+        "engineering/tests/unit/architecture/architecture-boundaries.test.ts"
+      ],
+      "command": "npm run test:focus -- engineering/tests/unit/architecture/architecture-boundaries.test.ts",
+      "conditions": [
+        "仓库依赖已安装"
+      ],
+      "limits": [
+        "静态规则只覆盖当前已编码的边界，不能代表整体架构设计健康。"
+      ],
+      "architectureRules": [
+        {
+          "title": "业务插件只通过公开合同访问其他模块，不能导入宿主或其他插件的内部实现。",
+          "path": "engineering/architecture/public-boundaries.json"
+        },
+        {
+          "title": "业务插件通过宿主 PluginDatabase 访问存储，禁止直接导入 pg。",
+          "path": "engineering/tests/unit/architecture/architecture-boundaries.test.ts"
+        },
+        {
+          "title": "模块之间的依赖不能形成环，检查包含类型引用、重导出和静态可解析的动态导入。",
+          "path": "engineering/architecture/source-boundaries.ts"
+        }
+      ]
+    },
+    {
+      "key": "fallback-policy",
+      "title": "异常处理与 Fallback",
+      "concernKey": "mod-eng-architecture",
+      "method": "static",
+      "scope": "Fallback 登记规则与既有异常行为回归。",
+      "paths": [
+        "engineering/tests/unit/architecture/fallback-policy.test.ts",
+        "engineering/tests/unit/architecture/fallback-behavior.test.ts"
+      ],
+      "command": "npm run test:fallback",
+      "conditions": [
+        "仓库依赖已安装"
+      ],
+      "limits": [
+        "健康标准仍散布在规范、登记表与脚本中，尚未整理成完整标准集。"
+      ],
+      "architectureRules": [
+        {
+          "title": "读取或执行失败要显式处理。普通缺省值与吞掉异常后改走其他实现分别检查。",
+          "path": "engineering/docs/fallback-policy.md"
+        },
+        {
+          "title": "保留的 Fallback 例外必须登记触发场景、理由和可执行的回归用例。",
+          "path": "engineering/architecture/fallback-exceptions.json"
+        },
+        {
+          "title": "回归用例验证已登记例外的实际行为。",
+          "path": "engineering/tests/unit/architecture/fallback-behavior.test.ts"
+        }
+      ]
+    }
+  ]
+}

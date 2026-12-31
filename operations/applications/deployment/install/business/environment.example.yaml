@@ -1,0 +1,40 @@
+instance: teams-test
+purpose: dev
+environment: test
+server:
+  ssh: teams-test.example.com
+bootstrap:
+  version: "1.0.1-test.42"
+deployment:
+  strategy: latest
+  scope: server
+database:
+  connection: ${PG_CONNECTION}
+  name: icode_teams_test
+access:
+  url: https://teams-test.example.com
+  certificate: /etc/letsencrypt/live/teams-test.example.com/fullchain.pem
+  privateKey: /etc/letsencrypt/live/teams-test.example.com/privkey.pem
+account:
+  admin:
+    username: admin
+    password: ${ADMIN_PASSWORD}
+artifacts:
+  registry: https://registry.teams.example.com/npm-v2/
+  token: ${REGISTRY_TOKEN}
+  # feeds:
+  #   - id: acme
+  #     repository: acme-org/icode-plugins
+  #     scope: teams-private-acme
+  #     sourceKind: third-party
+  #     prefix: acme-
+  #     registry: https://registry.acme.example/npm/
+  #     publicKeyFile: /opt/icode-teams/test-secrets/acme-pub.pem
+  #     tokenFile: /opt/icode-teams/test-secrets/acme-npm-token
+plugins:
+  disabled: []
+  config: {}
+  # secrets:
+  #   agent-adapter-icode:
+  #     chrysArchiveSigningKey: ${CHRYS_ARCHIVE_SIGNING_KEY}
+  #     chrysArchiveToken: ${CHRYS_ARCHIVE_SERVICE_TOKEN}

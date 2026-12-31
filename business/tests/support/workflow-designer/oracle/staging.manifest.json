@@ -1,0 +1,56 @@
+{
+  "description": "An async stage node followed by a sync render node",
+  "edges": [
+    {
+      "conditional": false,
+      "dst": "render",
+      "id": "stage->render",
+      "predicate": null,
+      "src": "stage",
+      "switch": null
+    }
+  ],
+  "nodes": [
+    {
+      "agent": null,
+      "callable": {
+        "arity": 1,
+        "async": true,
+        "name": "stage"
+      },
+      "id": "stage",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 2,
+        "async": false,
+        "name": "render"
+      },
+      "id": "render",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    }
+  ],
+  "outputs": [
+    "render"
+  ],
+  "schema_version": 1,
+  "start": "stage",
+  "title": "Staged Draft",
+  "warnings": []
+}

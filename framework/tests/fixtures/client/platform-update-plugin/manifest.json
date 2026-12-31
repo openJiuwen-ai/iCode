@@ -1,0 +1,18 @@
+{
+  "id": "test-platform-update",
+  "version": "0.0.0-test",
+  "hostApi": "2",
+  "uiApi": "2",
+  "business": "business.js",
+  "ui": "ui.js",
+  "contract": "contract.js",
+  "contributions": [
+    {
+      "id": "platform-update-page",
+      "slot": "page",
+      "title": "Platform update fixture",
+      "hostPage": "agent",
+      "region": "additional"
+    }
+  ]
+}

@@ -1,0 +1,477 @@
+{
+  "schemaVersion": 1,
+  "previousResource": {
+    "id": "agent-resources",
+    "version": "1.0.45",
+    "sourceCommit": "d6a95dd392a0cb76049197b3cfc3ddd68753cc7f",
+    "dependencies": [
+      {
+        "componentId": "agent-management",
+        "range": ">=2.0.20-0 <3.0.0-0",
+        "actions": [
+          "resource.list",
+          "skill.discovery",
+          "apply.targets",
+          "resource.preview",
+          "resource.apply",
+          "resource.unbind",
+          "resource.unapply",
+          "resource.unapply.plan"
+        ]
+      },
+      {
+        "componentId": "account-access",
+        "range": ">=1.4.8-0 <2.0.0-0"
+      },
+      {
+        "componentId": "mcp-market",
+        "range": ">=0.1.26-0 <1.0.0-0"
+      },
+      {
+        "componentId": "skill-market",
+        "range": ">=0.1.26-0 <1.0.0-0"
+      },
+      {
+        "componentId": "agent-resources-server",
+        "range": ">=1.0.39-0 <2.0.0-0",
+        "host": "service"
+      },
+      {
+        "componentId": "client-core",
+        "range": ">=1.0.52-0 <2.0.0-0",
+        "host": "core"
+      }
+    ]
+  },
+  "providers": [
+    {
+      "id": "agent-management",
+      "version": "2.0.24",
+      "sourceCommit": "d6a95dd392a0cb76049197b3cfc3ddd68753cc7f",
+      "pluginScope": {
+        "layer": "business",
+        "id": "agent-management"
+      },
+      "dependencies": [
+        {
+          "componentId": "agent-adapter-icode",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-codex",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-opencode",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-pi",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-dsh",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-claude-code",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-gemini",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-agy",
+          "range": ">=1.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-execution",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "client-core",
+          "range": ">=1.0.27-0 <2.0.0-0",
+          "host": "core"
+        }
+      ],
+      "peerActions": [
+        "resource.list",
+        "skill.discovery",
+        "apply.targets",
+        "resource.preview",
+        "resource.apply",
+        "resource.unbind",
+        "resource.unapply",
+        "resource.unapply.plan",
+        "work.instances",
+        "work.defaults",
+        "work.prepare",
+        "work.start",
+        "work.abandon",
+        "work.get",
+        "work.reconcile",
+        "work.association",
+        "work.session.report",
+        "work.session.list",
+        "work.session.resume",
+        "context.prepare",
+        "context.load",
+        "context.get",
+        "context.link",
+        "work.native.list",
+        "work.native.resume",
+        "work.native.configuration",
+        "work.native.directory",
+        "work.native.return",
+        "work.history",
+        "work.preview",
+        "session.import.capabilities",
+        "session.import.prepare",
+        "session.import.load",
+        "session.import.get",
+        "session.import.open",
+        "session.import.baseline.open",
+        "session.import.baseline.read",
+        "session.import.baseline.close",
+        "session.snapshot.inspect",
+        "session.snapshot.verify",
+        "session.snapshot.read-messages",
+        "session.snapshot.extract",
+        "session.capture.sources",
+        "session.capture.list",
+        "session.export.capabilities",
+        "session.export.open",
+        "session.export.read",
+        "session.export.close"
+      ]
+    },
+    {
+      "id": "agent-management",
+      "version": "2.0.25",
+      "sourceCommit": "447f8c3001bcf1b306fb3091f525a5787a7f93b5",
+      "pluginScope": {
+        "layer": "business",
+        "id": "agent-management"
+      },
+      "dependencies": [
+        {
+          "componentId": "agent-adapter-icode",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-codex",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-opencode",
+          "range": ">=2.0.3-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-pi",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-dsh",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-claude-code",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-gemini",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-adapter-agy",
+          "range": ">=1.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "agent-execution",
+          "range": ">=2.0.0-0 <3.0.0-0"
+        },
+        {
+          "componentId": "client-core",
+          "range": ">=1.0.27-0 <2.0.0-0",
+          "host": "core"
+        }
+      ],
+      "peerActions": [
+        "resource.list",
+        "resource.mcp.reconcile",
+        "resource.mcp.abandon",
+        "skill.discovery",
+        "apply.targets",
+        "resource.preview",
+        "resource.apply",
+        "resource.unbind",
+        "resource.unapply",
+        "resource.unapply.plan",
+        "work.instances",
+        "work.defaults",
+        "work.prepare",
+        "work.start",
+        "work.abandon",
+        "work.get",
+        "work.reconcile",
+        "work.association",
+        "work.session.report",
+        "work.session.list",
+        "work.session.resume",
+        "context.prepare",
+        "context.load",
+        "context.get",
+        "context.link",
+        "work.native.list",
+        "work.native.resume",
+        "work.native.configuration",
+        "work.native.directory",
+        "work.native.return",
+        "work.history",
+        "work.preview",
+        "session.import.capabilities",
+        "session.import.prepare",
+        "session.import.load",
+        "session.import.get",
+        "session.import.open",
+        "session.import.baseline.open",
+        "session.import.baseline.read",
+        "session.import.baseline.close",
+        "session.snapshot.inspect",
+        "session.snapshot.verify",
+        "session.snapshot.read-messages",
+        "session.snapshot.extract",
+        "session.capture.sources",
+        "session.capture.list",
+        "session.export.capabilities",
+        "session.export.open",
+        "session.export.read",
+        "session.export.close"
+      ]
+    },
+    {
+      "id": "agent-management",
+      "version": "2.0.33",
+      "sourceCommit": "f27c2d8ddbb6db50de3c010675940272578a7622",
+      "pluginScope": {
+        "layer": "business",
+        "id": "agent-management"
+      },
+      "dependencies": [
+        {
+          "componentId": "agent-adapter-icode",
+          "range": ">=2.0.13-0 <3.0.0-0",
+          "activation": "on-demand"
+        },
+        {
+          "componentId": "agent-adapter-codex",
+          "range": ">=2.0.12-0 <3.0.0-0",
+          "activation": "on-demand"
+        },
+        {
+          "componentId": "agent-adapter-opencode",
+          "range": ">=2.0.0-0 <3.0.0-0",
+          "activation": "on-demand"
+        },
+        {
+          "componentId": "agent-adapter-pi",
+          "range": ">=2.0.0-0 <3.0.0-0",
+          "activation": "on-demand"
+        },
+        {
+          "componentId": "agent-adapter-dsh",
+          "range": ">=2.0.0-0 <3.0.0-0",
+          "activation": "on-demand"
+        },
+        {
+          "componentId": "agent-adapter-claude-code",
+          "range": ">=2.0.10-0 <3.0.0-0",
+          "activation": "on-demand"
+        },
+        {
+          "componentId": "agent-adapter-gemini",
+          "range": ">=2.0.0-0 <3.0.0-0",
+          "activation": "on-demand"
+        },
+        {
+          "componentId": "agent-adapter-agy",
+          "range": ">=1.0.0-0 <3.0.0-0",
+          "activation": "on-demand"
+        },
+        {
+          "componentId": "agent-execution",
+          "range": ">=2.0.0-0 <3.0.0-0",
+          "activation": "on-demand"
+        },
+        {
+          "componentId": "client-core",
+          "range": ">=1.0.27-0 <2.0.0-0",
+          "host": "core"
+        }
+      ],
+      "peerActions": [
+        "resource.list",
+        "skill.discovery",
+        "apply.targets",
+        "resource.preview",
+        "resource.apply",
+        "resource.unbind",
+        "resource.unapply",
+        "resource.unapply.plan",
+        "work.instances",
+        "work.analysis.models",
+        "work.analysis.run",
+        "work.defaults",
+        "work.prepare",
+        "work.start",
+        "work.abandon",
+        "work.get",
+        "work.reconcile",
+        "work.association",
+        "work.session.report",
+        "work.session.list",
+        "work.session.resume",
+        "context.prepare",
+        "context.load",
+        "context.get",
+        "context.link",
+        "work.native.list",
+        "work.native.resume",
+        "work.native.configuration",
+        "work.native.directory",
+        "work.native.return",
+        "work.history",
+        "work.preview",
+        "session.import.capabilities",
+        "session.import.prepare",
+        "session.import.load",
+        "session.import.get",
+        "session.import.open",
+        "session.import.baseline.open",
+        "session.import.baseline.read",
+        "session.import.baseline.close",
+        "session.snapshot.inspect",
+        "session.snapshot.verify",
+        "session.snapshot.read-messages",
+        "session.snapshot.extract",
+        "session.capture.sources",
+        "session.capture.list",
+        "session.export.capabilities",
+        "session.export.open",
+        "session.export.read",
+        "session.export.close"
+      ]
+    }
+  ],
+  "releaseProfiles": [
+    {
+      "name": "previous-main",
+      "sourceCommit": "a67a4c39db7438c152a8ac65a6d6c93c97f33433",
+      "versions": {
+        "client-core": "1.0.70",
+        "agent-resources-server": "1.0.42",
+        "agent-management": "2.0.24",
+        "agent-adapter-icode": "2.0.4",
+        "agent-adapter-codex": "2.0.3",
+        "agent-adapter-opencode": "2.0.3"
+      }
+    },
+    {
+      "name": "mcp-candidate",
+      "sourceCommit": "447f8c3001bcf1b306fb3091f525a5787a7f93b5",
+      "versions": {
+        "client-core": "1.0.72",
+        "agent-resources-server": "1.0.43",
+        "agent-management": "2.0.25",
+        "agent-adapter-icode": "2.0.6",
+        "agent-adapter-codex": "2.0.5",
+        "agent-adapter-opencode": "2.0.5"
+      }
+    },
+    {
+      "name": "before-filesystem-reference-proof",
+      "sourceCommit": "ee931e9ae5ddb29dc54c5c25261fadc8e046f294",
+      "versions": {
+        "client-core": "1.0.72",
+        "agent-resources-server": "1.0.43",
+        "agent-management": "2.0.25",
+        "agent-adapter-icode": "2.0.6",
+        "agent-adapter-codex": "2.0.5",
+        "agent-adapter-opencode": "2.0.5",
+        "agent-adapter-dsh": "2.0.4",
+        "agent-adapter-claude-code": "2.0.3",
+        "agent-adapter-gemini": "2.0.3"
+      }
+    },
+    {
+      "name": "main-before-mcp-programs",
+      "sourceCommit": "f27c2d8ddbb6db50de3c010675940272578a7622",
+      "versions": {
+        "client-core": "1.0.78",
+        "agent-resources-server": "1.0.48",
+        "agent-management": "2.0.33",
+        "agent-adapter-icode": "2.0.13",
+        "agent-adapter-codex": "2.0.12",
+        "agent-adapter-opencode": "2.0.11",
+        "agent-adapter-dsh": "2.0.9",
+        "agent-adapter-claude-code": "2.0.10",
+        "agent-adapter-gemini": "2.0.9"
+      }
+    }
+  ],
+  "preMcpResource": {
+    "id": "agent-resources",
+    "version": "1.0.53",
+    "sourceCommit": "f27c2d8ddbb6db50de3c010675940272578a7622",
+    "pluginScope": {
+      "layer": "business",
+      "id": "agent-resources"
+    },
+    "dependencies": [
+      {
+        "componentId": "agent-management",
+        "range": ">=2.0.20-0 <3.0.0-0",
+        "actions": [
+          "resource.list",
+          "skill.discovery",
+          "apply.targets",
+          "resource.preview",
+          "resource.apply",
+          "resource.unbind",
+          "resource.unapply",
+          "resource.unapply.plan"
+        ],
+        "activation": "on-demand"
+      },
+      {
+        "componentId": "account-access",
+        "range": ">=1.4.8-0 <2.0.0-0"
+      },
+      {
+        "componentId": "mcp-market",
+        "range": ">=0.1.26-0 <1.0.0-0",
+        "activation": "on-demand"
+      },
+      {
+        "componentId": "skill-market",
+        "range": ">=0.1.26-0 <1.0.0-0",
+        "activation": "on-demand"
+      },
+      {
+        "componentId": "agent-resources-server",
+        "range": ">=1.0.39-0 <2.0.0-0",
+        "host": "service"
+      },
+      {
+        "componentId": "client-core",
+        "range": ">=1.0.52-0 <2.0.0-0",
+        "host": "core"
+      }
+    ],
+    "dispatchActions": [
+      "skill.prepare",
+      "builtin.obtain"
+    ]
+  }
+}

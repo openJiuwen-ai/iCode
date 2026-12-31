@@ -1,0 +1,135 @@
+{
+  "id": "agent-management",
+  "client": {
+    "startup": "optional",
+    "id": "agent-management",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "uiApi": "8",
+    "uiExtensions": {
+      "provides": [],
+      "consumes": []
+    },
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "contributions": [
+      {
+        "id": "agent-setup",
+        "slot": "region",
+        "target": "agent.setup",
+        "title": "准备 Agent"
+      },
+      {
+        "id": "agent-management-page",
+        "slot": "page",
+        "title": "Agent 管理",
+        "hostPage": "agent"
+      }
+    ],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "agents"
+      ]
+    },
+    "pluginScope": {
+      "layer": "platform",
+      "id": "agent-management"
+    },
+    "extensions": {
+      "defines": [
+        {
+          "point": "agent.adapter",
+          "version": 1
+        }
+      ]
+    },
+    "dependencies": [
+      {
+        "componentId": "agent-execution",
+        "range": ">=2.0.0-0 <3.0.0-0",
+        "activation": "on-demand"
+      },
+      {
+        "componentId": "client-core",
+        "range": ">=1.0.27-0 <2.0.0-0",
+        "host": "core"
+      }
+    ],
+    "peerActions": [
+      "adapter.list",
+      "engine.locate",
+      "resource.list",
+      "resource.mcp.capability",
+      "resource.mcp.reconcile",
+      "resource.mcp.abandon",
+      "skill.discovery",
+      "skill.discovery.locations",
+      "resource.skill.capability",
+      "apply.targets",
+      "resource.preview",
+      "resource.apply",
+      "resource.unbind",
+      "resource.unapply",
+      "resource.unapply.plan",
+      "work.instances",
+      "work.analysis.models",
+      "work.analysis.run",
+      "work.defaults",
+      "work.prepare",
+      "work.start",
+      "work.abandon",
+      "work.get",
+      "work.reconcile",
+      "work.association",
+      "work.session.report",
+      "work.session.list",
+      "work.session.resume",
+      "context.prepare",
+      "context.load",
+      "context.get",
+      "context.link",
+      "work.native.list",
+      "work.native.resume",
+      "work.native.configuration",
+      "work.native.directory",
+      "work.native.return",
+      "work.history",
+      "work.preview",
+      "session.import.capabilities",
+      "session.import.prepare",
+      "session.import.load",
+      "session.import.get",
+      "session.import.open",
+      "session.import.baseline.open",
+      "session.import.baseline.read",
+      "session.import.baseline.close",
+      "session.snapshot.inspect",
+      "session.snapshot.verify",
+      "session.snapshot.read-messages",
+      "session.snapshot.extract",
+      "session.capture.sources",
+      "session.capture.list",
+      "session.capture.text",
+      "session.current.env-keys",
+      "session.current.resolve",
+      "session.export.capabilities",
+      "session.export.open",
+      "session.export.read",
+      "session.export.close"
+    ],
+    "capabilities": [
+      "resource-library-v4",
+      "skill-source-v2",
+      "mcp-unapply-v2"
+    ],
+    "hostDispatch": true,
+    "dispatchActions": [
+      "work.start",
+      "work.reconcile",
+      "context.load",
+      "work.native.return"
+    ]
+  }
+}

@@ -1,0 +1,139 @@
+iCode Teams
+Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+iCode Teams is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Part 1. Third-party code incorporated into iCode Teams source
+
+The SVG fragments in framework/client/ui/src/contracts/ui-icons.ts are
+distributed under the following upstream licenses. The references below
+identify the matching source drawings in the lucide-static npm releases.
+Their SVG wrappers are supplied by iCode Teams.
+
+Lucide 0.376.0  https://github.com/lucide-icons/lucide/tree/0.376.0/icons
+activity, arrow-right, bot, box, building-2, calendar, check, chevron-down,
+chevron-right, clock, copy, cpu, download, ellipsis, folder, folder-git-2,
+folder-open, git-branch, info, layers, layout-grid, list, lock, monitor, moon,
+package, play, plug, plus, puzzle, refresh-cw, search, settings-2,
+sliders-horizontal, sun, trash-2, users, webhook, workflow, wrench, x.
+
+Lucide 0.468.0  https://github.com/lucide-icons/lucide/tree/0.468.0/icons
+store, pencil (second path omitted), sparkles (last two paths omitted).
+
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+Portions derived from Feather  https://github.com/feathericons/feather/tree/v4.29.2
+
+The MIT License (MIT)
+
+Copyright (c) 2013-2023 Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Part 2. Third-party software distributed with iCode Teams
+
+Third-party components retain their original licenses. Each standalone
+JavaScript entry carries the applicable notices after the program. The
+SDK and plugin CLI provide LICENSE and NOTICE files. The registry bundle
+has its own LICENSE and NOTICE. The following entries identify the main
+distribution paths. The notices in each artifact include the terms for
+the specific versions shipped with that artifact.
+
+Archive handling, package publishing and downloads
+
+  tar-stream 3.2.0 (MIT)
+    Copyright (c) 2014 Mathias Buus
+    https://github.com/mafintosh/tar-stream
+  undici 6.29.2 (MIT)
+    Copyright (c) Matteo Collina and Undici contributors
+    https://github.com/nodejs/undici
+
+  The registry also ships minimatch and @isaacs/nonrecursive-glob-match
+  under the Blue Oak Model License. See its NOTICE for exact versions.
+  https://blueoakcouncil.org/license/1.0.0
+
+Additional notices for build tools and bundled npm distributions
+
+  SPDX exception identifiers from spdx-exceptions 2.5.0 (CC-BY-3.0)
+    Copyright © 2010-2015 Linux Foundation and its Contributors.
+    https://spdx.org/licenses/exceptions-index.html
+    https://creativecommons.org/licenses/by/3.0/
+  SPDX license identifiers from spdx-license-ids 3.0.23 (CC0-1.0)
+    Shinnosuke Watanabe
+    https://github.com/jslicense/spdx-license-ids
+    https://creativecommons.org/publicdomain/zero/1.0/
+
+Client package installer and native helpers
+
+  Acorn 8.18.0 (MIT)
+    Copyright (C) 2012-2022 by various contributors
+    https://github.com/acornjs/acorn
+    The notices in core/index.js include the license texts and inventory
+    of bundled dependencies for the marketplace installer.
+
+  Go 1.27.1 runtime and standard library (BSD-3-Clause)
+    Copyright 2009 The Go Authors.
+    https://github.com/golang/go/tree/go1.27.1
+    The notices in core/index.js and deploy/client-install.js cover
+    the native helpers distributed with the respective components.
+
+Plugin registry
+
+  Verdaccio 6.10.3 (MIT)
+    Copyright (c) 2023 Verdaccio contributors
+    https://github.com/verdaccio/verdaccio
+  @verdaccio/core 8.4.3 (MIT)
+    Copyright (c) 2025 Verdaccio contributors
+    The unmodified core resolves its package permission matcher through
+    @icode-teams/verdaccio-matcher 1.0.0 (Apache-2.0), shipped as source
+    in engineering/release/registry/matcher.
+  picomatch 4.0.5 (MIT)
+    Copyright (c) 2017-present, Jon Schlinkert.
+    https://github.com/micromatch/picomatch
+  @verdaccio/local-storage-legacy 11.4.3 (MIT)
+    Copyright (c) 2019 Verdaccio
+  verdaccio-htpasswd 13.1.3-icode.1 (MIT)
+    Copyright (c) 2025 Verdaccio contributors
+    Local adaptation of verdaccio-htpasswd 13.1.3 by iCode Teams.
+    See engineering/release/registry/htpasswd/NOTICE and LICENSE.
+
+Supplemental license sources
+
+  @ant-design/icons-svg 4.6.0 (MIT)
+    https://github.com/ant-design/ant-design-icons/blob/7f2516ac91226d2b41f93b35cb5197c8d94f7189/LICENSE
+  @sigstore/verify 3.1.1 (Apache-2.0)
+    https://github.com/sigstore/sigstore-js/blob/c1dc7d4778a450787fc72b083f2490ad02b714c6/LICENSE
+  @npmcli/agent 4.0.2 (ISC)
+    GitHub Inc. (package author)
+    https://github.com/npm/agent/tree/db7852869c74ceb8985d7c36b291a2e7a866741c
+    https://www.isc.org/licenses/

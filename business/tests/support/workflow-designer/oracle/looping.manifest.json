@@ -1,0 +1,161 @@
+{
+  "description": "Revise a draft in a bounded loop until it is long enough",
+  "edges": [
+    {
+      "conditional": false,
+      "dst": "work",
+      "id": "start_round->work",
+      "predicate": null,
+      "src": "start_round",
+      "switch": null
+    },
+    {
+      "conditional": true,
+      "dst": "finish",
+      "id": "work->finish",
+      "predicate": "is_ready",
+      "src": "work",
+      "switch": null
+    },
+    {
+      "conditional": false,
+      "dst": "refine",
+      "id": "prepare->refine",
+      "predicate": null,
+      "src": "prepare",
+      "switch": null
+    },
+    {
+      "conditional": false,
+      "dst": "render",
+      "id": "refine->render",
+      "predicate": null,
+      "src": "refine",
+      "switch": null
+    }
+  ],
+  "nodes": [
+    {
+      "agent": null,
+      "callable": {
+        "arity": 1,
+        "async": false,
+        "name": "prepare"
+      },
+      "id": "prepare",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 2,
+        "async": false,
+        "name": "start_round"
+      },
+      "id": "start_round",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": "refine",
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 2,
+        "async": false,
+        "name": "work"
+      },
+      "id": "work",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": "refine",
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 1,
+        "async": false,
+        "name": "finish"
+      },
+      "id": "finish",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": "refine",
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    },
+    {
+      "agent": null,
+      "callable": null,
+      "id": "refine",
+      "kind": "loop",
+      "loop": {
+        "body": [
+          "start_round",
+          "work",
+          "finish"
+        ],
+        "entry": "start_round",
+        "exit": "finish",
+        "max_iterations": 3,
+        "on_exhausted": "fail",
+        "until": "is_finished"
+      },
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": null
+    },
+    {
+      "agent": null,
+      "callable": {
+        "arity": 1,
+        "async": false,
+        "name": "render"
+      },
+      "id": "render",
+      "kind": "python",
+      "loop": null,
+      "parent_loop": null,
+      "retry": {
+        "backoff": 0.0,
+        "max_attempts": 1
+      },
+      "timeout": 300.0
+    }
+  ],
+  "outputs": [
+    "render"
+  ],
+  "schema_version": 1,
+  "start": "prepare",
+  "title": "Draft Reviser",
+  "warnings": [
+    {
+      "code": "loop_exit_all_conditional",
+      "message": "loop 'refine' exit 'finish' only has conditional in-edges; an iteration with no exit value fails the run with loop_no_value.",
+      "node_id": "refine"
+    }
+  ]
+}

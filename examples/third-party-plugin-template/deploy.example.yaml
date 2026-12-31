@@ -1,0 +1,48 @@
+instance: staging-acme
+environment: test
+server:
+  ssh: teams-staging-host
+bootstrap:
+  version: 1.0.0-test.1
+deployment:
+  strategy: latest
+  scope: server
+access:
+  url: https://teams.acme.example
+  certificate: /etc/ssl/teams.crt
+  privateKey: /etc/ssl/teams.key
+account:
+  admin:
+    username: admin
+    password: ${ADMIN_PASSWORD}
+database:
+  connection: ${ICODE_DB_URL}
+  name: icode_teams
+
+artifacts:
+  registry: https://registry.example.com
+  token: ${NPM_TOKEN}
+  feeds:
+    - id: acme-internal
+      repository: acme-org/acme-connector
+      sourceKind: third-party
+      prefix: acme-
+      scope: teams-private-acme
+      registry: https://npm.acme.internal
+      publicKeyFile: /private/keys/acme.pub
+      promotionPublicKeyFile: /private/keys/acme-promo.pub
+      tokenFile: /private/tokens/acme.tok
+
+plugins:
+  disabled:
+    - project-testing
+    - environment-management
+  config:
+    acme-connector:
+      defaultInstance: https://forge.acme.example/api/v1
+      allowedHosts: forge.acme.example
+  secrets:
+    acme-connector:
+      tokenKey: ${ACME_TOKEN_KEY}
+      apiToken: ${ACME_API_TOKEN}
+      webhookSecret: ${ACME_WEBHOOK_SECRET}

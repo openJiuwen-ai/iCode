@@ -1,0 +1,136 @@
+groups:
+  - name: icode-teams
+    rules:
+      - alert: IcodeControlTargetDown
+        expr: up{job="icode-control"} == 0 or absent(up{job="icode-control"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Control metrics target is unavailable.
+      - alert: IcodeTelemetryDropped
+        expr: increase(icode_telemetry_dropped_records_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Telemetry records are dropped before delivery.
+      - alert: IcodeTelemetryExportFailures
+        expr: increase(icode_telemetry_failed_exports_total[10m]) > 0 or increase(icode_telemetry_timed_out_exports_total[10m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Telemetry export batches fail or time out.
+      - alert: IcodeObservationEvidenceGap
+        expr: icode_observation_evidence_gap == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Observation storage reports an evidence gap.
+      - alert: IcodeObservationDroppedOrFailed
+        expr: increase(icode_observation_dropped_records_total[10m]) > 0 or increase(icode_observation_save_failures_total[10m]) > 0 or increase(icode_observation_archive_flush_failures_total[10m]) > 0 or increase(icode_observation_archive_read_failures_total[10m]) > 0 or increase(icode_observation_archive_dropped_records_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Observation records are dropped or fail to persist.
+      - alert: IcodeQueryRejected
+        expr: increase(icode_query_rejected_total[10m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Observation queries are rejected by budget or busy limits.
+      - alert: IcodeMetricsCardinalityDropped
+        expr: increase(icode_metrics_series_dropped_total[15m]) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Metric series are rejected by cardinality limits.
+      - alert: IcodeServerNodeMetricsStale
+        expr: max by (component) (icode_node_metrics_age_seconds{component="teams-business-host",node="server"} >= 180 or absent(icode_node_up{component="teams-business-host",node="server"})) and on() (up{job="icode-control"} == 1)
+        for: 4m
+        labels:
+          severity: warning
+        annotations:
+          summary: Business Host metrics are stale or absent.
+      - alert: IcodeNodePushFailures
+        expr: increase(icode_node_metrics_push_failures_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Nodes fail to push metrics to Control.
+      - alert: IcodeControlMemoryHigh
+        expr: icode_process_resident_memory_bytes > 0.85 * __ICODE_CONTROL_MEMORY_LIMIT_BYTES__
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Control resident memory approaches its container limit.
+      - alert: IcodeControlHttp5xxRateHigh
+        expr: (sum(rate(icode_http_requests_total{outcome="5xx"}[5m])) / sum(rate(icode_http_requests_total[5m]))) > 0.05 and sum(increase(icode_http_requests_total[5m])) >= 20
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Control HTTP 5xx error rate exceeds 5% over 5m.
+      - alert: IcodeControlHttpLatencyHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(icode_http_request_duration_seconds_bucket[5m]))) > 1 and sum(increase(icode_http_request_duration_seconds_bucket{le="+Inf"}[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Control HTTP request P95 latency exceeds 1s.
+      - alert: IcodeControlEventLoopDelayHigh
+        expr: icode_process_event_loop_delay_p99_seconds > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Control event loop delay p99 exceeds 100ms.
+      - alert: IcodeHistoryProjectionUnavailable
+        expr: icode_history_projection_available == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Control feature history projection is unavailable.
+      - alert: IcodeHistoryProjectionGaps
+        expr: icode_history_projection_gaps > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Control feature history projection reports persistent gaps.
+      - alert: IcodePluginDatabaseConnectionsWaiting
+        expr: icode_node_plugin_database_connections{state="waiting"} > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Business Host plugin database connections are waiting for pool capacity.
+      - alert: IcodePluginDatabaseSlotRejections
+        expr: increase(icode_node_plugin_database_slot_rejections_total[10m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: Business Host plugin database rejects queries due to concurrency slot exhaustion.
+      - alert: IcodePluginDatabaseQueryErrors
+        expr: increase(icode_node_plugin_database_query_errors_total[10m]) >= 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Business Host plugin database reports elevated query errors.
+      - alert: IcodePluginDatabaseSlowQueries
+        expr: increase(icode_node_plugin_database_slow_queries_total[10m]) >= 5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Business Host plugin database reports sustained slow queries.

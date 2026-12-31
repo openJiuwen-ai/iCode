@@ -1,0 +1,68 @@
+{
+  "version": 1,
+  "intents": [
+    {
+      "id": "collaboration.task-identity",
+      "title": "任务身份跨会话、跨设备保持稳定",
+      "scope": { "level": "project" },
+      "dimension": "运行",
+      "scenario": "全部场景",
+      "decision": "任务身份不能随底层 Agent 进程重启而重建。",
+      "rationale": "协同工作域要求跨会话与跨设备接续同一个任务，任务身份不绑定单个底层进程。",
+      "verification": "记录任务标识，分别在重启 Agent、重开会话和更换设备后恢复，核对标识与任务进展。",
+      "status": "accepted",
+      "rule": { "kind": "manual" }
+    },
+    {
+      "id": "collaboration.startup",
+      "title": "协作服务启动不搬迁旧数据",
+      "scope": { "level": "project" },
+      "dimension": "运行",
+      "scenario": "服务启动",
+      "refines": "base.migration",
+      "decision": "启动时允许首次建库建表和结构校验。旧数据转换、改表和删表归运维升级流程。",
+      "rationale": "沿用项目的数据库迁移决策，避免服务重启触发业务数据变更。",
+      "verification": "沿服务启动入口检查数据库写入路径，区分首次建表与已有数据迁移，并验证旧库升级和重复启动。",
+      "status": "accepted",
+      "rule": { "kind": "principle", "principle": "migration" }
+    },
+    {
+      "id": "tasks.restart",
+      "title": "重启后继续使用原任务标识",
+      "scope": { "level": "module", "target": "business/domain/team-collaboration" },
+      "dimension": "运行",
+      "scenario": "服务启动",
+      "refines": "collaboration.task-identity",
+      "decision": "任务协作模块恢复任务时保留原任务标识，不能按新 Agent 进程重新创建任务。",
+      "rationale": "业务蓝图将统一任务内核交给 mod-team-collaboration，任务生命周期独立于进程生命周期。",
+      "verification": "在测试环境用同一未完成任务重启两次，核对任务标识和记录数量。",
+      "status": "accepted",
+      "rule": { "kind": "manual" }
+    },
+    {
+      "id": "projects.upstream",
+      "title": "项目管理不能反向依赖 Agent 管理",
+      "scope": { "level": "module", "target": "business/foundation/project-management" },
+      "dimension": "结构",
+      "scenario": "全部场景",
+      "decision": "项目管理保持上游轻核定位，不反向依赖其他垂直业务域。此项检查覆盖 Agent 管理模块。",
+      "rationale": "业务蓝图 area-collaboration 已约束项目管理的依赖方向，避免基础项目能力和下游业务互相依赖。",
+      "verification": "检查项目管理指向 Agent 管理的源码导入和组件依赖声明。其他垂直领域仍需分别核实。",
+      "status": "accepted",
+      "rule": { "kind": "forbid-dependency", "target": "business/foundation/agent-management" }
+    },
+    {
+      "id": "workflow.upload",
+      "title": "协作流试运行上传需要哪些上限",
+      "scope": { "level": "module", "target": "business/domain/collaboration-workflow" },
+      "dimension": "运行",
+      "scenario": "文件上传",
+      "refines": "base.bounds",
+      "decision": "建议由协作流业务同时明确文件数、单文件大小和请求总量的上限及超限行为。",
+      "rationale": "界面已有部分限制。是否足以覆盖服务端实际占用还需由业务确认。",
+      "verification": "分别验证绕过界面的直接请求、单文件超限和多文件总量超限。",
+      "status": "draft",
+      "rule": { "kind": "principle", "principle": "bounds" }
+    }
+  ]
+}

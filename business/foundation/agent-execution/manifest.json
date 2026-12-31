@@ -1,0 +1,62 @@
+{
+  "id": "agent-execution",
+  "client": {
+    "startup": "optional",
+    "id": "agent-execution",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "uiApi": "3",
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "contributions": [],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "agents"
+      ]
+    },
+    "pluginScope": {
+      "layer": "platform",
+      "id": "agent-management"
+    },
+    "extensions": {
+      "consumes": [
+        {
+          "point": "agent.adapter",
+          "version": 1
+        }
+      ]
+    },
+    "dependencies": [
+      {
+        "componentId": "account-access",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "actions": [
+          "content.download",
+          "content.release",
+          "request-identity"
+        ]
+      },
+      {
+        "componentId": "hook-management",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "actions": [
+          "hooks.list",
+          "hooks.remove"
+        ],
+        "activation": "on-demand"
+      },
+      {
+        "componentId": "client-core",
+        "range": ">=1.0.25-0 <2.0.0-0",
+        "host": "core"
+      }
+    ],
+    "hostDispatch": true,
+    "peerActions": [
+      "work.invocation.rebuild",
+      "session.import.baseline.dispatch"
+    ]
+  }
+}

@@ -1,0 +1,91 @@
+{
+  "id": "data-access",
+  "client": {
+    "startup": "optional",
+    "id": "data-access",
+    "version": "0.0.0-dev",
+    "hostApi": "4",
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "data-access"
+      ]
+    },
+    "uiApi": "7",
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "contributions": [
+      {
+        "id": "data-access-page",
+        "slot": "page",
+        "title": "数据开放",
+        "groupId": "shared",
+        "navigation": "hidden"
+      },
+      {
+        "id": "data-access-settings",
+        "slot": "settings",
+        "title": "数据开放设置"
+      }
+    ],
+    "pluginScope": {
+      "layer": "business",
+      "id": "data-access"
+    },
+    "dependencies": [
+      {
+        "componentId": "account-access",
+        "range": ">=1.0.0-0 <2.0.0-0"
+      },
+      {
+        "componentId": "data-access-server",
+        "range": ">=0.3.0-0 <1.0.0-0",
+        "host": "service"
+      }
+    ]
+  },
+  "service": {
+    "componentId": "data-access-server",
+    "featureId": "data-access",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v2",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "business",
+      "id": "data-access"
+    },
+    "environment": {
+      "ICODE_DATA_ACCESS_DP_SERVER_URL": "data-platform-server 受信入口 URL 的显式覆盖口（http(s)://…/components/data-platform-server/call，非标准拓扑才需要）：未设置时零配置缺省链生效——回环自连所在 Service 受信入口 http://127.0.0.1:${ICODE_BUSINESS_PORT:-45840}/components/data-platform-server/call；显式设置了非 http(s) 值拒绝启动",
+      "ICODE_DATA_ACCESS_DP_CALL_TOKEN": "受信入口服务凭据（Bearer）的显式覆盖口：未设置时零配置缺省取全局服务凭据 ICODE_BUSINESS_CALL_TOKEN（部署栈必备键）；两个来源都缺失拒绝启动、报错不含凭据值",
+      "ICODE_DATA_ACCESS_SYNC_INTERVAL_MS": "同步 Worker 轮询间隔毫秒（默认 60000，正整数）",
+      "ICODE_DATA_ACCESS_PROJECTION_ENABLED": "投影 Worker 开关（默认 true，仅接受 true/false）",
+      "ICODE_DATA_ACCESS_PROJECTION_INTERVAL_MS": "投影 Worker 轮询间隔毫秒（默认 5000，正整数）",
+      "ICODE_DATA_ACCESS_ENRICH_INTERVAL_MS": "富化 Worker 轮询间隔毫秒（默认 60000，正整数）",
+      "ICODE_DATA_ACCESS_ENRICH_TICK_ROW_BUDGET": "富化单轮行数预算（默认 100，正整数）：达到即停、剩余 pending 下轮从游标处继续",
+      "ICODE_DATA_ACCESS_RATE_LIMIT_PER_MIN": "消费面限流每主体每分钟次数（默认 120，正整数）",
+      "ICODE_DATA_ACCESS_INTERNAL_CALLERS": "内部会话数据接口（internal.session-data.*，docs/specs/data-platform/08-internal-session-data-api.md）的调用方 allowlist：逗号分隔的服务端组件 id（如 my-report-server,my-stats-server）。宿主解析的 peer caller 不在列表内一律 403；空/未配置 = 全拒绝（fail-closed）"
+    },
+    "dependencies": [
+      {
+        "componentId": "team-groups-server",
+        "range": ">=1.3.0-0 <3.0.0-0",
+        "initializationActions": []
+      },
+      {
+        "componentId": "account-access-server",
+        "range": ">=1.0.0-0 <5.0.0-0"
+      }
+    ],
+    "peerActions": [
+      "internal.session-data.index",
+      "internal.session-data.content",
+      "internal.session-data.events",
+      "internal.session-data.events.content"
+    ],
+    "database": {
+      "schema": "data_access"
+    }
+  }
+}

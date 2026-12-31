@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily iCode Archive off-host backup while GC is in preview
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=icode-archive-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+{
+  "id": "sample-miniapp-status",
+  "name": "MiniApp 状态页",
+  "version": "1.0.0",
+  "publisher": "iCode Teams Demo",
+  "type": "miniapp",
+  "hostApi": "3",
+  "entry": "index.html",
+  "permissions": ["client.state.read", "navigation.open"],
+  "contributions": {
+    "pages": [{ "id": "sample-miniapp", "title": "MiniApp 状态", "path": "index.html" }]
+  }
+}

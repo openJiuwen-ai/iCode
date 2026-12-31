@@ -1,0 +1,15 @@
+[Unit]
+Description=iCode Teams %i Server Platform Updater
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+WorkingDirectory=/opt/icode-teams/%i
+EnvironmentFile=/opt/icode-teams/%i/stack.env
+ExecStart=/usr/bin/node /opt/icode-teams/%i/current/server-updater.js
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

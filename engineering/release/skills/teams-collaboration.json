@@ -1,0 +1,30 @@
+{
+  "componentId": "skill-teams-collaboration",
+  "hostApi": "skill-v1",
+  "name": "teams-collaboration",
+  "dependencies": [
+    {
+      "componentId": "client-cli",
+      "range": ">=1.0.17-0 <2.0.0-0",
+      "host": "core"
+    },
+    {
+      "componentId": "client-core",
+      "range": ">=1.0.25-0 <2.0.0-0",
+      "host": "core"
+    }
+  ],
+  "buildInputs": [
+    "engineering/release/build/builtin-skills.ts",
+    "engineering/release/build/targets/builtin-skills.ts",
+    "engineering/release/skills/teams-collaboration.json"
+  ],
+  "sourceRoots": [
+    ".agents/skills/teams-collaboration/"
+  ],
+  "guidanceConsumers": [],
+  "supersedes": [
+    "skill-requirement-discussion",
+    "skill-team-collaboration-release-tracking"
+  ]
+}

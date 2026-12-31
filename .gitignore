@@ -1,0 +1,43 @@
+# Dependencies
+node_modules/
+__pycache__/
+*.pyc
+
+# Build and test output
+dist/
+coverage/
+*.log
+# User guide generated outputs (synthesized at build time; media archived via Way A guide-media-lock.json)
+business/domain/user-guide/data/guide-index.json
+business/domain/user-guide/data/assets/
+docs/product/user-guide.html
+
+# Local runtime state
+.icode-teams/
+
+# Local development and release workspace (artifacts, caches, signing keys)
+.demo-data/
+
+# Local environment and editor files
+.env
+.env.*
+!.env.example
+.idea/
+.DS_Store
+
+# comet 个人工作流产物不上传仓库（过程文档与本地 skill）
+docs/comet/
+.agents/skills/comet/
+.agents/skills/comet-any/
+.agents/skills/comet-memory/
+.agents/skills/comet-native/
+.agents/skills/comet-review/
+
+# 本地诊断/草稿临时目录
+tmp/
+.demo-data-market
+.playwright-mcp/
+.spec-workflow/
+
+# ZCode 客户端本地会话产物（计划草稿等过程文档）
+.zcode/

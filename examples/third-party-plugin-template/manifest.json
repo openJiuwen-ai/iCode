@@ -1,0 +1,93 @@
+{
+  "id": "acme-connector",
+  "sourceKind": "third-party",
+  "startup": "optional",
+  "client": {
+    "id": "acme-connector",
+    "version": "0.1.0",
+    "startup": "optional",
+    "activation": "on-demand",
+    "hostApi": "6",
+    "uiApi": "13",
+    "uiExtensions": {
+      "provides": [],
+      "consumes": []
+    },
+    "business": "client.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "business",
+      "id": "acme-connector"
+    },
+    "contributions": [
+      {
+        "id": "acme-connector-status",
+        "slot": "region",
+        "title": "Acme 连接器状态",
+        "target": "connections.provider.status"
+      }
+    ],
+    "peerActions": [
+      "acme.status"
+    ],
+    "dependencies": [
+      {
+        "componentId": "acme-connector-server",
+        "range": ">=0.1.0-0 <1.0.0-0",
+        "host": "service"
+      }
+    ]
+  },
+  "service": {
+    "componentId": "acme-connector-server",
+    "featureId": "acme-connector",
+    "version": "0.1.0",
+    "hostApi": "server-v5",
+    "entry": "service.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "business",
+      "id": "acme-connector"
+    },
+    "database": {
+      "schema": "acme_connector"
+    },
+    "extensions": {
+      "implements": [
+        {
+          "point": "connection.connector",
+          "version": 1,
+          "id": "acme-forge",
+          "capabilities": [
+            "connector.verify",
+            "connector.repositories.list",
+            "connector.repository.resolve",
+            "connector.sources.list",
+            "connector.source.get"
+          ],
+          "metadata": {
+            "name": "Acme Forge",
+            "defaultInstance": "https://forge.acme.example/api/v1",
+            "userConfigurableInstance": true
+          }
+        }
+      ]
+    },
+    "peerActions": [
+      "connector.describe",
+      "connector.verify",
+      "connector.repositories.list",
+      "connector.repository.resolve",
+      "connector.sources.list",
+      "connector.source.get",
+      "acme.health"
+    ],
+    "dependencies": []
+  },
+  "build": {
+    "clientEntry": "src/client/index.ts",
+    "uiEntry": "src/client/ui/index.tsx",
+    "serviceEntry": "src/service/index.ts"
+  }
+}

@@ -1,0 +1,718 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://icode-teams.local/schemas/ci-protocol-v11.schema.json",
+  "title": "iCode Teams CI_PROTOCOL 11 Contracts",
+  "description": "Machine-readable JSON Schema (Draft-07) for CI_PROTOCOL 11 plan, decisions, lane execution snapshot, gate report, identity, and declaration rejection receipt envelopes.",
+  "definitions": {
+    "sha1": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "platform": {
+      "type": "string",
+      "enum": ["linux", "windows", "macos"]
+    },
+    "lane": {
+      "type": "string",
+      "enum": [
+        "qualification",
+        "container",
+        "public",
+        "functional",
+        "capacity",
+        "build",
+        "publication",
+        "product-publication",
+        "install",
+        "upgrade",
+        "product",
+        "handover",
+        "browser",
+        "contract"
+      ]
+    },
+    "runnerPool": {
+      "type": "string",
+      "enum": ["self-hosted", "hosted"]
+    },
+    "identity": {
+      "type": "object",
+      "required": ["repository", "pr", "head", "base", "run", "attempt"],
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|local)$"
+        },
+        "pr": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "head": { "$ref": "#/definitions/sha1" },
+        "base": { "$ref": "#/definitions/sha1" },
+        "run": {
+          "type": "string",
+          "pattern": "^([1-9][0-9]*|local)$"
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "validation": { "$ref": "#/definitions/sha256" },
+        "candidate": { "$ref": "#/definitions/sha1" },
+        "tree": { "$ref": "#/definitions/sha1" },
+        "executor": { "$ref": "#/definitions/sha1" }
+      },
+      "additionalProperties": false
+    },
+    "inputMap": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "null"]
+      }
+    },
+    "unitConditions": {
+      "type": "object",
+      "required": [
+        "protocol",
+        "platform",
+        "runner",
+        "runnerPool",
+        "node",
+        "python",
+        "command",
+        "dockerRequired",
+        "environment"
+      ],
+      "properties": {
+        "protocol": { "const": 11 },
+        "platform": { "$ref": "#/definitions/platform" },
+        "runner": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "minItems": 1
+            }
+          ]
+        },
+        "runnerPool": { "$ref": "#/definitions/runnerPool" },
+        "node": { "type": "string", "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$" },
+        "python": { "type": "string", "minLength": 1 },
+        "command": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1
+        },
+        "dockerRequired": { "type": "boolean" },
+        "environment": {
+          "type": "object",
+          "additionalProperties": { "type": ["string", "null"] }
+        },
+        "git": {
+          "type": "object",
+          "required": ["base", "head"],
+          "properties": {
+            "base": { "$ref": "#/definitions/sha1" },
+            "head": { "$ref": "#/definitions/sha1" }
+          },
+          "additionalProperties": false
+        },
+        "executorInputs": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "unit": {
+      "type": "object",
+      "required": [
+        "key",
+        "platform",
+        "command",
+        "public",
+        "conditions",
+        "fingerprint",
+        "lane",
+        "consumes"
+      ],
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "platform": { "$ref": "#/definitions/platform" },
+        "command": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minItems": 1
+        },
+        "public": { "type": "boolean" },
+        "inputs": { "$ref": "#/definitions/inputMap" },
+        "inputsRef": { "type": "string", "minLength": 1 },
+        "conditions": { "$ref": "#/definitions/unitConditions" },
+        "fingerprint": { "$ref": "#/definitions/sha256" },
+        "lane": { "$ref": "#/definitions/lane" },
+        "consumes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "prepares": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "job": {
+      "type": "object",
+      "required": [
+        "id",
+        "group",
+        "platform",
+        "lane",
+        "runner",
+        "runnerPool",
+        "units",
+        "requires",
+        "postgres"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "group": { "type": "string", "minLength": 1 },
+        "platform": { "$ref": "#/definitions/platform" },
+        "lane": { "$ref": "#/definitions/lane" },
+        "runner": {
+          "oneOf": [
+            { "type": "string", "minLength": 1 },
+            {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "minItems": 1
+            }
+          ]
+        },
+        "runnerPool": { "$ref": "#/definitions/runnerPool" },
+        "units": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "minItems": 1
+        },
+        "requires": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "postgres": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "requirementTestRef": {
+      "type": "object",
+      "required": ["file", "platform", "name"],
+      "properties": {
+        "file": { "type": "string", "minLength": 1 },
+        "platform": { "$ref": "#/definitions/platform" },
+        "name": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    },
+    "requirement": {
+      "type": "object",
+      "required": ["requirement", "how", "asserts", "tests"],
+      "properties": {
+        "requirement": { "type": "string", "minLength": 1 },
+        "how": { "type": "string", "minLength": 1 },
+        "asserts": { "type": "string", "minLength": 1 },
+        "tests": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/requirementTestRef" }
+        },
+        "checks": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "additionalProperties": false
+    },
+    "selectionReasons": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["kind", "changed", "detail"],
+          "properties": {
+            "kind": { "type": "string", "minLength": 1 },
+            "changed": { "type": "string" },
+            "detail": { "type": "string" },
+            "path": { "type": "array", "items": { "type": "string" } },
+            "revision": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    "selectionReasonCatalog": {
+      "type": "object",
+      "required": ["version", "files", "patterns", "byTest"],
+      "properties": {
+        "version": { "const": 1 },
+        "files": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "patterns": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["kind", "detail"],
+            "properties": {
+              "kind": { "type": "string", "minLength": 1 },
+              "detail": { "type": "string" },
+              "path": { "type": "array", "items": { "type": "string" } },
+              "via": { "type": "array", "items": { "type": "string" } },
+              "revision": { "type": "string" }
+            },
+            "not": { "required": ["path", "via"] },
+            "additionalProperties": false
+          }
+        },
+        "byTest": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "array", "minItems": 2, "maxItems": 2,
+              "items": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "plan": {
+      "type": "object",
+      "required": [
+        "schema",
+        "protocol",
+        "fingerprintVersion",
+        "identity",
+        "planId",
+        "selection",
+        "mode",
+        "runnerPool",
+        "full",
+        "changeKind",
+        "versionOnly",
+        "controlCapacity",
+        "gateScope",
+        "deferredSideValidationTests",
+        "deferredDeliveryTests",
+        "quarantinedTests",
+        "excludedPlatforms",
+        "files",
+        "units",
+        "jobs",
+        "reasons",
+        "requirements",
+        "behavioralGaps",
+        "typeInputs",
+        "configuration",
+        "changeFacts",
+        "testChanges",
+        "frameworkChanges",
+        "localWorkingTree",
+        "preparationSeconds"
+      ],
+      "properties": {
+        "schema": { "const": 1 },
+        "protocol": { "const": 11 },
+        "fingerprintVersion": { "const": 2 },
+        "identity": { "$ref": "#/definitions/identity" },
+        "planId": { "$ref": "#/definitions/sha256" },
+        "selection": { "$ref": "#/definitions/sha256" },
+        "mode": { "type": "string", "enum": ["shadow", "inherit"] },
+        "runnerPool": { "$ref": "#/definitions/runnerPool" },
+        "full": { "type": "boolean" },
+        "changeKind": { "type": "string", "enum": ["docs", "versions", "code"] },
+        "versionOnly": { "type": "boolean" },
+        "controlCapacity": { "type": "boolean" },
+        "gateScope": {
+          "type": "string",
+          "enum": [
+            "pr",
+            "full",
+            "main-prepublication",
+            "main-delivery",
+            "advisory-client-upgrades"
+          ]
+        },
+        "deferredSideValidationTests": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["file", "platform", "category", "workflow"],
+            "properties": {
+              "file": { "type": "string", "minLength": 1 },
+              "platform": { "$ref": "#/definitions/platform" },
+              "category": { "type": "string", "minLength": 1 },
+              "workflow": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "deferredDeliveryTests": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["file", "platform", "category"],
+            "properties": {
+              "file": { "type": "string", "minLength": 1 },
+              "platform": { "$ref": "#/definitions/platform" },
+              "category": { "type": "string", "minLength": 1 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "quarantinedTests": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["file", "lanes", "owner", "reason", "expires"],
+            "properties": {
+              "file": { "type": "string", "minLength": 1 },
+              "lanes": {
+                "type": "array",
+                "items": { "$ref": "#/definitions/platform" },
+                "minItems": 1
+              },
+              "owner": { "type": "string", "minLength": 1 },
+              "reason": { "type": "string", "minLength": 1 },
+              "expires": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "excludedPlatforms": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/platform" }
+        },
+        "files": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "units": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/unit" }
+        },
+        "jobs": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/job" }
+        },
+        "reasons": {
+          "oneOf": [
+            { "$ref": "#/definitions/selectionReasons" },
+            { "$ref": "#/definitions/selectionReasonCatalog" }
+          ]
+        },
+        "requirements": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/requirement" }
+        },
+        "behavioralGaps": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "typeInputs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "configuration": {
+          "type": "object",
+          "required": ["globalInputs", "scripts", "kind"],
+          "properties": {
+            "globalInputs": { "type": "array", "items": { "type": "string" } },
+            "scripts": { "type": "array", "items": { "type": "string" } },
+            "kind": { "type": "string", "enum": ["none", "global", "scripts", "formatting"] }
+          },
+          "additionalProperties": false
+        },
+        "changeFacts": { "type": "object" },
+        "testChanges": {
+          "type": "object",
+          "required": ["added", "modified", "deleted"],
+          "properties": {
+            "added": { "type": "array", "items": { "type": "string" } },
+            "modified": { "type": "array", "items": { "type": "string" } },
+            "deleted": { "type": "array", "items": { "type": "string" } }
+          },
+          "additionalProperties": false
+        },
+        "frameworkChanges": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "localWorkingTree": { "type": "boolean" },
+        "preparationSeconds": { "type": "number", "minimum": 0 },
+        "trigger": {
+          "type": "object",
+          "properties": {
+            "event": { "type": ["string", "null"] },
+            "action": { "type": ["string", "null"] }
+          },
+          "additionalProperties": false
+        },
+        "candidate": { "type": "object" },
+        "mainReleaseScope": { "type": "string", "minLength": 1 },
+        "mainFullReason": { "type": ["string", "null"], "enum": ["requested", "no-baseline", null] },
+        "mainDeliveryUnits": { "type": "array", "items": { "type": "string" } },
+        "containerInputs": { "type": "object" },
+        "planningResults": { "type": "object" },
+        "mergedPRSource": { "type": ["object", "null"] },
+        "mergedPRSources": { "type": "array", "items": { "type": "object" } },
+        "mainBuildSource": { "type": ["object", "null"] },
+        "l2DeliverySources": { "type": "object" },
+        "mainEvidenceSource": { "type": ["object", "null"] },
+        "inputCatalog": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    "unitResult": {
+      "type": "object",
+      "required": ["status", "complete", "source", "fingerprint", "execution"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["passed", "failed", "incomplete"]
+        },
+        "complete": { "type": "boolean" },
+        "source": { "$ref": "#/definitions/identity" },
+        "fingerprint": { "$ref": "#/definitions/sha256" },
+        "execution": {
+          "type": "string",
+          "enum": ["executed", "inherited", "retained"]
+        },
+        "started": { "type": "boolean" },
+        "environment": { "type": "object" },
+        "reason": { "type": "string" },
+        "inputState": { "type": "object" },
+        "inputStateRef": { "type": "string" },
+        "durationSeconds": { "type": "number", "minimum": 0 },
+        "exitCode": { "type": "integer" },
+        "resources": { "type": "object" },
+        "scenarios": { "type": "array", "items": { "type": "object" } },
+        "invocation": { "type": "object" },
+        "filtered": { "type": "boolean" },
+        "image": { "type": "string" },
+        "artifacts": { "type": "object" },
+        "artifactSource": { "$ref": "#/definitions/identity" },
+        "publication": { "type": "object" },
+        "deliveryArtifactDigest": { "$ref": "#/definitions/sha256" },
+        "containerInput": { "type": ["object", "null"] },
+        "runtimeImage": { "type": ["string", "null"] },
+        "materializationError": { "type": "object" },
+        "changes": { "type": "object" },
+        "artifactChanges": { "type": "array", "items": { "type": "string" } },
+        "publicationChanges": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    },
+    "decision": {
+      "type": "object",
+      "required": ["action", "reason"],
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": ["execute", "inherit", "retain", "planned"]
+        },
+        "reason": { "type": "string", "minLength": 1 },
+        "result": {
+          "oneOf": [
+            { "$ref": "#/definitions/unitResult" },
+            { "type": "null" }
+          ]
+        },
+        "previous": {
+          "oneOf": [
+            { "$ref": "#/definitions/unitResult" },
+            { "type": "null" }
+          ]
+        },
+        "changes": { "type": "object" },
+        "verifyArtifacts": { "type": "boolean" },
+        "mainBuildReuse": { "type": "boolean" },
+        "mainEvidenceReuse": { "type": "boolean" },
+        "l2Delivery": { "type": "boolean" },
+        "containerInput": { "type": "string" },
+        "artifactChanges": { "type": "array", "items": { "type": "string" } },
+        "publicationChanges": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    },
+    "revalidationMetadata": {
+      "type": "object",
+      "required": [
+        "schema",
+        "kind",
+        "protocol",
+        "identity",
+        "source",
+        "sourceNumber",
+        "selection",
+        "sourceStatus",
+        "awaitingSource",
+        "blocked",
+        "missingOrFailed"
+      ],
+      "properties": {
+        "schema": { "const": 1 },
+        "kind": { "const": "metadata-revalidation" },
+        "protocol": { "const": 11 },
+        "identity": { "$ref": "#/definitions/identity" },
+        "source": { "$ref": "#/definitions/identity" },
+        "sourceNumber": { "type": "integer", "minimum": 1 },
+        "selection": { "$ref": "#/definitions/sha256" },
+        "sourceStatus": { "type": "string", "minLength": 1 },
+        "sourceConclusion": { "type": ["string", "null"] },
+        "awaitingSource": { "type": "boolean" },
+        "blocked": { "type": "boolean" },
+        "missingOrFailed": { "type": "array", "items": { "type": "string" } }
+      },
+      "additionalProperties": false
+    },
+    "decisions": {
+      "type": "object",
+      "properties": {
+        "__revalidation": { "$ref": "#/definitions/revalidationMetadata" },
+        "inputCatalog": { "type": "object" }
+      },
+      "patternProperties": {
+        "^(linux|windows|macos):.+$": { "$ref": "#/definitions/decision" }
+      },
+      "additionalProperties": false
+    },
+    "result": {
+      "type": "object",
+      "required": [
+        "schema",
+        "protocol",
+        "fingerprintVersion",
+        "identity",
+        "planId",
+        "platform",
+        "lane",
+        "jobId",
+        "results",
+        "host",
+        "preparationSeconds"
+      ],
+      "properties": {
+        "schema": { "const": 1 },
+        "protocol": { "const": 11 },
+        "fingerprintVersion": { "const": 2 },
+        "identity": { "$ref": "#/definitions/identity" },
+        "planId": { "$ref": "#/definitions/sha256" },
+        "platform": { "$ref": "#/definitions/platform" },
+        "lane": {
+          "type": "string",
+          "enum": [
+            "all",
+            "qualification",
+            "container",
+            "public",
+            "functional",
+            "capacity",
+            "build",
+            "publication",
+            "product-publication",
+            "install",
+            "upgrade",
+            "product",
+            "handover",
+            "browser",
+            "contract"
+          ]
+        },
+        "jobId": { "type": ["string", "null"] },
+        "results": {
+          "type": "object",
+          "patternProperties": {
+            "^(linux|windows|macos):.+$": { "$ref": "#/definitions/unitResult" }
+          },
+          "additionalProperties": false
+        },
+        "host": { "type": "string", "minLength": 1 },
+        "preparationSeconds": { "type": ["number", "null"] },
+        "inputCatalog": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    "gateReport": {
+      "type": "object",
+      "required": [
+        "schema",
+        "protocol",
+        "fingerprintVersion",
+        "identity",
+        "planId",
+        "status",
+        "missingOrFailed",
+        "results"
+      ],
+      "properties": {
+        "schema": { "const": 1 },
+        "protocol": { "const": 11 },
+        "fingerprintVersion": { "const": 2 },
+        "identity": { "$ref": "#/definitions/identity" },
+        "planId": { "$ref": "#/definitions/sha256" },
+        "status": { "type": "string", "enum": ["passed", "failed"] },
+        "missingOrFailed": { "type": "array", "items": { "type": "string" } },
+        "results": {
+          "type": "object",
+          "patternProperties": {
+            "^(linux|windows|macos):.+$": { "$ref": "#/definitions/unitResult" }
+          },
+          "additionalProperties": false
+        },
+        "selection": { "$ref": "#/definitions/sha256" },
+        "validationRequirements": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/requirement" }
+        },
+        "revalidation": { "$ref": "#/definitions/revalidationMetadata" },
+        "requiredUnits": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/unit" }
+        },
+        "l2DeliverySources": { "type": "object" },
+        "candidate": { "type": "object" },
+        "inputCatalog": { "type": "object" }
+      },
+      "additionalProperties": false
+    },
+    "declarationRejectionReceipt": {
+      "type": "object",
+      "required": [
+        "schema",
+        "kind",
+        "reasonCode",
+        "identity",
+        "protocol",
+        "validatorSha256",
+        "scopeSha256",
+        "diffSha256",
+        "bodySha256",
+        "error"
+      ],
+      "properties": {
+        "schema": { "const": 1 },
+        "kind": { "const": "declaration-rejected" },
+        "reasonCode": { "const": "declaration-invalid" },
+        "identity": { "$ref": "#/definitions/identity" },
+        "protocol": { "const": 11 },
+        "validatorSha256": { "$ref": "#/definitions/sha256" },
+        "scopeSha256": { "$ref": "#/definitions/sha256" },
+        "diffSha256": { "$ref": "#/definitions/sha256" },
+        "bodySha256": { "$ref": "#/definitions/sha256" },
+        "error": { "type": "string", "minLength": 1, "maxLength": 512 }
+      },
+      "additionalProperties": false
+    }
+  }
+}

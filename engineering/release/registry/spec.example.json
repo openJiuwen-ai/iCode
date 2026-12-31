@@ -1,0 +1,14 @@
+{
+  "name": "icode-verdaccio",
+  "version": "6.10.3",
+  "node_version": "22.23.5",
+  "config_dir": "/etc/icode-verdaccio",
+  "program_dir": "/opt/icode-verdaccio",
+  "data_dir": "/var/lib/icode-verdaccio",
+  "listen_host": "127.0.0.1",
+  "listen_port": 14873,
+  "public_url": "http://127.0.0.1:14873",
+  "max_body_size_mb": 512,
+  "trusted_github_ids": [],
+  "promotion_github_ids": []
+}

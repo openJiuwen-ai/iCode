@@ -1,0 +1,46 @@
+{
+  "id": "workflow-designer",
+  "client": {
+    "startup": "optional",
+    "id": "workflow-designer",
+    "version": "0.0.0-dev",
+    "hostApi": "4",
+    "uiApi": "7",
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "contributions": [
+      {
+        "id": "workflow-entry",
+        "slot": "region",
+        "target": "agent.workflow",
+        "title": "工作流"
+      },
+      {
+        "id": "workflow-designer-page",
+        "slot": "page",
+        "title": "工作流编排",
+        "navigation": "hidden"
+      }
+    ],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "workflow"
+      ]
+    },
+    "pluginScope": {
+      "layer": "business",
+      "id": "workflow-designer"
+    },
+    "dependencies": [
+      {
+        "componentId": "agent-management",
+        "range": ">=1.0.0-0 <3.0.0-0",
+        "actions": [
+          "engine.locate"
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "id": "agent-adapter-dsh",
+  "deployment": "optional",
+  "client": {
+    "startup": "optional",
+    "id": "agent-adapter-dsh",
+    "version": "0.0.0-dev",
+    "hostApi": "4",
+    "business": "business.js",
+    "contract": "contract.js",
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "agents"
+      ]
+    },
+    "pluginScope": {
+      "layer": "business",
+      "id": "agent-management"
+    },
+    "extensions": {
+      "implements": [
+        {
+          "point": "agent.adapter",
+          "version": 1,
+          "id": "dsh",
+          "metadata": {
+            "order": 50
+          }
+        }
+      ]
+    },
+    "ui": "ui.js",
+    "uiApi": "2",
+    "contributions": [],
+    "peerActions": [
+      "adapter.describe",
+      "adapter.probe",
+      "adapter.skill-discovery",
+      "session.capture.list",
+      "session.capture.text",
+      "session.export.capabilities",
+      "session.export.open",
+      "session.export.read",
+      "session.export.close",
+      "session.snapshot.inspect",
+      "session.snapshot.verify",
+      "session.snapshot.read-messages",
+      "session.snapshot.extract"
+    ]
+  }
+}

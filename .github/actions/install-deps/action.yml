@@ -1,0 +1,56 @@
+name: Install Node dependencies with transient network retry
+description: Run npm ci through the shared bounded transient-network retry helper across Linux, macOS, and Windows runners
+inputs:
+  prefix:
+    description: Optional npm --prefix directory
+    required: false
+    default: ''
+  working-directory:
+    description: Optional working directory for npm ci
+    required: false
+    default: ''
+  ignore-scripts:
+    description: Pass --ignore-scripts to npm ci
+    required: false
+    default: 'false'
+  prefer-offline:
+    description: Pass --prefer-offline to npm ci
+    required: false
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - name: Install dependencies (POSIX)
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        INSTALL_PREFIX: ${{ inputs.prefix }}
+        INSTALL_WORKDIR: ${{ inputs.working-directory }}
+        INSTALL_IGNORE_SCRIPTS: ${{ inputs.ignore-scripts }}
+        INSTALL_PREFER_OFFLINE: ${{ inputs.prefer-offline }}
+      run: |
+        set -euo pipefail
+        args=()
+        if [ -n "$INSTALL_PREFIX" ]; then args+=(--prefix "$INSTALL_PREFIX"); fi
+        if [ -n "$INSTALL_WORKDIR" ]; then args+=(--working-directory "$INSTALL_WORKDIR"); fi
+        if [ "$INSTALL_IGNORE_SCRIPTS" = 'true' ]; then args+=(--ignore-scripts); fi
+        if [ "$INSTALL_PREFER_OFFLINE" = 'false' ]; then args+=(--no-prefer-offline); fi
+        node engineering/ci/install-deps.mjs "${args[@]}"
+
+    - name: Install dependencies (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        INSTALL_PREFIX: ${{ inputs.prefix }}
+        INSTALL_WORKDIR: ${{ inputs.working-directory }}
+        INSTALL_IGNORE_SCRIPTS: ${{ inputs.ignore-scripts }}
+        INSTALL_PREFER_OFFLINE: ${{ inputs.prefer-offline }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $argsList = @('engineering/ci/install-deps.mjs')
+        if ($env:INSTALL_PREFIX) { $argsList += @('--prefix', $env:INSTALL_PREFIX) }
+        if ($env:INSTALL_WORKDIR) { $argsList += @('--working-directory', $env:INSTALL_WORKDIR) }
+        if ($env:INSTALL_IGNORE_SCRIPTS -eq 'true') { $argsList += '--ignore-scripts' }
+        if ($env:INSTALL_PREFER_OFFLINE -eq 'false') { $argsList += '--no-prefer-offline' }
+        & node @argsList
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

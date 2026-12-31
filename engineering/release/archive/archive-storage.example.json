@@ -1,0 +1,12 @@
+{
+  "root": "/var/lib/icode-artifacts",
+  "chrys_root": "/var/lib/icode-chrys",
+  "staging_root": "/tmp",
+  "writers_use_lock": false,
+  "peer": {
+    "target": "root@backup-host.example.com",
+    "port": 22,
+    "identity": "/etc/icode-archive-storage/peer_ed25519",
+    "known_hosts": "/etc/icode-archive-storage/known_hosts"
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "name": "@icode-teams/internal-agent-domain",
+  "license": "Apache-2.0",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./agent-resources": {
+      "types": "./src/agent-resources.ts",
+      "default": "./src/agent-resources.ts"
+    },
+    "./chrys-configuration": {
+      "types": "./src/chrys-configuration.ts",
+      "default": "./src/chrys-configuration.ts"
+    },
+    "./chrys-configuration-fields": {
+      "types": "./src/chrys-configuration-fields.ts",
+      "default": "./src/chrys-configuration-fields.ts"
+    },
+    "./chrys-model": {
+      "types": "./src/chrys-model.ts",
+      "default": "./src/chrys-model.ts"
+    },
+    "./chrys-hook-events": {
+      "types": "./src/chrys-hook-events.ts",
+      "default": "./src/chrys-hook-events.ts"
+    },
+    "./chrys-skill-scope": {
+      "types": "./src/chrys-skill-scope.ts",
+      "default": "./src/chrys-skill-scope.ts"
+    },
+    "./chrys-yaml": {
+      "types": "./src/chrys-yaml.ts",
+      "default": "./src/chrys-yaml.ts"
+    },
+    "./icode-hooks": {
+      "types": "./src/icode-hooks.ts",
+      "default": "./src/icode-hooks.ts"
+    },
+    "./linux-guidance": {
+      "types": "./src/linux-guidance.ts",
+      "default": "./src/linux-guidance.ts"
+    },
+    "./resource-entry-navigation": {
+      "types": "./src/resource-entry-navigation.ts",
+      "default": "./src/resource-entry-navigation.ts"
+    }
+  }
+}

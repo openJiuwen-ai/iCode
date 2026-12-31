@@ -1,0 +1,13 @@
+{
+  "id": "sample-h5-dashboard",
+  "name": "H5 自定义看板",
+  "version": "1.0.0",
+  "publisher": "iCode Teams Demo",
+  "type": "h5",
+  "hostApi": "3",
+  "entry": "./index.html",
+  "permissions": ["client.state.read", "action.invoke", "navigation.open"],
+  "contributions": {
+    "pages": [{ "id": "sample-h5", "title": "H5 看板" }]
+  }
+}

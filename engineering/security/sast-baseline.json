@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "file": "business/foundation/project-management/src/client/ui/project-header.tsx",
+      "ruleId": "no-dangerously-set-inner-html",
+      "fingerprint": "b44072609ac9f511e6c359a9404f8b85164adbe577e2f98abf33e54114db736b",
+      "reason": "Pre-existing static Lucide SVG icon lookup via uiIconSvg('git-branch', 13) introduced in PR #1652"
+    },
+    {
+      "file": "business/foundation/project-management/src/client/ui/project-live.tsx",
+      "ruleId": "no-dangerously-set-inner-html",
+      "fingerprint": "d3422d242ac70fa01c1d01e9a92c009a44d457f5d4d5feca3cd3cccddcafa29c",
+      "reason": "Pre-existing static Lucide SVG icon lookup via uiIconSvg('folder-git-2', 22) introduced in PR #1652"
+    },
+    {
+      "file": "business/foundation/project-management/src/client/ui/project-live.tsx",
+      "ruleId": "no-dangerously-set-inner-html",
+      "fingerprint": "0652ea2f4367b7a53e977d9550eef3cf66a28ff60f7f24de2e20b83727f747e8",
+      "reason": "Pre-existing static Lucide SVG icon lookup via uiIconSvg('git-branch', 12) introduced in PR #1652"
+    },
+    {
+      "file": "business/foundation/project-management/src/client/ui/project-live.tsx",
+      "ruleId": "no-dangerously-set-inner-html",
+      "fingerprint": "b44072609ac9f511e6c359a9404f8b85164adbe577e2f98abf33e54114db736b",
+      "reason": "Pre-existing static Lucide SVG icon lookup via uiIconSvg('git-branch', 13) introduced in PR #1652"
+    },
+    {
+      "file": "framework/client/ui/src/client-management/views/settings.tsx",
+      "ruleId": "no-dangerously-set-inner-html",
+      "fingerprint": "5840947ea1649e0356574c7af4885dc1e880b63e54b86b0ffcea904dadedfa12",
+      "reason": "Pre-existing static Lucide SVG icon lookup via uiIconSvg(name, size) introduced in PR #1652"
+    },
+    {
+      "file": "framework/client/ui/src/client-management/views/settings.tsx",
+      "ruleId": "no-dangerously-set-inner-html",
+      "fingerprint": "10a7dfd42624590ad853509ed8b04ae457adba354f159bae8f79928e6fd7fce2",
+      "reason": "Pre-existing static Lucide SVG icon lookup via uiIconSvg('check', 11) introduced in PR #1652"
+    },
+    {
+      "file": "framework/client/ui/src/components/command-palette.tsx",
+      "ruleId": "no-dangerously-set-inner-html",
+      "fingerprint": "bef5929df6fda5868d79a4b9b6913f25ad8db7128b6896d429bac2f8071018bd",
+      "reason": "Pre-existing static Lucide SVG icon lookup via uiIconSvg('search', 16) introduced in PR #1652"
+    },
+    {
+      "file": "framework/client/ui/src/components/command-palette.tsx",
+      "ruleId": "no-dangerously-set-inner-html",
+      "fingerprint": "a61747b7b0cf4360b2feea72d26ee47ff7b972fb81a3e65173dbc28f3cca9a85",
+      "reason": "Pre-existing static Lucide SVG icon lookup via uiIconSvg(item.icon ?? 'sparkles', 14) introduced in PR #1652"
+    }
+  ]
+}

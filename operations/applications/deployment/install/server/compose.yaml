@@ -1,0 +1,165 @@
+services:
+  business:
+    # A stable hostname keeps the deployment identity constant across recreation (Docker otherwise
+    # defaults it to the container id, which every recreate changes). The requirement-intake writer
+    # lock does not rely on it alone: the lock identity also carries a container-instance value and a
+    # write lease, so a second live container is refused while a recreated one can recover the lock.
+    hostname: icode-teams-business
+    image: ${ICODE_TEAMS_IMAGE:?required}
+    command: ["node", "/opt/icode-teams/host/business/index.js"]
+    env_file:
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/components/business-host/identity.env
+    environment:
+      ICODE_DEPLOYMENT_ENVIRONMENT: ${ICODE_DEPLOYMENT_ENVIRONMENT:?required}
+      ICODE_INSTANCE_PURPOSE: ${ICODE_INSTANCE_PURPOSE:-}
+      ICODE_BUSINESS_HOST: 0.0.0.0
+      ICODE_BUSINESS_PORT: 45840
+      ICODE_BUSINESS_DATA: /var/lib/icode-teams/business
+      ICODE_BUSINESS_TOKEN: ${ICODE_BUSINESS_TOKEN:?required}
+      ICODE_BUSINESS_CALL_TOKEN: ${ICODE_BUSINESS_CALL_TOKEN:?required}
+      ICODE_BUSINESS_AUTHORIZER: ${ICODE_BUSINESS_AUTHORIZER:?required}
+      # account-access-server reads this only at enterprise-login OAuth code exchange; when unset
+      # the exchange fails explicitly instead of degrading the local password login.
+      ICODE_ACCOUNT_OAUTH_SECRET: ${ICODE_ACCOUNT_OAUTH_SECRET:-}
+      ICODE_ACCOUNT_DIRECTORY_SECRET: ${ICODE_ACCOUNT_DIRECTORY_SECRET:-}
+      ICODE_CONTROL_URL: http://control:45830
+      ICODE_PLUGIN_SECRETS_FILE: ${ICODE_PLUGIN_SECRETS_FILE:-}
+      ICODE_CHRYS_ARCHIVE_ORIGIN: ${ICODE_CHRYS_ARCHIVE_ORIGIN:-}
+      ICODE_CHRYS_ARCHIVE_SYNC_ENABLED: ${ICODE_CHRYS_ARCHIVE_SYNC_ENABLED:-}
+      ICODE_CHRYS_ARCHIVE_SIGNING_KEY_FILE: ${ICODE_CHRYS_ARCHIVE_SIGNING_KEY_FILE:-}
+      ICODE_CHRYS_SYNC_INTERVAL_MS: ${ICODE_CHRYS_SYNC_INTERVAL_MS:-}
+      ICODE_CHRYS_ARCHIVE_SERVICE_TOKEN_FILE: ${ICODE_CHRYS_ARCHIVE_SERVICE_TOKEN_FILE:-}
+      # Optional static iCode release catalog URL (directory base or explicit catalog.json).
+      # Leave empty to keep the Archive Worker above; set in stack.env with
+      # ICODE_CHRYS_ARCHIVE_SYNC_ENABLED=false to serve a static release catalog directly.
+      ICODE_CHRYS_CATALOG_URL: ${ICODE_CHRYS_CATALOG_URL-}
+      ICODE_DATA_PLATFORM_OBJECT_ROOT: ${ICODE_DATA_PLATFORM_OBJECT_ROOT:-}
+      # 内部会话数据接口（docs/specs/data-platform/08-internal-session-data-api.md）的调用方 allowlist：
+      # 逗号分隔的服务端组件 id；空/未设置 = 全拒绝（fail-closed）。stack.env 只做插值输入，
+      # 必须在此显式转发才会进入容器环境。
+      ICODE_DATA_ACCESS_INTERNAL_CALLERS: ${ICODE_DATA_ACCESS_INTERNAL_CALLERS:-}
+      # Git AI 一键安装脚本按网段由服务端指定并下发给客户端；客户端不再读取 ICODE_GIT_AI_INSTALL_*。
+      # external（默认）可用上游脚本；internal 必须为 macOS、Linux、Windows 分别提供 URL。
+      # stack.env 只做插值输入，必须在此显式转发才会进入容器环境。
+      ICODE_CODE_ATTRIBUTION_GIT_AI_INSTALL_PROFILE: ${ICODE_CODE_ATTRIBUTION_GIT_AI_INSTALL_PROFILE:-}
+      ICODE_CODE_ATTRIBUTION_GIT_AI_INSTALL_SCRIPT_URL_DARWIN: ${ICODE_CODE_ATTRIBUTION_GIT_AI_INSTALL_SCRIPT_URL_DARWIN:-}
+      ICODE_CODE_ATTRIBUTION_GIT_AI_INSTALL_SCRIPT_URL_LINUX: ${ICODE_CODE_ATTRIBUTION_GIT_AI_INSTALL_SCRIPT_URL_LINUX:-}
+      ICODE_CODE_ATTRIBUTION_GIT_AI_INSTALL_SCRIPT_URL_WIN32: ${ICODE_CODE_ATTRIBUTION_GIT_AI_INSTALL_SCRIPT_URL_WIN32:-}
+      # data-access 受信入口调用面零配置：留空/未设置时 data-access-server 按缺省链工作——回环自连所在 Service 受信入口
+      # （http://127.0.0.1:${ICODE_BUSINESS_PORT:-45840}/components/data-platform-server/call），凭据取
+      # ICODE_BUSINESS_CALL_TOKEN；两个键仅在非标准拓扑作显式覆盖口。
+      ICODE_DATA_ACCESS_DP_SERVER_URL: ${ICODE_DATA_ACCESS_DP_SERVER_URL:-}
+      ICODE_DATA_ACCESS_DP_CALL_TOKEN: ${ICODE_DATA_ACCESS_DP_CALL_TOKEN:-}
+      ICODE_DATABASE_URL: ${ICODE_DATABASE_URL:-}
+      ICODE_DATABASE_URL_FILE: ${ICODE_DATABASE_URL_FILE:-}
+      ICODE_PG_URL: ${ICODE_PG_URL:-}
+      ICODE_PG_URL_FILE: ${ICODE_PG_URL_FILE:-}
+      ICODE_PG_MAX_CONNECTIONS: ${ICODE_PG_MAX_CONNECTIONS:-}
+      ICODE_OBJECT_STORAGE_CONFIG_FILE: ${ICODE_OBJECT_STORAGE_CONFIG_FILE:-}
+      ICODE_OBJECT_STORAGE_TRANSFER_ORIGIN: ${ICODE_OBJECT_STORAGE_TRANSFER_ORIGIN:-}
+      ICODE_FEISHU_APP_ID: ${ICODE_FEISHU_APP_ID:-}
+      ICODE_GITHUB_TOKEN_KEY: ${ICODE_GITHUB_TOKEN_KEY:-}
+      ICODE_GITHUB_WEBHOOK_SECRET: ${ICODE_GITHUB_WEBHOOK_SECRET:-}
+      # CodeHub 企业连接：PAT 主密钥与可信域名白名单必须成对配置——两者皆空 = 不启用 CodeHub，
+      # 只配其一 = Business Host 启动显式失败；白名单条目非法同样拒绝启动。两者只由 Business Host
+      # 进程读取，绝不进入插件 Worker 环境（白名单经宿主配置注入插件）。
+      ICODE_CODEHUB_TOKEN_KEY: ${ICODE_CODEHUB_TOKEN_KEY:-}
+      ICODE_CODEHUB_ALLOWED_HOSTS: ${ICODE_CODEHUB_ALLOWED_HOSTS:-}
+      ICODE_GITCODE_TOKEN_KEY: ${ICODE_GITCODE_TOKEN_KEY:-}
+      # requirement-intake automatic collection runs once a day (spec §4): the fire time is
+      # wall-clock in ICODE_INTAKE_DAILY_TZ. Defaults here are non-empty on purpose — the plugin
+      # refuses to start its scheduler on an invalid value, so an unset stack variable must
+      # resolve to the documented default rather than to an empty string.
+      ICODE_INTAKE_BACKFILL_DAYS: ${ICODE_INTAKE_BACKFILL_DAYS:-3}
+      ICODE_INTAKE_STALLED_ALARM_HOURS: ${ICODE_INTAKE_STALLED_ALARM_HOURS:-24}
+      ICODE_INTAKE_DAILY_AT: ${ICODE_INTAKE_DAILY_AT:-00:30}
+      ICODE_INTAKE_DAILY_TZ: ${ICODE_INTAKE_DAILY_TZ:-Asia/Shanghai}
+      ICODE_TRACE_SAMPLE_RATIO: ${ICODE_TRACE_SAMPLE_RATIO:-}
+      NODE_OPTIONS: ${ICODE_BUSINESS_NODE_OPTIONS:-}
+      HTTP_PROXY: ${ICODE_GITHUB_PROXY_URL:-}
+      HTTPS_PROXY: ${ICODE_GITHUB_PROXY_URL:-}
+      NO_PROXY: ${ICODE_PROXY_NO_PROXY:-localhost,127.0.0.1,control,business}
+    volumes:
+      - ${ICODE_STATE_ROOT:?required}/business:/var/lib/icode-teams/business
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/components/business-host/current:/opt/icode-teams/host:ro
+    ports:
+      - 127.0.0.1:${ICODE_BUSINESS_BIND_PORT:?required}:45840
+    mem_limit: ${ICODE_BUSINESS_MEMORY_LIMIT:?required}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:45840/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    # Shutdown is staged and bounded per stage; the default 10s Docker grace would SIGKILL it midway.
+    stop_grace_period: 30s
+
+  control:
+    image: ${ICODE_TEAMS_IMAGE:?required}
+    command: ["node", "/opt/icode-teams/host/server/index.js"]
+    env_file:
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/components/control-host/identity.env
+    environment:
+      ICODE_INSTANCE_PURPOSE: ${ICODE_INSTANCE_PURPOSE:-}
+      ICODE_MAIN_VALIDATION_NODE_IDS: ${ICODE_MAIN_VALIDATION_NODE_IDS:-}
+      ICODE_MAIN_SIDE_VALIDATION_NODE_IDS: ${ICODE_MAIN_SIDE_VALIDATION_NODE_IDS:-}
+      ICODE_PRODUCTION_ARCHIVE: ${ICODE_PRODUCTION_ARCHIVE:-}
+      ICODE_MAIN_CANDIDATE_FILE: ${ICODE_MAIN_CANDIDATE_FILE:-}
+      ICODE_PLUGIN_POLICY: ${ICODE_PLUGIN_POLICY:?required}
+      ICODE_PLUGIN_FEED_FILE: ${ICODE_PLUGIN_FEED_FILE:-}
+      ICODE_DEPLOYMENT_ENVIRONMENT: ${ICODE_DEPLOYMENT_ENVIRONMENT:?required}
+      ICODE_TEAMS_IMAGE: ${ICODE_TEAMS_IMAGE:?required}
+      ICODE_INSTALLER_DIR: /opt/icode-teams/host/deploy
+      ICODE_SERVER_HOST: 0.0.0.0
+      ICODE_SERVER_PORT: 45830
+      ICODE_SERVER_DATA: /var/lib/icode-teams/control/server.json
+      ICODE_RELEASE_DIR: /var/lib/icode-teams/releases
+      ICODE_ARTIFACT_ARCHIVE_ROOT: /var/lib/icode-artifacts/sha256
+      ICODE_ARTIFACT_ARCHIVE_ORIGIN: ${ICODE_ARTIFACT_ARCHIVE_ORIGIN:?required}
+      ICODE_ARTIFACT_ARCHIVE_SIGNING_KEY_FILE: /run/secrets/artifact-archive-signing-key
+      ICODE_NPM_REGISTRY: ${ICODE_NPM_REGISTRY:?required}
+      ICODE_NPM_CATALOG_VERSION: ${ICODE_NPM_CATALOG_VERSION:-}
+      ICODE_CLIENT_PRODUCT_RELEASE_ID: ${ICODE_CLIENT_PRODUCT_RELEASE_ID:-}
+      # Third-party plugin market registry handed to clients; HTTPS only, plain HTTP is
+      # accepted on loopback. Empty keeps the market on the managed registry identity
+      # above, which then must satisfy the same rule.
+      ICODE_PLUGIN_MARKET_REGISTRY: ${ICODE_PLUGIN_MARKET_REGISTRY:-}
+      ICODE_VERSION_SOURCE_FILE: ${ICODE_VERSION_SOURCE_FILE:-}
+      ICODE_VERSION_OTHER_PURPOSE: ${ICODE_VERSION_OTHER_PURPOSE:-}
+      ICODE_VERSION_COLLECTOR_URL: ${ICODE_VERSION_COLLECTOR_URL:-}
+      ICODE_VERSION_COLLECTOR_TOKEN_FILE: ${ICODE_VERSION_COLLECTOR_TOKEN_FILE:-}
+      ICODE_VERSION_COLLECTOR_BRANCH: ${ICODE_VERSION_COLLECTOR_BRANCH:-main}
+      ICODE_VERSION_COLLECTOR_INTERVAL_MS: ${ICODE_VERSION_COLLECTOR_INTERVAL_MS:-300000}
+      ICODE_VERSION_OTHER_CONTROL_URL: ${ICODE_VERSION_OTHER_CONTROL_URL:-}
+      ICODE_VERSION_OTHER_CONTROL_TOKEN_FILE: ${ICODE_VERSION_OTHER_CONTROL_TOKEN_FILE:-}
+      ICODE_NPM_CACHE: /var/lib/icode-teams/control/npm-cache
+      ICODE_NPM_TOKEN_FILE: /run/secrets/npm-publish-token
+      ICODE_BUSINESS_URL: http://business:45840
+      ICODE_BUSINESS_TOKEN: ${ICODE_BUSINESS_TOKEN:?required}
+      ICODE_HOST_TOKEN: ${ICODE_HOST_TOKEN:?required}
+      ICODE_ENROLLMENT_TOKEN: ${ICODE_ENROLLMENT_TOKEN:?required}
+      ICODE_ADMIN_USERNAME: ${ICODE_ADMIN_USERNAME:-}
+      ICODE_ADMIN_PASSWORD: ${ICODE_ADMIN_PASSWORD:-}
+      ICODE_METRICS_TOKEN: ${ICODE_METRICS_TOKEN:-}
+      ICODE_METRICS_SNAPSHOT_TTL_MS: ${ICODE_METRICS_SNAPSHOT_TTL_MS:-}
+      ICODE_ALERT_WEBHOOK_URL: ${ICODE_ALERT_WEBHOOK_URL:-}
+      ICODE_ALERT_WEBHOOK_TOKEN: ${ICODE_ALERT_WEBHOOK_TOKEN:-}
+    volumes:
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/config:/run/icode-instance:ro
+      - ${ICODE_STATE_ROOT:?required}/control:/var/lib/icode-teams/control
+      - ${ICODE_NPM_TOKEN_FILE:?required}:/run/secrets/npm-publish-token:ro
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/components/control-host/current:/opt/icode-teams/host:ro
+      - ${ICODE_RELEASE_ROOT:?required}:/var/lib/icode-teams/releases:ro
+      - ${ICODE_ARTIFACT_ARCHIVE_ROOT_HOST:?required}:/var/lib/icode-artifacts/sha256:rw
+      - ${ICODE_ARTIFACT_ARCHIVE_SIGNING_KEY_FILE:?required}:/run/secrets/artifact-archive-signing-key:ro
+    ports:
+      - 127.0.0.1:${ICODE_CONTROL_BIND_PORT:?required}:45830
+    mem_limit: ${ICODE_CONTROL_MEMORY_LIMIT:?required}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:45830/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    # Same staged shutdown budget as the business host.
+    stop_grace_period: 30s

@@ -1,0 +1,42 @@
+{
+  "name": "@icode-teams/internal-agent-adapter-ui",
+  "license": "Apache-2.0",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./agent-file-contract": {
+      "types": "./src/agent-file-contract.ts",
+      "default": "./src/agent-file-contract.ts"
+    },
+    "./agent-file-parse": {
+      "types": "./src/agent-file-parse.ts",
+      "default": "./src/agent-file-parse.ts"
+    },
+    "./agent-files-node": {
+      "types": "./src/agent-files-node.ts",
+      "default": "./src/agent-files-node.ts"
+    },
+    "./configuration-fields": {
+      "types": "./src/configuration-fields.ts",
+      "default": "./src/configuration-fields.ts"
+    },
+    "./configuration-messages": {
+      "types": "./src/configuration-messages.ts",
+      "default": "./src/configuration-messages.ts"
+    },
+    "./hook-code": {
+      "types": "./src/hook-code.ts",
+      "default": "./src/hook-code.ts"
+    },
+    "./mcp-ownership-policy": {
+      "types": "./src/mcp-ownership-policy.ts",
+      "default": "./src/mcp-ownership-policy.ts"
+    }
+  }
+}

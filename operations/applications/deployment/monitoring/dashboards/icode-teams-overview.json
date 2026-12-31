@@ -1,0 +1,233 @@
+{
+  "uid": "icode-teams-overview",
+  "title": "iCode Teams Overview",
+  "tags": ["icode-teams"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-6h", "to": "now" },
+  "templating": { "list": [] },
+  "annotations": { "list": [] },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Control scrape status",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [{ "refId": "A", "expr": "up{job=\"icode-control\"}", "legendFormat": "up" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Scrape duration",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [{ "refId": "A", "expr": "scrape_duration_seconds{job=\"icode-control\"}", "legendFormat": "seconds" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Nodes reporting",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [{ "refId": "A", "expr": "count(icode_node_up == 1)", "legendFormat": "nodes" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Observation evidence gap",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [{ "refId": "A", "expr": "icode_observation_evidence_gap", "legendFormat": "gap" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "HTTP requests by route",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [{ "refId": "A", "expr": "sum by (route, outcome) (rate(icode_http_requests_total[5m]))", "legendFormat": "{{route}} {{outcome}}" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "HTTP request P95",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [{ "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, route) (rate(icode_http_request_duration_seconds_bucket[5m])))", "legendFormat": "{{route}}" }]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Operations by operation and terminal",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [{ "refId": "A", "expr": "sum by (operation, terminal) (rate(icode_operation_total[5m]))", "legendFormat": "{{operation}} {{terminal}}" }]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Operation duration P95",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [{ "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, operation) (rate(icode_operation_duration_seconds_bucket[5m])))", "legendFormat": "{{operation}}" }]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Telemetry drops and failures",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum by (component) (increase(icode_telemetry_dropped_records_total[10m]))", "legendFormat": "dropped {{component}}" },
+        { "refId": "B", "expr": "sum by (component) (increase(icode_telemetry_failed_exports_total[10m]))", "legendFormat": "failed {{component}}" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Observation storage and queue",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "icode_observation_stored_records", "legendFormat": "stored" },
+        { "refId": "B", "expr": "icode_observation_queued_records", "legendFormat": "queued" },
+        { "refId": "C", "expr": "icode_observation_queued_bytes", "legendFormat": "queued bytes" }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Observation drops and failures",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(icode_observation_dropped_records_total[5m]))", "legendFormat": "dropped" },
+        { "refId": "B", "expr": "sum(rate(icode_observation_save_failures_total[5m]))", "legendFormat": "save failures" },
+        { "refId": "C", "expr": "sum(rate(icode_observation_archive_flush_failures_total[5m]))", "legendFormat": "archive failures" }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Query rejections and history projection",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum by (reason) (increase(icode_query_rejected_total[10m]))", "legendFormat": "rejected {{reason}}" },
+        { "refId": "B", "expr": "icode_history_projection_gaps", "legendFormat": "history gaps" },
+        { "refId": "C", "expr": "icode_history_projection_available", "legendFormat": "history available" }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Control process memory",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 36 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "icode_process_resident_memory_bytes", "legendFormat": "resident" },
+        { "refId": "B", "expr": "icode_process_heap_used_bytes", "legendFormat": "heap" }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Event loop delay p99",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 36 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "icode_process_event_loop_delay_p99_seconds", "legendFormat": "control p99" },
+        { "refId": "B", "expr": "max by (component, node) (icode_node_process_event_loop_delay_p99_seconds)", "legendFormat": "{{component}} {{node}} p99" }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Node metrics age",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 44 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [{ "refId": "A", "expr": "max by (component, node) (icode_node_metrics_age_seconds)", "legendFormat": "{{component}} {{node}}" }]
+    },
+    {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Node metrics push failures",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 44 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [{ "refId": "A", "expr": "sum by (component, node) (increase(icode_node_metrics_push_failures_total[10m]))", "legendFormat": "{{component}} {{node}}" }]
+    },
+    {
+      "id": 17,
+      "type": "timeseries",
+      "title": "Plugin database connections",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 52 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [{ "refId": "A", "expr": "sum by (state) (icode_node_plugin_database_connections)", "legendFormat": "{{state}}" }]
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Metric series cardinality",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 52 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "icode_metrics_series", "legendFormat": "series" },
+        { "refId": "B", "expr": "sum by (reason) (increase(icode_metrics_series_dropped_total[15m]))", "legendFormat": "dropped {{reason}}" }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "Plugin database errors and rejections",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 60 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum by (component, node) (increase(icode_node_plugin_database_slot_rejections_total[10m]))", "legendFormat": "slot rejections {{component}} {{node}}" },
+        { "refId": "B", "expr": "sum by (component, node) (increase(icode_node_plugin_database_query_errors_total[10m]))", "legendFormat": "query errors {{component}} {{node}}" },
+        { "refId": "C", "expr": "sum by (component, node) (increase(icode_node_plugin_database_slow_queries_total[10m]))", "legendFormat": "slow queries {{component}} {{node}}" }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "timeseries",
+      "title": "Plugin database sessions and in-flight",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 60 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum by (component, node) (icode_node_plugin_database_sessions)", "legendFormat": "sessions {{component}} {{node}}" },
+        { "refId": "B", "expr": "sum by (component, node) (icode_node_plugin_database_in_flight)", "legendFormat": "in-flight {{component}} {{node}}" }
+      ]
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Plugin database max query duration",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 68 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "max by (component, node) (icode_node_plugin_database_max_query_seconds)", "legendFormat": "max query {{component}} {{node}}" }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Control HTTP 5xx error rate",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 68 },
+      "datasource": { "type": "prometheus", "uid": "icode-prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percentunit" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(icode_http_requests_total{outcome=\"5xx\"}[5m])) / sum(rate(icode_http_requests_total[5m]))", "legendFormat": "5xx rate" }
+      ]
+    }
+  ]
+}

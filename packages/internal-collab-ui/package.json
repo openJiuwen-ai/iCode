@@ -1,0 +1,34 @@
+{
+  "name": "@icode-teams/internal-collab-ui",
+  "license": "Apache-2.0",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./workflow": {
+      "types": "./src/workflow/index.ts",
+      "default": "./src/workflow/index.ts"
+    },
+    "./workflow-layout": {
+      "types": "./src/workflow-layout.ts",
+      "default": "./src/workflow-layout.ts"
+    },
+    "./configuration-session": {
+      "types": "./src/configuration-session.ts",
+      "default": "./src/configuration-session.ts"
+    },
+    "./assistant": {
+      "types": "./src/assistant/index.ts",
+      "default": "./src/assistant/index.ts"
+    },
+    "./assistant-pages": {
+      "types": "./src/assistant-pages.ts",
+      "default": "./src/assistant-pages.ts"
+    },
+    "./experience-trial-contract": {
+      "types": "./src/experience-trial-contract.ts",
+      "default": "./src/experience-trial-contract.ts"
+    }
+  }
+}

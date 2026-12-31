@@ -1,0 +1,23 @@
+{
+  "engine": "0.28.0",
+  "capturedAt": "2026-10-01T08:42:38.042Z",
+  "cases": [
+    "agentic",
+    "branching",
+    "linear",
+    "looping",
+    "staging"
+  ],
+  "negativeCases": [
+    "bad-name",
+    "cycle",
+    "join-other-in-edge",
+    "loop-body-not-callable",
+    "nested-loop",
+    "no-output",
+    "reserved-name",
+    "start-twice",
+    "switch-twice",
+    "unreachable"
+  ]
+}

@@ -1,0 +1,13 @@
+# Browse workflow templates
+
+The fixed editing target is independent of readable templates. Browsing another definition does not switch the current target or grant writes. Use the original supplied CLI and context throughout.
+
+For “当前有哪些模板”, run `businessContext.operations.list.argv` directly. Its existing command is `"$ICODE_TEAMS_CLI" business workflow shared list --limit 20 --versions current --json` (omit `--context` in bound mode—the bound capability supplies it). This lists current shared definitions visible to the authenticated account, not local unsaved drafts or templates applied to a project. Do not read the bound source, editing reference or all help first. Honor the requested fields and format. For a complete successful query, return only the requested values when the user specifies an exclusive format; omit any introduction, explanation or closing suggestion. Otherwise show names and relevant type/version briefly. If `hasMore`, continue with `nextOffset` and unchanged filters or clearly state that the list is partial; never imply a page is complete.
+
+For a name, add `--query "name"` to the same bounded list. Use the returned exact template/version; an ambiguous name needs a short choice using business names. Read details with `businessContext.operations.detail.argv` or `business workflow shared read --template <ID> --version <VERSION> --summary --json`. The existing `workflow shared read --summary` returns actual nodes, requirements, fields, bindings and relationships without source or complete manifest. Compare only the requested definitions and reuse details already read at those exact versions. Never substitute the current session basis for a current directory query.
+
+A project-bound configuration also supplies `projectList`/`projectDetail` operations with the original team/project fixed by the Owner. Use those only for that project's scoped definitions; do not invent a project or borrow another project's options. Shared library membership does not mean a project has adopted that version.
+
+Already delivered workflow-overview material is sufficient to discuss its actual nodes/edges; do not reread it just to restate the graph. For missing business details, use the fixed version's summary. Editing the current template instead requires the original authoring read, because it includes the latest session draft and save revision. A request to edit another template requires its own authorized configuration entry; do not silently retarget or save a browsed definition into this session.
+
+Report errors as returned. Do not replace a failed query with a remembered list, an unrelated source or an unrestricted CLI. These reads do not enable publish, apply, trial or draft writes in a read-only session.

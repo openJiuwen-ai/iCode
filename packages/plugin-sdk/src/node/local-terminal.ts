@@ -1,0 +1,17 @@
+// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+export * from '../../../../framework/shared/local-terminal/agent-environment.js'
+export * from '../../../../framework/shared/local-terminal/directory-picker.js'
+export * from '../../../../framework/shared/local-terminal/file-picker.js'
+export * from '../../../../framework/shared/local-terminal/launch-context.js'
+export * from '../../../../framework/shared/local-terminal/launch-identity.js'
+export * from '../../../../framework/shared/local-terminal/launch.js'
+export * from '../../../../framework/shared/local-terminal/mac.js'
+export * from '../../../../framework/shared/local-terminal/platform.js'
+export * from '../../../../framework/shared/local-terminal/preferences.js'
+export * from '../../../../framework/shared/local-terminal/proxy-environment.js'
+export * from '../../../../framework/shared/local-terminal/remote-cli-selection.js'
+export * from '../../../../framework/shared/local-terminal/remote-tools.js'
+export * from '../../../../framework/shared/local-terminal/search-observation.js'
+export * from '../../../../framework/shared/local-terminal/service.js'
+export * from '../../../../framework/shared/local-terminal/windows-focus.js'

@@ -1,0 +1,115 @@
+{
+  "id": "code-attribution",
+  "client": {
+    "startup": "optional",
+    "id": "code-attribution",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "uiApi": "13",
+    "uiExtensions": {
+      "provides": [],
+      "consumes": []
+    },
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "code-attribution"
+      ]
+    },
+    "pluginScope": {
+      "layer": "business",
+      "id": "code-attribution"
+    },
+    "dependencies": [
+      {
+        "componentId": "code-attribution-server",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "host": "service"
+      },
+      {
+        "componentId": "account-access",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "host": "core"
+      },
+      {
+        "componentId": "hook-management",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "activation": "on-demand",
+        "actions": [
+          "hooks.list",
+          "hooks.register",
+          "hooks.update",
+          "hooks.remove",
+          "hooks.check",
+          "hooks.repair",
+          "hooks.bindings",
+          "hooks.discard",
+          "hooks.executions",
+          "hook.targets.list",
+          "hook.targets.declare",
+          "hook.targets.probe"
+        ]
+      },
+      {
+        "componentId": "data-platform",
+        "range": ">=1.0.0-0 <2.0.0-0",
+        "optional": true,
+        "activation": "on-demand",
+        "actions": [
+          "collection.context.get"
+        ]
+      }
+    ],
+    "dispatchActions": [
+      "code-attribution.git-commit"
+    ],
+    "contributions": [
+      {
+        "id": "code-attribution-page",
+        "slot": "page",
+        "title": "代码归因",
+        "groupId": "personal",
+        "navigation": "hidden"
+      },
+      {
+        "id": "code-attribution-settings",
+        "slot": "settings",
+        "title": "代码归因设置"
+      }
+    ]
+  },
+  "service": {
+    "componentId": "code-attribution-server",
+    "featureId": "code-attribution",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v4",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "business",
+      "id": "code-attribution"
+    },
+    "environment": {
+      "ICODE_CODE_ATTRIBUTION_GIT_AI_INSTALL_PROFILE": "Git AI 一键安装脚本的部署方式：external（默认，上游脚本）或 internal（内网脚本，必须为每个操作系统提供 URL）；其它值显式不可用",
+      "ICODE_CODE_ATTRIBUTION_GIT_AI_INSTALL_SCRIPT_URL_DARWIN": "macOS Git AI 安装脚本 URL；external 下默认 https://usegitai.com/install.sh，可用此键覆盖，internal 下必填。经 gitAi.installer 读命令下发给客户端",
+      "ICODE_CODE_ATTRIBUTION_GIT_AI_INSTALL_SCRIPT_URL_LINUX": "Linux Git AI 安装脚本 URL；external 下默认 https://usegitai.com/install.sh，可用此键覆盖，internal 下必填。经 gitAi.installer 读命令下发给客户端",
+      "ICODE_CODE_ATTRIBUTION_GIT_AI_INSTALL_SCRIPT_URL_WIN32": "Windows Git AI 安装脚本 URL；external 下默认 https://usegitai.com/install.ps1，可用此键覆盖，internal 下必填。经 gitAi.installer 读命令下发给客户端"
+    },
+    "dependencies": [
+      {
+        "componentId": "data-platform-server",
+        "range": ">=1.1.0-0 <2.0.0-0",
+        "optional": true,
+        "actions": [
+          "sessions.metadata.lookup"
+        ]
+      }
+    ],
+    "database": {
+      "schema": "code_attribution"
+    }
+  }
+}

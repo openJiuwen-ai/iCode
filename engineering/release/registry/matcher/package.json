@@ -1,0 +1,10 @@
+{
+  "name": "@icode-teams/verdaccio-matcher",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "main": "index.cjs",
+  "dependencies": {
+    "picomatch": "4.0.5"
+  }
+}

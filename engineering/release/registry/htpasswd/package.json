@@ -1,0 +1,26 @@
+{
+  "name": "verdaccio-htpasswd",
+  "version": "13.1.3-icode.1",
+  "private": true,
+  "license": "MIT",
+  "author": "Ayush Sharma <ayush.aceit@gmail.com>",
+  "main": "index.js",
+  "exports": {
+    ".": {
+      "import": "./index.mjs",
+      "require": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "dependencies": {
+    "@verdaccio/core": "8.4.3",
+    "@verdaccio/file-locking": "13.1.0",
+    "apache-md5": "1.1.8",
+    "bcryptjs": "2.4.3",
+    "debug": "4.4.3",
+    "http-errors": "2.0.1"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

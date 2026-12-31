@@ -1,0 +1,17 @@
+*
+!LICENSE
+!package.json
+!package-lock.json
+!engineering/security/delivery-dependencies.ts
+!engineering/release/registry/licenses
+!engineering/release/registry/licenses/**
+!engineering/release/registry/write-notices.mjs
+!engineering/release/registry/package.json
+!engineering/release/registry/package-lock.json
+!engineering/release/registry/matcher/package.json
+!engineering/release/registry/matcher/index.cjs
+!engineering/release/registry/htpasswd
+!engineering/release/registry/htpasswd/**
+!engineering/release/registry/plugins
+!engineering/release/registry/plugins/**
+!operations/applications/deployment/install/server/offline/registry-entrypoint.mjs

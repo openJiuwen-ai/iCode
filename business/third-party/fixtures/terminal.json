@@ -1,0 +1,15 @@
+{
+  "id": "sample-terminal",
+  "version": "0.1.0",
+  "hostApi": "6",
+  "sourceKind": "third-party",
+  "uiApi": "2",
+  "terminalTransport": "engineio-websocket",
+  "business": "business.js",
+  "contract": "contract.js",
+  "ui": "ui.js",
+  "pluginScope": { "layer": "business", "id": "sample-terminal" },
+  "contributions": [
+    { "id": "terminal-page", "slot": "page", "title": "Terminal", "workspace": "full", "icon": "appstore" }
+  ]
+}

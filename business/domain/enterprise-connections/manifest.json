@@ -1,0 +1,336 @@
+{
+  "id": "enterprise-connections",
+  "client": {
+    "startup": "optional",
+    "id": "enterprise-connections",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "business": "business.js",
+    "contract": "contract.js",
+    "ui": "ui.js",
+    "uiApi": "9",
+    "pluginScope": {
+      "layer": "business",
+      "id": "enterprise-connections"
+    },
+    "contributions": [
+      {
+        "id": "assistant-connections",
+        "slot": "region",
+        "title": "企业连接处理",
+        "target": "assistant.connections"
+      },
+      {
+        "id": "project-source-picker",
+        "slot": "region",
+        "title": "项目来源",
+        "target": "project.source-picker"
+      },
+      {
+        "id": "repository-picker",
+        "slot": "region",
+        "title": "可访问仓库",
+        "target": "project.repository-picker"
+      },
+      {
+        "id": "task-external-records",
+        "slot": "region",
+        "title": "关联外部记录",
+        "target": "task.external-records"
+      },
+      {
+        "id": "enterprise-connections-page",
+        "slot": "page",
+        "title": "企业连接",
+        "icon": "integrations",
+        "hostPage": "connections",
+        "region": "main"
+      }
+    ],
+    "hostDispatch": true,
+    "peerActions": [
+      "connection.list",
+      "repository.list",
+      "repository.resolve",
+      "source.list",
+      "source.current",
+      "source.observe",
+      "source.observation.get"
+    ],
+    "dependencies": [
+      {
+        "componentId": "account-access",
+        "range": ">=1.4.21-0 <2.0.0-0"
+      },
+      {
+        "componentId": "client-core",
+        "range": ">=1.0.25-0 <2.0.0-0",
+        "host": "core"
+      },
+      {
+        "componentId": "enterprise-connections-server",
+        "range": ">=2.0.0-0 <3.0.0-0",
+        "host": "service"
+      },
+      {
+        "componentId": "agent-management",
+        "range": ">=1.1.16-0 <3.0.0-0",
+        "actions": [
+          "work.instances",
+          "work.defaults",
+          "context.prepare",
+          "context.load",
+          "context.get"
+        ]
+      },
+      {
+        "componentId": "skill-teams-configuration",
+        "host": "resource",
+        "range": ">=2.0.0-0 <3.0.0-0"
+      },
+      {
+        "componentId": "client-cli",
+        "range": ">=1.0.18-0 <2.0.0-0",
+        "host": "core"
+      },
+      {
+        "componentId": "team-groups",
+        "range": ">=2.0.0-0 <3.0.0-0"
+      }
+    ],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "enterprise-connections"
+      ]
+    },
+    "uiExtensions": {
+      "provides": [
+        {
+          "id": "enterprise-connections.assistant-page",
+          "version": 1
+        }
+      ],
+      "consumes": [
+        {
+          "id": "account-access.identity",
+          "version": 1
+        },
+        {
+          "id": "team-groups.selection",
+          "version": 1
+        }
+      ],
+      "contributes": [
+        {
+          "id": "enterprise-connections.directory",
+          "point": {
+            "id": "host.assistant.capabilities",
+            "version": 1
+          },
+          "state": {
+            "id": "enterprise-connections.assistant-page",
+            "version": 1
+          },
+          "data": {
+            "contractVersion": 1,
+            "kinds": [
+              "connection-directory"
+            ],
+            "region": "assistant.connections",
+            "support": {
+              "view": true,
+              "modify": true,
+              "sessions": true,
+              "records": false,
+              "launch": true
+            },
+            "commands": [
+              {
+                "componentId": "enterprise-connections",
+                "commandId": "connection-list"
+              },
+              {
+                "componentId": "enterprise-connections",
+                "commandId": "connection-operation"
+              },
+              {
+                "componentId": "enterprise-connections",
+                "commandId": "connection-check"
+              },
+              {
+                "componentId": "enterprise-connections",
+                "commandId": "connection-connect"
+              },
+              {
+                "componentId": "enterprise-connections",
+                "commandId": "connection-disconnect"
+              }
+            ],
+            "guidance": {
+              "skill": "teams-configuration",
+              "topics": [
+                "enterprise-connections"
+              ]
+            }
+          }
+        },
+        {
+          "id": "enterprise-connections.connection",
+          "point": {
+            "id": "host.assistant.capabilities",
+            "version": 1
+          },
+          "state": {
+            "id": "enterprise-connections.assistant-page",
+            "version": 1
+          },
+          "data": {
+            "contractVersion": 1,
+            "kinds": [
+              "connection"
+            ],
+            "region": "assistant.connections",
+            "support": {
+              "view": true,
+              "modify": true,
+              "sessions": true,
+              "records": false,
+              "launch": true
+            },
+            "commands": [
+              {
+                "componentId": "enterprise-connections",
+                "commandId": "connection-list"
+              },
+              {
+                "componentId": "enterprise-connections",
+                "commandId": "connection-operation"
+              },
+              {
+                "componentId": "enterprise-connections",
+                "commandId": "connection-check"
+              },
+              {
+                "componentId": "enterprise-connections",
+                "commandId": "connection-connect"
+              },
+              {
+                "componentId": "enterprise-connections",
+                "commandId": "connection-disconnect"
+              }
+            ],
+            "guidance": {
+              "skill": "teams-configuration",
+              "topics": [
+                "enterprise-connections"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "cliScopeResolver": {
+      "contractVersion": 1,
+      "action": "assistant.cli.scope",
+      "commands": [
+        {
+          "componentId": "enterprise-connections",
+          "commandId": "connection-list"
+        },
+        {
+          "componentId": "enterprise-connections",
+          "commandId": "connection-operation"
+        },
+        {
+          "componentId": "enterprise-connections",
+          "commandId": "connection-check"
+        },
+        {
+          "componentId": "enterprise-connections",
+          "commandId": "connection-connect"
+        },
+        {
+          "componentId": "enterprise-connections",
+          "commandId": "connection-disconnect"
+        }
+      ]
+    },
+    "dispatchActions": [
+      "context.authorize",
+      "context.directory.resolve"
+    ]
+  },
+  "service": {
+    "componentId": "enterprise-connections-server",
+    "featureId": "enterprise-connections",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v2",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "business",
+      "id": "enterprise-connections"
+    },
+    "extensions": {
+      "consumes": [
+        {
+          "point": "connection.connector",
+          "version": 1
+        }
+      ]
+    },
+    "database": {
+      "schema": "enterprise_connections"
+    },
+    "peerActions": [
+      "connection.list",
+      "repository.list",
+      "repository.resolve",
+      "source.list",
+      "source.sync-list",
+      "source.current",
+      "source.observe",
+      "source.sync-observe",
+      "source.observation.get"
+    ],
+    "dependencies": [
+      {
+        "componentId": "project-management-server",
+        "range": ">=1.1.0-0 <2.0.0-0",
+        "actions": [
+          "project.access.resolve",
+          "project.get",
+          "project.list"
+        ]
+      },
+      {
+        "componentId": "team-groups-server",
+        "range": ">=2.0.0-0 <3.0.0-0",
+        "actions": [
+          "can-write"
+        ],
+        "initializationActions": []
+      },
+      {
+        "componentId": "scm-platform-server",
+        "range": ">=0.2.8-0 <1.0.0-0",
+        "actions": [
+          "scm.systems",
+          "scm.operation-digest",
+          "scm.credential.verify",
+          "scm.credential.store",
+          "scm.credential.adopt",
+          "scm.credential.delete",
+          "scm.credential.check",
+          "scm.repositories.list",
+          "scm.repository.resolve",
+          "scm.repository.assert",
+          "scm.sources.list",
+          "scm.sources.sync-list",
+          "scm.source.get"
+        ]
+      }
+    ]
+  }
+}

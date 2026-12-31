@@ -1,0 +1,119 @@
+{
+  "id": "account-access",
+  "client": {
+    "startup": "optional",
+    "activation": "eager",
+    "id": "account-access",
+    "version": "0.0.0-dev",
+    "hostApi": "5",
+    "uiApi": "8",
+    "business": "business.js",
+    "ui": "ui.js",
+    "contract": "contract.js",
+    "contributions": [
+      {
+        "id": "account-access-page",
+        "slot": "page",
+        "title": "\u4e2a\u4eba\u4fe1\u606f",
+        "hostPage": "account"
+      },
+      {
+        "id": "account-access-startup",
+        "slot": "startup",
+        "title": "\u767b\u5f55 iCode Teams"
+      }
+    ],
+    "clientInstall": {
+      "default": true,
+      "capabilities": [
+        "account"
+      ]
+    },
+    "pluginScope": {
+      "layer": "platform",
+      "id": "account-access"
+    },
+    "hostOnlyActions": [
+      "market-credential",
+      "content-credential",
+      "content-upload-plan",
+      "content-download-plan"
+    ],
+    "remoteDelegatedActions": [
+      "content-upload-plan",
+      "content-download-plan"
+    ],
+    "hostIdentity": {
+      "contractVersion": 1,
+      "statusAction": "status",
+      "contentCredentialAction": "content-credential",
+      "marketCredentialAction": "market-credential",
+      "boundInvokeAction": {
+        "from": "invoke",
+        "to": "invoke-bound"
+      },
+      "identityMutationActions": [
+        "register",
+        "login",
+        "oauth-complete",
+        "refresh",
+        "logout",
+        "claim-device"
+      ],
+      "identityMutationCliPrefix": "account-cli.",
+      "identityChangeBroadcast": {
+        "register": "login",
+        "login": "login",
+        "oauth-complete": "login",
+        "logout": "logout"
+      }
+    },
+    "remoteDelegation": {
+      "contractVersion": 1,
+      "channel": "account",
+      "delegatedHostOperation": "remote-content-plan",
+      "excludeFromStandaloneMigration": true
+    },
+    "dependencies": [
+      {
+        "componentId": "account-access-server",
+        "range": ">=4.0.15-0 <5.0.0-0",
+        "host": "service"
+      }
+    ],
+    "uiExtensions": {
+      "provides": [
+        {
+          "id": "account-access.identity",
+          "version": 1
+        }
+      ],
+      "consumes": []
+    }
+  },
+  "service": {
+    "componentId": "account-access-server",
+    "featureId": "account-access",
+    "version": "0.0.0-dev",
+    "hostApi": "server-v3",
+    "entry": "server.js",
+    "contract": "contract.js",
+    "pluginScope": {
+      "layer": "platform",
+      "id": "account-access"
+    },
+    "dependencies": [],
+    "objectStorage": {
+      "permissions": [
+        "upload",
+        "download",
+        "stat"
+      ],
+      "maxUploadBytes": 2097152,
+      "maxAccessTtlSeconds": 60
+    },
+    "database": {
+      "schema": "account_access"
+    }
+  }
+}

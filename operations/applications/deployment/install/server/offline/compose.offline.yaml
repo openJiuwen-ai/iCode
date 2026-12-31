@@ -1,0 +1,182 @@
+services:
+  registry:
+    image: ${ICODE_REGISTRY_IMAGE:?required}
+    environment:
+      ICODE_REGISTRY_DATA_DIR: /var/lib/icode-teams/registry
+      ICODE_REGISTRY_CONFIG_DIR: /etc/icode-teams/registry
+      ICODE_REGISTRY_LISTEN: 0.0.0.0:4873
+      ICODE_REGISTRY_PUBLIC_URL: ${ICODE_REGISTRY_PUBLIC_URL-http://registry:4873/}
+      ICODE_REGISTRY_MAX_BODY_SIZE_MB: ${ICODE_REGISTRY_MAX_BODY_SIZE_MB:-512}
+      ICODE_PUBLICATION_ENVIRONMENT: ${ICODE_PUBLICATION_ENVIRONMENT:-test}
+      ICODE_REGISTRY_INIT_TOKEN_FILE: /var/lib/icode-teams/registry/publisher.token
+      NO_PROXY: ${ICODE_PROXY_NO_PROXY:-localhost,127.0.0.1,registry,control,business,postgres,mysql,nginx}
+    volumes:
+      - ${ICODE_STATE_ROOT:?required}/registry:/var/lib/icode-teams/registry
+    ports:
+      - 127.0.0.1:${ICODE_REGISTRY_BIND_PORT:-14873}:4873
+    networks:
+      - icode_offline
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4873/-/teams-publication-contract').then(async r=>{if(!r.ok)process.exit(1);const c=await r.json();if(c.catalogStorage!=='batches-v1')process.exit(1);const f=process.env.ICODE_REGISTRY_INIT_TOKEN_FILE;if(f){const fs=require('node:fs');if(!fs.existsSync(f)||!fs.readFileSync(f,'utf8').trim())process.exit(1)}}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  postgres:
+    profiles:
+      - bundled-pg
+    image: ${ICODE_POSTGRES_IMAGE:-postgres:16-alpine}
+    environment:
+      POSTGRES_DB: ${ICODE_POSTGRES_DB:-icode_teams}
+      POSTGRES_USER: ${ICODE_POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${ICODE_POSTGRES_PASSWORD:-}
+    volumes:
+      - ${ICODE_STATE_ROOT:?required}/postgres:/var/lib/postgresql/data
+    networks:
+      - icode_offline
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${ICODE_POSTGRES_USER:-postgres} -d ${ICODE_POSTGRES_DB:-icode_teams}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  control:
+    image: ${ICODE_TEAMS_IMAGE:?required}
+    command: ["node", "/opt/icode-teams/host/server/index.js"]
+    env_file:
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/components/control-host/identity.env
+    environment:
+      ICODE_DEPLOYMENT_ENVIRONMENT: ${ICODE_DEPLOYMENT_ENVIRONMENT:-test}
+      ICODE_INSTANCE_PURPOSE: ${ICODE_INSTANCE_PURPOSE:-dev}
+      ICODE_PLUGIN_POLICY: ${ICODE_PLUGIN_POLICY:?required}
+      ICODE_PLUGIN_FEED_FILE: ${ICODE_PLUGIN_FEED_FILE:-}
+      ICODE_TEAMS_IMAGE: ${ICODE_TEAMS_IMAGE:?required}
+      ICODE_INSTALLER_DIR: /opt/icode-teams/host/deploy
+      ICODE_SERVER_HOST: 0.0.0.0
+      ICODE_SERVER_PORT: 45830
+      ICODE_SERVER_DATA: /var/lib/icode-teams/control/server.json
+      ICODE_RELEASE_DIR: /var/lib/icode-teams/releases
+      ICODE_ARTIFACT_ARCHIVE_ROOT: /var/lib/icode-artifacts/sha256
+      ICODE_ARTIFACT_ARCHIVE_ORIGIN: ${ICODE_ARTIFACT_ARCHIVE_ORIGIN:?required}
+      ICODE_ARTIFACT_ARCHIVE_SIGNING_KEY_FILE: /run/secrets/artifact-archive-signing-key
+      ICODE_NPM_REGISTRY: ${ICODE_NPM_REGISTRY:-http://registry:4873/}
+      ICODE_PLUGIN_MARKET_REGISTRY: ${ICODE_PLUGIN_MARKET_REGISTRY:-}
+      ICODE_NPM_CACHE: /var/lib/icode-teams/control/npm-cache
+      ICODE_NPM_TOKEN_FILE: /run/secrets/npm-publish-token
+      NODE_EXTRA_CA_CERTS: ${ICODE_CONTROL_EXTRA_CA_CERTS:-}
+      ICODE_BUSINESS_URL: http://business:45840
+      ICODE_BUSINESS_TOKEN: ${ICODE_BUSINESS_TOKEN:?required}
+      ICODE_HOST_TOKEN: ${ICODE_HOST_TOKEN:?required}
+      ICODE_ENROLLMENT_TOKEN: ${ICODE_ENROLLMENT_TOKEN:?required}
+      ICODE_ADMIN_USERNAME: ${ICODE_ADMIN_USERNAME:-admin}
+      ICODE_ADMIN_PASSWORD: ${ICODE_ADMIN_PASSWORD:?required}
+      ICODE_METRICS_TOKEN: ${ICODE_METRICS_TOKEN:-}
+      NO_PROXY: ${ICODE_PROXY_NO_PROXY:-localhost,127.0.0.1,registry,control,business,postgres,mysql,nginx}
+    volumes:
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/config:/run/icode-instance:ro
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/feed-keys:/run/icode-feed-keys:ro
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/ca:/run/icode-ca:ro
+      - ${ICODE_TLS_CERT_FILE:?required}:/run/icode-tls/tls.crt:ro
+      - ${ICODE_STATE_ROOT:?required}/control:/var/lib/icode-teams/control
+      - ${ICODE_NPM_TOKEN_FILE:?required}:/run/secrets/npm-publish-token:ro
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/components/control-host/current:/opt/icode-teams/host:ro
+      - ${ICODE_RELEASE_ROOT:?required}:/var/lib/icode-teams/releases:ro
+      - ${ICODE_ARTIFACT_ARCHIVE_ROOT_HOST:?required}:/var/lib/icode-artifacts/sha256:rw
+      - ${ICODE_ARTIFACT_ARCHIVE_SIGNING_KEY_FILE:?required}:/run/secrets/artifact-archive-signing-key:ro
+    ports:
+      - 127.0.0.1:${ICODE_CONTROL_BIND_PORT:-45830}:45830
+    mem_limit: ${ICODE_CONTROL_MEMORY_LIMIT:-2g}
+    depends_on:
+      registry:
+        condition: service_healthy
+    networks:
+      - icode_offline
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:45830/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  business:
+    hostname: icode-teams-business
+    image: ${ICODE_TEAMS_IMAGE:?required}
+    command: ["node", "/opt/icode-teams/host/business/index.js"]
+    env_file:
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/components/business-host/identity.env
+    environment:
+      ICODE_DEPLOYMENT_ENVIRONMENT: ${ICODE_DEPLOYMENT_ENVIRONMENT:-test}
+      ICODE_INSTANCE_PURPOSE: ${ICODE_INSTANCE_PURPOSE:-dev}
+      ICODE_BUSINESS_HOST: 0.0.0.0
+      ICODE_BUSINESS_PORT: 45840
+      ICODE_BUSINESS_DATA: /var/lib/icode-teams/business
+      ICODE_BUSINESS_TOKEN: ${ICODE_BUSINESS_TOKEN:?required}
+      ICODE_BUSINESS_CALL_TOKEN: ${ICODE_BUSINESS_CALL_TOKEN:?required}
+      ICODE_BUSINESS_AUTHORIZER: ${ICODE_BUSINESS_AUTHORIZER:-account-access-server}
+      ICODE_CONTROL_URL: http://control:45830
+      ICODE_PLUGIN_SECRETS_FILE: ${ICODE_PLUGIN_SECRETS_FILE:-}
+      NODE_EXTRA_CA_CERTS: ${ICODE_BUSINESS_EXTRA_CA_CERTS:-}
+      ICODE_DATABASE_URL: ${ICODE_DATABASE_URL:-}
+      ICODE_DATABASE_URL_FILE: ${ICODE_DATABASE_URL_FILE:-}
+      ICODE_PG_URL: ${ICODE_PG_URL:-}
+      ICODE_PG_URL_FILE: ${ICODE_PG_URL_FILE:-}
+      ICODE_PG_MAX_CONNECTIONS: ${ICODE_PG_MAX_CONNECTIONS:-8}
+      ICODE_CHRYS_ARCHIVE_SYNC_ENABLED: ${ICODE_CHRYS_ARCHIVE_SYNC_ENABLED:-false}
+      ICODE_CHRYS_CATALOG_URL: ${ICODE_CHRYS_CATALOG_URL:-}
+      ICODE_OBJECT_STORAGE_TRANSFER_ORIGIN: ${ICODE_OBJECT_STORAGE_TRANSFER_ORIGIN:-}
+      ICODE_INTAKE_BACKFILL_DAYS: ${ICODE_INTAKE_BACKFILL_DAYS:-3}
+      ICODE_INTAKE_STALLED_ALARM_HOURS: ${ICODE_INTAKE_STALLED_ALARM_HOURS:-24}
+      ICODE_INTAKE_DAILY_AT: ${ICODE_INTAKE_DAILY_AT:-00:30}
+      ICODE_INTAKE_DAILY_TZ: ${ICODE_INTAKE_DAILY_TZ:-Asia/Shanghai}
+      NO_PROXY: ${ICODE_PROXY_NO_PROXY:-localhost,127.0.0.1,registry,control,business,postgres,mysql,nginx}
+    volumes:
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/ca:/run/icode-ca:ro
+      - ${ICODE_TLS_CERT_FILE:?required}:/run/icode-tls/tls.crt:ro
+      - ${ICODE_STATE_ROOT:?required}/business:/var/lib/icode-teams/business
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/components/business-host/current:/opt/icode-teams/host:ro
+    ports:
+      - 127.0.0.1:${ICODE_BUSINESS_BIND_PORT:-45840}:45840
+    mem_limit: ${ICODE_BUSINESS_MEMORY_LIMIT:-512m}
+    depends_on:
+      control:
+        condition: service_healthy
+    networks:
+      - icode_offline
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:45840/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+  nginx:
+    image: ${ICODE_NGINX_IMAGE:?required}
+    ports:
+      - ${ICODE_HTTP_BIND_ADDR:-0.0.0.0}:${ICODE_HTTP_BIND_PORT:-8443}:8443
+    volumes:
+      - ${ICODE_DEPLOYMENT_ROOT:?required}/config/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ${ICODE_TLS_CERT_FILE:?required}:/etc/icode-teams/tls/tls.crt:ro
+      - ${ICODE_TLS_KEY_FILE:?required}:/etc/icode-teams/tls/tls.key:ro
+      - ${ICODE_ARTIFACT_ARCHIVE_ROOT_HOST:?required}:/var/lib/icode-artifacts/sha256:ro
+    depends_on:
+      control:
+        condition: service_healthy
+      business:
+        condition: service_healthy
+    networks:
+      - icode_offline
+    healthcheck:
+      test: ["CMD-SHELL", "nginx -t >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+networks:
+  icode_offline:
+    driver: bridge
+    internal: ${ICODE_NETWORK_INTERNAL:-false}

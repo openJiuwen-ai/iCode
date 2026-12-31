@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "principles": [
+    "delivery",
+    "migration",
+    "bounds",
+    "cutover",
+    "storage"
+  ]
+}

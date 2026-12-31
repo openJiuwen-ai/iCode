@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily iCode Archive storage maintenance
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=icode-archive-storage.service
+
+[Install]
+WantedBy=timers.target

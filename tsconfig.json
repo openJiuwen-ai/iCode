@@ -1,0 +1,291 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "jsx": "react-jsx",
+    "types": [
+      "node"
+    ],
+    "paths": {
+      "@icode-teams/plugin-sdk/host": [
+        "./packages/plugin-sdk/src/host/index.ts"
+      ],
+      "@icode-teams/plugin-sdk/host/assistant": [
+        "./packages/plugin-sdk/src/host/assistant.ts"
+      ],
+      "@icode-teams/plugin-sdk/host/async-control": [
+        "./packages/plugin-sdk/src/host/async-control.ts"
+      ],
+      "@icode-teams/plugin-sdk/host/cli-cache": [
+        "./packages/plugin-sdk/src/host/cli-cache.ts"
+      ],
+      "@icode-teams/plugin-sdk/host/content-stream": [
+        "./packages/plugin-sdk/src/host/content-stream.ts"
+      ],
+      "@icode-teams/plugin-sdk/host/hook-handler": [
+        "./packages/plugin-sdk/src/host/hook-handler.ts"
+      ],
+      "@icode-teams/plugin-sdk/host/object-storage": [
+        "./packages/plugin-sdk/src/host/object-storage.ts"
+      ],
+      "@icode-teams/plugin-sdk/host/scm": [
+        "./packages/plugin-sdk/src/host/scm.ts"
+      ],
+      "@icode-teams/plugin-sdk/host/ui-types": [
+        "./packages/plugin-sdk/src/host/ui-types.ts"
+      ],
+      "@icode-teams/plugin-sdk/ui": [
+        "./packages/plugin-sdk/src/ui/index.ts"
+      ],
+      "@icode-teams/plugin-sdk/ui/observation": [
+        "./packages/plugin-sdk/src/ui/observation.ts"
+      ],
+      "@icode-teams/plugin-sdk/ui/path-input": [
+        "./packages/plugin-sdk/src/ui/path-input.tsx"
+      ],
+      "@icode-teams/plugin-sdk/ui/state": [
+        "./packages/plugin-sdk/src/ui/state.ts"
+      ],
+      "@icode-teams/plugin-sdk/ui/telemetry": [
+        "./packages/plugin-sdk/src/ui/telemetry.ts"
+      ],
+      "@icode-teams/plugin-sdk/ui/assistant": [
+        "./packages/plugin-sdk/src/ui/assistant.ts"
+      ],
+      "@icode-teams/plugin-sdk/ui/workspace": [
+        "./packages/plugin-sdk/src/ui/workspace/index.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation": [
+        "./packages/plugin-sdk/src/foundation/index.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/adapter": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/adapter.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/application-outcome-contract": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/application-outcome-contract.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/cli-scope": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/cli-scope.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-contract": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/configuration-contract.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-issues": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/configuration-issues.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-routing": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/configuration-routing.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/configuration-skills": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/configuration-skills.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/context-package": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/context-package.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/hook-writer-contract": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/hook-writer-contract.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/linux-guidance": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/linux-guidance.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/mcp-distribution": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/mcp-distribution.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/mcp-distribution-contract": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/mcp-distribution-contract.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/mcp-path": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/mcp-path.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/native-configuration": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/native-configuration.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/native-session": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/native-session.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/preparation-presentation": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/preparation-presentation.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/progress-session": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/progress-session.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/protocol-contract": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/protocol-contract.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/session-capture": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/session-capture.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/session-export": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/session-export.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/session-import": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/session-import.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/session-import-baseline": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/session-import-baseline.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/session-snapshot": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/session-snapshot.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/skill-document": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/skill-document.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/skill-locations": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/skill-locations.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/skill-path": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/skill-path.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/ui-contract": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/ui-contract.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/verified-versions": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/verified-versions.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/work-history": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/work-history.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/work-invocation": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/work-invocation.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/work-launch": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/work-launch.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/agent-runtime/work-report": [
+        "./packages/plugin-sdk/src/foundation/agent-runtime/work-report.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/auth": [
+        "./packages/plugin-sdk/src/foundation/auth.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/client-configuration": [
+        "./packages/plugin-sdk/src/foundation/client-configuration.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/connection-vault": [
+        "./packages/plugin-sdk/src/foundation/connection-vault.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/identity": [
+        "./packages/plugin-sdk/src/foundation/identity.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/identity-service-call": [
+        "./packages/plugin-sdk/src/foundation/identity-service-call.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/team-groups": [
+        "./packages/plugin-sdk/src/foundation/team-groups.ts"
+      ],
+      "@icode-teams/plugin-sdk/foundation/workspace": [
+        "./packages/plugin-sdk/src/foundation/workspace.ts"
+      ],
+      "@icode-teams/plugin-sdk/node": [
+        "./packages/plugin-sdk/src/node/index.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/index": [
+        "./packages/plugin-sdk/src/node/index.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/agent-runtime-utils": [
+        "./packages/plugin-sdk/src/node/agent-runtime-utils.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/bundle-build": [
+        "./packages/plugin-sdk/src/node/bundle-build.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/child-stdin": [
+        "./packages/plugin-sdk/src/node/child-stdin.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/configuration-files": [
+        "./packages/plugin-sdk/src/node/configuration-files.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/content-file": [
+        "./packages/plugin-sdk/src/node/content-file.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/file-lock": [
+        "./packages/plugin-sdk/src/node/file-lock.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/git-environment": [
+        "./packages/plugin-sdk/src/node/git-environment.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/local-terminal": [
+        "./packages/plugin-sdk/src/node/local-terminal.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/permissions": [
+        "./packages/plugin-sdk/src/node/permissions.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/process-environment": [
+        "./packages/plugin-sdk/src/node/process-environment.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/process-tree": [
+        "./packages/plugin-sdk/src/node/process-tree.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/safe-tar": [
+        "./packages/plugin-sdk/src/node/safe-tar.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/scm": [
+        "./packages/plugin-sdk/src/node/scm.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/secret-scanner": [
+        "./packages/plugin-sdk/src/node/secret-scanner.ts"
+      ],
+      "@icode-teams/plugin-sdk/node/skill-source": [
+        "./packages/plugin-sdk/src/node/skill-source.ts"
+      ],
+      "@icode-teams/internal-data-tools/*": [
+        "./packages/internal-data-tools/src/*.ts"
+      ],
+      "@icode-teams/internal-session-ui/session-records": [
+        "./packages/internal-session-ui/src/session-records/index.ts"
+      ],
+      "@icode-teams/internal-session-ui/*": [
+        "./packages/internal-session-ui/src/*.ts"
+      ],
+      "@icode-teams/internal-collab-ui/workflow": [
+        "./packages/internal-collab-ui/src/workflow/index.ts"
+      ],
+      "@icode-teams/internal-collab-ui/assistant": [
+        "./packages/internal-collab-ui/src/assistant/index.ts"
+      ],
+      "@icode-teams/internal-collab-ui/*": [
+        "./packages/internal-collab-ui/src/*.ts"
+      ],
+      "@icode-teams/internal-agent-domain/*": [
+        "./packages/internal-agent-domain/src/*.ts"
+      ],
+      "@icode-teams/internal-agent-adapter-ui": [
+        "./packages/internal-agent-adapter-ui/src/index.ts"
+      ],
+      "@icode-teams/internal-agent-adapter-ui/*": [
+        "./packages/internal-agent-adapter-ui/src/*.ts"
+      ]
+    }
+  },
+  "include": [
+    "packages/plugin-sdk/src/**/*.ts",
+    "packages/plugin-sdk/src/**/*.tsx",
+    "packages/internal-*/src/**/*.ts",
+    "packages/internal-*/src/**/*.tsx",
+    "business/**/*.ts",
+    "business/**/*.tsx",
+    "framework/**/*.ts",
+    "framework/**/*.tsx",
+    "operations/**/*.ts",
+    "operations/**/*.tsx",
+    "observability/**/*.ts",
+    "observability/**/*.tsx",
+    "engineering/**/*.ts",
+    "engineering/**/*.tsx",
+    "console/**/*.ts",
+    "console/**/*.tsx"
+  ],
+  "exclude": [
+    "business/third-party",
+    "**/node_modules/**",
+    "**/coverage/**",
+    "**/dist/**"
+  ]
+}

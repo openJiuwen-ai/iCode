@@ -1,0 +1,114 @@
+{
+  "corrupt-extension": {
+    "file": "framework/client/plugins/src/custom-extension-management.ts",
+    "fingerprint": "5b703733da7be1149e0943938aaa84daecd7abcb86770126fbd5a0ccbf479aec",
+    "scenario": "Existing extension isolation contract: one corrupt inventory entry must not prevent healthy sibling extensions and Core from starting.",
+    "reason": "Only the individual invalid entry is skipped and reported; an unreadable or unparsable inventory still fails startup.",
+    "test": "framework/tests/integration/client/custom-extension-host.test.ts",
+    "name": "H5 and MiniApp inventory survives a Core restart"
+  },
+  "diagnostic-pid": {
+    "file": "framework/client/daemon/src/runtime.ts",
+    "fingerprint": "5105baf60a16a21a5da63514f644218f84f91bb0399d5e83ffaf44de6f5b9c7c",
+    "scenario": "Existing remote diagnose operation must gather available evidence while Core or Gateway is down.",
+    "reason": "PID 0 means unavailable, not healthy; a failed health probe must not prevent the rest of the diagnostic snapshot.",
+    "test": "engineering/tests/unit/architecture/fallback-behavior.test.ts",
+    "name": "Daemon persists recovery diagnostics when Core and Gateway are down"
+  },
+  "diagnostic-core": {
+    "file": "framework/client/daemon/src/runtime.ts",
+    "fingerprint": "7e7e12bbf0201dbabfdb41a7563f8b3eca5bcadb4aebe0cc4bf8f90d892082b2",
+    "scenario": "Existing remote diagnose operation must gather daemon evidence even when the Core diagnostic endpoint is unavailable.",
+    "reason": "Missing Core breadcrumbs are optional evidence, not a successful Core response.",
+    "test": "engineering/tests/unit/architecture/fallback-behavior.test.ts",
+    "name": "Daemon persists recovery diagnostics when Core and Gateway are down"
+  },
+  "restart-wait": {
+    "file": "framework/client/daemon/src/runtime.ts",
+    "fingerprint": "5f5c3a574bdf42d15d342526bd339a81ec5709ee1e1f266900335b5757560b1b",
+    "scenario": "Remote restart replaces the process while an old readiness probe may still be running.",
+    "reason": "Settle the obsolete probe before starting a fresh readiness check; the fresh check is awaited and its failure propagates.",
+    "test": "operations/tests/integration/devices/remote-operations.test.ts",
+    "name": "Core executes normal operations while Daemon remembers recovery results across restart"
+  },
+  "shutdown-wait": {
+    "file": "framework/client/daemon/src/runtime.ts",
+    "fingerprint": "57651f004ebd0caf156e909c91cbe5172973f9f7b86ced59c7355c1dbc461a18",
+    "scenario": "Daemon shutdown aborts its active readiness probe before cleaning up children and sockets.",
+    "reason": "The aborted background probe must not skip shutdown cleanup; it cannot report a successful business operation.",
+    "test": "engineering/tests/unit/architecture/fallback-behavior.test.ts",
+    "name": "Daemon persists recovery diagnostics when Core and Gateway are down"
+  },
+  "terminal-relay-lease-close": {
+    "file": "framework/shared/native-relay/native-relay.ts",
+    "fingerprint": "5ba111953c61a7ae8c3ad655340873fa0282af895c155f7027ca39f14d86d120",
+    "scenario": "The relay is already tearing a terminal session down and the plugin lease close it hands back rejects.",
+    "reason": "Teardown must still finish: the socket is destroyed either way, and a lease close failure leaves the relay nothing to recover.",
+    "test": "framework/tests/integration/client/native-plugin-transport.test.ts",
+    "name": "terminal relay teardown closes a rejecting lease without an unhandled rejection"
+  },
+  "dp-source-response-json": {
+    "file": "business/domain/data-access/src/service/data-platform-source-trusted.ts",
+    "fingerprint": "def63104aeb83646228cdd42eaefb3f9756f852c1450940b7a49705cc0efcbdd",
+    "scenario": "受信入口调用可能落在返回非 JSON 体的中间层之后（网关 502 HTML、200 响应体损坏）。",
+    "reason": "不可解析的响应体绝不静默当成空扫描：非 OK 响应以上游 status 显式失败，OK 响应按响应形状合同报 malformed，扫描以显式错误收场。",
+    "test": "business/tests/integration/data-access/data-access-sync.test.ts",
+    "name": "a non-JSON trusted-entry response fails the scan explicitly with the upstream status"
+  },
+  "account-profile-parse-plugin": {
+    "file": "business/foundation/account-access/src/client/ui/startup-gate.ts",
+    "fingerprint": "a2a592239c5cded5741b9f33cf29d9e438ad40ccae4417a0ee9dac49b77573bc",
+    "scenario": "The startup gate's local profile in localStorage (teams.account.profile and the legacy icode-profile being migrated) is user-writable browser state that can be truncated, hand-edited or written by an older shell version.",
+    "reason": "The profile is display-only: a corrupt entry falls back to the account name for the avatar/nickname while the real session drives admission through continue(); no business session is granted or revoked by this parse.",
+    "test": "business/tests/integration/account-access/account-startup-gate.test.ts",
+    "name": "a corrupted local profile falls back to the account name without blocking the session"
+  },
+  "login-methods-probe-plugin": {
+    "file": "business/foundation/account-access/src/client/ui/startup-gate.ts",
+    "fingerprint": "cc411754d5450617e9ee6b50ebec1d8f76cc27a0721ae972abf684c37e097a9d",
+    "scenario": "The startup gate probes the account-access plugin for configured enterprise login methods while the plugin backend may be absent, undeployed or restarting.",
+    "reason": "The probe only decorates the card: on failure the enterprise jump button stays disabled and the password tab remains fully functional, so no business action is silently skipped.",
+    "test": "business/tests/integration/account-access/account-startup-gate.test.ts",
+    "name": "the startup gate keeps the password path intact when login-methods fails"
+  },
+  "sidebar-profile-parse": {
+    "file": "framework/client/ui/src/app.tsx",
+    "fingerprint": "e6605b1672230f87aa2b330ee2f3c37ed00cd26e1d1e59f04c792607fe79bb9f",
+    "scenario": "The sidebar user entry reads the local display profile written by the account plugin's startup gate; localStorage is user-writable browser state that can be truncated, hand-edited or written by an older version.",
+    "reason": "The entry is display-only: a corrupt entry hides account display details while the workbench and personal settings entry remain available; admission is driven by the plugin's continue(), never by this parse.",
+    "test": "framework/tests/integration/ui/startup-slot.test.ts",
+    "name": "a corrupted local profile never blocks the workbench or personal settings access"
+  },
+  "journal-probe": {
+    "file": "business/domain/data-platform/src/client/journal.ts",
+    "fingerprint": "5deb30be7f3a59a182d6b63873500589136012fb492b03849674b4c93e105ed6",
+    "scenario": "The worker probes a keep candidate only to decide whether it must stay in the inbox for its own round; the probe never consumes the record.",
+    "reason": "A record the probe cannot read is not treated as absent: it falls through to claim(), which renames it and records the failure under failed/, and the regression test pins that a corrupt keep candidate ends up in failed/.",
+    "test": "business/tests/integration/data-platform/data-platform-journal.test.ts",
+    "name": "corrupt keep candidates are deferred to the claim path and recorded as failed"
+  },
+  "remote-unparseable": {
+    "file": "framework/shared/scm/contract.ts",
+    "fingerprint": "c2088db4e70c656610017e1c0882d46217831a056a5a6cdaee1e0ed2da6b8af5",
+    "scenario": "Repository remote normalization is a pure contract function: a remote string that is not a URL has no identity, and the caller reports the absence itself.",
+    "reason": "The undefined result is the documented contract for unparseable input, not an error recovery; every caller treats a missing identity as an explicit omission, and the regression test pins that shape.",
+    "test": "business/tests/integration/code-attribution/data-platform-attribution.test.ts",
+    "name": "代码归因：代码仓连接器（02 附录 C）· remote 归一化支持 https / ssh / scp 形态，非法输入返回 undefined"
+  },
+  "venv-sibling-report-parse": {
+    "file": "business/domain/agent-adapter-icode/src/client/discovery.ts",
+    "fingerprint": "4ae76ec86a07c217050c2d8cdd5d90a1d7f40f09fb7f90d6df8f88d8073bbf15",
+    "scenario": "A uv tool installed iCode exposes engine facts only through its venv interpreter — beside the console script on POSIX, inside the tool environment uv reports on Windows; that optional channel may print a log line, a warning or an engine-incompatible report instead of the expected JSON.",
+    "reason": "Only the optional sibling report is unavailable for this inspection: version still comes from the existing launcher probe and path confidence stays unknown, external entries never receive the channel, and discovery is not failed.",
+    "test": "business/tests/integration/agent-management/icode-discovery.test.ts",
+    "name": "a uv venv launcher without `self` reports its paths through the sibling interpreter beside it"
+  },
+  "venv-sibling-channel-unavailable": {
+    "file": "business/domain/agent-adapter-icode/src/client/discovery.ts",
+    "fingerprint": "1ba0004d2b77612e43d8f6e68a0b565c9b78bcb1c4f48549295013a7b959cd37",
+    "scenario": "A uv tool installed iCode has a venv interpreter that exists but cannot be executed (for example EACCES on it while the console script itself is runnable).",
+    "reason": "An unusable auxiliary probe is not evidence about the installation: the launcher keeps its existing degraded result (version from the launcher probe, paths unknown, no `error`) instead of failing discovery or being reported as a broken installation.",
+    "test": "business/tests/integration/agent-management/icode-discovery.test.ts",
+    "name": "a uv venv launcher whose sibling interpreter cannot be executed degrades without failing discovery"
+  }
+}

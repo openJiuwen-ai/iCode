@@ -1,0 +1,36 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+FROM node:22.23.5-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS build
+RUN rm /etc/apt/sources.list.d/debian.sources \
+  && printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261001T000000Z bookworm main\n' > /etc/apt/sources.list \
+  && apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates \
+  && rm -rf /var/lib/apt/lists/* \
+  && test -f /etc/ssl/certs/ca-certificates.crt
+RUN set -eu; \
+    test "$(node --version)" = v22.23.5; test -s /usr/local/LICENSE; \
+    install -d -m 1777 /runtime/tmp; \
+    install -d -o node -g node /runtime/home/node; \
+    ldd /usr/local/bin/node /bin/sh /usr/bin/id /usr/bin/env /usr/bin/flock /bin/cat > /deps; \
+    cp -L --parents /usr/local/bin/node /usr/local/LICENSE /bin/sh /usr/bin/id /usr/bin/env /usr/bin/flock /bin/cat \
+      $(awk '/=> \// {print $3} /^[[:space:]]*\/.*ld-linux/ {print $1}' /deps | sort -u) \
+      /etc/passwd /etc/group /etc/nsswitch.conf /etc/ssl/certs/ca-certificates.crt \
+      /usr/share/common-licenses/* /runtime; \
+    for pkg in libc6 libgcc-s1 libstdc++6 libpcre2-8-0 libselinux1 ca-certificates dash coreutils util-linux; do \
+      cp -L --parents "/usr/share/doc/$pkg/copyright" /runtime; \
+    done; \
+    chroot /runtime /bin/sh -c 'test "$(/usr/local/bin/node --version)" = v22.23.5 && /usr/bin/id -u && /usr/bin/flock --nonblock /tmp/flock-check /bin/sh -c "test \"\$(printf ok | /bin/cat)\" = ok"'; \
+    rm -f /runtime/tmp/flock-check
+
+RUN node -e 'const fs = require("node:fs"), crypto = require("node:crypto"); \
+    const components = ["bin/node", "LICENSE"].map(name => ({ \
+      type: name === "bin/node" ? "application" : "file", name: "/usr/local/" + name, version: process.versions.node, \
+      hashes: [{ alg: "SHA-256", content: crypto.createHash("sha256").update(fs.readFileSync("/runtime/usr/local/" + name)).digest("hex") }] })); \
+    fs.writeFileSync("/runtime/usr/share/node.cdx.json", JSON.stringify({ bomFormat: "CycloneDX", specVersion: "1.5", version: 1, components }), { flag: "wx", flush: true })'
+
+FROM scratch
+COPY --from=build /runtime/ /
+WORKDIR /opt/icode-teams
+ENV NODE_ENV=production NODE_VERSION=22.23.5
+USER node
+CMD ["node"]

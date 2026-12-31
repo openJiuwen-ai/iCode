@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "sourceId": "repository",
+  "dfx": {
+    "catalog": "engineering/testing/project-testing/dfx-catalog.json",
+    "maxAgeMinutes": 1440
+  },
+  "telemetry": {
+    "provider": "Control",
+    "stage": "test",
+    "environment": "local",
+    "intervalMinutes": 60,
+    "graceMinutes": 30,
+    "bucketMs": 300000,
+    "lookbackWindows": 6
+  }
+}

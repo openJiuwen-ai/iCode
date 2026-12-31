@@ -1,0 +1,318 @@
+{
+  "name": "@icode-teams/plugin-sdk",
+  "license": "Apache-2.0",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "scripts": {
+    "pack:sdk": "tsx scripts/pack-sdk.ts"
+  },
+  "exports": {
+    "./host": {
+      "types": "./src/host/index.ts",
+      "default": "./src/host/index.ts"
+    },
+    "./host/assistant": {
+      "types": "./src/host/assistant.ts",
+      "default": "./src/host/assistant.ts"
+    },
+    "./host/async-control": {
+      "types": "./src/host/async-control.ts",
+      "default": "./src/host/async-control.ts"
+    },
+    "./host/cli-cache": {
+      "types": "./src/host/cli-cache.ts",
+      "default": "./src/host/cli-cache.ts"
+    },
+    "./host/content-stream": {
+      "types": "./src/host/content-stream.ts",
+      "default": "./src/host/content-stream.ts"
+    },
+    "./host/hook-handler": {
+      "types": "./src/host/hook-handler.ts",
+      "default": "./src/host/hook-handler.ts"
+    },
+    "./host/object-storage": {
+      "types": "./src/host/object-storage.ts",
+      "default": "./src/host/object-storage.ts"
+    },
+    "./host/scm": {
+      "types": "./src/host/scm.ts",
+      "default": "./src/host/scm.ts"
+    },
+    "./host/ui-types": {
+      "types": "./src/host/ui-types.ts",
+      "default": "./src/host/ui-types.ts"
+    },
+    "./ui": {
+      "types": "./src/ui/index.ts",
+      "default": "./src/ui/index.ts"
+    },
+    "./ui/observation": {
+      "types": "./src/ui/observation.ts",
+      "default": "./src/ui/observation.ts"
+    },
+    "./ui/path-input": {
+      "types": "./src/ui/path-input.tsx",
+      "default": "./src/ui/path-input.tsx"
+    },
+    "./ui/state": {
+      "types": "./src/ui/state.ts",
+      "default": "./src/ui/state.ts"
+    },
+    "./ui/telemetry": {
+      "types": "./src/ui/telemetry.ts",
+      "default": "./src/ui/telemetry.ts"
+    },
+    "./ui/assistant": {
+      "types": "./src/ui/assistant.ts",
+      "default": "./src/ui/assistant.ts"
+    },
+    "./ui/workspace": {
+      "types": "./src/ui/workspace/index.ts",
+      "default": "./src/ui/workspace/index.ts"
+    },
+    "./foundation": {
+      "types": "./src/foundation/index.ts",
+      "default": "./src/foundation/index.ts"
+    },
+    "./foundation/agent-runtime": {
+      "types": "./src/foundation/agent-runtime.ts",
+      "default": "./src/foundation/agent-runtime.ts"
+    },
+    "./foundation/agent-runtime/adapter": {
+      "types": "./src/foundation/agent-runtime/adapter.ts",
+      "default": "./src/foundation/agent-runtime/adapter.ts"
+    },
+    "./foundation/agent-runtime/application-outcome-contract": {
+      "types": "./src/foundation/agent-runtime/application-outcome-contract.ts",
+      "default": "./src/foundation/agent-runtime/application-outcome-contract.ts"
+    },
+    "./foundation/agent-runtime/cli-scope": {
+      "types": "./src/foundation/agent-runtime/cli-scope.ts",
+      "default": "./src/foundation/agent-runtime/cli-scope.ts"
+    },
+    "./foundation/agent-runtime/configuration-contract": {
+      "types": "./src/foundation/agent-runtime/configuration-contract.ts",
+      "default": "./src/foundation/agent-runtime/configuration-contract.ts"
+    },
+    "./foundation/agent-runtime/configuration-issues": {
+      "types": "./src/foundation/agent-runtime/configuration-issues.ts",
+      "default": "./src/foundation/agent-runtime/configuration-issues.ts"
+    },
+    "./foundation/agent-runtime/configuration-routing": {
+      "types": "./src/foundation/agent-runtime/configuration-routing.ts",
+      "default": "./src/foundation/agent-runtime/configuration-routing.ts"
+    },
+    "./foundation/agent-runtime/configuration-skills": {
+      "types": "./src/foundation/agent-runtime/configuration-skills.ts",
+      "default": "./src/foundation/agent-runtime/configuration-skills.ts"
+    },
+    "./foundation/agent-runtime/context-package": {
+      "types": "./src/foundation/agent-runtime/context-package.ts",
+      "default": "./src/foundation/agent-runtime/context-package.ts"
+    },
+    "./foundation/agent-runtime/hook-writer-contract": {
+      "types": "./src/foundation/agent-runtime/hook-writer-contract.ts",
+      "default": "./src/foundation/agent-runtime/hook-writer-contract.ts"
+    },
+    "./foundation/agent-runtime/linux-guidance": {
+      "types": "./src/foundation/agent-runtime/linux-guidance.ts",
+      "default": "./src/foundation/agent-runtime/linux-guidance.ts"
+    },
+    "./foundation/agent-runtime/mcp-distribution": {
+      "types": "./src/foundation/agent-runtime/mcp-distribution.ts",
+      "default": "./src/foundation/agent-runtime/mcp-distribution.ts"
+    },
+    "./foundation/agent-runtime/mcp-distribution-contract": {
+      "types": "./src/foundation/agent-runtime/mcp-distribution-contract.ts",
+      "default": "./src/foundation/agent-runtime/mcp-distribution-contract.ts"
+    },
+    "./foundation/agent-runtime/mcp-path": {
+      "types": "./src/foundation/agent-runtime/mcp-path.ts",
+      "default": "./src/foundation/agent-runtime/mcp-path.ts"
+    },
+    "./foundation/agent-runtime/native-configuration": {
+      "types": "./src/foundation/agent-runtime/native-configuration.ts",
+      "default": "./src/foundation/agent-runtime/native-configuration.ts"
+    },
+    "./foundation/agent-runtime/native-session": {
+      "types": "./src/foundation/agent-runtime/native-session.ts",
+      "default": "./src/foundation/agent-runtime/native-session.ts"
+    },
+    "./foundation/agent-runtime/preparation-presentation": {
+      "types": "./src/foundation/agent-runtime/preparation-presentation.ts",
+      "default": "./src/foundation/agent-runtime/preparation-presentation.ts"
+    },
+    "./foundation/agent-runtime/progress-session": {
+      "types": "./src/foundation/agent-runtime/progress-session.ts",
+      "default": "./src/foundation/agent-runtime/progress-session.ts"
+    },
+    "./foundation/agent-runtime/protocol-contract": {
+      "types": "./src/foundation/agent-runtime/protocol-contract.ts",
+      "default": "./src/foundation/agent-runtime/protocol-contract.ts"
+    },
+    "./foundation/agent-runtime/session-capture": {
+      "types": "./src/foundation/agent-runtime/session-capture.ts",
+      "default": "./src/foundation/agent-runtime/session-capture.ts"
+    },
+    "./foundation/agent-runtime/session-export": {
+      "types": "./src/foundation/agent-runtime/session-export.ts",
+      "default": "./src/foundation/agent-runtime/session-export.ts"
+    },
+    "./foundation/agent-runtime/session-import": {
+      "types": "./src/foundation/agent-runtime/session-import.ts",
+      "default": "./src/foundation/agent-runtime/session-import.ts"
+    },
+    "./foundation/agent-runtime/session-import-baseline": {
+      "types": "./src/foundation/agent-runtime/session-import-baseline.ts",
+      "default": "./src/foundation/agent-runtime/session-import-baseline.ts"
+    },
+    "./foundation/agent-runtime/session-snapshot": {
+      "types": "./src/foundation/agent-runtime/session-snapshot.ts",
+      "default": "./src/foundation/agent-runtime/session-snapshot.ts"
+    },
+    "./foundation/agent-runtime/skill-document": {
+      "types": "./src/foundation/agent-runtime/skill-document.ts",
+      "default": "./src/foundation/agent-runtime/skill-document.ts"
+    },
+    "./foundation/agent-runtime/skill-locations": {
+      "types": "./src/foundation/agent-runtime/skill-locations.ts",
+      "default": "./src/foundation/agent-runtime/skill-locations.ts"
+    },
+    "./foundation/agent-runtime/skill-path": {
+      "types": "./src/foundation/agent-runtime/skill-path.ts",
+      "default": "./src/foundation/agent-runtime/skill-path.ts"
+    },
+    "./foundation/agent-runtime/ui-contract": {
+      "types": "./src/foundation/agent-runtime/ui-contract.ts",
+      "default": "./src/foundation/agent-runtime/ui-contract.ts"
+    },
+    "./foundation/agent-runtime/verified-versions": {
+      "types": "./src/foundation/agent-runtime/verified-versions.ts",
+      "default": "./src/foundation/agent-runtime/verified-versions.ts"
+    },
+    "./foundation/agent-runtime/work-history": {
+      "types": "./src/foundation/agent-runtime/work-history.ts",
+      "default": "./src/foundation/agent-runtime/work-history.ts"
+    },
+    "./foundation/agent-runtime/work-invocation": {
+      "types": "./src/foundation/agent-runtime/work-invocation.ts",
+      "default": "./src/foundation/agent-runtime/work-invocation.ts"
+    },
+    "./foundation/agent-runtime/work-launch": {
+      "types": "./src/foundation/agent-runtime/work-launch.ts",
+      "default": "./src/foundation/agent-runtime/work-launch.ts"
+    },
+    "./foundation/agent-runtime/work-report": {
+      "types": "./src/foundation/agent-runtime/work-report.ts",
+      "default": "./src/foundation/agent-runtime/work-report.ts"
+    },
+    "./foundation/auth": {
+      "types": "./src/foundation/auth.ts",
+      "default": "./src/foundation/auth.ts"
+    },
+    "./foundation/client-configuration": {
+      "types": "./src/foundation/client-configuration.ts",
+      "default": "./src/foundation/client-configuration.ts"
+    },
+    "./foundation/connection-vault": {
+      "types": "./src/foundation/connection-vault.ts",
+      "default": "./src/foundation/connection-vault.ts"
+    },
+    "./foundation/identity": {
+      "types": "./src/foundation/identity.ts",
+      "default": "./src/foundation/identity.ts"
+    },
+    "./foundation/identity-service-call": {
+      "types": "./src/foundation/identity-service-call.ts",
+      "default": "./src/foundation/identity-service-call.ts"
+    },
+    "./foundation/team-groups": {
+      "types": "./src/foundation/team-groups.ts",
+      "default": "./src/foundation/team-groups.ts"
+    },
+    "./foundation/workspace": {
+      "types": "./src/foundation/workspace.ts",
+      "default": "./src/foundation/workspace.ts"
+    },
+    "./node": {
+      "types": "./src/node/index.ts",
+      "default": "./src/node/index.ts"
+    },
+    "./node/index": {
+      "types": "./src/node/index.ts",
+      "default": "./src/node/index.ts"
+    },
+    "./node/agent-runtime-utils": {
+      "types": "./src/node/agent-runtime-utils.ts",
+      "default": "./src/node/agent-runtime-utils.ts"
+    },
+    "./node/bundle-build": {
+      "types": "./src/node/bundle-build.ts",
+      "default": "./src/node/bundle-build.ts"
+    },
+    "./node/child-stdin": {
+      "types": "./src/node/child-stdin.ts",
+      "default": "./src/node/child-stdin.ts"
+    },
+    "./node/configuration-files": {
+      "types": "./src/node/configuration-files.ts",
+      "default": "./src/node/configuration-files.ts"
+    },
+    "./node/content-file": {
+      "types": "./src/node/content-file.ts",
+      "default": "./src/node/content-file.ts"
+    },
+    "./node/file-lock": {
+      "types": "./src/node/file-lock.ts",
+      "default": "./src/node/file-lock.ts"
+    },
+    "./node/git-environment": {
+      "types": "./src/node/git-environment.ts",
+      "default": "./src/node/git-environment.ts"
+    },
+    "./node/local-terminal": {
+      "types": "./src/node/local-terminal.ts",
+      "default": "./src/node/local-terminal.ts"
+    },
+    "./node/permissions": {
+      "types": "./src/node/permissions.ts",
+      "default": "./src/node/permissions.ts"
+    },
+    "./node/process-environment": {
+      "types": "./src/node/process-environment.ts",
+      "default": "./src/node/process-environment.ts"
+    },
+    "./node/process-tree": {
+      "types": "./src/node/process-tree.ts",
+      "default": "./src/node/process-tree.ts"
+    },
+    "./node/safe-tar": {
+      "types": "./src/node/safe-tar.ts",
+      "default": "./src/node/safe-tar.ts"
+    },
+    "./node/scm": {
+      "types": "./src/node/scm.ts",
+      "default": "./src/node/scm.ts"
+    },
+    "./node/secret-scanner": {
+      "types": "./src/node/secret-scanner.ts",
+      "default": "./src/node/secret-scanner.ts"
+    },
+    "./node/skill-source": {
+      "types": "./src/node/skill-source.ts",
+      "default": "./src/node/skill-source.ts"
+    }
+  },
+  "dependencies": {
+    "yaml": "2.9.1"
+  },
+  "peerDependencies": {
+    "@ant-design/icons": "^6.0.0",
+    "antd": "^6.0.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  }
+}

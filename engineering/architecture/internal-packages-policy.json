@@ -1,0 +1,75 @@
+{
+  "packages": {
+    "@icode-teams/internal-data-tools": {
+      "dir": "packages/internal-data-tools",
+      "allowedConsumers": [
+        "business/domain/code-attribution",
+        "business/domain/data-platform",
+        "business/domain/session-management"
+      ],
+      "contractSubpaths": []
+    },
+    "@icode-teams/internal-session-ui": {
+      "dir": "packages/internal-session-ui",
+      "allowedConsumers": [
+        "business/domain/session-management",
+        "business/domain/data-access",
+        "business/domain/data-platform",
+        "business/domain/team-collaboration"
+      ],
+      "contractSubpaths": [
+        "session-sharing",
+        "codex-rollout"
+      ]
+    },
+    "@icode-teams/internal-collab-ui": {
+      "dir": "packages/internal-collab-ui",
+      "allowedConsumers": [
+        "business/domain/collaboration-workflow",
+        "business/domain/team-collaboration",
+        "business/domain/workflow-designer",
+        "business/domain/teams-assistant",
+        "business/domain/enterprise-connections",
+        "business/domain/session-management"
+      ],
+      "contractSubpaths": [
+        "workflow-layout",
+        "assistant-pages"
+      ]
+    },
+    "@icode-teams/internal-agent-domain": {
+      "dir": "packages/internal-agent-domain",
+      "allowedConsumers": [
+        "business/domain/agent-adapter-icode",
+        "business/domain/agent-resources",
+        "business/domain/skill-market",
+        "business/domain/mcp-market"
+      ],
+      "contractSubpaths": [
+        "agent-resources",
+        "chrys-configuration",
+        "chrys-configuration-fields",
+        "chrys-model",
+        "chrys-hook-events",
+        "chrys-skill-scope",
+        "chrys-yaml",
+        "icode-hooks"
+      ]
+    },
+    "@icode-teams/internal-agent-adapter-ui": {
+      "dir": "packages/internal-agent-adapter-ui",
+      "allowedConsumers": [
+        "business/domain/agent-adapter-agy",
+        "business/domain/agent-adapter-claude-code",
+        "business/domain/agent-adapter-codex",
+        "business/domain/agent-adapter-dsh",
+        "business/domain/agent-adapter-icode",
+        "business/domain/agent-adapter-opencode",
+        "business/domain/agent-adapter-pi",
+        "business/domain/agent-resources",
+        "packages/internal-agent-domain"
+      ],
+      "contractSubpaths": []
+    }
+  }
+}

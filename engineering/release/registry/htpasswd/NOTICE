@@ -1,0 +1,16 @@
+verdaccio-htpasswd 13.1.3-icode.1 (private iCode Teams adaptation)
+Based on verdaccio-htpasswd@13.1.3 by Ayush Sharma (MIT, see LICENSE).
+Copyright (c) 2025 Verdaccio contributors
+Upstream source https://github.com/verdaccio/verdaccio/tree/master/packages/plugins/htpasswd
+Archive https://registry.npmjs.org/verdaccio-htpasswd/-/verdaccio-htpasswd-13.1.3.tgz
+Integrity sha512-q2od2foCPblMasnUdKPLcNYXN5iXW0Q9Imh58qTpNsvCeYGtlfMqyC+aO+/0wtTGkD+H+mWfbqtb/8G9TMc0DQ==
+
+Local modifications by iCode Teams, distributed under the same MIT license.
+Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+The archive's build/{index,htpasswd,utils}.js.map sourcesContent supplies
+the original TypeScript. The local JavaScript omits types, comments and
+source maps. CommonJS and ESM share one implementation. The adapter removes
+Unix crypt generation, verification, helper modules and dependency. It
+rejects unsupported algorithms and unknown hash formats. Registration stays
+disabled without an explicit positive user limit. The core dependency
+uses the same 8.4.3 version already selected by the two installation roots.

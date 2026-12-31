@@ -1,0 +1,22 @@
+{
+  "name": "@icode-teams/internal-session-ui",
+  "license": "Apache-2.0",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    "./session-records": {
+      "types": "./src/session-records/index.ts",
+      "default": "./src/session-records/index.ts"
+    },
+    "./session-sharing": {
+      "types": "./src/session-sharing.ts",
+      "default": "./src/session-sharing.ts"
+    },
+    "./codex-rollout": {
+      "types": "./src/codex-rollout.ts",
+      "default": "./src/codex-rollout.ts"
+    }
+  }
+}

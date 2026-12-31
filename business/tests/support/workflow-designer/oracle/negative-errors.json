@@ -1,0 +1,12 @@
+{
+  "bad-name": "Error: load_failed: WorkflowValidationError: Node names cannot contain '->'; edge ids are written as src->dst.",
+  "cycle": "Error: load_failed: WorkflowValidationError: Cycle detected: alpha -> beta -> alpha. Use wf.loop() for repetition.",
+  "join-other-in-edge": "Error: load_failed: WorkflowValidationError: join target 'z' must not have other direct in-edges (from ['w']).",
+  "loop-body-not-callable": "Error: load_failed: WorkflowValidationError: loop body must be callable.",
+  "nested-loop": "Error: load_failed: WorkflowValidationError: Nested loops are not supported: 'inner' declared inside 'outer'.",
+  "no-output": "Error: load_failed: WorkflowValidationError: At least one output() is required.",
+  "reserved-name": "Error: load_failed: WorkflowValidationError: The 'join:' node-name prefix is reserved for synthesized joins.",
+  "start-twice": "Error: load_failed: WorkflowValidationError: start() may be called once.",
+  "switch-twice": "Error: load_failed: WorkflowValidationError: Node 'source' already has a switch.",
+  "unreachable": "Error: load_failed: WorkflowValidationError: Nodes ['orphan'] are not reachable from start."
+}
