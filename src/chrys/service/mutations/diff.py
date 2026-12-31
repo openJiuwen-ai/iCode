@@ -8,7 +8,6 @@ import asyncio
 import logging
 import os
 from dataclasses import replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from chrys.foundation.models.mutation_scope import MutationScope
@@ -25,6 +24,7 @@ from chrys.service.mutations.diff_entries import (
 from chrys.service.mutations.diff_entries import (
     merge_mutation_source as _merge_source,
 )
+from chrys.service.mutations.git_state import entry_display_path
 from chrys.service.mutations.live_diff import LiveFileMutation, build_live_diff_entries, merge_live_entries_into_all
 from chrys.service.mutations.projection import MutationPathClassifier, project_mutation_endpoints
 from chrys.service.mutations.types import FileHashDiff, MutationOp, MutationProvenance
@@ -82,13 +82,12 @@ class SessionDiff:
     async def entries(
         self, *, path: str | None = None, turn: int | None = None, max_bytes: int | None = None
     ) -> list[DiffFileEntry]:
-        """Read net changes for a chat turn or the session. Freeze endpoints before leaving the owning loop."""
+        """Capture the session here. Read the locked summary and its snapshots off the event loop."""
         await self.refresh()
         if self._engine is None or (tracker := self._engine.mutation_tracker) is None:
             return []
-        summary = tracker.get_turn_file_summary(turn) if turn is not None else tracker.get_session_file_summary()
         cwd = self._engine.workspace_primary_cwd if path is not None else ""
-        return await asyncio.to_thread(_read_entries, tracker.store, summary, max_bytes, path, cwd)
+        return await asyncio.to_thread(_read_entries, tracker, turn, path, cwd, max_bytes)
 
     def load(self, session_id: str, cwd: str, *, include_content: bool = True) -> DiffLoadResult:
         """Load persisted entries; async callers run this method in a thread."""
@@ -238,17 +237,19 @@ def visible_summary(
 
 
 def _read_entries(
-    store: SnapshotStore, summary: dict[str, FileHashDiff], max_bytes: int | None, path: str | None, cwd: str
+    tracker: MutationTracker, turn: int | None, path: str | None, cwd: str, max_bytes: int | None
 ) -> list[DiffFileEntry]:
+    summary = tracker.get_turn_file_summary(turn) if turn is not None else tracker.get_session_file_summary()
+    store = tracker.store
     if path is None:
         rows = list(summary.items())
     else:
-        # Match the recorded name first. Resolve only the workspace alias, never the file
-        # itself: the entry may have been deleted or replaced since the turn.
+        # ACP may have resolved the workspace while the client still uses its alias.
+        # Prefer recorded names, then resolve only the parent as the tracker does.
         if path not in summary:
             path = os.path.normpath(os.path.join(cwd, path))
-            if path not in summary and Path(path).is_relative_to(cwd):
-                path = os.path.join(os.path.realpath(cwd), os.path.relpath(path, cwd))
+            if path not in summary:
+                path = entry_display_path(path)
         rows = [(path, summary[path])] if path in summary else []
     visible = visible_summary(rows, MutationPathClassifier())
     if max_bytes is not None:
@@ -314,7 +315,7 @@ def _entry(
         after_text=content.after_text,
         is_binary=content.is_binary,
         encoding=content.encoding,
-        bytes_changed=diff.before != diff.after if standalone else not diff.is_net_zero or bool(content_omitted),
+        bytes_changed=not diff.is_net_zero or (not standalone and bool(content_omitted)),
         before_hash=diff.before,
         after_hash=diff.after,
         before_skip=diff.before_skip,

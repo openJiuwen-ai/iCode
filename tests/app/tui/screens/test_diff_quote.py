@@ -1232,7 +1232,7 @@ async def test_empty_session_diff_notifies_and_closes_even_with_repository_chang
     async with app.run_test() as pilot:
         await wait_for(lambda: not app.diff.is_attached, pilot=pilot, description="empty diff closes")
         assert not isinstance(app.screen, DiffScreen)
-        assert [(str(n.message), n.severity) for n in shown_toasts(app)] == [("No file changes to show", "warning")]
+        assert [(str(n.message), n.severity) for n in shown_toasts(app)] == [("No recorded diff to show", "warning")]
 
 
 async def test_comments_use_the_lines_split_while_the_diff_was_prepared(monkeypatch) -> None:

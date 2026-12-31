@@ -99,7 +99,7 @@ _CHECK_TOGGLE_META = {_CHECK_TOGGLE_META_KEY: True}
 _TOGGLE_SPLIT_VIEW_BINDING = msg("tui.binding.toggle_split_view", fallback="Toggle Split View")
 _TOGGLE_CHANGE_LIST_BINDING = msg("tui.binding.toggle_change_list", fallback="Toggle Change List")
 _DIFF_VIEWER_TITLE = msg("tui.diff.title", fallback="Diff Viewer")
-_NO_FILE_CHANGES = msg("tui.diff.no_file_changes", fallback="No file changes to show")
+_NO_FILE_CHANGES = msg("tui.diff.no_file_changes", fallback="No recorded diff to show")
 _NO_EOL = msg("tui.diff.eol.none", fallback="No EOL")
 _MIXED_EOL = msg("tui.diff.eol.mixed", fallback="Mixed")
 _BADGE_MODIFIED_INTERNALLY_AND_EXTERNALLY = msg(
@@ -125,7 +125,7 @@ _ONLY_LINE_ENDINGS_CHANGED = msg(
 )
 _ONLY_BYTE_REPRESENTATION_CHANGED = msg(
     "tui.diff.only_byte_representation_changed",
-    fallback="Only file encoding or byte-level representation changed. No line content changes to display.",
+    fallback="File type, encoding or byte representation changed. No line content changes to display.",
 )
 _DIFF_VIEWER_SESSION_TITLE = msg(
     "tui.diff.session_title",

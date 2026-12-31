@@ -230,6 +230,7 @@ async def test_chat_opens_read_only_turn_diff_with_a_relative_path(tmp_path: Pat
 
     from chrys.app.tui.screens.diff import DiffScreen
     from chrys.app.tui.widgets.diff_view import DiffView
+    from tests.support.toasts import shown_toasts
     from tests.support.tui_app_harness import SessionGenerationEngine, make_chrys_app
     from tests.support.waiting import wait_for
 
@@ -249,6 +250,10 @@ async def test_chat_opens_read_only_turn_diff_with_a_relative_path(tmp_path: Pat
     async with app.run_test() as pilot:
         composer = app.screen.query_one("#chat-input", TextArea)
         composer.focus()
+        composer.text = "/diff --turn 2"
+        await pilot.press("enter")
+        await wait_for(lambda: any("/diff" in str(n.message) for n in shown_toasts(app)), pilot=pilot)
+        assert app.screen is app._main_screen
         composer.text = "/diff --turn 2 file with spaces.txt"
         await pilot.press("enter")
         await wait_for(lambda: isinstance(app.screen, DiffScreen) and app.screen._content_ready, pilot=pilot)
@@ -258,14 +263,13 @@ async def test_chat_opens_read_only_turn_diff_with_a_relative_path(tmp_path: Pat
 
 
 @pytest.mark.parametrize("argument", ["", "--turn 1", "--turn 0 note", "--turn wrong note"])
-async def test_invalid_file_diff_does_not_request_the_whole_session(argument) -> None:
-    from chrys.app.tui.util.file_diff import load_file_diff
+def test_invalid_file_diff_does_not_request_the_whole_session(argument) -> None:
+    from chrys.app.tui.util.file_diff import prepare_file_diff
 
     async def read(**kwargs):
         pytest.fail("Invalid syntax must not trigger a diff read")
 
-    with pytest.raises(ValueError, match="/diff"):
-        await load_file_diff(argument, read)
+    assert prepare_file_diff(argument, read) is None
 
 
 async def test_single_file_diff_ignores_a_result_from_a_previous_session(monkeypatch) -> None:

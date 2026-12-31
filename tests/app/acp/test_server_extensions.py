@@ -929,7 +929,12 @@ async def test_session_diff_limits_reads_before_decoding_and_never_on_the_loop(m
             reads.append(blob_hash)
             return super().read_blob(blob_hash)
 
-    tracker = _FakeMutationTracker(
+    class Tracker(_FakeMutationTracker):
+        def get_session_file_summary(self):
+            assert threading.current_thread() is not owner
+            return super().get_session_file_summary()
+
+    tracker = Tracker(
         store=Store({"small": b"ok", "large": b"1234"}),
         session_summary={f"/workspace/{name}": FileHashDiff(None, name) for name in ("large", "small")},
     )
@@ -977,11 +982,13 @@ async def test_session_diff_sdk_and_acp_agree_on_turn_endpoints(tmp_path, restor
     assert local.after_text == remote["afterText"] == expected
 
     from chrys.app.acp.client import SessionExtensions
-    from chrys.app.tui.util.file_diff import load_file_diff
+    from chrys.app.tui.util.file_diff import prepare_file_diff
     from chrys.service.mutations.diff_entries import DiffLoadResult
 
     client = SessionExtensions(server, await server.initialize(PROTOCOL_VERSION), "s1")
-    result = await load_file_diff(f"--turn 1 {edit.path}", client.diff_entries)
+    load = prepare_file_diff(f"--turn 1 {edit.path}", client.diff_entries)
+    assert load is not None
+    result = await load()
     if restore_original:
         assert result == DiffLoadResult.empty()
     else:
@@ -991,25 +998,30 @@ async def test_session_diff_sdk_and_acp_agree_on_turn_endpoints(tmp_path, restor
 
 
 @pytest.mark.anyio
-async def test_session_diff_matches_deleted_and_binary_files_under_workspace_alias(tmp_path):
+@pytest.mark.parametrize("resolved_cwd", [False, True], ids=["alias-cwd", "physical-cwd"])
+async def test_session_diff_matches_deleted_and_binary_files_under_workspace_alias(tmp_path, resolved_cwd):
     from chrys.app.acp.client import SessionExtensions
     from chrys.sdk import SessionDiff
+    from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
+    from chrys.service.mutations.tracker import MutationTracker
 
     root = tmp_path.resolve() / "project"
-    root.mkdir()
+    (root / "src").mkdir(parents=True)
     alias = tmp_path / "alias"
     try:
         alias.symlink_to(root, target_is_directory=True)
+        (root / "sources").symlink_to("src", target_is_directory=True)
+        (root / "src" / "pointer").symlink_to("image.bin")
     except OSError:
-        pytest.skip("Directory symlinks unavailable")
-    tracker = _FakeMutationTracker(
-        store=_FakeBlobStore({"old": b"previous", "binary": b"\x00\x01\x02"}),
-        session_summary={
-            str(root / "gone file.txt"): FileHashDiff("old", None),
-            str(root / "image.bin"): FileHashDiff(None, "binary"),
-        },
-    )
-    engine = _FakeEngine(mutation_tracker=tracker, workspace_primary_cwd=str(alias))
+        pytest.skip("Symlinks unavailable")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session", policy=SnapshotPolicy(skip_binary=False)))
+    tracker.start_turn(1)
+    tracker.record_calibrated(str(alias / "gone file.txt"), MutationOp.DELETE, b"previous")
+    image = alias / "sources" / "image.bin"
+    image.write_bytes(b"\x00\x01\x02")
+    tracker.record_calibrated(str(image), MutationOp.CREATE, None)
+    # ACP resolves the workspace at session creation, but clients still use its original spelling.
+    engine = _FakeEngine(mutation_tracker=tracker, workspace_primary_cwd=str(root if resolved_cwd else alias))
     server = ChrysAcpServer(_FakeManager(_FakeHost(event_bus=EventBus(), engine=engine)), initial_vision=False)
     client = SessionExtensions(server, await server.initialize(PROTOCOL_VERSION), "s1")
     for read in (SessionDiff(None, engine).entries, client.diff_entries):
@@ -1018,9 +1030,21 @@ async def test_session_diff_matches_deleted_and_binary_files_under_workspace_ali
         assert await read(path=str(alias / "gone file.txt")) == [deleted]
         assert deleted.operation is MutationOp.DELETE
         assert deleted.before_text == "previous" and not deleted.after_text
-        [binary] = await read(path="image.bin")
+        [binary] = await read(path="sources/image.bin")
         assert binary.is_binary and binary.bytes_changed
+        assert await read(path=str(image)) == [binary]
+        assert not await read(path="sources/pointer")
         assert not await read(path="untracked")
+
+    # Replacing a link with the same target text changes its type but keeps its digest.
+    pointer = alias / "sources" / "pointer"
+    edit = tracker.record(str(pointer), MutationOp.MODIFY, MutationSource.WRITE_FILE, "replace")
+    pointer.unlink()
+    pointer.write_text("image.bin")
+    tracker.record_after(edit, settled=True)
+    for read in (SessionDiff(None, engine).entries, client.diff_entries):
+        [changed] = await read(path="sources/pointer")
+        assert changed.before_hash == changed.after_hash and changed.bytes_changed
 
 
 @pytest.mark.anyio

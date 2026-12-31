@@ -7625,15 +7625,15 @@ msgstr ""
 msgid "tui.diff.no_backup"
 msgstr ""
 
-#. English: No file changes to show
-#. chrys-meta={"fingerprint":"cf688685314f983a1dbd71b8f1a0bb83056bbc1599681b5cf0a32dac57a0171a","multiline":false,"placeholders":[]}
+#. English: No recorded diff to show
+#. chrys-meta={"fingerprint":"5597a3bc80e2cb4f5d6f43027f70c952cd5adc401f85137cb452ba4e69c143a3","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/screen.py
 msgid "tui.diff.no_file_changes"
 msgstr ""
 
-#. English: Only file encoding or byte-level representation changed. No line
-#. content changes to display.
-#. chrys-meta={"fingerprint":"9c07e098e44fa3862789d2fa0cccd47a52cd37dc32e33102202689929df032e9","multiline":false,"placeholders":[]}
+#. English: File type, encoding or byte representation changed. No line content
+#. changes to display.
+#. chrys-meta={"fingerprint":"8d09d37a0d5907b3c4b860df79fe530e4b8b71a44458a3d2fe328edf7ac03942","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/screen.py
 msgid "tui.diff.only_byte_representation_changed"
 msgstr ""

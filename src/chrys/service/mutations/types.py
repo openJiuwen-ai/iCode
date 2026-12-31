@@ -1202,6 +1202,8 @@ class FileMutation:
     # A failed atomic publication may release only the rollback baseline
     # this attempt introduced. This ownership ends before serialization.
     provisional_snapshot: FileSnapshot | None = field(default=None, repr=False, compare=False)
+    # Live only. Until the writer reports its endpoint, a missing hash cannot mean deletion.
+    awaiting_after: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.provenance is None:
