@@ -461,7 +461,7 @@ def test_pyapp_builds_share_the_runtime_patch() -> None:
     for build in (build_sh, build_ps1.replace("\\", "/"), cd_workflow):
         patch = build.index("pyapp/patch.py")
         assert build.index("PYAPP_SKIP_INSTALL") < patch < build.index("cargo build --release")
-    assert 'python repo/scripts/pyapp/check_runtime.py "$binary"' in cd_workflow
+    assert 'uv run --offline --no-project python repo/scripts/pyapp/check_runtime.py "$binary"' in cd_workflow
 
 
 @pytest.mark.parametrize(
