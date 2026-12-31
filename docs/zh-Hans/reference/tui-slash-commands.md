@@ -58,7 +58,7 @@
 | `/chdir [path]` | `/cd` | 切换当前会话的工作目录。详见[在会话中切换工作目录](../guides/daily-use/workspaces.md#在会话中切换工作目录)。 | `path`：已存在的目标目录（绝对路径或相对当前工作目录）；省略时打开目录选择器。 |
 | `/copy [N]`<br>`/copy agent [N\|all]`<br>`/copy user [N\|all]`<br>`/copy all` | — | 将对话内容复制到剪贴板。 | 省略参数：复制最近一条智能体消息（工具调用之间的文本单算一条）。<br>`N`：正整数，复制最近 `N` 条智能体消息，等同于 `/copy agent N`。<br>`agent [N\|all]`：复制最近 `N` 条或全部智能体消息，省略数量时复制最近一条。<br>`user [N\|all]`：复制最近 `N` 条或全部用户消息，省略数量时复制最近一条。<br>`all`：复制完整对话记录。 |
 | `/fold` | — | 统一切换执行过程块、工具调用组、**思考**、工具调用间的文本及压缩摘要的折叠状态：有展开项则全部收起，否则全部展开。 | — |
-| `/diff` | `[--turn N] PATH` | 打开差异视图，逐行查看当前会话新增、修改和删除的文件。当前工作目录内的文件列在目录树中，目录外的文件归入 **External（外部）** 分组（`<config_dir>/memory/` 除外）。点击行号可添加评论，按 **Shift+Enter** 换行，按 **Enter** 写入输入栏，回到对话后发送。在聊天中输入 `/diff src/main.py` 可只读查看单个文件的变更记录，`/diff --turn 2 src/main.py` 只看第 2 轮。支持绝对路径和相对工作区主目录的路径，含空格时无需引号。添加评论或查看工作流变更时，使用不带路径的 `/diff`。 | — |
+| `/diff`<br>`/diff [--turn N] PATH` | — | 逐行查看当前聊天中新增、修改和删除的文件。工作目录外的文件归入 **External（外部）** 分组。视图不包含 `<config_dir>/memory/`。 | 不带参数时，点击行号可添加评论，按 **Shift+Enter** 换行，按 **Enter** 将评论插入输入栏。<br>`/diff src/main.py` 可只读查看单个文件的变更记录，`/diff --turn 2 src/main.py` 只看第 2 轮。支持绝对路径和相对工作区主目录的路径，含空格时无需引号。 |
 | `/rollback`<br>`/rollback <N>`<br>`/rollback to <N>` | — | [撤回对话和文件修改](../guides/daily-use/sessions.md#撤回对话和文件修改)，并停止这些轮次启动的[后台命令](../guides/configuration/tools.md#在后台继续运行的命令)。**此操作无法撤销。** | 不带参数时先预览，可选择要恢复的文件。<br>`N` 直接撤回最近 N 轮并恢复文件。<br>`to N` 保留前 N 轮，撤回之后的对话和文件修改。用 `to 0` 撤回全部。 |
 | `/approval [manual\|auto\|bypass]` | — | 切换审批模式，并保存为下次启动的默认模式。详见[配置审批模式](../guides/configuration/approval.md)。 | `manual`：需要审批的调用由用户确认。<br>`auto`：由审批裁判模型判断，无法确认安全时交由用户决定。<br>`bypass`：跳过工具调用审批。<br>省略参数：按空格键或 **Enter** 显示模式列表。 |
 | `/models` | — | 打开模型配置窗口。详见[配置模型](../guides/configuration/models.md)。 | — |

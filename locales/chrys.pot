@@ -7704,12 +7704,6 @@ msgstr ""
 msgid "tui.diff.title"
 msgstr ""
 
-#. English: Use /diff without a path to view workflow changes.
-#. chrys-meta={"fingerprint":"dec57d1d686f4e715121353a389e11ef3271fb438433fd939f73eee63700a3a6","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/main/screen.py
-msgid "tui.diff.workflow_path"
-msgstr ""
-
 #. English: Added to the message input: {label}
 #. chrys-meta={"fingerprint":"80e9e8a7b8f9e55e091e9cccf750cf55bca3170cbbeeeec099b9b29acbbb5f8f","multiline":false,"placeholders":["label"]}
 #: src/chrys/app/tui/screens/diff/comment_bar.py

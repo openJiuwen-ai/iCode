@@ -226,6 +226,8 @@ def test_workflow_diff_opens_without_a_comment_draft() -> None:
 
 
 async def test_chat_opens_read_only_turn_diff_with_a_relative_path(tmp_path: Path) -> None:
+    from textual.widgets import TextArea
+
     from chrys.app.tui.screens.diff import DiffScreen
     from chrys.app.tui.widgets.diff_view import DiffView
     from tests.support.tui_app_harness import SessionGenerationEngine, make_chrys_app
@@ -245,9 +247,10 @@ async def test_chat_opens_read_only_turn_diff_with_a_relative_path(tmp_path: Pat
 
     app = make_chrys_app(tmp_path / "sessions", engine=engine)
     async with app.run_test() as pilot:
-        main = app._main_screen
-        assert main is not None
-        assert main._suggestions.dispatch_slash_command("/diff --turn 2 file with spaces.txt")
+        composer = app.screen.query_one("#chat-input", TextArea)
+        composer.focus()
+        composer.text = "/diff --turn 2 file with spaces.txt"
+        await pilot.press("enter")
         await wait_for(lambda: isinstance(app.screen, DiffScreen) and app.screen._content_ready, pilot=pilot)
         view = app.screen.query_one(DiffView)
         assert (view.code_before, view.code_after) == ("before", "after")

@@ -7751,12 +7751,6 @@ msgstr "第 {turn_id} 轮"
 msgid "tui.diff.title"
 msgstr "文件变更查看器"
 
-#. English: Use /diff without a path to view workflow changes.
-#. chrys-meta={"fingerprint":"dec57d1d686f4e715121353a389e11ef3271fb438433fd939f73eee63700a3a6","multiline":false,"placeholders":[]}
-#: src/chrys/app/tui/screens/main/screen.py
-msgid "tui.diff.workflow_path"
-msgstr "请使用不带路径的 /diff 查看工作流的文件变更。"
-
 #. English: Added to the message input: {label}
 #. chrys-meta={"fingerprint":"80e9e8a7b8f9e55e091e9cccf750cf55bca3170cbbeeeec099b9b29acbbb5f8f","multiline":false,"placeholders":["label"]}
 #: src/chrys/app/tui/screens/diff/comment_bar.py

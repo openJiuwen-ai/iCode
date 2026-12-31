@@ -1015,6 +1015,7 @@ async def test_session_diff_matches_deleted_and_binary_files_under_workspace_ali
     for read in (SessionDiff(None, engine).entries, client.diff_entries):
         [deleted] = await read(path="gone file.txt")
         assert deleted.rel_path == "gone file.txt"
+        assert await read(path=str(alias / "gone file.txt")) == [deleted]
         assert deleted.operation is MutationOp.DELETE
         assert deleted.before_text == "previous" and not deleted.after_text
         [binary] = await read(path="image.bin")

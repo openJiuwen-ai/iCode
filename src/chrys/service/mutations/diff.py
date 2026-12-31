@@ -8,6 +8,7 @@ import asyncio
 import logging
 import os
 from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from chrys.foundation.models.mutation_scope import MutationScope
@@ -244,9 +245,10 @@ def _read_entries(
     else:
         # Match the recorded name first. Resolve only the workspace alias, never the file
         # itself: the entry may have been deleted or replaced since the turn.
-        if path not in summary and not os.path.isabs(path):
-            key = os.path.normpath(os.path.join(cwd, path))
-            path = key if key in summary else os.path.normpath(os.path.join(os.path.realpath(cwd), path))
+        if path not in summary:
+            path = os.path.normpath(os.path.join(cwd, path))
+            if path not in summary and Path(path).is_relative_to(cwd):
+                path = os.path.join(os.path.realpath(cwd), os.path.relpath(path, cwd))
         rows = [(path, summary[path])] if path in summary else []
     visible = visible_summary(rows, MutationPathClassifier())
     if max_bytes is not None:
