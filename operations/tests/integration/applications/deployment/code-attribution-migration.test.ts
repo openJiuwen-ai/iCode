@@ -760,7 +760,13 @@ caseTest('standalone pg-migrate-code-attribution.sql executes cleanly twice on s
       await seedLegacyDataPlatformSchema(db, 'data_platform_shared', { includeSessions: true })
 
       await db.query(sql)
+      // Simulate a target created by the previous migration without a journal key.
+      await db.query('ALTER TABLE "code_attribution"."scm_fetch_journal" DROP COLUMN id')
       await db.query(sql)
+      await db.query(sql)
+      const journalKey = await db.query(`SELECT pg_get_constraintdef(oid) AS definition FROM pg_constraint
+        WHERE conrelid = 'code_attribution.scm_fetch_journal'::regclass AND contype = 'p'`)
+      assert.deepEqual(journalKey.rows, [{ definition: 'PRIMARY KEY (id)' }])
 
       const verified = await verifyPostgresCodeAttributionMigration(db)
       assert.equal(verified.ok, true)

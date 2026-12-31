@@ -290,6 +290,11 @@ function createMockPostgresServer(initial: {
       if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
         return { rows: [], rowCount: 0 }
       }
+      const journalUpgrade = /^ALTER TABLE ("[^"]+"\."scm_fetch_journal") ADD COLUMN IF NOT EXISTS id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY$/.exec(sql)
+      if (journalUpgrade) {
+        assert.ok(tables.has(journalUpgrade[1]!))
+        return { rows: [], rowCount: 0 }
+      }
       const createSchema = /^CREATE SCHEMA IF NOT EXISTS "([^"]+)"$/.exec(sql)
       if (createSchema) {
         if (!schemas.has(createSchema[1]!)) schemas.set(createSchema[1]!, null)

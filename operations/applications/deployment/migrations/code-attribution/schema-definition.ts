@@ -731,6 +731,7 @@ export const CODE_ATTRIBUTION_DOMAIN_TABLES: readonly MigrationTableSpec[] = [
   },
   {
     name: 'scm_fetch_journal',
+    // Legacy journals have no ID. Match copied values, never the target identity.
     primaryKey: [],
     mysqlPrimaryKey: ['id'],
     columns: [
@@ -763,6 +764,7 @@ export const CODE_ATTRIBUTION_DOMAIN_TABLES: readonly MigrationTableSpec[] = [
       'resource',
     ],
     pgDefinitionSql: () => [
+      '  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,',
       '  tenant text NOT NULL,',
       '  connection_id text NOT NULL,',
       '  repository_key text,',
@@ -1169,6 +1171,9 @@ export function postgresDdlStatements(targetSchema: string): string[] {
   for (const table of CODE_ATTRIBUTION_DOMAIN_TABLES) {
     const targetRef = pgTableRef(checked, table.name)
     statements.push(`CREATE TABLE IF NOT EXISTS ${targetRef} (\n${table.pgDefinitionSql()}\n)`)
+    if (table.name === 'scm_fetch_journal') {
+      statements.push(`ALTER TABLE ${targetRef} ADD COLUMN IF NOT EXISTS id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY`)
+    }
     for (const index of table.pgIndexes ?? []) {
       statements.push(renderPgIndex(targetRef, index))
     }

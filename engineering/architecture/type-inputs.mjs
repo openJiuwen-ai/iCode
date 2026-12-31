@@ -54,4 +54,5 @@ if (candidates.length) {
     }
   }
 }
-process.stdout.write(JSON.stringify(inputs.sort()));
+inputs.sort();
+process.stdout.write(JSON.stringify(inputs));

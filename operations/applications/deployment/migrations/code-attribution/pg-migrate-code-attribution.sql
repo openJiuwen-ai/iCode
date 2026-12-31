@@ -241,6 +241,7 @@ CREATE TABLE IF NOT EXISTS "code_attribution"."attribution_current" (
 );
 
 CREATE TABLE IF NOT EXISTS "code_attribution"."scm_fetch_journal" (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   tenant text NOT NULL,
   connection_id text NOT NULL,
   repository_key text,
@@ -254,6 +255,8 @@ CREATE TABLE IF NOT EXISTS "code_attribution"."scm_fetch_journal" (
   caller_id text,
   resource text
 );
+
+ALTER TABLE "code_attribution"."scm_fetch_journal" ADD COLUMN IF NOT EXISTS id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY;
 
 CREATE INDEX IF NOT EXISTS scm_fetch_journal_time
   ON "code_attribution"."scm_fetch_journal" (tenant, requested_at);

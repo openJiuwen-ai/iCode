@@ -267,6 +267,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
      primary key (tenant, repository_key, number)
    )`,
   `create table if not exists scm_fetch_journal (
+     id bigint generated always as identity primary key,
      tenant text not null,
      connection_id text not null,
      repository_key text,
