@@ -151,16 +151,38 @@ fn unpack(dir: &Path) -> Result<()> {
 const BUSY: &str = "iCode runtime in use; close iCode and retry";
 
 #[cfg(unix)]
+fn open_for_lease(dir: &Path) -> io::Result<File> {
+    let opened = File::open(dir);
+    #[cfg(target_os = "macos")]
+    if opened
+        .as_ref()
+        .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Darwin can flock a search-only directory handle. Keep the same
+        // inode and lock checks even when we cannot list the directory.
+        let search = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_SEARCH)
+            .open(dir);
+        if !matches!(&search, Err(e) if e.kind() == ErrorKind::InvalidInput) {
+            return search;
+        }
+    }
+    opened
+}
+
+#[cfg(unix)]
 fn lease(dir: &Path, exclusive: bool) -> Result<File> {
     use std::os::unix::fs::MetadataExt;
     // A shared installation may permit traversal without listing. Use its
     // physical parent in that case: children (even python itself) can vanish
     // during the very failure being repaired. Resolve .. through symlinks.
     let parent;
-    let (path, handle) = match File::open(dir) {
+    let (path, handle) = match open_for_lease(dir) {
         Err(e) if !exclusive && e.kind() == ErrorKind::PermissionDenied => {
             parent = dir.join("..");
-            (parent.as_path(), File::open(&parent)?)
+            (parent.as_path(), open_for_lease(&parent)?)
         }
         result => (dir, result?),
     };

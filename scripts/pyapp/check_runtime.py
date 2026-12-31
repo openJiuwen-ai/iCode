@@ -200,8 +200,23 @@ def check(binary: Path, home: Path) -> None:
         previous = legacy.parent / "0.0.1"
         previous.mkdir()
         (previous / "keep").touch()
-        (legacy / "python").rename(legacy_home / "moved-python")
-        assert "install" in run("install", "--help", profile_env=legacy_env)
+        parent_mode = legacy.parent.stat().st_mode
+        try:
+            if sys.platform == "darwin":
+                # A shared install can allow traversal and renames without
+                # listing either the version or its parent.
+                legacy.parent.chmod(0o311)
+                mode = legacy.stat().st_mode
+                try:
+                    legacy.chmod(0o111)
+                    assert run("--version", profile_env=legacy_env) == version
+                    assert not ready.exists()
+                finally:
+                    legacy.chmod(mode)
+            (legacy / "python").rename(legacy_home / "moved-python")
+            assert "install" in run("install", "--help", profile_env=legacy_env)
+        finally:
+            legacy.parent.chmod(parent_mode)
         assert ready.read_bytes() == identity and (legacy / interpreter.relative_to(runtime)).is_file()
         assert (previous / "keep").exists()
         assert len(list(legacy.parent.glob(".icode-incomplete-*/runtime"))) == 1

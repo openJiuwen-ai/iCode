@@ -20,7 +20,8 @@ def replace(path: str, before: str, after: str) -> None:
 
 def critical_files() -> dict[str, int]:
     """Record immutable sizes from this exact archive. Never depend on a machine's Python layout."""
-    if os.environ.get("PYAPP_SKIP_INSTALL") != "true":
+    # Match PyApp's build.rs is_enabled() so an enabled build never gets an empty manifest.
+    if os.environ.get("PYAPP_SKIP_INSTALL") not in ("true", "1"):
         return {}
     version = os.environ["PYAPP_PYTHON_VERSION"]
     with tarfile.open(os.environ["PYAPP_DISTRIBUTION_PATH"], "r|gz") as bundle:
@@ -63,15 +64,19 @@ def main() -> None:
     replace("src/main.rs", "    distribution::ensure_ready()?;", "    let _usage = distribution::ensure_ready()?;")
     # fs4 0.13 returns Ok(false) on contention. Check the boolean on all targets.
     replace("src/fs_utils.rs", "lock_file.try_lock_exclusive().is_err()", "!FileExt::try_lock_exclusive(&lock_file)?")
-    # Reuse the exact rustix already locked by fs4 to preserve the usage lock across Unix exec.
+    # Both crates are already pinned in PyApp's lockfile.
     replace(
         "Cargo.toml",
         "[build-dependencies]",
         """[target.'cfg(unix)'.dependencies]
 rustix = "=1.0.3"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "=0.2.171"
+
 [build-dependencies]""",
     )
+    replace("Cargo.lock", ' "indicatif",\n "once_cell",', ' "indicatif",\n "libc",\n "once_cell",')
     replace("Cargo.lock", ' "reqwest",\n "tar",', ' "reqwest",\n "rustix",\n "tar",')
     dist = "src/distribution.rs"
     replace(dist, "pub fn ensure_ready() -> Result<()>", "pub fn ensure_ready() -> Result<Option<fs::File>>")

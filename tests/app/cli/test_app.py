@@ -498,7 +498,10 @@ def test_offline_launcher_checks_the_bundled_runtime(monkeypatch, tmp_path, inte
                 bundle.addfile(entry, io.BytesIO(name.encode()))
 
     pack(required)
-    assert critical_files() == {f"python/{name}": len(name) for name in required}
+    expected = {f"python/{name}": len(name) for name in required}
+    assert critical_files() == expected
+    monkeypatch.setenv("PYAPP_SKIP_INSTALL", "1")
+    assert critical_files() == expected
     pack([name for name in required if name != library])
     with pytest.raises(ValueError, match="Missing or empty offline runtime file"):
         critical_files()
