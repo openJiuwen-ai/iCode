@@ -25,7 +25,13 @@ def critical_files() -> dict[str, int]:
         files = {entry.name: entry.size for entry in bundle if entry.isfile()}
     if os.environ["PYAPP_DISTRIBUTION_PYTHON_PATH"] == "python.exe":
         stdlib = "python/Lib"
-        required = ["python/python.exe", "python/python3.dll", f"python/python{version.replace('.', '')}.dll"]
+        required = [
+            "python/python.exe",
+            "python/python3.dll",
+            f"python/python{version.replace('.', '')}.dll",
+            "python/vcruntime140.dll",
+            "python/vcruntime140_1.dll",
+        ]
     else:
         stdlib = f"python/lib/python{version}"
         library = f"python/lib/libpython{version}"
@@ -38,10 +44,8 @@ def critical_files() -> dict[str, int]:
         f"{stdlib}/site-packages/chrys/__init__.py",
         f"{stdlib}/site-packages/chrys/app/cli/app.py",
     ]
-    # Older launchers extracted in archive order without a completion marker.
-    # Include the tail so an interruption *after* the interpreter is detected too.
-    tail = next(name for name in reversed(files) if files[name] and not name.endswith(".pyc"))
-    required.append(tail)
+    # Archive order varies across builders. A man page or an optional script
+    # at the end of the archive is not evidence of a damaged runtime.
     for name in required:
         if not files.get(name):
             raise ValueError(f"Missing or empty offline runtime file: {name}")

@@ -1,11 +1,12 @@
 // Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 // Compiled into PyApp. The Python CLI cannot repair its own missing interpreter.
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
+#[cfg(unix)]
 use fs4::fs_std::FileExt;
 
 use crate::{app, terminal};
@@ -26,12 +27,28 @@ pub fn alias(source: &Path) -> PathBuf {
     source.with_file_name(name)
 }
 
+// A competing launcher can create the hard link after the existence check.
+// Copying directly onto it would truncate the interpreter itself. Publish a
+// complete copy by rename on filesystems without hard links.
+fn copy_alias(source: &Path, target: &Path) -> io::Result<()> {
+    if target.is_file() {
+        return Ok(());
+    }
+    let scratch = tempfile::tempdir_in(target.parent().ok_or(ErrorKind::InvalidInput)?)?;
+    let copy = scratch.path().join("alias");
+    fs::copy(source, &copy)?;
+    match fs::rename(copy, target) {
+        Err(_) if target.is_file() => Ok(()),
+        result => result,
+    }
+}
+
 fn link_or_copy(source: &Path, target: &Path) -> Result<()> {
     if target.is_file() {
         return Ok(());
     }
     fs::hard_link(source, target)
-        .or_else(|_| fs::copy(source, target).map(|_| ()))
+        .or_else(|_| copy_alias(source, target))
         .with_context(|| {
             format!(
                 "unable to create Chrys runtime alias {} from {}",
@@ -116,7 +133,59 @@ fn unpack(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn install(dir: &Path, replacing: bool) -> Result<()> {
+// The cache can be shared by unrelated installations or differ for two
+// launchers using the same tree. Keep the lease on the directory itself.
+const BUSY: &str = "iCode runtime in use; close iCode and retry";
+
+#[cfg(unix)]
+fn lease(dir: &Path, exclusive: bool) -> Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    let handle = File::open(dir)?;
+    let acquired = if exclusive {
+        FileExt::try_lock_exclusive(&handle)?
+    } else {
+        FileExt::try_lock_shared(&handle)?
+    };
+    ensure!(acquired, BUSY);
+    // A concurrent publisher may have renamed the directory between open
+    // and flock. Never act on a replacement while holding the previous inode.
+    let held = handle.metadata()?;
+    let current = fs::metadata(dir)?;
+    ensure!(
+        (held.dev(), held.ino()) == (current.dev(), current.ino()),
+        BUSY
+    );
+    if !exclusive {
+        // Python replaces the launcher on Unix. Carry the lease across exec.
+        rustix::io::fcntl_setfd(&handle, rustix::io::FdFlags::empty())?;
+    }
+    Ok(handle)
+}
+
+#[cfg(windows)]
+fn lease(dir: &Path, exclusive: bool) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+    const DELETE: u32 = 0x10000;
+    const FILE_SHARE_READ_WRITE: u32 = 3;
+    // Windows keeps the launcher alive while Python runs. Deny rename
+    // through the directory handle, including to launchers in other profiles.
+    let mut options = fs::OpenOptions::new();
+    options
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .share_mode(FILE_SHARE_READ_WRITE);
+    if exclusive {
+        options.access_mode(DELETE);
+    } else {
+        options.read(true);
+    }
+    match options.open(dir) {
+        Err(e) if e.raw_os_error() == Some(32) => bail!(BUSY),
+        result => Ok(result?),
+    }
+}
+
+fn install(dir: &Path, replacing: Option<File>) -> Result<()> {
     let parent = dir.parent().context("missing installation parent")?;
     fs::create_dir_all(parent)?;
     let stage = tempfile::Builder::new()
@@ -127,17 +196,30 @@ fn install(dir: &Path, replacing: bool) -> Result<()> {
     // Finish *all* fallible preparation before moving the old tree. Never
     // delete a quarantined tree, even when the final rename or rollback fails.
     let mut previous = None;
-    if replacing {
+    if let Some(_guard) = replacing {
         let quarantine = tempfile::Builder::new()
             .prefix(".icode-incomplete-")
             .tempdir_in(parent)?;
         let old = quarantine.path().join("runtime");
+        // Release our own deny-delete handle. A concurrent Windows reader
+        // still prevents the rename. Unix keeps its exclusive lock throughout.
+        #[cfg(windows)]
+        drop(_guard);
         fs::rename(dir, &old)
             .context("cannot isolate the incomplete runtime; close iCode and retry")?;
         let _ = quarantine.keep();
         previous = Some(old);
     }
     if let Err(error) = fs::rename(stage.path(), dir) {
+        // Separate cache roots can both start while the target is absent.
+        // Never roll back over a concurrent publication. The caller checks
+        // the winner under its directory lease before using it.
+        if dir.try_exists()? {
+            if fs::read(dir.join(READY)).is_ok_and(|id| id == app::distribution_id().as_bytes()) {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
         if let Some(old) = previous {
             fs::rename(&old, dir).with_context(|| {
                 format!(
@@ -152,52 +234,72 @@ fn install(dir: &Path, replacing: bool) -> Result<()> {
     Ok(())
 }
 
-// Called under PyApp's per-distribution/version installation lock. A separate
-// shared lock permits concurrent runs but excludes repair for their lifetime.
+// PyApp's installation lock serializes launches for the same package.
+// The directory lease protects running interpreters until process exit.
 pub fn prepare() -> Result<File> {
     let dir = app::install_dir();
-    let mut path = app::installation_lock().into_os_string();
-    path.push(".usage");
-    let usage = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    let existing = match fs::symlink_metadata(dir) {
-        Ok(meta) => Some(meta),
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    if existing.is_some() && complete(dir)? {
-        ensure_aliases(&app::python_path())?;
-    } else {
-        if let Some(meta) = &existing {
+    let replacing = match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            let reader = lease(dir, false)?;
+            if complete(dir)? {
+                ensure_aliases(&app::python_path())?;
+                return Ok(reader);
+            }
             ensure!(
                 meta.is_dir() && !meta.is_symlink(),
                 "refusing to move {}",
                 dir.display()
             );
-            if std::env::var_os("PYAPP_INSTALL_DIR_CHRYS").is_some_and(|v| !v.is_empty())
-                && !dir.join(READY).is_file()
+            #[cfg(windows)]
             {
-                bail!(
-                    "refusing to move an unmarked custom installation directory: {}",
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                ensure!(
+                    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    "refusing to move {}",
                     dir.display()
                 );
             }
+            drop(reader);
+            let guard = lease(dir, true)?;
+            // Do not move an unmarked override, or one owned by a different
+            // package. Its contents and layout belong to the caller.
+            if std::env::var_os("PYAPP_INSTALL_DIR_CHRYS").is_some_and(|v| !v.is_empty())
+                && fs::read(dir.join(READY)).ok().as_deref()
+                    != Some(app::distribution_id().as_bytes())
+            {
+                bail!("refusing to move a custom installation directory without a matching marker: {}", dir.display());
+            }
+            Some(guard)
         }
-        if !FileExt::try_lock_exclusive(&usage)? {
-            bail!("iCode runtime in use; close iCode and retry");
-        }
-        install(dir, existing.is_some())
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    // The tree may already have been repaired between the shared and
+    // exclusive opens. Recheck before moving anything.
+    if replacing.is_none() || !complete(dir)? {
+        install(dir, replacing)
             .with_context(|| format!("cannot install runtime at {}", dir.display()))?;
-        FileExt::unlock(&usage)?;
+    } else {
+        drop(replacing);
     }
-    FileExt::lock_shared(&usage)?;
-    // On Windows the launcher waits for the child. On Unix Python replaces
-    // the launcher, so the descriptor must survive exec.
-    #[cfg(unix)]
-    rustix::io::fcntl_setfd(&usage, rustix::io::FdFlags::empty())?;
-    Ok(usage)
+    let reader = lease(dir, false)?;
+    ensure!(complete(dir)?, "incomplete published iCode runtime");
+    ensure_aliases(&app::python_path())?;
+    Ok(reader)
+}
+
+#[test]
+fn copy_fallback_preserves_a_concurrently_linked_interpreter() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("python");
+    let target = alias(&source);
+    fs::write(&source, b"interpreter")?;
+    fs::hard_link(&source, &target)?;
+    copy_alias(&source, &target)?;
+    assert_eq!(fs::read(&source)?, b"interpreter");
+    fs::remove_file(&target)?;
+    copy_alias(&source, &target)?;
+    assert_eq!(fs::read(&target)?, b"interpreter");
+    Ok(())
 }

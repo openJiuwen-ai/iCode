@@ -17,19 +17,24 @@ from pathlib import Path
 
 def check(binary: Path, home: Path) -> None:
     runtime = home / "runtime"
-    local, roaming = home / "AppData/Local", home / "AppData/Roaming"
-    for folder in (local, roaming):
-        folder.mkdir(parents=True)
-    env = dict(
-        os.environ,
-        HOME=str(home),
-        USERPROFILE=str(home),
-        APPDATA=str(roaming),
-        LOCALAPPDATA=str(local),
-        XDG_CACHE_HOME=str(home / "cache"),
-        XDG_DATA_HOME=str(home / "data"),
-        PYAPP_INSTALL_DIR_CHRYS=str(runtime),
-    )
+
+    def profile(root: Path) -> dict[str, str]:
+        local, roaming = root / "AppData/Local", root / "AppData/Roaming"
+        for folder in (local, roaming):
+            folder.mkdir(parents=True)
+        return dict(
+            os.environ,
+            HOME=str(root),
+            USERPROFILE=str(root),
+            APPDATA=str(roaming),
+            LOCALAPPDATA=str(local),
+            XDG_CACHE_HOME=str(root / "cache"),
+            XDG_DATA_HOME=str(root / "data"),
+            PYAPP_INSTALL_DIR_CHRYS=str(runtime),
+        )
+
+    env = profile(home)
+    other_cache = profile(home / "alternate")
     marker = runtime / ".icode-ready"
     python = runtime / "python"
     interpreter = python / ("python.exe" if os.name == "nt" else "bin/python3")
@@ -40,8 +45,8 @@ def check(binary: Path, home: Path) -> None:
     for path in (other, data):
         path.write_text("preserve", encoding="utf-8")
 
-    def run(*args: str) -> str:
-        return subprocess.check_output([binary, *args], env=env, cwd=home, timeout=360, text=True).strip()
+    def run(*args: str, profile_env: dict[str, str] = env) -> str:
+        return subprocess.check_output([binary, *args], env=profile_env, cwd=home, timeout=360, text=True).strip()
 
     # Kill after unpacking actually starts. No timing guess about how long a
     # particular runner will take, and no pre-created final directory.
@@ -56,9 +61,14 @@ def check(binary: Path, home: Path) -> None:
             child.kill()
     assert not runtime.exists()
 
-    with ThreadPoolExecutor(max_workers=3) as workers:
-        versions = list(workers.map(run, ["--version"] * 3))
-    assert versions[0] and len(set(versions)) == 1
+    def concurrent_starts() -> str:
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            starts = [workers.submit(run, "--version", profile_env=current) for current in (env, env, other_cache)]
+            versions = [start.result() for start in starts]
+        assert versions[0] and len(set(versions)) == 1
+        return versions[0]
+
+    version = concurrent_starts()
     assert marker.is_file() and alias.is_file() and interpreter.is_file()
     assert not list(home.glob(".icode-incomplete-*"))
 
@@ -68,14 +78,20 @@ def check(binary: Path, home: Path) -> None:
     sentinel = runtime / "keep"
     sentinel.touch()
     original = interpreter.stat()
-    assert run("--version") == versions[0]
+    assert run("--version") == version
     alias.unlink()
-    assert run("--version") == versions[0]
+    assert concurrent_starts() == version
+    assert interpreter.stat().st_size == original.st_size
     assert alias.is_file() and sentinel.exists() and not marker.exists()
     assert os.path.samestat(original, interpreter.stat())
 
-    # A present marker must not mask a missing interpreter or damaged library.
+    # An override previously used for a different bundle stays untouched.
+    marker.write_bytes(b"other-release")
+    wrong = subprocess.run([binary, "--version"], cwd=home, env=env, capture_output=True, timeout=30, check=False)
+    assert wrong.returncode and b"without a matching marker" in wrong.stderr
+    assert sentinel.exists() and not list(home.glob(".icode-incomplete-*"))
     marker.write_bytes(identity)
+
     # Hold a real interpreter open across Unix exec / Windows spawn. Only
     # this disposable site-packages gets the synchronization hook.
     site = next(python.glob("Lib/site-packages" if os.name == "nt" else "lib/python*/site-packages"))
@@ -93,22 +109,41 @@ def check(binary: Path, home: Path) -> None:
                 if live.poll() is not None or time.monotonic() > deadline:
                     raise RuntimeError("interpreter did not start")
                 time.sleep(0.01)
-            marker.write_bytes(b"damaged")
-            blocked = subprocess.run(
-                [binary, "--version"], cwd=home, env=env, capture_output=True, timeout=30, check=False
-            )
-            assert blocked.returncode and b"runtime in use" in blocked.stderr
-            assert sentinel.exists() and not list(home.glob(".icode-incomplete-*"))
+            # Sharing a cache does not mean sharing an installation. Repair a
+            # second, incomplete directory while the first one is still live.
+            second = home / "second"
+            second.mkdir()
+            (second / ".icode-ready").write_bytes(identity)
+            (second / "partial").touch()
+            other_env = dict(env, PYAPP_INSTALL_DIR_CHRYS=str(second))
+            assert "install" in run("install", "--help", profile_env=other_env)
+            assert (second / interpreter.relative_to(runtime)).is_file()
+            assert len(list(home.glob(".icode-incomplete-*/runtime/partial"))) == 1
+
+            # Conversely, a different cache must not authorize replacing the
+            # same runtime. Restore the entry point before letting Python import it.
+            entry = site / "chrys/app/cli/app.py"
+            saved = entry.rename(home / "saved.py")
+            try:
+                blocked = subprocess.run(
+                    [binary, "--version"], cwd=home, env=other_cache, capture_output=True, timeout=30, check=False
+                )
+                assert blocked.returncode and b"runtime in use" in blocked.stderr, blocked.stderr
+                assert sentinel.exists() and len(list(home.glob(".icode-incomplete-*"))) == 1
+            finally:
+                saved.rename(entry)
         finally:
-            marker.write_bytes(identity)
             live.communicate(b"\n", timeout=30)
     assert live.returncode == 0
     hook.unlink()
 
+    # Even a valid marker and a working hard-linked alias must not mask
+    # the loss of just the interpreter in an otherwise complete tree.
     interpreter.unlink()
     assert "install" in run("install", "--help")
     assert interpreter.is_file() and not sentinel.exists()
     assert len(list(home.glob(".icode-incomplete-*/runtime/keep"))) == 1
+
     if os.name == "nt":
         library = next(python.glob("python3??.dll"))
         assert (python / "chrys-runtimew.exe").is_file()
@@ -119,8 +154,9 @@ def check(binary: Path, home: Path) -> None:
     size = library.stat().st_size
     library.write_bytes(b"incomplete")
     assert "uninstall" in run("uninstall", "--help")
-    assert library.stat().st_size == size and run("--version") == versions[0]
-    assert len(list(home.glob(".icode-incomplete-*"))) == 2
+    assert library.stat().st_size == size and run("--version") == version
+    assert len(list(home.glob(".icode-incomplete-*"))) == 3
+    assert len(list(home.glob(".icode-incomplete-*/runtime/keep"))) == 1
     for path in (other, data):
         assert path.read_text(encoding="utf-8") == "preserve"
 

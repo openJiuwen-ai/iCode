@@ -488,12 +488,11 @@ def test_offline_launcher_checks_the_bundled_runtime(monkeypatch, tmp_path, inte
         f"{stdlib}/site-packages/chrys/app/cli/app.py",
     ]
     if stdlib == "Lib":
-        required.append("python3.dll")
-    required.append("tail")
+        required.extend(["python3.dll", "vcruntime140.dll", "vcruntime140_1.dll"])
 
     def pack(names: list[str]) -> None:
         with tarfile.open(archive, "w:gz") as bundle:
-            for name in [*names, "regenerated.pyc"]:
+            for name in [*names, "share/man/man1/python3.14.1", "bin/dotenv", "regenerated.pyc"]:
                 entry = tarfile.TarInfo(f"python/{name}")
                 entry.size = len(name)
                 bundle.addfile(entry, io.BytesIO(name.encode()))
