@@ -88,13 +88,25 @@ pub fn ensure_aliases(python: &Path) -> Result<()> {
 
 // Only a missing or demonstrably incomplete runtime warrants moving a directory.
 // In particular, propagate permission and I/O errors without attempting recovery.
-fn file_size(path: &Path) -> io::Result<Option<u64>> {
+fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
-        Ok(_) => Ok(None),
+        Ok(meta) => Ok(Some(meta)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn executable(meta: &fs::Metadata) -> bool {
+    // tar writes the file contents before restoring its mode. An interrupted
+    // extraction can leave a full-size interpreter without any execute bits.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    meta.is_file() && meta.len() > 0
 }
 
 fn complete(dir: &Path) -> Result<bool> {
@@ -107,16 +119,17 @@ fn complete(dir: &Path) -> Result<bool> {
         Err(e) => return Err(e.into()),
     }
     for &(relative, expected) in CRITICAL {
-        if file_size(&dir.join(relative))? != Some(expected) {
+        if !metadata(&dir.join(relative))?.is_some_and(|m| m.is_file() && m.len() == expected) {
             return Ok(false);
         }
     }
     let python = dir.join(app::distribution_python_path());
-    let Some(size) = file_size(&python)? else {
+    let Some(source) = metadata(&python)? else {
         return Ok(false);
     };
     // A missing alias can be recreated cheaply. A partial copy cannot be used.
-    Ok(size > 0 && file_size(&alias(&python))?.is_none_or(|n| n == size))
+    Ok(executable(&source)
+        && metadata(&alias(&python))?.is_none_or(|m| executable(&m) && m.len() == source.len()))
 }
 
 fn unpack(dir: &Path) -> Result<()> {

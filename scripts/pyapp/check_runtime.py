@@ -157,6 +157,14 @@ def check(binary: Path, home: Path) -> None:
     assert library.stat().st_size == size and run("--version") == version
     assert len(list(home.glob(".icode-incomplete-*"))) == 3
     assert len(list(home.glob(".icode-incomplete-*/runtime/keep"))) == 1
+    if os.name == "posix":
+        # Simulate interruption between tar's last write and chmod. The
+        # interpreter still has the expected size but cannot be executed.
+        alias.unlink()
+        interpreter.chmod(0o644)
+        assert run("--version") == version
+        assert os.access(interpreter, os.X_OK) and os.access(alias, os.X_OK)
+        assert len(list(home.glob(".icode-incomplete-*"))) == 4
     for path in (other, data):
         assert path.read_text(encoding="utf-8") == "preserve"
 

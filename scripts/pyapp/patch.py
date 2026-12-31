@@ -13,7 +13,9 @@ def replace(path: str, before: str, after: str) -> None:
     source = Path(path).read_text(encoding="utf-8")
     if source.count(before) != 1:
         raise RuntimeError(f"Unsupported PyApp source in {path}, expected exactly one {before!r}")
-    Path(path).write_text(source.replace(before, after), encoding="utf-8", newline="\n")
+    # This runs outside the project venv and can use macOS's Python 3.9.
+    with Path(path).open("w", encoding="utf-8", newline="\n") as output:
+        output.write(source.replace(before, after))
 
 
 def critical_files() -> dict[str, int]:
