@@ -14,6 +14,7 @@ from chrys.app.tui.screens.main.state import MainScreenServices
 from chrys.app.tui.util.diff_comments import DiffComment
 from chrys.app.tui.util.diff_content import PreviewCountCache, count_preview_entry
 from chrys.app.tui.util.diff_entries import DiffFocus
+from chrys.app.tui.util.file_diff import load_file_diff
 from chrys.foundation.models.mutation_scope import MutationScope
 from chrys.foundation.platform import get_platform
 from chrys.sdk import SessionDiff
@@ -83,6 +84,26 @@ class DiffController:
         self._session_generation = session_generation
         self._turn_lifecycle_task = turn_lifecycle_task or (lambda: None)
         self._turn_lifecycle_saved = turn_lifecycle_saved or (lambda _task: False)
+
+    def show_file_diff(self, argument: str) -> None:
+        diffs = self._services.diffs
+        session_id = self._view.current_chat_session_id()
+        generation = self._session_generation()
+
+        def current() -> bool:
+            return generation == self._session_generation() and session_id == self._view.current_chat_session_id()
+
+        async def load_data() -> DiffLoadResult:
+            from chrys.service.mutations.diff_entries import DiffLoadResult
+
+            if not current():
+                return DiffLoadResult.empty()
+            result = await load_file_diff(argument, diffs.entries)
+            return result if current() else DiffLoadResult.empty()
+
+        self._view.open_diff_screen(
+            {}, cwd=self._workspace_cwd(), subtitle_parts=(), session_id=session_id, all_entries=[], load_data=load_data
+        )
 
     def show_diff(self, *, focus: DiffFocus | None = None) -> None:
         """Push the loading shell before reading persisted or live changes."""

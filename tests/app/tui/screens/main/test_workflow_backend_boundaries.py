@@ -229,6 +229,8 @@ async def test_workflow_diff_reads_active_run_snapshot_not_chat(
         tracker.record_after(mutation)
         snapshot = create_autospec(engine.workflows.mutation_snapshot, return_value=tracker.serialize())
         monkeypatch.setattr(engine.workflows, "mutation_snapshot", snapshot)
+        main.action_show_diff("changed.txt")
+        assert app.screen is main
         main.action_show_diff()
         await wait_for(
             lambda: isinstance(app.screen, DiffScreen) and app.screen.is_mounted and app.screen._content_ready,

@@ -779,6 +779,18 @@ async def test_local_and_stdio_restore_only_the_confirmed_file_once(
             assert local_entry.after_text == remote_entry["afterText"] == "nested permission bridge"
             assert local_entry.operation.value == remote_entry["operation"] == "create"
             assert local_entry.after_hash == remote_entry["afterHash"]
+
+            from chrys.app.tui.util.file_diff import load_file_diff
+
+            local_file = await load_file_diff("--turn 2 here.txt", host.diffs.entries)
+            remote_file = await load_file_diff("--turn 2 there.txt", remote.diff_entries)
+            [left] = local_file.per_period_entries[2]
+            [right] = remote_file.per_period_entries[2]
+            assert (left.rel_path, right.rel_path) == ("here.txt", "there.txt")
+            assert left.after_text == right.after_text == local_entry.after_text
+            assert left.operation == right.operation == local_entry.operation
+            assert left.encoding == right.encoding
+            assert left.after_hash == right.after_hash == local_entry.after_hash
             local_view = await host.rollbacks.preview(1)
             remote_view = await remote.preview_rollback(1)
             assert local_view.paths == (str(here),)

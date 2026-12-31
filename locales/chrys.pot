@@ -7704,6 +7704,12 @@ msgstr ""
 msgid "tui.diff.title"
 msgstr ""
 
+#. English: Use /diff without a path to view workflow changes.
+#. chrys-meta={"fingerprint":"dec57d1d686f4e715121353a389e11ef3271fb438433fd939f73eee63700a3a6","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.diff.workflow_path"
+msgstr ""
+
 #. English: Added to the message input: {label}
 #. chrys-meta={"fingerprint":"80e9e8a7b8f9e55e091e9cccf750cf55bca3170cbbeeeec099b9b29acbbb5f8f","multiline":false,"placeholders":["label"]}
 #: src/chrys/app/tui/screens/diff/comment_bar.py
@@ -9550,8 +9556,9 @@ msgstr ""
 
 #. English: Display a diff view of all file changes made in the current
 #. session.  Shows added, modified, and deleted files with line-by-line
-#. changes. Useful for reviewing what the agent has done before committing.
-#. chrys-meta={"fingerprint":"521814a3dc5d176ff2410b173e4c175a94c6a6dad2db9915bc058e55d18c6019","multiline":true,"placeholders":[]}
+#. changes. In chat, supply a path to view one file read-only. Use --turn N
+#. before the path to show only turn N.
+#. chrys-meta={"fingerprint":"dc29de60e8c9ee37b838bd8c119891e299900bad3776fb06493e5d8b1c209436","multiline":true,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/commands.py
 msgid "tui.man.diff.body"
 msgstr ""

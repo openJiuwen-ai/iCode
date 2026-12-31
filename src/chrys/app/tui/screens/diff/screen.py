@@ -220,8 +220,6 @@ def _entry_content_subtitle(
     Format: ``!: legend - ?: legend - ~: legend - LF - UTF-8``, with
     only the badges the entry actually carries.
     """
-    encoding = entry.encoding.upper()
-    tail = encoding if entry.is_binary else f"{_text_eol_label(_entry_eol_text(entry), render_message)} - {encoding}"
     parts: list[Text] = []
     for marker, style in sorted(entry_source_suffix(entry), key=lambda ms: _BADGE_LEGEND_ORDER.index(ms[0])):
         legend = Text()
@@ -229,7 +227,10 @@ def _entry_content_subtitle(
         legend.append(f": {render_message(_BADGE_LEGENDS[marker].bind())}")
         parts.append(legend)
     if entry.content_omitted != CONTENT_OMITTED_BACKUP_REMOVED:
-        parts.append(Text(tail))
+        if not entry.is_binary:
+            parts.append(Text(_text_eol_label(_entry_eol_text(entry), render_message)))
+        if entry.encoding:
+            parts.append(Text(entry.encoding.upper()))
     return Text(" - ").join(parts)
 
 

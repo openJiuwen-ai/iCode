@@ -267,6 +267,7 @@ _SETTINGS_BINDING = msg("tui.binding.settings", fallback="Settings")
 _RELOAD_FINALIZE_FAILED = msg(
     "tui.settings.reload_finalize_failed", fallback="Could not finish saving the Settings panel. Reload stopped."
 )
+_WORKFLOW_FILE_DIFF = msg("tui.diff.workflow_path", fallback="Use /diff without a path to view workflow changes.")
 _WORKFLOW_RELOAD_BUSY = msg(
     "tui.settings.reload_workflow_busy", fallback="Wait for the workflow run to finish before reloading settings."
 )
@@ -3646,9 +3647,13 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         """
         self._rollback_controller.show_rollback(arg)
 
-    def action_show_diff(self) -> None:
-        """Open the full-screen diff viewer showing file changes per turn."""
-        if self._workflow.workflow_mode:
+    def action_show_diff(self, arg: str = "") -> None:
+        """Open a read-only file or the full diff for the active surface."""
+        if arg and self._workflow.workflow_mode:
+            self._warn_slash_command(_WORKFLOW_FILE_DIFF.bind())
+        elif arg:
+            self._diff_controller.show_file_diff(arg)
+        elif self._workflow.workflow_mode:
             self._diff_controller.show_workflow_diff(
                 self._workflow.session_id, self._workflow.workdir or self._workflow.cwd()
             )

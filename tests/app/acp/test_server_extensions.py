@@ -976,6 +976,51 @@ async def test_session_diff_sdk_and_acp_agree_on_turn_endpoints(tmp_path, restor
     assert local.before_text == remote["beforeText"] == expected
     assert local.after_text == remote["afterText"] == expected
 
+    from chrys.app.acp.client import SessionExtensions
+    from chrys.app.tui.util.file_diff import load_file_diff
+    from chrys.service.mutations.diff_entries import DiffLoadResult
+
+    client = SessionExtensions(server, await server.initialize(PROTOCOL_VERSION), "s1")
+    result = await load_file_diff(f"--turn 1 {edit.path}", client.diff_entries)
+    if restore_original:
+        assert result == DiffLoadResult.empty()
+    else:
+        [entry] = result.per_period_entries[1]
+        assert entry.content_omitted == local.content_omitted
+        assert entry.before_text == entry.after_text == ""
+
+
+@pytest.mark.anyio
+async def test_session_diff_matches_deleted_and_binary_files_under_workspace_alias(tmp_path):
+    from chrys.app.acp.client import SessionExtensions
+    from chrys.sdk import SessionDiff
+
+    root = tmp_path.resolve() / "project"
+    root.mkdir()
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(root, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks unavailable")
+    tracker = _FakeMutationTracker(
+        store=_FakeBlobStore({"old": b"previous", "binary": b"\x00\x01\x02"}),
+        session_summary={
+            str(root / "gone file.txt"): FileHashDiff("old", None),
+            str(root / "image.bin"): FileHashDiff(None, "binary"),
+        },
+    )
+    engine = _FakeEngine(mutation_tracker=tracker, workspace_primary_cwd=str(alias))
+    server = ChrysAcpServer(_FakeManager(_FakeHost(event_bus=EventBus(), engine=engine)), initial_vision=False)
+    client = SessionExtensions(server, await server.initialize(PROTOCOL_VERSION), "s1")
+    for read in (SessionDiff(None, engine).entries, client.diff_entries):
+        [deleted] = await read(path="gone file.txt")
+        assert deleted.rel_path == "gone file.txt"
+        assert deleted.operation is MutationOp.DELETE
+        assert deleted.before_text == "previous" and not deleted.after_text
+        [binary] = await read(path="image.bin")
+        assert binary.is_binary and binary.bytes_changed
+        assert not await read(path="untracked")
+
 
 @pytest.mark.anyio
 async def test_session_diff_extension_returns_text_entries_and_filters() -> None:

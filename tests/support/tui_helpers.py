@@ -1352,7 +1352,7 @@ class SuggestionScreen:
     def _toggle_fold(self) -> None:
         return
 
-    def action_show_diff(self) -> None:
+    def action_show_diff(self, _arg: str = "") -> None:
         return
 
     def action_show_rollback(self, _arg: str = "") -> None:

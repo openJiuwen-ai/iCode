@@ -239,6 +239,17 @@ def test_rollback_man_page_documents_direct_relative_and_absolute_forms() -> Non
     assert "non-dismissible loading" in man_page
 
 
+def test_diff_dispatch_preserves_paths_and_the_full_view(monkeypatch) -> None:
+    screen = make_suggestion_screen()
+    opened = []
+    monkeypatch.setattr(screen, "action_show_diff", opened.append)
+    handler = make_suggestion_handler(screen)
+    handler.build_slash_commands()
+    assert handler.dispatch_slash_command("/diff")
+    assert handler.dispatch_slash_command("/diff --turn 2 path with spaces.py")
+    assert opened == ["", "--turn 2 path with spaces.py"]
+
+
 def test_dispatch_agents_subcommands_route_to_expected_tabs() -> None:
     screen = make_suggestion_screen()
     handler = make_suggestion_handler(screen)

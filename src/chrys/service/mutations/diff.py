@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
@@ -45,7 +46,11 @@ class DiffEngine(Protocol):
     @property
     def mutation_tracker(self) -> MutationTracker | None: ...
 
+    @property
+    def workspace_primary_cwd(self) -> str: ...
+
     async def refresh_mutation_attribution(self, *, force: bool = False) -> bool: ...
+
     def turn_prompt_previews(self) -> dict[int, str]: ...
 
 
@@ -78,12 +83,11 @@ class SessionDiff:
     ) -> list[DiffFileEntry]:
         """Read net changes for a chat turn or the session. Freeze endpoints before leaving the owning loop."""
         await self.refresh()
-        tracker = self._engine.mutation_tracker if self._engine is not None else None
-        if tracker is None:
+        if self._engine is None or (tracker := self._engine.mutation_tracker) is None:
             return []
         summary = tracker.get_turn_file_summary(turn) if turn is not None else tracker.get_session_file_summary()
-        rows = [(key, diff) for key, diff in summary.items() if path is None or path == key]
-        return await asyncio.to_thread(_read_entries, tracker.store, rows, max_bytes)
+        cwd = self._engine.workspace_primary_cwd if path is not None else ""
+        return await asyncio.to_thread(_read_entries, tracker.store, summary, max_bytes, path, cwd)
 
     def load(self, session_id: str, cwd: str, *, include_content: bool = True) -> DiffLoadResult:
         """Load persisted entries; async callers run this method in a thread."""
@@ -233,8 +237,17 @@ def visible_summary(
 
 
 def _read_entries(
-    store: SnapshotStore, rows: list[tuple[str, FileHashDiff]], max_bytes: int | None
+    store: SnapshotStore, summary: dict[str, FileHashDiff], max_bytes: int | None, path: str | None, cwd: str
 ) -> list[DiffFileEntry]:
+    if path is None:
+        rows = list(summary.items())
+    else:
+        # Match the recorded name first. Resolve only the workspace alias, never the file
+        # itself: the entry may have been deleted or replaced since the turn.
+        if path not in summary and not os.path.isabs(path):
+            key = os.path.normpath(os.path.join(cwd, path))
+            path = key if key in summary else os.path.normpath(os.path.join(os.path.realpath(cwd), path))
+        rows = [(path, summary[path])] if path in summary else []
     visible = visible_summary(rows, MutationPathClassifier())
     if max_bytes is not None:
         # Reject the whole request before decoding any blob. The transport checks the final encoded frame.
@@ -243,7 +256,7 @@ def _read_entries(
             if max_bytes < 0:
                 raise ValueError("Diff exceeds the output limit. Request one path at a time.")
     return [
-        _entry(store, path, diff, "", net_operation(diff), None, "", 0.0, include_content=True, standalone=True)
+        _entry(store, path, diff, cwd, net_operation(diff), None, "", 0.0, include_content=True, standalone=True)
         for path, diff in visible
     ]
 

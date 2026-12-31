@@ -575,6 +575,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "tui.debug.copy.event_stream",
     "tui.diff.no_file_changes",
     "tui.diff.title",
+    "tui.diff.workflow_path",
     "tui.editor.button.commit",
     "tui.editor.button.discard",
     "tui.editor.character_limit",

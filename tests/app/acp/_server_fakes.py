@@ -150,6 +150,7 @@ class _FakeEngine:
     approval_mode: ApprovalMode = ApprovalMode.MANUAL
     todo_tracker: TodoTracker | None = None
     can_retry: bool = False
+    workspace_primary_cwd: str = "/workspace"
 
     @property
     def usage_publisher(self):

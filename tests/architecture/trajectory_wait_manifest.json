@@ -6224,7 +6224,7 @@
     "chrys.service.mutations.diff": {
       "SessionDiff.entries": [
         ["wrapper", "await self.refresh()", "unresolved", "chrys.service.mutations.diff.SessionDiff.refresh"],
-        ["thread_pool", "await asyncio.to_thread(_read_entries, tracker.store, rows, max_bytes)", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(_read_entries, tracker.store, summary, max_bytes, path, cwd)", "unresolved"]
       ],
       "SessionDiff.refresh": [
         ["awaitable", "await self._engine.refresh_mutation_attribution()", "unresolved"]

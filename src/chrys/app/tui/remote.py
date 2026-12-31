@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import suppress
+from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from acp import RequestError, schema
@@ -23,6 +24,7 @@ from chrys.app.tui.i18n import LocaleController, render_str, widget_localizer
 from chrys.app.tui.screens.dialogs.ask_user import AskUserDialog
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.theme import TuiVariableDefaultsMixin
+from chrys.app.tui.util.file_diff import FILE_DIFF_USAGE, load_file_diff
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chrome.sandbox_indicator import sandbox_label
 from chrys.app.tui.widgets.text_area import EnhancedTextArea
@@ -309,6 +311,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             commands = ["/help", "/quit"]
             if self.remote.modes:
                 commands.append("/approval [mode]")
+            if "session/diff" in ext.methods:
+                commands.append(FILE_DIFF_USAGE)
             if "session/retry" in ext.methods:
                 commands.append("/retry [text]")
             if "workflows/list" in ext.methods:
@@ -325,6 +329,22 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                 await self.chat.add_system(
                     " · ".join(sanitize_legacy_scalar(m.id) for m in self.remote.modes.available_modes)
                 )
+        elif command == "/diff" and "session/diff" in ext.methods:
+            from chrys.app.tui.screens.diff import DiffScreen
+
+            if not arg.strip():
+                await self.chat.add_system(FILE_DIFF_USAGE)
+                return
+            self.push_screen(
+                DiffScreen(
+                    {},
+                    cwd=sanitize_legacy_scalar(self.remote.cwd),
+                    session_id=self.remote.session_id,
+                    subtitle_parts=(render_str(widget_localizer(self), _REMOTE.bind()),),
+                    load_data=partial(load_file_diff, arg, ext.diff_entries),
+                    locale_controller=self.locale_controller,
+                )
+            )
         elif command == "/workflows":
             workflows, skipped = await ext.list_workflows()
             rows = [f"{w.id}  {w.title}" for w in workflows] + [s.reason for s in skipped]
