@@ -22,6 +22,8 @@ uv tool install iCode-TUI
 
 Intel Mac、Windows on Arm、较旧 Linux 或无法联网的环境，可使用 [iCode Releases](https://github.com/openJiuwen-ai/iCode/releases) 提供的预构建离线安装包（已自带 Python 和全部依赖）。
 
+如果首次解压中断，可重新运行同一个离线包。iCode 会检查运行环境，并自动重建默认安装位置下的残缺版本。如果提示运行环境正在使用，请先关闭其他 iCode 进程，再重试。重试时，iCode 会尝试清理同一安装包在该安装位置留下的废弃解压文件，将损坏的运行环境单独保留，并保留配置、会话和其他版本。在 macOS 和 Linux 上，修复时还会保留运行环境目录和完成标记的访问权限。
+
 **使用安装脚本**（自动匹配平台、校验并安装；再次运行同一命令即可升级）：
 
 在 macOS 或 Linux 上：

@@ -2442,7 +2442,9 @@ def _add_runtime_asset_targets(selection: Selection, changes: tuple[Change, ...]
             "scripts/check_wheel.py",
             "scripts/offline_wheel_overrides.txt",
             "scripts/offline_build_constraints.txt",
-        } or any(_matches(path, pattern) for pattern in ("scripts/build*.sh", "scripts/build*.ps1")):
+        } or any(
+            _matches(path, pattern) for pattern in ("scripts/build*.sh", "scripts/build*.ps1", "scripts/pyapp/**")
+        ):
             selection.add("tests/app/cli/test_app.py", f"build contract file changed: {path}")
         elif path.endswith(".tcss"):
             selection.add("tests/app/tui", f"Textual stylesheet changed: {path}")
