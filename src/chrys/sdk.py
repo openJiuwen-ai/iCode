@@ -401,7 +401,7 @@ class TurnInputs:
         )
 
     async def cancel(self, session_id: str | None = None) -> bool:
-        """Acknowledge the interrupt request. The turn settles independently."""
+        """Interrupt the current turn, or only a matching session when given its full ID. The turn settles separately."""
         return await self._control(UserInterrupt(session_id=session_id))
 
     async def withdraw(self, injection_id: str) -> bool:

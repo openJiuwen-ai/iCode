@@ -56,6 +56,7 @@ from chrys.foundation.events.types import (
     WorkflowRunFinished,
 )
 from chrys.foundation.models.ask_user import AskUserQuestion
+from chrys.foundation.util.session_ids import interrupt_targets_session
 from chrys.sdk import EventSubscription, SessionEvents
 from chrys.service.workflows.outcomes import run_status
 
@@ -266,7 +267,9 @@ class ProgramStatusReporter:
             self._outcome = None
         self._refresh()
 
-    async def on_user_interrupt(self, _event: UserInterrupt) -> None:
+    async def on_user_interrupt(self, event: UserInterrupt) -> None:
+        if not interrupt_targets_session(event.session_id, self._session_id):
+            return
         # The user cut the run short: the spec wants idle, and any outcome
         # from before the cut no longer describes what the user is looking at.
         self._interrupted = True

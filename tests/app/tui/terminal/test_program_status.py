@@ -1007,3 +1007,18 @@ async def test_chrys_app_reports_program_status(monkeypatch: pytest.MonkeyPatch,
         await bus.publish(ExecutionChanged(snapshot=ExecutionSnapshot("idle")))
 
         assert capturing.writes == [_WORKING, _IDLE]
+
+
+async def test_other_sessions_interrupt_preserves_the_current_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
+    bus, writes = await _make_reporter(monkeypatch)
+    await _publish_all(
+        bus,
+        (
+            SessionReady(session_id="s1"),
+            ExecutionChanged(snapshot=ExecutionSnapshot("turn")),
+            UserInterrupt(session_id="s2"),
+            InvocationMessage(origin=_turn_origin(), text="finished", is_final=True),
+            ExecutionChanged(snapshot=ExecutionSnapshot("idle")),
+        ),
+    )
+    assert writes == [_IDLE, _WORKING, _seq(f"state=done:app=iCode:{_msg('finished')}")]

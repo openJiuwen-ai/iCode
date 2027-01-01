@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 
 from chrys.foundation.events.types import SleepSkip, UserInterrupt
 from chrys.foundation.tool_kinds import KIND_SLEEP, get_tool_kind
+from chrys.foundation.util.session_ids import interrupt_targets_session
 from chrys.kernel.delegation import current_delegations
 from chrys.kernel.middleware import FunctionMiddleware
 from chrys.service.agent_middleware._metadata_keys import _SLEEP_INTERRUPTED_KEY, _SLEEP_SKIPPED_KEY
@@ -111,7 +112,7 @@ class SleepMiddleware(FunctionMiddleware):
                 resolved.set_result("skipped")
 
         async def _interrupt_handler(event: UserInterrupt) -> None:
-            if event.session_id and self._session_id and event.session_id != self._session_id:
+            if not interrupt_targets_session(event.session_id, self._session_id):
                 return
             # In engine-managed runs, Executor.interrupt() usually resolves active
             # sleeps first so they can publish ToolCallResult before task cancellation.

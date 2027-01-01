@@ -50,7 +50,15 @@ from tests.orchestration.engine.run._engine_run_helpers import (
 )
 from tests.support.event_capture import collect_events
 from tests.support.pipeline_helpers import make_mock_settings_and_registry
-from tests.support.waiting import ENGINE_TURN_TIMEOUT, await_run_task_chain, wait_for
+from tests.support.waiting import (
+    ENGINE_TEST_WAIT_TIMEOUT,
+    ENGINE_TURN_TIMEOUT,
+    await_run_task_chain,
+    wait_for,
+    with_wait_deadline,
+)
+from tests.support.workspace_engine import HeldFirstCallClient
+from tests.support.workspace_engine import workspace_case as workspace_case
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -436,3 +444,40 @@ async def test_interrupt_no_effect_when_idle(tmp_path: Path, agent_engine, monke
     await bus.publish(UserMessage(text="Still there?"))
     finals = await _final_agent_messages_after_strict_run(engine, events)
     assert [event.text for event in finals] == ["Still responsive after idle Stop."]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["other", "", "current", "normalized", None])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_sdk_cancel_only_interrupts_its_target_session(workspace_case, tmp_path, target):
+    from chrys.sdk import TurnInputs
+
+    client = HeldFirstCallClient([MockResponse(text="finished")])
+    engine = await workspace_case(tmp_path, client=client)
+    inputs = TurnInputs(engine.event_bus)
+    state = engine.turns.turn_state
+    sid = engine.session_id
+    session_id = {"current": sid, "normalized": sid.replace("-", "").upper()}.get(target, target)
+    accepted = target in ("current", "normalized", None)
+    try:
+        assert (await inputs.submit(UserMessage(text="run"))).status == "started"
+        task = state.lease.run_task
+        await wait_for(lambda: client.first_call_entered.is_set() or task.done(), timeout=ENGINE_TURN_TIMEOUT)
+        if task.done():
+            await task
+        assert client.first_call_entered.is_set() and not task.done()
+        revision = state.interrupt_revision
+        result = await inputs.cancel(session_id)
+    finally:
+        client.release_first_call.set()
+        await await_run_task_chain(engine, turn_state=state)
+    assert result is accepted
+    assert state.interrupt_revision == revision + int(accepted)
+    assert engine.can_retry is accepted
+    if not accepted:
+        saved = await workspace_case.store.load_session(sid)
+        messages = saved["messages"]
+        assert [m.text for m in messages if m.role == "assistant" and m.text] == ["finished"]
+        assert not any(
+            m.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.INTERRUPTED for m in messages
+        )

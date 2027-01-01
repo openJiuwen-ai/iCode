@@ -47,7 +47,7 @@ from chrys.foundation.text.mentions import iter_mention_tokens
 from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.util.async_tasks import await_task_quiescence
 from chrys.foundation.util.once_close import finish_close
-from chrys.foundation.util.session_ids import same_session_id
+from chrys.foundation.util.session_ids import interrupt_targets_session, same_session_id
 from chrys.kernel import Content
 from chrys.orchestration.engine.execution import (
     BARE_RETRY,
@@ -809,6 +809,8 @@ class TurnCoordinator:
         An input still being checked has no run task yet: the interrupt ends
         it, and any confirmation its hooks wait on, before anything else.
         """
+        if not interrupt_targets_session(event.session_id, self._session.session_id):
+            return
         self._turn_state.interrupt_revision += 1
         self._turn_state.input_operations.invalidate_all("interrupted")
         if self._permits.agent_loading:

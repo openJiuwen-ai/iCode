@@ -396,3 +396,20 @@ def test_log_tails_keep_the_last_whole_lines_within_each_and_all_limits(
     short.write_bytes(b"a\nb\n")
     monkeypatch.setattr(sleep_mod, "_TAILS_BYTES", 4)
     assert sleep_mod._log_tails([short, many]) == ["a\nb", ""]
+
+
+@pytest.mark.usefixtures("frozen_sleep_clock")
+async def test_sleep_ignores_an_explicit_empty_or_foreign_interrupt() -> None:
+    bus = EventBus()
+    mw = SleepMiddleware(bus, session_id="active")
+    ctx = _sleep_context(30, call_id="c1")
+
+    async def unexpected() -> None:
+        raise AssertionError("sleep should be intercepted")
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(mw.process(ctx, unexpected), eager_start=True)
+        await bus.publish(UserInterrupt(session_id="other"))
+        await bus.publish(UserInterrupt(session_id=""))
+        await bus.publish(SleepSkip(call_id="c1"))
+    assert ctx.result == "Sleep skipped by user after 0 seconds (requested 30 seconds)."

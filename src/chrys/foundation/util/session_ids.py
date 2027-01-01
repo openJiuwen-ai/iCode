@@ -37,6 +37,11 @@ def same_session_id(stored: object, requested: str) -> bool:
     return isinstance(stored, str) and session_id_key(stored) == session_id_key(requested)
 
 
+def interrupt_targets_session(requested: str | None, current: str | None) -> bool:
+    """An omitted target interrupts the current run. An explicit ID must match in full."""
+    return requested is None or (bool(requested) and same_session_id(current, requested))
+
+
 def session_short_id(session_id: str) -> str:
     """Return the short projection of *session_id* for display / folder.
 
