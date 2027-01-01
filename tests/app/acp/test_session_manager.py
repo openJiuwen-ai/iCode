@@ -52,6 +52,32 @@ async def test_workflow_sessions_are_not_listed_or_loaded_as_acp_chat(tmp_path) 
 
 
 @pytest.mark.asyncio
+async def test_acp_paging_and_identity_lookup_skip_folder_sizes(tmp_path, monkeypatch) -> None:
+    from chrys.service.state import store as store_module
+
+    store = JsonFileStateStore(tmp_path / "sessions")
+    ids = [f"chat-{i}" for i in range(51)]
+    for session_id in ids:
+        await store.save_session(session_id, {}, primary_cwd=str(tmp_path))
+    other = tmp_path / "other"
+    other.mkdir()
+    await store.save_session("elsewhere", {}, primary_cwd=str(other))
+    manager = _manager(str(tmp_path), store)
+
+    def unexpected_size(path):
+        pytest.fail(f"ACP should not walk session contents: {path}")
+
+    monkeypatch.setattr(store_module, "_dir_size", unexpected_size)
+    first, cursor = await manager.list_sessions(cwd=str(tmp_path), cursor=None)
+    assert len(first) == 50 and cursor
+    last, end = await manager.list_sessions(cwd=str(tmp_path), cursor=cursor)
+    assert len(last) == 1 and end is None
+    assert {row.session_id for row in first + last} == set(ids)
+    resolved, _ = await manager._resolve_session_meta(last[0].session_id)
+    assert resolved == last[0].session_id
+
+
+@pytest.mark.asyncio
 async def test_list_sessions_filters_to_process_cwd(tmp_path) -> None:
     project = tmp_path / "project"
     other = tmp_path / "other"

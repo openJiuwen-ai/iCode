@@ -125,7 +125,7 @@ class _StaticListStore:
         self._sessions = sessions
         self.workspace_registry = WorkspaceRegistry()
 
-    async def list_sessions(self, *, kind=None) -> list[SessionMeta]:
+    async def list_sessions(self, *, kind=None, include_folder_sizes=True) -> list[SessionMeta]:
         return [meta for meta in self._sessions if kind is None or meta.kind == kind]
 
     def session_dir(self, _session_id: str):

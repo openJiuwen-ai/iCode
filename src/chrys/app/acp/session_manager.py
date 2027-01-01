@@ -1167,6 +1167,10 @@ class AcpSessionManager:
         async with collect_workspace_warnings(host.event_bus, WORKSPACE_WARNING_CODES, warnings):
             await host.start()
 
+    async def _chat_session_metas(self) -> list[ChatSessionMeta]:
+        sessions = await self._state_store.list_sessions(kind="chat", include_folder_sizes=False)
+        return cast(list[ChatSessionMeta], sessions)
+
     async def list_sessions(
         self,
         *,
@@ -1185,7 +1189,7 @@ class AcpSessionManager:
         """
         if cwd is None and self._process_cwd is None:
             return [], None
-        sessions = cast(list[ChatSessionMeta], await self._state_store.list_sessions(kind="chat"))
+        sessions = await self._chat_session_metas()
         active = {
             meta.session_id: (session.cwd, session.host.engine.workspace)
             for meta in sessions
@@ -2123,7 +2127,7 @@ class AcpSessionManager:
         if not raw:
             msg = "session_id is required."
             raise AcpSessionError(msg)
-        sessions = cast(list[ChatSessionMeta], await self._state_store.list_sessions(kind="chat"))
+        sessions = await self._chat_session_metas()
         normalized = raw.replace("-", "").lower()
         if len(normalized) <= SESSION_SHORT_ID_LEN:
             matches = [meta for meta in sessions if session_short_id(meta.session_id).lower() == normalized]
