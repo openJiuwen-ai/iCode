@@ -12,6 +12,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+import yaml
 from acp import schema
 
 from chrys.app.acp.remote import RemoteSession
@@ -44,6 +45,43 @@ class _View:
     ) -> tuple[AskUserAnswer, ...]:
         self.questions.append(request_id)
         return tuple(AskUserAnswer(values=(value,)) for value in ("Blue", "TUI", "ready"))
+
+
+@pytest.mark.parametrize("agent_bound", [False, True])
+async def test_remote_model_override_is_session_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_bound: bool
+) -> None:
+    home, workspace, config, _ = _workflow_workspace(tmp_path, "remote")
+    if not agent_bound:
+        # An agent binding would mask a change to the process default in the next session.
+        path = config / "agents" / "RemoteSmoke.yaml"
+        agent = yaml.safe_load(path.read_text(encoding="utf-8"))
+        del agent["model"]
+        path.write_text(yaml.safe_dump(agent), encoding="utf-8")
+    models = config / "models"
+    second = yaml.safe_load((models / "nested-mock.yaml").read_text(encoding="utf-8"))
+    second.update(id="second", name="Second", model_id="second")
+    (models / "second.yaml").write_text(yaml.safe_dump(second), encoding="utf-8")
+    settings = config / "settings.yaml"
+    settings.write_text("model: {profile: {active: nested-mock}}\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("APPDATA", str(home / "appdata"))
+    command = [sys.executable, "-m", "chrys.app.cli.app", "acp", "-a", "RemoteSmoke"]
+    session = RemoteSession(_View(), str(workspace))
+    async with asyncio.timeout(ENGINE_TEST_WAIT_TIMEOUT), session.connect(command):
+        # Startup migrations finish before the first choice.
+        saved = settings.read_bytes()
+        assert session.models and session.models.current_model_id == "nested-mock"
+        assert "second" in {m.model_id for m in session.models.available_models}
+        for target in ("second", "nested-mock"):
+            await session.set_model(target)
+            runtime = await session._agent.ext_method("chrys/session_runtime", {"sessionId": session.session_id})
+            assert session.models.current_model_id == runtime["modelProfileId"] == target
+            other = await session._agent.new_session(cwd=str(workspace), mcp_servers=[])
+            assert other.models.current_model_id == "nested-mock"
+            await session._agent.close_session(session_id=other.session_id)
+            assert settings.read_bytes() == saved
 
 
 async def test_remote_session_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

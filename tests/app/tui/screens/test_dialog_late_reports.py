@@ -318,7 +318,7 @@ _OPENED: dict[str, tuple[type[Screen], Callable]] = {
         MigrateSessionsDialog,
         lambda cls: cls(StubSessionStorage(Path.cwd()), source=Path.cwd() / "sessions", destination=None),
     ),
-    "model-picker": (ModelsScreen, lambda cls: cls(_models(), "main")),
+    "model-picker": (ModelsScreen, lambda cls: cls.from_registry(_models(), "main")),
     "models-page": (ModelConfigScreen, _models_page),
     "new-folder": (NewFolderDialog, lambda cls: cls(Path.cwd())),
     "rollback": (RollbackModal, lambda cls: cls(available_turns=[0, 1], cwd=str(Path.cwd()))),

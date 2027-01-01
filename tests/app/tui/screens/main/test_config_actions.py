@@ -122,7 +122,6 @@ def _callbacks() -> RuntimeConfigCallbacks:
         debug=lambda _key, _message="": None,
         notification_service=_notification_service,
         settings_coordinator=_settings_coordinator,
-        pick_model=AsyncMock(),
         user_picked=lambda: None,
     )
 
@@ -244,6 +243,26 @@ async def test_agent_config_switch_uses_a_current_main_agent(change: str) -> Non
     assert switches == [(expected, "fallback", False)]
 
 
+def _models() -> ModelProfileRegistry:
+    registry = ModelProfileRegistry()
+    for key in ("local", "picked-id"):
+        registry.register(ModelProfile(id=key, name=key, model_id=key))
+    return registry
+
+
+def _picker_services(bus: EventBus, registry: ModelProfileRegistry, **kwargs: Any) -> MainScreenServices:
+    engine = SimpleNamespace(
+        event_bus=bus,
+        session_generation=1,
+        session_id="current",
+        model_registry=registry,
+        execution_busy=lambda: False,
+        permits=SimpleNamespace(rebuild_busy=False),
+        current=SimpleNamespace(loaded=None),
+    )
+    return MainScreenServices(bus=bus, model_registry=registry, engine_provider=lambda: engine, **kwargs)
+
+
 def _agent_editor() -> tuple[RuntimeConfigController, AgentProfileRegistry, EventBus, _View]:
     from tests.app.tui.screens._agent_config_support import make_profile
 
@@ -255,7 +274,7 @@ def _agent_editor() -> tuple[RuntimeConfigController, AgentProfileRegistry, Even
     state.runtime.profile = "Original"
     controller = RuntimeConfigController(
         state=state,
-        services=MainScreenServices(bus=bus, agent_registry=registry),
+        services=_picker_services(bus, _models(), agent_registry=registry),
         view=cast(Any, view),
         callbacks=_callbacks(),
     )
@@ -591,7 +610,7 @@ async def test_model_pick_activates_then_publishes_one_settings_reload(monkeypat
     monkeypatch.setattr("chrys.service.profiles.models.env_bridge.activate_model_profile", record_activation)
     controller = RuntimeConfigController(
         state=MainScreenState(),
-        services=MainScreenServices(bus=bus),
+        services=_picker_services(bus, _models()),
         view=cast(Any, _View()),
         callbacks=_callbacks(),
     )
@@ -601,6 +620,7 @@ async def test_model_pick_activates_then_publishes_one_settings_reload(monkeypat
     assert activated == [("picked-id", activated[0][1])]
     assert activated[0][1] != threading.get_ident()
     assert len(published) == 1
+    assert published[0].model_chosen and not published[0].bound_profiles
 
 
 @pytest.mark.asyncio
@@ -620,7 +640,7 @@ async def test_model_pick_write_failure_notifies_error_without_reload(monkeypatc
     view = _View()
     controller = RuntimeConfigController(
         state=MainScreenState(),
-        services=MainScreenServices(bus=bus),
+        services=_picker_services(bus, _models()),
         view=cast(Any, view),
         callbacks=_callbacks(),
     )
@@ -654,7 +674,7 @@ async def test_failed_settings_reload_keeps_confirmed_runtime_and_cache_without_
     state = MainScreenState()
     state.runtime.details_confirmed = True
     state.runtime.details.model = RuntimeModelDetails(profile_id="old-id", name="Old Model", selection_source="active")
-    services = MainScreenServices(bus=bus, model_registry=registry, active_model_profile_id="old-id")
+    services = _picker_services(bus, registry, active_model_profile_id="old-id")
     view = _View()
     controller = RuntimeConfigController(
         state=state,
@@ -1263,13 +1283,11 @@ def _picks_controller(
     state.run.agent_running = running
     picks: list[str] = []
 
-    class _Engine:
-        def execution_busy(self) -> bool:
-            return busy
-
+    services = _picker_services(EventBus(), _models(), agent_registry=registry)
+    monkeypatch.setattr(services, "execution_busy", lambda: busy)
     controller = RuntimeConfigController(
         state=state,
-        services=MainScreenServices(bus=EventBus(), agent_registry=registry, engine_provider=_Engine),
+        services=services,
         view=cast(Any, _View()),
         callbacks=replace(_callbacks(), user_picked=lambda: picks.append("picked")),
     )
@@ -1343,3 +1361,67 @@ async def test_changes_that_are_not_the_users_pick_leave_the_prompt_card_alone(
 
     assert picks == []
     assert state.runtime.pending_agent_edit is None
+
+
+@pytest.mark.parametrize("managed", [True, False])
+async def test_model_pick_shares_submit_claim_and_only_native_persists(
+    monkeypatch: pytest.MonkeyPatch, managed: bool
+) -> None:
+    from chrys.foundation.events.types import SessionOnlySwitch
+
+    bus, state, registry = EventBus(), MainScreenState(), _models()
+    picked, saved, switched = [], [], []
+    key = "picked-id"
+    if managed:
+        key = "acme/review:model/fast"
+        registry.managed[key] = ModelProfile(id=key, name="Fast", model_id="fast")
+    monkeypatch.setattr("chrys.service.profiles.models.env_bridge.activate_model_profile", saved.append)
+
+    async def switch(event: SessionOnlySwitch) -> None:
+        assert state.submit.in_publish()
+        switched.append(event.model_profile)
+        event.applied = True
+
+    await bus.subscribe(SessionOnlySwitch, switch)
+    controller = RuntimeConfigController(
+        state=state,
+        services=_picker_services(bus, registry),
+        view=cast(Any, _View()),
+        callbacks=replace(_callbacks(), user_picked=lambda: picked.append(key)),
+    )
+    state.submit.begin("pending")
+    await controller.on_model_picked(key)
+    assert state.submit.text == "pending"
+    state.submit.clear()
+    state.pending_injection.begin("1", "draft")
+    await controller.on_model_picked(key)
+    state.pending_injection.clear()
+    await controller.on_model_picked(key)
+    assert saved == ([] if managed else [key])
+    assert switched == ([key] if managed else [])
+    assert picked == [key]
+    assert not state.submit.active
+
+
+async def test_status_picker_rechecks_live_agent_binding_before_saving(monkeypatch: pytest.MonkeyPatch) -> None:
+    registry, state, view = _models(), MainScreenState(), _View()
+    saved = []
+    monkeypatch.setattr("chrys.service.profiles.models.env_bridge.activate_model_profile", saved.append)
+    engine = SimpleNamespace(
+        session_generation=1,
+        session_id="current",
+        model_registry=registry,
+        execution_busy=lambda: False,
+        current=SimpleNamespace(loaded=object()),
+        runtime_details=SimpleNamespace(model=RuntimeModelDetails()),
+    )
+    controller = RuntimeConfigController(
+        state=state,
+        services=MainScreenServices(bus=EventBus(), model_registry=registry, engine_provider=lambda: engine),
+        view=cast(Any, view),
+        callbacks=_callbacks(),
+    )
+    controller.on_model_tag_clicked("select")
+    engine.runtime_details.model = RuntimeModelDetails(profile_id="picked-id", selection_source="agent")
+    await cast(Any, view.pushed[0][1])("picked-id")
+    assert saved == []

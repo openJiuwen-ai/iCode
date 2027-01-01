@@ -132,7 +132,7 @@ class InputFlowController:
         retry: bool,
     ) -> None:
         """Claim synchronously, before the composer gives up its original draft."""
-        if self._state.submit.active or self._state.pending_injection.active:
+        if self._state.input_claimed:
             self._view.flash_submit_still_sending()
             return
         if retry:
@@ -223,7 +223,7 @@ class InputFlowController:
         turn's Enter never cleared the composer; a new turn's did, so the text
         coming back says why — until the first submit's own outcome shows.
         """
-        if self._state.pending_injection.active or self._state.submit.active:
+        if self._state.input_claimed:
             if self._view.restore_input_draft(draft if draft is not None else text):
                 self._view.flash_submit_still_sending()
             return False
@@ -331,18 +331,6 @@ class InputFlowController:
             self._view.clear_submitted_input(InputSubmission(draft, retained.revision))
         await self._open_turn(receipt, ref)
         self._debug("UserMessage", text[:60])
-
-    async def pick_model(self, profile_id: str) -> InputReceipt | None:
-        """Share the submit claim with shortcut switches without taking a composer draft."""
-        submit = self._state.submit
-        if submit.active or self._state.pending_injection.active:
-            return None
-        event = SessionOnlySwitch(model_profile=profile_id)
-        submit.begin("")
-        try:
-            return await self._publish_submit(event)
-        finally:
-            submit.clear()
 
     async def _switch_session(self, switch: PendingSwitch) -> bool:
         """Have the engine switch this session's own agent and model; whether it did, in this same session."""

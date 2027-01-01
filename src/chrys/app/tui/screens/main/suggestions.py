@@ -21,7 +21,6 @@ from textual.worker import WorkerCancelled
 from chrys.app.tui.i18n import render_str
 from chrys.app.tui.screens.main.buddy_command import BuddyCommandController
 from chrys.app.tui.screens.main.commands import MainSlashCommandRegistry, SlashCommandActionPort
-from chrys.app.tui.screens.main.model_indicator import is_model_selection_locked
 from chrys.app.tui.screens.main.ports import BuddyCommandView, StartWorker, SuggestionPopupView
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, running_model
 from chrys.app.tui.support.gc_freeze import GcFreezeBlockReason
@@ -55,6 +54,7 @@ from chrys.foundation.text.draft_references import (
 from chrys.foundation.text.mentions import format_file_mention
 from chrys.foundation.text.slash import parse_slash_draft
 from chrys.foundation.util.abandonable import run_abandonable
+from chrys.sdk import is_model_selection_locked
 from chrys.service.profiles.models.schema import is_model_profile_selectable
 from chrys.service.prompt_shortcuts import (
     PromptExpansion,
@@ -1953,6 +1953,9 @@ class SuggestionHandler:
             self._callbacks.start_agent_profile_switch(text)
 
         elif mode == "models":
+            if self._state.input_claimed:
+                self._view.flash_submit_still_sending()
+                return
             self.dismiss_suggestions()
             if self._state.transition_busy:
                 return

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Literal
 
 import pytest
@@ -231,8 +232,23 @@ async def test_dollar_trigger_opens_inline_model_picker_and_switches_selected_pr
         assert input_bar.value == ""
 
 
+def _bind_picker(screen: MainScreen) -> None:
+    services = screen._services
+    services.engine_provider = lambda: SimpleNamespace(
+        event_bus=services.bus,
+        session_generation=1,
+        session_id="current",
+        model_registry=services.model_registry,
+        execution_busy=lambda: False,
+        permits=SimpleNamespace(rebuild_busy=False),
+        current=SimpleNamespace(loaded=object()),
+        runtime_details=screen._state.runtime.details,
+    )
+
+
 async def _open_model_picker(app: _ModelIndicatorApp, pilot) -> InputBar:
     """Confirm runtime details, then open the $ popup over the live registry."""
+    _bind_picker(app.main_screen)
     app.main_screen._state.runtime.details = AgentRuntimeDetails(
         model=RuntimeModelDetails(
             profile_id="current-model",
@@ -256,6 +272,25 @@ async def _open_model_picker(app: _ModelIndicatorApp, pilot) -> InputBar:
 
 
 @pytest.mark.asyncio
+async def test_busy_pick_keeps_the_model_query_for_another_enter(monkeypatch: pytest.MonkeyPatch) -> None:
+    app = _ModelIndicatorApp(_registry(_valid_model("current-model", "Current"), _valid_model("next", "Next")))
+    saved = []
+    monkeypatch.setattr("chrys.service.profiles.models.env_bridge.activate_model_profile", saved.append)
+    async with app.run_test(size=(100, 24)) as pilot:
+        await pilot.pause()
+        submit = app.main_screen._state.submit
+        submit.begin("pending")
+        bar = await _open_model_picker(app, pilot)
+        await pilot.press("n", "e", "enter")
+        await pilot.pause()
+        assert bar.value == "$ne" and saved == []
+        submit.clear()
+        await pilot.press("enter")
+        await wait_for(lambda: saved == ["next"] and not submit.active, pilot=pilot)
+        assert bar.value == ""
+
+
+@pytest.mark.asyncio
 async def test_selecting_a_row_retired_while_the_popup_stood_open_persists_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -274,10 +309,7 @@ async def test_selecting_a_row_retired_while_the_popup_stood_open_persists_nothi
         await pilot.pause()
         picked: list[str] = []
 
-        async def record_pick(profile_id: str) -> None:
-            picked.append(profile_id)
-
-        monkeypatch.setattr(app.main_screen._config_actions, "on_model_picked", record_pick)
+        monkeypatch.setattr("chrys.service.profiles.models.env_bridge.activate_model_profile", picked.append)
         input_bar = await _open_model_picker(app, pilot)
 
         assert registry.remove("next-model") is True
@@ -305,10 +337,7 @@ async def test_selecting_a_row_after_an_agent_claims_the_model_persists_nothing(
         await pilot.pause()
         picked: list[str] = []
 
-        async def record_pick(profile_id: str) -> None:
-            picked.append(profile_id)
-
-        monkeypatch.setattr(app.main_screen._config_actions, "on_model_picked", record_pick)
+        monkeypatch.setattr("chrys.service.profiles.models.env_bridge.activate_model_profile", picked.append)
         await _open_model_picker(app, pilot)
 
         app.main_screen._state.runtime.details.model.selection_source = "agent"
@@ -320,21 +349,21 @@ async def test_selecting_a_row_after_an_agent_claims_the_model_persists_nothing(
 
 
 @pytest.mark.asyncio
-async def test_commit_guard_refuses_unknown_and_unselectable_profiles() -> None:
+async def test_commit_guard_refuses_unknown_and_unselectable_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
     app = _ModelIndicatorApp(_registry(_valid_model("known", "Known"), _blank_seeded_profile()))
-
+    saved = []
+    monkeypatch.setattr("chrys.service.profiles.models.env_bridge.activate_model_profile", saved.append)
     async with app.run_test(size=(100, 24)) as pilot:
         await pilot.pause()
         screen = app.main_screen
-
-        assert screen._model_selection_is_committable("known") is True
-        assert screen._model_selection_is_committable("never-registered") is False
-        # Registered but structurally incomplete — the picker never offers it,
-        # and a stale row for it must not persist either.
-        assert screen._model_selection_is_committable("profile-1") is False
-
+        _bind_picker(screen)
+        pick = screen._config_actions.on_model_picked
+        await pick("known")
+        await pick("Known")  # A display name cannot stand in for a missing id.
+        await pick("profile-1")
         screen._state.run.agent_loading = True
-        assert screen._model_selection_is_committable("known") is False
+        await pick("known")
+        assert saved == ["known"]
 
 
 @pytest.mark.asyncio

@@ -1299,6 +1299,81 @@ async def test_turn_observer_cannot_wait_for_its_own_rebuild(acp: Acp, child_tas
     assert (await host.session_settings.apply(ev.SetModelProfile(profile_id=B))).applied
 
 
+@pytest.mark.parametrize("observer", [ev.Error, ev.SessionReady, ev.TurnStarted, "stream", "after-session-change"])
+async def test_observer_cannot_change_chat_model_or_default(acp: Acp, observer: type[ev.Event] | str) -> None:
+    from chrys.kernel import Content
+    from chrys.sdk import EventSubscription, SessionEvents, TurnInputs, pick_chat_model
+    from tests.support.images import image_bytes
+
+    session = await acp.open("one")
+    host = session.host
+    managed_id = "acme/review:model/fast@origin"
+    host.engine.model_registry.managed[managed_id] = mock_model(managed_id, "Fast")
+    before = acp.settings.read_bytes()
+    results = []
+
+    async def observe(event: ev.Event) -> None:
+        if isinstance(observer, str) and not isinstance(event, ev.TurnStarted):
+            return
+        if isinstance(event, ev.Error):
+            assert event.code == "vision_unsupported"
+        if observer == "after-session-change":
+            await host.engine.wait_for_run_task()
+            await host.transitions.apply(ev.SessionNew())
+            assert host.session_id != event.session_id
+        for target in (B, managed_id):
+            results.append(await pick_chat_model(host.engine, target))
+
+    async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+        if isinstance(observer, str):
+            assert (await host.turns.prompt("hello", on_event=observe)).kind == "end_turn"
+        else:
+            events = SessionEvents(host.event_bus)
+            await events.observe(EventSubscription(observer, observe))
+            try:
+                if observer is ev.Error:
+                    image = Content.from_data(image_bytes(), "image/png")
+                    command = ev.UserMessage(text="describe", prepared_contents=["describe", image])
+                    assert (await TurnInputs(host.event_bus).submit(command)).status == "refused"
+                elif observer is ev.SessionReady:
+                    result = await host.transitions.apply(ev.SessionNew())
+                    assert result is not None and result.committed and result.error is None
+                else:
+                    assert (await host.turns.prompt("hello")).kind == "end_turn"
+            finally:
+                await events.close()
+    assert results == [None, None]
+    assert model_in_use(session) == get_model_pointer()[0] == A
+    assert acp.settings.read_bytes() == before
+    assert not host.event_bus.in_stream_callback()
+    assert (await pick_chat_model(host.engine, B)) is not None
+    assert model_in_use(session) == B
+
+
+async def test_model_pick_during_shutdown_leaves_the_default_unchanged(
+    acp: Acp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.sdk import pick_chat_model
+
+    host = (await acp.open("one")).host
+    assert (await host.turns.prompt("hello")).kind == "end_turn"
+    before = acp.settings.read_bytes()
+    store = acp.manager.state_store
+    save = store.save_session
+    picks = []
+
+    async def final_save(*args: Any, **kwargs: Any) -> Any:
+        picks.append(await pick_chat_model(host.engine, B))
+        return await save(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_session", final_save)
+    async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+        await host.shutdown()
+    assert picks == [None]
+    assert get_model_pointer()[0] == A
+    assert acp.settings.read_bytes() == before
+
+
 async def test_legacy_reader_cannot_await_its_own_rebuild(acp: Acp) -> None:
     session = await acp.open("one")
     host = session.host

@@ -74,6 +74,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.events.types import RuntimeModelDetails
+    from chrys.orchestration.engine.engine import AgentEngine
     from chrys.orchestration.workflows.catalog import WorkflowCatalog
     from chrys.orchestration.workflows.runner import WorkflowRunResult
     from chrys.service.profiles.agents.schema import AgentProfile
@@ -123,8 +125,10 @@ __all__ = [
     "WorkspaceChange",
     "agent_profile_summary",
     "is_input_refusal",
+    "is_model_selection_locked",
     "list_workflows",
     "model_profile_summary",
+    "pick_chat_model",
     "refresh_edited_models",
     "workflow_result_payload",
 ]
@@ -630,6 +634,39 @@ class SettingsReceipt:
     warnings: tuple[Warning, ...]
     applied: bool
     refreshed_agent: tuple[str, str] | None
+
+
+def is_model_selection_locked(details: RuntimeModelDetails, *, runtime_confirmed: bool = True) -> bool:
+    """Ordinary picks yield to the agent or an explicit session override."""
+    return runtime_confirmed and details.selection_source not in ("active", "default")
+
+
+async def pick_chat_model(engine: AgentEngine, profile_id: str) -> SettingsReceipt | InputReceipt | None:
+    """Commit a local picker row. Stale rows, busy sessions and turn observers return None.
+
+    A settings receipt means the default was saved, even if the rebuild failed.
+    Managed models only switch the current session. ACP explicit overrides use SetModelProfile.
+    """
+    from chrys.service.profiles.models.env_bridge import activate_model_profile
+    from chrys.service.profiles.models.resolver import selectable_profile_by_id
+
+    # A failed session start can leave the previous manifest behind after the build is gone.
+    if engine.current.loaded is not None and is_model_selection_locked(engine.runtime_details.model):
+        return None
+    registry = engine.model_registry
+    if registry is None:
+        return None
+    profile = selectable_profile_by_id(registry, profile_id)
+    if profile is None:
+        return None
+    bus, session_id = engine.event_bus, engine.session_id
+    # An inline observer cannot wait on its publisher. Stream readers can outlive the final save.
+    if engine.permits.rebuild_busy or bus.in_stream_callback():
+        return None
+    if registry.managed.get(profile.id) is profile:
+        return await TurnInputs(bus).submit(SessionOnlySwitch(model_profile=profile.id, session_id=session_id))
+    await asyncio.to_thread(activate_model_profile, profile.id)
+    return await SessionSettings(bus).apply(SettingsReload(model_chosen=True, session_id=session_id))
 
 
 class SessionSettings:

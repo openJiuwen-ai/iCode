@@ -4383,6 +4383,11 @@
       ],
       "TurnInputs.withdraw": [
         ["wrapper", "await self._control(UserInjectCancel(injection_id=injection_id))", "unresolved", "chrys.sdk.TurnInputs._control"]
+      ],
+      "pick_chat_model": [
+        ["awaitable", "await TurnInputs(bus).submit(SessionOnlySwitch(model_profile=profile.id, session_id=session_id))", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(activate_model_profile, profile.id)", "unresolved"],
+        ["awaitable", "await SessionSettings(bus).apply(SettingsReload(model_chosen=True, session_id=session_id))", "unresolved"]
       ]
     },
     "chrys.service.acp_client._transport": {

@@ -23,7 +23,15 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.platform import safe_getcwd
-from chrys.sdk import RollbackPicker, SessionDiff, SessionEvents, SessionHistory, SessionTransitions, TurnInputs
+from chrys.sdk import (
+    RollbackPicker,
+    SessionDiff,
+    SessionEvents,
+    SessionHistory,
+    SessionTransitions,
+    TurnInputs,
+    pick_chat_model,
+)
 from chrys.service.approval.policy import ApprovalMode
 
 logger = logging.getLogger(__name__)
@@ -47,6 +55,7 @@ if TYPE_CHECKING:
     )
     from chrys.foundation.models.workspace import Workspace
     from chrys.orchestration.engine.engine import AgentEngine
+    from chrys.sdk import InputReceipt, SettingsReceipt
     from chrys.service.profiles.agents.registry import AgentProfileRegistry
     from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
@@ -85,6 +94,11 @@ class MainScreenServices:
     @cached_property
     def session_events(self) -> SessionEvents:
         return SessionEvents(self.bus)
+
+    async def pick_model(self, profile_id: str) -> SettingsReceipt | InputReceipt | None:
+        if self.engine_provider is None:
+            return None
+        return await pick_chat_model(self.engine_provider(), profile_id)
 
     def rollback_picker(self) -> RollbackPicker | None:
         engine = self.engine_provider() if self.engine_provider is not None else None
@@ -619,6 +633,10 @@ class MainScreenState:
     submit: SubmitCoordinator = field(default_factory=SubmitCoordinator)
     render_gate: TurnRenderGate = field(default_factory=TurnRenderGate)
     pending_injection: PendingInjectionState = field(default_factory=PendingInjectionState)
+
+    @property
+    def input_claimed(self) -> bool:
+        return self.submit.active or self.pending_injection.active
 
     @property
     def transition_busy(self) -> bool:

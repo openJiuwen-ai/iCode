@@ -24,6 +24,7 @@ icode remote -C /srv/project -- ssh -T -o BatchMode=yes dev icode acp
 
 输入 `/help` 查看对端支持的命令。识别命令时会忽略开头的空格，未知命令不会发送给模型。要发送以斜杠开头的消息，请在行首输入 `//`。
 
+- `/model` 只切换当前会话的模型，默认模型不变。远端 iCode 重启后需重新选择。
 - `/approval` 列出可用模式，`/approval manual` 只修改当前会话的审批模式。
 - `/retry` 继续上一轮中断或失败的对话。可以附加文字说明，请勿引用图片。
 - `/diff src/main.py` 只读查看当前聊天中该文件的变更记录。`/diff --turn 2 src/main.py` 只看第 2 轮。相对路径以远端工作区主目录为准，路径含空格时无需引号。远端快照设置排除的文件没有可显示的差异。旧版服务端请使用记录中的绝对路径。按 Esc 返回。
