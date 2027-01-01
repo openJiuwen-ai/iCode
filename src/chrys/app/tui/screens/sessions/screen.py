@@ -53,7 +53,6 @@ from chrys.app.tui.screens.sessions.presenter import (
     directory_display,
     fork_anchors,
     format_tokens,
-    last_interaction_display,
     profile_display,
     rank_search_matches,
     surface_label,
@@ -61,6 +60,7 @@ from chrys.app.tui.screens.sessions.presenter import (
 )
 from chrys.app.tui.util.formatting import elide_end, elide_middle, title_display
 from chrys.app.tui.util.rich_style import rich_style_from_textual_color
+from chrys.app.tui.util.time_ago import last_interaction_display
 from chrys.app.tui.widgets import (
     Checkbox,
     ChrysLoadingIndicator,

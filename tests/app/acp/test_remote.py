@@ -31,6 +31,11 @@ class _View:
     async def notice(self, method: str, params: dict[str, Any]) -> None:
         self.updates.append((method, params))
 
+    async def pick_session(
+        self, sessions: list[schema.SessionInfo], *, previous: bool, more: bool
+    ) -> schema.SessionInfo:
+        return sessions[0]
+
     async def approve(self, call: schema.ToolCallUpdate, options: list[schema.PermissionOption]) -> str:
         return next(o.option_id for o in options if o.kind == "allow_once")
 
@@ -79,6 +84,24 @@ async def test_remote_session_round_trip(tmp_path: Path, monkeypatch: pytest.Mon
                 assert receipt and receipt.session_id == session.session_id
     finally:
         await server.close()
+
+
+@pytest.mark.parametrize(
+    ("caps", "missing"),
+    [({"loadSession": True}, "session/list"), ({"sessionCapabilities": {"list": {}}}, "session/load")],
+)
+async def test_resume_requires_both_capabilities(caps, missing) -> None:
+    peer = """
+import json, sys
+hello = json.loads(sys.stdin.readline())
+print(json.dumps({"jsonrpc":"2.0", "id":hello["id"], "result":{
+    "protocolVersion":hello["params"]["protocolVersion"], "agentCapabilities":json.loads(sys.argv[1])
+}}), flush=True)
+"""
+    session = RemoteSession(_View(), "/remote", resume=True)
+    with pytest.raises(NotImplementedError, match=missing):
+        async with session.connect([sys.executable, "-u", "-c", peer, json.dumps(caps)]):
+            pytest.fail("resume opened a session without the required capabilities")
 
 
 @pytest.mark.parametrize(("version", "session_id"), [(999, None), (999, "restore"), (True, None), (1.0, "restore")])

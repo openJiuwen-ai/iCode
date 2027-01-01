@@ -12,12 +12,14 @@ from chrys.foundation.util.session_ids import SESSION_SHORT_ID_LEN
 def main(argv: list[str]) -> int:
     parser = SanitizingArgumentParser(
         prog=f"{APP_COMMAND} remote",
-        usage="%(prog)s -C REMOTE_DIR [-s SESSION_ID] -- COMMAND [ARG ...]",
+        usage="%(prog)s -C REMOTE_DIR [-s SESSION_ID | --resume] -- COMMAND [ARG ...]",
         description="Open a terminal chat over ACP stdio. Only run a trusted command.",
         epilog=f"Example: {APP_COMMAND} remote -C /srv/project -- ssh -T dev {APP_COMMAND} acp",
     )
     parser.add_argument("-C", "--workdir", required=True, help="Absolute workspace path on the agent host")
-    parser.add_argument("-s", "--session", type=startup_session_id, help="Restore a remote session by full UUID")
+    session = parser.add_mutually_exclusive_group()
+    session.add_argument("-s", "--session", type=startup_session_id, help="Restore a remote session by full UUID")
+    session.add_argument("--resume", action="store_true", help="Choose a saved chat in the remote workspace")
     separator = argv.index("--") if "--" in argv else len(argv)
     args = parser.parse_args(argv[:separator])
     command = argv[separator + 1 :]
@@ -29,4 +31,4 @@ def main(argv: list[str]) -> int:
     from chrys.foundation.patches.patcher import apply_keyboard_patches
 
     apply_keyboard_patches()
-    return RemoteApp(command, args.workdir, args.session).run() or 0
+    return RemoteApp(command, args.workdir, args.session, resume=args.resume).run() or 0

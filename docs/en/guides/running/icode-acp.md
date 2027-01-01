@@ -40,7 +40,15 @@ to send a literal slash.
 
 A completed subagent card marked as not included in the reply means the main model did not receive that report.
 
-Messages are not resent automatically after a disconnect. To resume, add `-s FULL_UUID` before `--` using the session ID in the status line. If the last task’s status is unknown, check the result on the host before trying again.
+To choose a saved chat in the remote workspace, add `--resume` before `--`.
+
+```sh
+icode remote --resume -C /srv/project -- ssh -T -o BatchMode=yes dev icode acp
+```
+
+Use the arrow keys and **Enter** to select a chat or change pages. Press **Esc** to exit without opening a session. The host must support both `session/list` and `session/load`. If you know the session ID from the status line, use `-s FULL_UUID` instead of `--resume` to open it directly. Omitting both options starts a new chat.
+
+Messages are not resent automatically after a disconnect. If the last task’s status is unknown, check the result on the host before trying again.
 
 File attachments, profile editing and rollback are available in the local TUI only.
 

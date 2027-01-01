@@ -6816,7 +6816,7 @@
         ["thread_pool", "await asyncio.to_thread(self._delete_session_sync, session_id, allow_active=allow_active)", "unresolved"]
       ],
       "JsonFileStateStore.list_sessions": [
-        ["thread_pool", "await asyncio.to_thread(self._list_sessions_sync, kind=kind)", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(self._list_sessions_sync, kind=kind, include_folder_sizes=include_folder_sizes)", "unresolved"]
       ],
       "JsonFileStateStore.load_chat_for_restore": [
         ["shield", "await asyncio.shield(worker)", "unresolved"],

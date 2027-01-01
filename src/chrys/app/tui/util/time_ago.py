@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Shared localized relative timestamps for session lists."""
+"""Shared absolute and relative timestamps for session lists."""
 
 from __future__ import annotations
 
@@ -32,6 +32,14 @@ _YEARS_AGO = msg(
     fallback="1 year ago",
     plural_fallback="{count} years ago",
 )
+
+
+def last_interaction_display(dt: datetime) -> str:
+    """Show the local time when the platform can represent it."""
+    try:
+        return dt.astimezone().strftime("%Y/%m/%d %H:%M")
+    except OverflowError, OSError, ValueError:
+        return ""
 
 
 def time_ago(
