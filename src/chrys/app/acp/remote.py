@@ -245,6 +245,7 @@ class RemoteSession:
         self._agent: ClientSideConnection
         self.extensions: SessionExtensions
         self.modes: schema.SessionModeState | None = None
+        self.models: schema.SessionModelState | None = None
         self.replay_tail: dict[str, Any] | None = None
         self._run_id: str | None = None
         self.turn_started = False
@@ -357,12 +358,14 @@ class RemoteSession:
                 self._queue.replaying = True
                 loaded = await agent.load_session(session_id=self.session_id, cwd=self.cwd, mcp_servers=[])
                 self.modes = loaded.modes if loaded else None
+                self.models = loaded.models if loaded else None
                 meta = (loaded.field_meta or {}).get("chrys") if loaded else None
                 tail = meta.get("lastTurn") if isinstance(meta, dict) else None
             else:
                 created = await agent.new_session(cwd=self.cwd, mcp_servers=[])
                 self.session_id = created.session_id
                 self.modes = created.modes
+                self.models = created.models
             try:
                 await self.drain()
                 self._queue.replaying = False
@@ -386,6 +389,15 @@ class RemoteSession:
 
     async def drain(self) -> None:
         await self._state.drain()
+
+    async def set_model(self, model_id: str) -> None:
+        """Set an explicit session override without changing the host default."""
+        before = self.models
+        await self._agent.set_session_model(model_id=model_id, session_id=self.session_id)
+        await self.drain()
+        # Standard ACP peers can acknowledge without sending a Chrys runtime snapshot.
+        if before is not None and self.models is before:
+            self.models = before.model_copy(update={"current_model_id": model_id})
 
     async def prompt(self, text: str) -> str | None:
         """Return the stop reason, or None when the host never opened a turn."""
@@ -464,6 +476,10 @@ class RemoteSession:
             if method == "chrys/session_restored":
                 # Load accepts UUID aliases, but active sessions use the stored ID.
                 self.session_id = session_id
+        if method == "chrys/runtime_update" and self.models is not None:
+            model_id = params["runtime"].get("modelProfileId")
+            if isinstance(model_id, str):
+                self.models = self.models.model_copy(update={"current_model_id": model_id})
         if method == "chrys/turn_started":
             self.turn_started = True
             self.replay_tail = None

@@ -1238,6 +1238,7 @@ _message_ids.update(
         "tui.model_indicator.tooltip.vision.on",
         ("tui.model_picker.hidden_profiles", "tui.model_picker.hidden_profiles#plural"),
         "tui.model_picker.manage",
+        "tui.model_picker.session",
         "tui.model_picker.title",
         "tui.mcp_picker.title",
         "tui.mcp_picker.create",

@@ -306,6 +306,7 @@ read()
         await wait_for(lambda: any("/help" in str(m.content) for m in app.chat.query(SystemMessage)))
         assert all("/retry" not in str(m.content) for m in app.chat.query(SystemMessage))
         assert all("/diff" not in str(m.content) for m in app.chat.query(SystemMessage))
+        assert all("/model" not in str(m.content) for m in app.chat.query(SystemMessage))
         await pilot.press("a", "l", "l", "x", "backspace", ":", "shift+enter")
         app.entry.insert("\t@echo ok")
         source = "all:\n\t@echo ok"
@@ -352,6 +353,85 @@ def send(**fields):
     print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
 hello = read()
 """
+
+_MODEL_PEER = (
+    _PEER_IO
+    + """
+reply(hello, protocolVersion=hello["params"]["protocolVersion"], agentCapabilities={"loadSession": True})
+start = read()
+models = {"currentModelId": "one", "availableModels": [
+    {"modelId":"one", "name":"Shared"}, {"modelId":"org/x:model/two", "name":"Shared"}]}
+reply(start, models=models, **({"sessionId":"s"} if start["method"]=="session/new" else {}))
+"""
+)
+
+
+@pytest.mark.parametrize("resume_id", [None, "s"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_remote_model_picker_uses_full_ids_and_keeps_last_confirmed_choice(resume_id: str | None) -> None:
+    from textual.widgets import OptionList
+
+    from chrys.app.tui.screens.models.picker import ModelsScreen
+
+    peer = (
+        _MODEL_PEER
+        + """
+reply(read(), stopReason="cancelled")
+for target in ("org/x:model/two", "one"):
+    change = read()
+    assert change["method"] == "session/set_model"
+    assert change["params"]["sessionId"] == "s" and change["params"]["modelId"] == target
+    if target == "one":
+        send(id=change["id"], error={"code":-32602, "message":"Model no longer available"})
+    else:
+        reply(change)
+reply(read())
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote", resume_id)
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online)
+        app.entry.text = "/help"
+        await pilot.press("enter")
+        await wait_for(lambda: not app._busy and any("/model" in str(m.content) for m in app.chat.query(SystemMessage)))
+        app.entry.text = "unfinished task"
+        await pilot.press("enter")
+        await wait_for(lambda: not app._busy, pilot=pilot)
+        interrupted = app.chat.failed_turn_status()
+        assert isinstance(interrupted, InterruptedMessage)
+        for key, current in (("escape", "one"), ("end", "one"), ("home", "org/x:model/two")):
+            app.entry.text = "/model"
+            await pilot.press("enter")
+            await wait_for(lambda: isinstance(app.screen, ModelsScreen) and app.screen.is_mounted, pilot=pilot)
+            choices = app.screen.query_one(OptionList)
+            assert choices.option_count == 2
+            assert choices.get_option(f"profile:{current}").disabled
+            assert "Shared (org/x:model/two)" in choices.get_option("profile:org/x:model/two").prompt.plain
+            await pilot.press(key)
+            if key != "escape":
+                await pilot.press("enter")
+            await wait_for(lambda: not app._busy, pilot=pilot)
+        assert app._online and "org/x:model/two" in str(app.status.content)
+        assert app.chat.failed_turn_status() is interrupted
+        assert any("Model no longer available" in str(m.content) for m in app.chat.query(SystemMessage))
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_model_picker_closes_on_disconnect() -> None:
+    from chrys.app.tui.screens.models.picker import ModelsScreen
+
+    peer = _MODEL_PEER + "read()\n"
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online)
+        app.entry.text = "/model"
+        await pilot.press("enter")
+        await wait_for(lambda: isinstance(app.screen, ModelsScreen) and app.screen.is_mounted, pilot=pilot)
+        await app.remote._agent.ext_notification("test/disconnect", {})
+        await wait_for(lambda: not app._online and not app._busy and len(app.screen_stack) == 1, pilot=pilot)
+        assert app.entry.disabled
+
+
 _RESUME_PEER = (
     _PEER_IO
     + """

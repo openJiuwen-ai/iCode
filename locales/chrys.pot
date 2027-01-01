@@ -11602,6 +11602,12 @@ msgstr[1] ""
 msgid "tui.model_picker.manage"
 msgstr ""
 
+#. English: Models · This session only
+#. chrys-meta={"fingerprint":"9241b6c0a09b96b28726a9dd26f9f6e49c643de3320889c3c459a2d40b7989ea","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/models/picker.py
+msgid "tui.model_picker.session"
+msgstr ""
+
 #. English: Models
 #. chrys-meta={"fingerprint":"990b201324d8a1ae9fa621621cfe70a972e277ffd50eb573508a6ed1b8253e61","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/models/picker.py

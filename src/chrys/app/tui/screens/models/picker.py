@@ -18,8 +18,8 @@ from chrys.app.tui.i18n import render_str, widget_localizer
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.util.picker_text import wrap_description
 from chrys.foundation.i18n import msg
+from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
 from chrys.foundation.text.reading_order import reading_order
-from chrys.service.profiles.models.schema import is_model_profile_selectable
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
@@ -30,6 +30,7 @@ _PROFILE_OPTION_PREFIX = "profile:"
 _MANAGE_OPTION_ID = "action:manage"
 
 _MODELS = msg("tui.model_picker.title", fallback="Models")
+_SESSION_MODELS = msg("tui.model_picker.session", fallback="Models · This session only")
 _MANAGE_MODELS = msg("tui.model_picker.manage", fallback="Manage models…")
 _HIDDEN_PROFILES = msg(
     "tui.model_picker.hidden_profiles",
@@ -83,14 +84,28 @@ class ModelsScreen(BaseDialog[ModelPickerResult]):
         localized_binding("escape", "dismiss", CLOSE_BINDING),
     ]
 
-    def __init__(self, registry: ModelProfileRegistry, current_profile_id: str) -> None:
-        self._registry = registry
+    def __init__(
+        self, rows: list[tuple[str, str]], current_profile_id: str, *, hidden_count: int | None = None
+    ) -> None:
+        self._rows = rows
         self._current_profile_id = current_profile_id
+        self._hidden_count = hidden_count
         super().__init__()
+
+    @classmethod
+    def from_registry(cls, registry: ModelProfileRegistry, current_profile_id: str) -> ModelsScreen:
+        """Local pickers can also manage hidden or incomplete profiles."""
+        from chrys.service.profiles.models.schema import is_model_profile_selectable
+
+        profiles = registry.list_profiles()
+        rows = [(p.id, p.name) for p in profiles if is_model_profile_selectable(p)]
+        rows.sort(key=lambda row: reading_order(row[1]))
+        return cls(rows, current_profile_id, hidden_count=len(profiles) - len(rows))
 
     def compose(self) -> ComposeResult:
         with VerticalGroup(id="container") as container:
-            container.border_title = render_str(widget_localizer(self), _MODELS.bind())
+            title = _SESSION_MODELS if self._hidden_count is None else _MODELS
+            container.border_title = render_str(widget_localizer(self), title.bind())
             yield OptionList()
 
     def on_mount(self) -> None:
@@ -99,30 +114,18 @@ class ModelsScreen(BaseDialog[ModelPickerResult]):
         ol = self.query_one(OptionList)
         # Estimate usable width: container width - border(2) - padding(1) - scrollbar(1)
         content_width = ol.size.width or 54
-        profiles = self._registry.list_profiles()
-        selectable_profiles = sorted(
-            (profile for profile in profiles if is_model_profile_selectable(profile)),
-            key=lambda profile: reading_order(profile.name),
-        )
-        for profile in selectable_profiles:
-            is_current = profile.id == self._current_profile_id
-            prefix = "◦ " if is_current else ""
-            if is_current:
-                content = Content.assemble((f"{prefix}{profile.name}", "bold #888888"))
-            else:
-                content = Content.assemble((profile.name, "bold"))
-            ol.add_option(
-                Option(
-                    content,
-                    id=f"{_PROFILE_OPTION_PREFIX}{profile.id}",
-                    disabled=is_current,
-                )
-            )
+        for profile_id, label in self._rows:
+            is_current = profile_id == self._current_profile_id
+            name = sanitize_legacy_scalar(label)
+            content = Content.assemble((f"◦ {name}", "bold #888888") if is_current else (name, "bold"))
+            ol.add_option(Option(content, id=f"{_PROFILE_OPTION_PREFIX}{profile_id}", disabled=is_current))
 
-        if selectable_profiles:
+        hidden_count = self._hidden_count
+        if hidden_count is None:
+            return
+        if self._rows:
             ol.add_option(None)
         localizer = widget_localizer(self)
-        hidden_count = len(profiles) - len(selectable_profiles)
         desc = ""
         if hidden_count:
             hidden_text = render_str(localizer, _HIDDEN_PROFILES.bind(count=hidden_count))

@@ -43,7 +43,7 @@ class _PickerHarness(App[None]):
     ) -> None:
         super().__init__()
         self.locale_controller = LocaleController(Settings(locale=locale))
-        self.picker = ModelsScreen(registry, current_profile_id)
+        self.picker = ModelsScreen.from_registry(registry, current_profile_id)
         self.results: list[str | ModelPickerAction | None] = []
 
     def compose(self) -> ComposeResult:

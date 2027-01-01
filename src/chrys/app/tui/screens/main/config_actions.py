@@ -188,7 +188,7 @@ class RuntimeConfigController:
                         await self.on_model_picked(result)
 
                 self._view.push_screen(
-                    ModelsScreen(self._services.model_registry, current_profile_id),
+                    ModelsScreen.from_registry(self._services.model_registry, current_profile_id),
                     _on_result,
                 )
 
