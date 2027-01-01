@@ -86,7 +86,7 @@ Clone an existing profile when you want to reuse most settings (for example, ano
 3. Update the profile name and any fields you want to change.
 4. Click "Save".
 
-Cloning does not switch your active model.
+Cloning does not switch your active model. If another window changes or deletes the source profile, iCode stops before saving a copy. Run `/reload` and reopen the editor to see the latest profiles.
 
 ### Edit a model profile
 

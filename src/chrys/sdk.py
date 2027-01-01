@@ -66,7 +66,7 @@ from chrys.service.mutations.diff import SessionDiff
 from chrys.service.mutations.rollback_preview import RollbackPreview
 from chrys.service.profiles.agents.edits import AgentProfileEdits
 from chrys.service.profiles.agents.user_profiles import UserAgentProfileError, UserAgentProfiles
-from chrys.service.profiles.models.edits import ModelProfileEdits, refresh_edited_models
+from chrys.service.profiles.models.edits import ModelCloneSource, ModelProfileEdits, refresh_edited_models
 from chrys.service.state.replay import SessionHistory
 from chrys.service.workflows.artifacts import WorkflowRunFiles
 
@@ -94,6 +94,7 @@ __all__ = [
     "Errored",
     "EventSubscription",
     "InputReceipt",
+    "ModelCloneSource",
     "ModelProfileEdits",
     "Refused",
     "RetryUnavailable",

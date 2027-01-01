@@ -328,10 +328,10 @@ def parse_model_mapping(data: dict[str, Any], path: Path) -> ModelProfile:
         raise ModelProfileLoadError(f"Invalid model profile structure in {path}: {e}") from e
 
 
-def read_profile_dir(directory: Path) -> ProfileDirScan[ModelProfile]:
-    """Read *directory* without reporting on it: for a "why did this miss" re-read."""
+def read_profile_dir(directory: Path | None, *, tracked_paths: Iterable[Path] = ()) -> ProfileDirScan[ModelProfile]:
+    """Reread the directory and any individually tracked files without reporting on them."""
     with silent_profile_read():
-        return scan_profile_dir(directory)
+        return scan_profile_dir(directory, tracked_paths=tracked_paths)
 
 
 def scan_profile_dir(

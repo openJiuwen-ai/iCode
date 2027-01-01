@@ -33,7 +33,10 @@ class ModelProfileRegistry:
         self._profiles: dict[str, ModelProfile] = {}
         self.managed: dict[str, ModelProfile] = {}
         self._user_dir: Path | None = None
+        self._preferred_directory: Path | None = None
         self.sources: dict[Path, ModelProfile] = {}
+        # register() may reserve a prospective path for a fileless injected model.
+        self._file_backed_ids: set[str] = set()
         self.revision = 0
         self.refresh_lock = asyncio.Lock()
 
@@ -47,6 +50,11 @@ class ModelProfileRegistry:
         return self._user_dir
 
     @property
+    def preferred_directory(self) -> Path | None:
+        """Directory whose tracked files take precedence, without granting a directory scan."""
+        return self._preferred_directory
+
+    @property
     def uninitialized(self) -> bool:
         """An empty registry with no directory has yet to load user files."""
         return self._user_dir is None and not self._profiles and not self.managed
@@ -55,32 +63,51 @@ class ModelProfileRegistry:
         view = ModelProfileRegistry()
         view.managed = self.managed.copy()
         view._user_dir = self._user_dir
-        disk_ids = {p.id for p in self.sources.values()}
+        view._preferred_directory = self._preferred_directory
+        # A file can now belong to another ID. Its former owner must also be rebuilt from disk.
+        disk_ids = self._file_backed_ids | {p.id for p in self.sources.values()}
         view._profiles = {key: p for key, p in self._profiles.items() if key not in disk_ids}
         return view
 
     def install_reload(self, view: ModelProfileRegistry) -> None:
         self._profiles = view._profiles
+        self._preferred_directory = view._preferred_directory
         self.sources = view.sources
+        self._file_backed_ids = view._file_backed_ids
         self.revision += 1
+
+    def is_file_backed(self, profile_id: str) -> bool:
+        """Only an explicit source establishes that a backing file must exist."""
+        return profile_id in self._file_backed_ids
 
     def register(self, profile: ModelProfile, *, source: Path | None = None) -> None:
         """Register a model profile."""
         self._profiles[profile.id] = profile
         if source is not None:
             self.sources[source] = profile
+            self._file_backed_ids.add(profile.id)
         elif self._user_dir is not None:
             self.sources[self._user_dir / f"{profile.id}.yaml"] = profile
         self.revision += 1
 
-    def register_sources(self, sources: Iterable[tuple[Path, ModelProfile]]) -> None:
-        """An edit writes <id>.yaml alongside a legacy file. Prefer it only within this scan."""
+    def register_sources(self, sources: Iterable[tuple[Path, ModelProfile]], *, directory: Path | None = None) -> None:
+        """Prefer the last directory scanned, then <id>.yaml within each directory."""
+        # A full reload can scan the default directory without binding it.
+        # Tracked-only refreshes retain that ordering on the candidate view.
+        if directory is not None:
+            self._preferred_directory = directory
+        preferred = self._preferred_directory
+        if preferred is not None:
+            sources = sorted(sources, key=lambda item: item[0].parent == preferred)
         canonical = {}
         for path, profile in sources:
             self.register(profile, source=path)
+            key = (path.parent, profile.id)
             if path.name == f"{profile.id}.yaml":
-                canonical[profile.id] = profile
-        self._profiles.update(canonical)
+                canonical[key] = profile
+            elif key in canonical:
+                # Keep the legacy file's actual value in sources for later reloads.
+                self._profiles[profile.id] = canonical[key]
 
     def get(self, profile_id: str) -> ModelProfile | None:
         """Get a registered model profile by ID."""
@@ -108,7 +135,9 @@ class ModelProfileRegistry:
 
     def install_profiles(self, directory: Path, profiles: ProfileDirScan[ModelProfile]) -> int:
         """Install profiles already read from *directory* into this registry."""
-        self._user_dir = directory
+        if self._user_dir != directory:
+            self._user_dir = directory
+            self.revision += 1  # Even an empty binding invalidates a pending reload.
         # Case-folded key → first-seen id.  Name comparison is case-
         # insensitive to match the uniqueness rule enforced by the UI
         # (avoids the user creating two profiles that only differ in
@@ -138,7 +167,7 @@ class ModelProfileRegistry:
                 )
             else:
                 seen_names[key] = profile.id
-        self.register_sources(profiles.loaded)
+        self.register_sources(profiles.loaded, directory=directory)
         return len(profiles.loaded)
 
     def load_profiles(self, directory: Path | None = None) -> int:
@@ -158,6 +187,7 @@ class ModelProfileRegistry:
         """Remove a profile from the registry."""
         if self._profiles.pop(profile_id, None) is None:
             return False
+        self._file_backed_ids.discard(profile_id)
         self.sources = {path: p for path, p in self.sources.items() if p.id != profile_id}
         self.revision += 1
         return True
@@ -169,8 +199,8 @@ class ModelProfileRegistry:
         edit-save that writes the canonical ``<id>.yaml`` alongside the original
         ``.yml`` the profile was loaded from.  Callers that delete a profile must
         remove all of them, or a reload will resurrect the entry from the file
-        that was left behind.  A profile registered without a disk source has no
-        paths here.
+        that was left behind.  After loading a directory this can also include a
+        prospective path for an injected model. See is_file_backed().
         """
         return [path for path, profile in self.sources.items() if profile.id == profile_id]
 

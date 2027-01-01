@@ -31,6 +31,7 @@ from chrys.app.tui.screens.models.screen import (
 )
 from chrys.foundation.i18n import Localizer
 from chrys.foundation.i18n.formatting import format_message
+from chrys.sdk import ModelCloneSource, ModelProfileEdits, refresh_edited_models
 from chrys.service.profiles.models.loader import load_profile_from_yaml
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import ModelProfile
@@ -229,7 +230,7 @@ async def test_model_config_create_lock_failure_keeps_current_selection(
     async with open_model_config(registry) as (screen, pilot):
         captured = _capture_notifications(screen)
 
-        def locked(_profile: ModelProfile) -> None:
+        def locked(_profile: ModelProfile, *, clone_source: ModelCloneSource | None = None) -> None:
             raise TimeoutError("models directory busy")
 
         monkeypatch.setattr(screen._edits, "create", locked)
@@ -1278,3 +1279,147 @@ async def test_model_config_delete_does_not_warn_on_success(monkeypatch: pytest.
 
     assert registry.get(removable.id) is None
     assert all(severity != "warning" for severity, _message in captured)
+
+
+@pytest.mark.parametrize("source_change", ["deleted", "updated"])
+async def test_model_config_clone_rejects_stale_file_source(tmp_path: Path, source_change: str) -> None:
+    """A second window changes the persisted source after the first one opens."""
+    from chrys.service.profiles.models.serializer import save_profile
+
+    registry = ModelProfileRegistry()
+    original = ModelProfile(id="model-a", name="Model A", model_id="first-model")
+    source = save_profile(original)
+    registry.register(original, source=source)
+    async with open_model_config(registry, global_default_profile_id=original.id) as (screen, pilot):
+        notices = _capture_notifications(screen)
+        if source_change == "deleted":
+            source.unlink()
+        else:
+            save_profile(ModelProfile(id=original.id, name=original.name, model_id="second-model"))
+        before = {p.name: p.read_bytes() for p in (tmp_path / "models").glob("*.yaml")}
+        screen.query_one("#mc-clone", Button).press()
+        await wait_for(
+            lambda: bool(notices) or screen._selected_profile_id != original.id,
+            pilot=pilot,
+            description="clone completed or refused",
+        )
+        assert sorted(p.name for p in (tmp_path / "models").glob("*.yaml")) == sorted(before)
+        assert all((tmp_path / "models" / name).read_bytes() == data for name, data in before.items())
+        assert registry.list_ids() == [original.id]
+        assert screen._selected_profile_id == original.id
+        assert notices == [("error", "Model profile changed on disk. Run /reload and reopen the editor.")]
+
+
+@pytest.mark.parametrize("mode", ["tracked_user", "embedded_only", "untracked_user", "changed"])
+async def test_model_config_clone_uses_the_visible_embedded_profile(tmp_path: Path, mode: str) -> None:
+    directory = tmp_path / "embedded"
+    directory.mkdir()
+    registry = ModelProfileRegistry()
+    registry.load_all(directory)
+    user = ModelProfile(id="a", name="User", model_id="one")
+    if mode == "tracked_user":
+        ModelProfileEdits(registry).save(user)
+    elif mode == "untracked_user":
+        ModelProfileEdits(ModelProfileRegistry()).save(user)
+    shadow = directory / "a.yaml"
+    shadow.write_text("id: a\nname: Embedded\nmodel_id: two\n", encoding="utf-8")
+    for _ in range(2):
+        await refresh_edited_models(registry)
+    assert registry.get("a") == ModelProfile(id="a", name="Embedded", model_id="two")
+    assert len(registry.source_paths("a")) == (2 if mode == "tracked_user" else 1)
+
+    async with open_model_config(registry, global_default_profile_id="a") as (screen, pilot):
+        notices = _capture_notifications(screen)
+        assert screen._selected_profile_id == "a"
+        if mode == "changed":
+            shadow.write_text("id: a\nname: Embedded\nmodel_id: three\n", encoding="utf-8")
+        screen.query_one("#mc-clone", Button).press()
+        await wait_for(
+            lambda: bool(notices) or screen._selected_profile_id != "a",
+            pilot=pilot,
+            description="embedded clone completed or refused",
+        )
+        if mode == "changed":
+            assert notices == [("error", "Model profile changed on disk. Run /reload and reopen the editor.")]
+            assert registry.list_ids() == ["a"]
+            assert not list((tmp_path / "models").glob("*.yaml"))
+        else:
+            assert not notices
+            selected = screen._selected_profile_id
+            assert selected and selected != "a"
+            saved = load_profile_from_yaml(tmp_path / "models" / f"{selected}.yaml")
+            assert saved == registry.get(selected)
+            assert (saved.name, saved.model_id) == ("Embedded Copy", "two")
+
+
+@pytest.mark.parametrize("mode", ["unbound", "default", "rebound"])
+@pytest.mark.parametrize("changed", [False, True])
+async def test_model_config_clones_tracked_external_file(tmp_path: Path, mode: str, changed: bool) -> None:
+    directory = tmp_path / "external"
+    directory.mkdir()
+    path = directory / "one.yaml"
+    path.write_text("id: a\nname: External\nmodel_id: one\n", encoding="utf-8")
+    registry = ModelProfileRegistry()
+    if mode == "rebound":
+        registry.load_all(directory)
+        registry.load_all()
+    else:
+        if mode == "default":
+            registry.load_all()
+        registry.register(load_profile_from_yaml(path), source=path)
+    await refresh_edited_models(registry)
+    assert registry.source_paths("a") == [path]
+    async with open_model_config(registry, global_default_profile_id="a") as (screen, pilot):
+        notices = _capture_notifications(screen)
+        assert screen._selected_profile_id == "a"
+        if changed:
+            path.write_text("id: a\nname: External\nmodel_id: two\n", encoding="utf-8")
+        screen.query_one("#mc-clone", Button).press()
+        await wait_for(
+            lambda: bool(notices) or screen._selected_profile_id != "a",
+            pilot=pilot,
+            description="external clone completed or refused",
+        )
+        if changed:
+            assert notices == [("error", "Model profile changed on disk. Run /reload and reopen the editor.")]
+            assert registry.list_ids() == ["a"]
+            assert not list((tmp_path / "models").glob("*.yaml"))
+        else:
+            assert not notices
+            selected = screen._selected_profile_id
+            assert selected and selected != "a"
+            saved = load_profile_from_yaml(tmp_path / "models" / f"{selected}.yaml")
+            assert saved == registry.get(selected)
+            assert (saved.name, saved.model_id) == ("External Copy", "one")
+
+
+async def test_model_config_clone_after_manual_reload_keeps_the_visible_source(tmp_path: Path) -> None:
+    from chrys.service.profiles.models.serializer import save_profile
+    from chrys.service.profiles.reload import ProfileReload
+
+    registry = ModelProfileRegistry()
+    external = tmp_path / "legacy.yml"
+    external.write_text("id: a\nname: Alpha\nmodel_id: external\n", encoding="utf-8")
+    registry.register(load_profile_from_yaml(external), source=external)
+    user = ModelProfile(id="a", name="Alpha", model_id="user")
+    path = save_profile(user)
+    profiles = ProfileReload(None, registry)
+    profiles.scan(bound_only=False)
+    profiles.check_versions()
+    profiles.install()
+    assert registry.get("a") == user and registry.user_directory is None
+    async with open_model_config(registry, global_default_profile_id="a") as (screen, pilot):
+        assert screen._selected_profile_id == "a"
+        notices = _capture_notifications(screen)
+        screen.query_one("#mc-clone", Button).press()
+        await wait_for(
+            lambda: bool(notices) or screen._selected_profile_id != "a",
+            pilot=pilot,
+            description="clone after a manual reload",
+        )
+        assert not notices
+        selected = screen._selected_profile_id
+        assert selected and selected != "a"
+        assert load_profile_from_yaml(path.with_name(f"{selected}.yaml")).model_id == "user"
+    await refresh_edited_models(registry)
+    assert registry.get("a") == user and registry.user_directory is None
