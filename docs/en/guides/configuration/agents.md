@@ -126,4 +126,4 @@ Switch main agents in either way (the list includes only main-capable profiles):
 - **Input field**: Type `#`, select an agent with clicks or the Up/Down arrow keys, and press **Enter**.
 - **Status bar**: Click the agent name above the input field and pick another agent.
 
-The new agent handles subsequent requests immediately.
+The new agent answers your next message. Earlier replies keep their original authors.

@@ -578,9 +578,8 @@ class MainScreenViewAdapter:
     def restore_input_text(self, draft: str | ChatDraft) -> InputRestore | None:
         """Hand a consumed prompt back to an empty composer, or a queued one's.
 
-        Returns proof of that restore for a caller that has to rewrite the same
-        text afterwards, or ``None`` when nothing was written — the composer
-        already held a draft, which is the user's and never ours to replace.
+        A follow-up still in place counts as restored. A later edit belongs
+        to the user and gives the caller no right to rewrite it.
 
         Every attempt consumes a generation, declined ones included, so an
         outstanding credential dies the moment anything else tries to restore.
@@ -591,13 +590,19 @@ class MainScreenViewAdapter:
         self._input_restore_generation += 1
         whole = draft if isinstance(draft, ChatDraft) else ChatDraft(draft)
         input_bar = self._screen.query_one(InputBar)
-        if input_bar.locked:
+        locked = input_bar.locked
+        if locked:
             input_bar.unlock_and_keep()
-            # A queued message's composer stays read-only from its Enter: when
-            # what it would send is what is handed back, it still holds that
-            # message (its labels included), and unlocking it hands it back.
-            if input_bar.draft().sent_text() == whole.sent_text():
-                return InputRestore(generation=self._input_restore_generation, text=input_bar.value)
+        # The previous run may have unlocked this follow-up before the
+        # refusal arrived. Only the original submit can reclaim it in place.
+        submit = self._state.submit
+        if submit.retained is not None and submit.in_publish():
+            if input_bar.draft_identity() != submit.retained or not input_bar.draft().same_identity(whole):
+                return None
+            return InputRestore(self._input_restore_generation, whole.text, retained=submit.retained)
+        # A shortcut or suggestion can also queue its expansion directly.
+        if locked and input_bar.draft().sent_text() == whole.sent_text():
+            return InputRestore(generation=self._input_restore_generation, text=input_bar.value)
         if not input_bar.restore_draft(whole):
             return None
         return InputRestore(generation=self._input_restore_generation, text=whole.text)
@@ -622,6 +627,8 @@ class MainScreenViewAdapter:
             return False
         self._input_restore_generation += 1
         input_bar = self._screen.query_one(InputBar)
+        if restore.retained is not None and input_bar.draft_identity() != restore.retained:
+            return False
         if input_bar.value != restore.text:
             return False
         # Rewriting an identical draft would still reset the cursor and break an

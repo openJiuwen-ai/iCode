@@ -124,6 +124,13 @@ results. A summary with no original messages sends only that notification. Close
 one fold entry per notification and distinguish repeated context IDs by their
 order. A rollback to turn 0 does not replay history.
 
+Wait for `session/load` to finish before starting a prompt, retry, workflow or
+rollback on that session. While the server replays history, these requests
+return `invalid_params` before changing the conversation. A load during an
+admitted turn or rollback synchronization also reports a conflict. Wait for
+the current request to finish before trying again. Concurrent loads replay
+one at a time per session. Other sessions can load independently.
+
 `session/new` and `session/load` accept `additionalDirectories` (advertised via
 `SessionCapabilities.additionalDirectories` in `initialize` so clients surface the
 option); the manager builds a multi-dir `Workspace` and passes it to
@@ -274,7 +281,10 @@ on four surfaces, and all four report the same string:
 - `turnNumber` is display order only. Reusing a number is possible after a
   failed or cancelled turn (see *Rollback and turn identity*), so join on
   `turnId`; a `null` `turnId` on `PromptResponse`/error data means the backend
-  never started a turn (the prompt was rejected before admission).
+  never started a turn (the prompt was rejected before admission). Older
+  iCode hosts can omit this field on pre-admission errors such as `working_dir_missing`.
+  A missing field alone does not establish rejection. Keep the prompt if
+  `chrys/turn_started` or streamed model output already confirmed execution.
 - `messageId` on `session/prompt` is the client's own id for the user message.
   It must be a UUID (`invalid_params` otherwise); omitting it makes the backend
   mint one. It is echoed verbatim, including letter case, as `userMessageId`
@@ -403,7 +413,7 @@ All routed through `ext_method`.
 | `session/inject` | `sessionId`, `text` | Inject a prompt into the active turn. An empty response confirms handling only. It does not guarantee queuing or model consumption. Rejected when no turn is running (use `session/prompt` to start one). |
 | `session/preview_rollback` | `sessionId`, `targetTurn` | Returns a single-use `previewId`, candidate `paths`, `recoveryOnly`, `exclusions`, warning codes and `blockedByMissingBackup`. The preview omits files already restored and ordinary file edits that canceled each other out, unless another restore depends on them. A new preview supersedes this session's previous one. |
 | `session/commit_rollback` | `sessionId`, `previewId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Requires both preview and commit capabilities. For file restoration, omit the selection or use null to select the previewed set. An empty list selects no writes and can still export backups. Omit the selection for chat-only rollback. Retaining file changes can trigger a post-restore save to preserve a reminder for the next model request. Read `committed`, `reachedTarget`, `runtimeSessionId`, `saveSucceeded` (null if no post-restore save was attempted), `synchronized`, `errorCode` and the file `result` independently. Files omitted from the preview as already restored stay out of `untouchedPaths` if they still match at commit. Check `untouchedPaths`, `recoveryPath` and `swapRecoveryPath` before removing any backups. A failed replay can follow a committed change. Require a new preview after a conflict. Never automatically repeat an uncertain commit or substitute the legacy call. |
-| `session/rollback` | `sessionId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Roll back; replays history + emits `chrys/rollback_result`. When `revertChanges` is `true`, omitting `selectedPaths` (or `null`) reverts all eligible files, `[]` reverts no files, and a non-empty list restricts reversion to those paths. Response/notification carry `rolledBackUserText` (first discarded user prompt, for restoring the composer), `exclusions` (`[{path, reason}]`, reason = `RollbackExclusionReason` value like `"unrestorable"` / `"move_poisoned"`) for files the plan dropped, and advisory `warnings` (strings). `unverified_content` leaves the current file untouched when rollback cannot confirm its content came from the recorded shell operation (or when an older session lacks proof), and exports any available prior version for recovery. If the rollback window encounters `backup_removed` and the request asks to revert files, the RPC rejects with an error before changing files or session state. |
+| `session/rollback` | `sessionId`, `targetTurn`, `revertChanges?`, `selectedPaths?` | Roll back; replays history + emits `chrys/rollback_result`. When `revertChanges` is `true`, omitting `selectedPaths` (or `null`) reverts all eligible files, `[]` reverts no files, and a non-empty list restricts reversion to those paths. Response/notification carry `rolledBackUserText` (first discarded user prompt, for restoring the composer), `exclusions` (`[{path, reason}]`, reason = `RollbackExclusionReason` value like `"unrestorable"` / `"move_poisoned"`) for files the plan dropped, and advisory `warnings` (strings). `unverified_content` leaves the current file untouched when rollback cannot verify the recorded shell output or the final state of a file edit inherited by a fork, and exports any available prior version for recovery. If the rollback window encounters `backup_removed` and the request asks to revert files, the RPC rejects with an error before changing files or session state. |
 | `session/switch_agent` | `sessionId`, `agentProfile` | Switch active agent profile in-session. Unknown profile → immediate error; switching to the active profile is a no-op (no 60s wait) whose response still carries the live runtime (model/tools/skills), so it won't blank client state. |
 | `session/set_workspace` | `sessionId`, `primaryCwd` | Change primary workspace cwd. `primaryCwd` is validated strictly (must exist + be a directory, resolved absolutely) like `new`/`load`. Soft-restarts the agent and pushes `chrys/runtime_update` (skills/MCP/memory/context may change). A session in a workspace skips the restart when the directory is physically the same. |
 | `session/skip_sleep` | `sessionId`, `callId` | Finish an active `sleep` tool call early. |
@@ -460,6 +470,15 @@ Changes detected after preview invalidate the selection or leave the affected fi
 | `skills/list` | `sessionId` | Skill sources + details from runtime details. |
 
 **Rendering persisted history**
+
+When the last saved turn can be identified, `session/load` returns
+`_meta.chrys.lastTurn` with `sessionId`, `turnId` and `status`. The status is
+`interrupted` or `failed` for a trailing interruption marker, with its
+`source` and a bounded `reason`. The value `unmarked` means there was no
+such marker. After applying the replay updates, display the status only
+for the matching session and turn, and discard it if a live pass has
+started. Missing metadata leaves the outcome unknown. The status never
+appears as an assistant message in the replay.
 
 `session/history` omits auto-loaded memory entries from message metadata in both top-level messages and compacted chunks. Original records stay in the local session file. Message bodies are not redacted.
 

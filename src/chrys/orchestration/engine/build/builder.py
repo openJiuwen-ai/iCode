@@ -336,9 +336,8 @@ async def build_agent(
     on_usage:
         Callback for context usage updates.
     on_side_call_usage:
-        Callback receiving raw provider ``usage_details`` from Phase-4
-        LAST_WORDS side calls (main agent and subagents) so their spend
-        joins the session totals.
+        Callback receiving provider ``usage_details`` from context recall
+        and Phase-4 LAST_WORDS side calls so their spend joins the session totals.
     on_compaction:
         Callback for intra-turn tool compaction events.
     pause_failed_sub_agents:
@@ -514,6 +513,7 @@ async def build_agent(
         context_inputs = ContextInputs(
             profile=active_profile,
             on_usage=on_usage,
+            on_side_call_usage=on_side_call_usage,
             on_compaction=on_compaction,
             on_pre_compact=on_pre_compact,
             on_compress=on_compress,

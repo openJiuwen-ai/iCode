@@ -140,6 +140,7 @@ from chrys.app.tui.widgets.chrome.input_bar import (
     ChatDraft,
     InputBar,
     InputDraftSnapshot,
+    RetainedDraft,
     SubmitRequest,
     SubmitRoute,
     default_submit_route,
@@ -2160,10 +2161,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     def _on_user_input(self, event: InputBar.UserSubmitted) -> None:
         """User pressed Enter — handle slash commands or publish message.
 
-        The input bar gave the draft up at the keypress, when nothing stopped it:
-        whatever stops it since (a load, a turn) hands it back whole.
+        A running turn leaves its follow-up in the composer until admission.
+        Never forward that queued gesture into a replacement session or folder.
         """
         if self._workflow.workflow_mode:
+            return
+        if event.retained is not None and event.retained.place != self._input_flow.place():
             return
         text = event.text.strip()
         if not text:
@@ -2187,7 +2190,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if self._state.transition_busy:
             self.query_one(InputBar).restore_draft(draft)
             return
-        self._submit_user_text(text, draft)
+        self._submit_user_text(text, draft, retained=event.retained)
 
     # ------------------------------------------------------------------ #
     # Prompt-shortcut card
@@ -2349,7 +2352,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             _on_result,
         )
 
-    def _submit_user_text(self, text: str, draft: ChatDraft | None = None) -> None:
+    def _submit_user_text(
+        self, text: str, draft: ChatDraft | None = None, *, retained: RetainedDraft | None = None
+    ) -> None:
         """Submit normal user text as a new turn or mid-run injection.
 
         Composer and suggestion-originated submissions share this model guard.
@@ -2358,13 +2363,12 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         if self._workflow.workflow_mode:
             return
         if self._model_unconfigured():
-            # Every submit path clears the composer before reaching here; hand
-            # the text back so the blocked message is not lost. The hand-back
-            # travels as a message, so a draft typed in the meantime wins.
+            # Return a departed draft. A retained follow-up or later edits already
+            # in the composer win over this hand-back.
             self.query_one(InputBar).restore_draft(draft if draft is not None else text)
             self._show_model_unconfigured_dialog()
             return
-        self._input_flow.submit_user_text(text, draft)
+        self._input_flow.submit_user_text(text, draft, retained=retained)
 
     def _active_btw_page(self) -> BtwPage | None:
         """Return the open side-question page when keyboard focus sits inside its card."""
@@ -2882,26 +2886,25 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             return "taken"
         if self._suggestions.expand_typed_name(typed, draft):
             return "taken"
+        # Clear only commands that _on_user_input can dispatch. A path like
+        # /tmp or a multiline message headed by /help still goes to the model.
+        if request.runs_commands and typed.kind == "command" and is_slash_command_candidate(draft.sent_text().strip()):
+            return "command"
         if draft.owner is not None:
             return self._expanded_submit_route(request, draft, typed)
         if request.runs_commands and (typed.kind != "none" or is_slash_command_candidate(text.strip())):
-            return "command"
+            return "message"
         return intent
 
     def _expanded_submit_route(
         self, request: SubmitRequest, draft: ChatDraft, typed: TypedName, *, direct: DirectTarget | None = None
     ) -> SubmitRoute:
-        # Manual command dispatch also carries multiline messages headed by a builtin.
-        # Direct sends have ruled out real actions but still need the same new turn.
-        command = request.runs_commands and typed.kind != "none"
-        if command and not direct:
-            return "command"
         route = self._prompt_card.route(
             draft, continue_button=request.continue_turn and not request.runs_commands, direct=direct
         )
         if route == "keep":
             return "taken"
-        if command or route == "send":
+        if route == "send" or (request.runs_commands and typed.kind != "none"):
             return "message"
         return "continue" if request.continue_turn else "message"
 

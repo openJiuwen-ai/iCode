@@ -246,7 +246,9 @@ agent(
 
 ##### Input, output, and loop context continuation
 
-Agent nodes receive upstream `WorkflowValue.text` as the user message (`WorkflowValue.data` is not automatically included) and return `WorkflowValue(text=reply, data=None)`. If the final response contains no text, intermediate text emitted during execution is concatenated in order. Edges never pass conversation history or tool logs between different nodes.
+Agent nodes receive upstream `WorkflowValue.text` as the user message (`WorkflowValue.data` is not automatically included) and normally return `WorkflowValue(text=reply, data=None)`. If the final response contains no text, intermediate text emitted during execution is concatenated in order. Edges never pass conversation history or tool logs between different nodes.
+
+The workflow continues by default even if the main model didn’t receive all subagent reports. A downstream Python node can check `(value.data or {}).get("unsent_subagent_reports")` before using the reply.
 
 By default (`context_mode="isolated"`), every activation—including each iteration of a `loop()`—starts with an isolated context. Setting `context_mode="loop"` on a regular iCode agent inside a `loop()` body keeps that node's own conversation history across iterations of the same loop activation:
 

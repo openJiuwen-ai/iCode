@@ -451,6 +451,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         """
         super().__init__()
         self._has_recovery = False
+        self._settle_cancelled_edits = False
         self._move_plan: RollbackPlan | None = None
         self._backup_only = False
         self._recovery_only: tuple[str, ...] = ()
@@ -685,6 +686,7 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         """Replace any prior projection with a non-destructive error state."""
         self._pane = None
         self._has_recovery = False
+        self._settle_cancelled_edits = False
         self._move_plan = None
         self._blocked_by_missing_backup = False
         self._backup_only = False
@@ -720,6 +722,9 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
         self._move_plan = plan if plan and plan.move_sources and has_changes else None
         self._backup_only = False
         self._has_recovery = recovery
+        self._settle_cancelled_edits = bool(
+            plan and plan.cancelled_edits and not (has_changes or recovery or self._blocked_by_missing_backup)
+        )
         self._recovery_only = plan.recovery_only_paths() if recovery and plan is not None else ()
         self._set_revert_checkbox_visible(has_changes or recovery)
         # Collapse the modal to content height when there is no diff
@@ -960,6 +965,10 @@ class RollbackModal(BaseDialog[RollbackChoice | None]):
                 self.dismiss((self._selected_turn, True, paths, recovery_only))
             else:
                 self.dismiss((self._selected_turn, True, paths))
+        elif self._settle_cancelled_edits:
+            # No checkbox was offered. Let the engine verify that the edits
+            # still cancel out, without authorizing any workspace writes.
+            self.dismiss((self._selected_turn, True, []))
         else:
             # No revert — selected_paths is moot, pass ``None`` so the
             # backend takes the plain-rollback path unambiguously.

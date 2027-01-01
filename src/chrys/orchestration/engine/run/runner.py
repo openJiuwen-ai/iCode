@@ -17,6 +17,7 @@ from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.turns import current_turn_start, is_human_user_message
 from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.trajectory.ids import new_analytics_id
+from chrys.foundation.trajectory.metadata import read_analytics_item_id
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine import trajectory as trajectory_recorder
 from chrys.orchestration.engine.execution import BARE_RETRY, RetryInput
@@ -42,6 +43,7 @@ from chrys.orchestration.invoker.runtime import prepare_extensions
 from chrys.service.extension_runtime import ExtensionActivationError
 from chrys.service.extension_state import HistoryEdit
 from chrys.service.session.history import shortcut_pin_from_contents
+from chrys.service.session.runtime_metadata import UNSENT_SUBAGENT_STATUSES_KEY
 from chrys.service.trajectory.preparation import PreparationOutcome, PreparationScope, PreparationTrace
 from chrys.service.trajectory.state import (
     TurnRecord,
@@ -401,6 +403,7 @@ class TurnRunner:
             if preamble is not None:
                 preamble.finished_soon(outcome=PreparationOutcome.FAILED)
             raise
+        resume_after: Message | None = None
         try:
             if self._turn_state.lease.consume_pre_executor_interrupt():
                 self._current.require_loaded().bindings.record_pre_run_interrupt()
@@ -416,7 +419,15 @@ class TurnRunner:
                                 # Stopped while frontends heard the dropped answer's withdrawal.
                                 self._current.require_loaded().bindings.record_pre_run_interrupt()
                             else:
-                                await self._run_passes(request)
+                                # Only an empty continuation starts after retained work.
+                                # A bare retry can also resend a popped user message.
+                                if (
+                                    (kept := self._history.messages)
+                                    and kept[-1].role == "tool"
+                                    and not request.messages
+                                ):
+                                    resume_after = kept[-1]
+                                await self._run_passes(request, resume_after=resume_after)
                         except (StaleContinuation, OverlappingRun, PreparedClosed, UnsupportedRequest) as exc:
                             # Exit normally so retry_request restores a bare
                             # retry's popped prompt after its yield.
@@ -446,14 +457,14 @@ class TurnRunner:
                 item_id=self._opening_item_id,
                 reminder_source=bindings.inputs.input_properties,
             )
-        self._tag_consumed_profile_switch()
+        self._tag_consumed_profile_switch(resume_after)
         await self.finalize_current_run()
         if binding_failure is not None:
             await self._bus.publish(
                 Error(code="turn_admission_failed", message=str(binding_failure), session_id=self._session.session_id)
             )
 
-    async def _run_passes(self, request: RunRequest) -> None:
+    async def _run_passes(self, request: RunRequest, *, resume_after: Message | None = None) -> None:
         """Run the turn's pass and, after each steer, the next one, all in this run task.
 
         A steer aborts the running pass: what it committed is settled into
@@ -461,6 +472,13 @@ class TurnRunner:
         message at its first model call. Only the last pass's outcome ends
         the turn.
         """
+        # The handoff belongs to this input or retained tool even after a
+        # steer clears the live input for the next pass.
+        self._turn_state.current_input.profile_switch_item_id = read_analytics_item_id(
+            resume_after.additional_properties
+            if resume_after is not None
+            else self._current.require_loaded().bindings.inputs.input_properties
+        )
         while True:
             bindings = self._current.require_loaded().bindings
             # Input and settlement callbacks can call the model outside any attempt.
@@ -535,9 +553,12 @@ class TurnRunner:
         self._fire_turn_started()
         self._current.require_loaded().consumed_injections.clear()
         self._current.require_loaded().intermediate_texts.clear()
+        history_state = self._current.require_loaded().bindings.backend.history_state
         if not is_retry:
             self._session.turn_number += 1
-        turn_counter = self._current.require_loaded().bindings.backend.history_state.get("turn_counter", 0)
+            # Stop can interrupt a new turn before its first kernel request.
+            history_state.pop(UNSENT_SUBAGENT_STATUSES_KEY, None)
+        turn_counter = history_state.get("turn_counter", 0)
         self._turn_state.history_start_index = len(self._history.messages)
         self._turn_state.extension_edit = None
         logger.debug(
@@ -871,14 +892,17 @@ class TurnRunner:
                     return text
         return ""
 
-    def _tag_consumed_profile_switch(self) -> None:
-        """Tag the last user message when the reminder middleware consumed a profile switch."""
+    def _tag_consumed_profile_switch(self, resume_after: Message | None = None) -> None:
+        """Mark where the new agent's part of the transcript begins."""
         if self._current.loaded is None:
             return
         switched_to = self._current.require_loaded().reminder_middleware.sources.profile_switch.consumed_switch_to
         if not switched_to:
             return
-        self._history.tag_last_user_message(HistoryMarkerKind.PROFILE_SWITCH_TO_KEY, switched_to)
+        if resume_after is not None:
+            resume_after.additional_properties[HistoryMarkerKind.PROFILE_SWITCH_TO_KEY] = switched_to
+        else:
+            self._history.tag_last_user_message(HistoryMarkerKind.PROFILE_SWITCH_TO_KEY, switched_to)
 
     def _queue_skill_reference_reminder(self, text: str, *, for_next_turn: bool) -> None:
         """Queue a system reminder when *text* starts with a loaded skill reference."""

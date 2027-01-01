@@ -14,7 +14,7 @@ import pytest
 
 from chrys.app.tui.app import ChrysApp
 from chrys.app.tui.screens.main.screen import MainScreen
-from chrys.app.tui.widgets.chrome.input_bar import ChatDraft, _ChatTextArea
+from chrys.app.tui.widgets.chrome.input_bar import ChatDraft, RetainedDraft, _ChatTextArea
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 from chrys.foundation.events.types import PromptShortcutRef
 from chrys.foundation.models.plugins import BindingRef, ComponentRef, ConsumerPath, ManagedComponentPin
@@ -81,7 +81,7 @@ class _Sent:
         self.drafts: list[ChatDraft | None] = []
         self.refs: list[PromptShortcutRef | None] = []
 
-    def __call__(self, text: str, draft: ChatDraft | None = None) -> None:
+    def __call__(self, text: str, draft: ChatDraft | None = None, *, retained: RetainedDraft | None = None) -> None:
         self.texts.append(text)
         self.drafts.append(draft)
 

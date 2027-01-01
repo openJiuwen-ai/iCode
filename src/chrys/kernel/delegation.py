@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from collections.abc import Awaitable, Callable, Container, Coroutine
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ from typing import Any, Literal, Protocol
 from chrys.foundation.errors.redaction import redact_single_line_log_text
 from chrys.foundation.models.approval_evidence import EvidenceSource, stamp_content_provenance, stamp_message_source
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.invocations import UnsentSubagentReports
 from chrys.foundation.text.model_json import reminder_json
 from chrys.foundation.text.tokenizer import (
     MIN_UNITS_PER_CHAR,
@@ -144,7 +146,8 @@ class ActiveRun:
 class Delegations:
     """The tool batch admits work synchronously. Only the parent loop consumes reports."""
 
-    def __init__(self) -> None:
+    def __init__(self, unsent: dict[str, str] | None = None) -> None:
+        self._unsent = unsent if unsent is not None else {}
         self._closed = False
         self.observer: DelegationObserver | None = None
         self.active: dict[str, ActiveRun] = {}
@@ -154,6 +157,18 @@ class Delegations:
     @property
     def pending(self) -> bool:
         return bool(self._reports)
+
+    def unsent_reports(self, finish_reason: str | None) -> UnsentSubagentReports | None:
+        """Count abandoned reports from earlier attempts as well as this loop."""
+        if not self._unsent:
+            return None
+        statuses = Counter(self._unsent.values())
+        return UnsentSubagentReports(
+            finish_reason=finish_reason,
+            completed=statuses["completed"],
+            failed=statuses["failed"],
+            cancelled=statuses["cancelled"],
+        )
 
     def should_continue(self, *, budget_left: bool) -> bool:
         return self.pending or (budget_left and bool(self.active))
@@ -210,6 +225,7 @@ class Delegations:
                 del self.active[run.run_id]
                 if status == "completed" and run.retain is not None:
                     run.retain()
+                self._unsent[run.run_id] = status
                 self._reports.append(
                     {"run_id": run.run_id, "profile": run.profile, "task": run.task, "status": status, "text": text}
                 )
@@ -279,6 +295,8 @@ class Delegations:
                 budget = window_budget if budget is None else min(window_budget, budget)
             report.contents[0].text, size = self._batch(budget)
             messages.insert(0, report)
+            for entry in self._reports[:size]:
+                self._unsent.pop(str(entry["run_id"]), None)
             del self._reports[:size]
         return messages
 

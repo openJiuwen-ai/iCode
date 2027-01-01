@@ -16,7 +16,13 @@ from textual.widgets import Static
 
 from chrys.app.tui.remote import RemoteApp, _Permission
 from chrys.app.tui.screens.dialogs.ask_user import AskUserDialog
-from chrys.app.tui.widgets.chat.messages import AgentMessage, InterruptedMessage, SystemMessage, UserMessage
+from chrys.app.tui.widgets.chat.messages import (
+    AgentMessage,
+    ErrorMessage,
+    InterruptedMessage,
+    SystemMessage,
+    UserMessage,
+)
 from tests.app.acp.test_chrys_in_chrys import _ScriptedOpenAiServer, _workflow_workspace
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
 
@@ -311,17 +317,24 @@ async def test_terminal_shows_connect_error_and_exits_unsuccessfully() -> None:
     assert app.return_value == 1
 
 
-_PEER = """
+_PEER_IO = """
 import json, os, sys
 def read():
     return json.loads(sys.stdin.readline())
 def reply(request, **result):
     print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=result)), flush=True)
+def send(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
 hello = read()
+"""
+_PEER = (
+    _PEER_IO
+    + """
 caps = {"_meta": {"chrys": {"apiVersion": 2, "methods": ["workflows/run", "session/retry"]}}}
 reply(hello, protocolVersion=hello["params"]["protocolVersion"], agentCapabilities=caps)
 reply(read(), sessionId=str(os.getpid()))
 """
+)
 
 
 @pytest.mark.parametrize(
@@ -721,3 +734,295 @@ sys.stdin.read()
         await pilot.press("enter")
         await wait_for(lambda: not app._online and not app._busy and app.chat.failed_turn_status() is not None)
         assert app.chat.query_one(ToolGroup).all_complete
+
+
+@pytest.fixture
+async def remote_turns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str):
+    """Run the real ACP host against a stream whose first turn stops at a controlled boundary."""
+    import yaml
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    requests = []
+    release = asyncio.Event()
+
+    async def reply(request: web.Request) -> web.StreamResponse:
+        body = await request.json()
+        if body.get("tools"):
+            requests.append(body)
+            result = outcome if len(requests) == 1 else "complete"
+        else:
+            result = "title"
+        if result == "rejected":
+            return web.json_response(
+                {"error": {"message": "Invalid request", "type": "invalid_request_error"}}, status=400
+            )
+        text = "Checked." if result in ("cancel", "error") else "All checks passed."
+        base = {"id": "chatcmpl-check", "model": "nested-mock", "created": 1}
+        message = {"role": "assistant", "content": text}
+        if not body.get("stream"):
+            return web.json_response(
+                {
+                    **base,
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+                }
+            )
+        response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        chunk = {
+            **base,
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": message, "finish_reason": None}],
+        }
+        await response.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        if result == "cancel":
+            await release.wait()
+        elif result == "error":
+            await response.write(b'data: {"error":{"message":"Stream failed","type":"invalid_request_error"}}\n\n')
+        else:
+            chunk["choices"] = [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+            await response.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+        return response
+
+    def setup(base_url: str):
+        home, workspace, config, _ = _workflow_workspace(tmp_path, "remote", base_url=base_url)
+        model = config / "models" / "nested-mock.yaml"
+        profile = yaml.safe_load(model.read_text(encoding="utf-8"))
+        profile["stream"] = True
+        model.write_text(yaml.safe_dump(profile), encoding="utf-8")
+        return home, workspace
+
+    service = web.Application()
+    service.router.add_post("/v1/chat/completions", reply)
+    async with TestServer(service) as server:
+        home, workspace = await asyncio.to_thread(setup, str(server.make_url("/v1")))
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("USERPROFILE", str(home))
+        monkeypatch.setenv("APPDATA", str(home / "appdata"))
+        command = [sys.executable, "-m", "chrys.app.cli.app", "acp", "-a", "RemoteSmoke"]
+        try:
+            yield command, workspace, requests
+        finally:
+            release.set()
+
+
+async def _send(app: RemoteApp, draft: str, *, interrupt: bool = False) -> None:
+    app.entry.text = draft
+    app.action_submit()
+    assert app._busy
+    if interrupt:
+        await wait_for(
+            lambda: any(m.text == "Checked." for m in app.chat.query(AgentMessage)), timeout=ENGINE_TURN_TIMEOUT
+        )
+        assert app._busy
+        app.action_stop()
+    await wait_for(lambda: not app._busy, timeout=ENGINE_TURN_TIMEOUT)
+
+
+@pytest.mark.parametrize("outcome", ["complete"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_remote_retry_without_a_target_keeps_the_draft(remote_turns) -> None:
+    command, workspace, requests = remote_turns
+    app = RemoteApp(command, str(workspace))
+    async with app.run_test():
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        draft = "/retry keep this\n  note"
+        await _send(app, draft)
+        assert app.entry.text == draft
+        assert not requests
+        assert app.chat.failed_turn_status() is None
+        assert any("no turn that can be retried" in str(m.content) for m in app.chat.query(SystemMessage))
+
+        await _send(app, "check")
+        await _send(app, draft)
+        assert app.entry.text == draft
+        app.action_submit()
+        assert app._busy
+        app.entry.text = "my next draft"
+        await wait_for(lambda: not app._busy, timeout=ENGINE_TURN_TIMEOUT)
+        assert app.entry.text == "my next draft"
+        assert len(requests) == 1
+        assert [m.text for m in app.chat.query(UserMessage)] == ["check"]
+        assert app.chat.failed_turn_status() is None
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "rejected"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_remote_missing_workspace_refuses_input_before_admission(remote_turns, outcome: str) -> None:
+    command, workspace, requests = remote_turns
+    app = RemoteApp(command, str(workspace))
+    async with app.run_test():
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        await _send(app, "A check", interrupt=outcome == "cancel")
+        previous = app.chat.failed_turn_status()
+        assert isinstance(previous, InterruptedMessage if outcome == "cancel" else ErrorMessage)
+        assert app.chat.query_one(UserMessage).history_item_id
+        assert not app.entry.text
+        toc = app.chat.toc_items
+        moved = await asyncio.to_thread(workspace.rename, workspace.with_name("moved"))
+        try:
+            await _send(app, "B release")
+            assert len(requests) == 1
+            assert [m.text for m in app.chat.query(UserMessage)] == ["A check"]
+            assert app.entry.text == "B release"
+            assert app.chat.failed_turn_status() is previous and previous.display
+            assert app.chat.toc_items == toc
+            assert any("Working directory" in str(m.content) for m in app.chat.query(SystemMessage))
+            await _send(app, "/retry B release")
+            assert app.entry.text == "/retry B release"
+            assert app.chat.failed_turn_status() is previous and previous.display
+            assert len(requests) == 1
+        finally:
+            await asyncio.to_thread(moved.rename, workspace)
+        if outcome == "cancel":
+            await _send(app, "/retry")
+            assert "A check" in json.dumps(requests[1]) and "B release" not in json.dumps(requests[1])
+            await _send(app, "B release")
+            expected = ["A check", "B release"]
+        else:
+            await _send(app, "C final")
+            expected = ["C final"]
+        assert [m.text for m in app.chat.query(UserMessage)] == expected
+        history = await app.remote.extensions.history(str(workspace))
+        assert [
+            row["message"]["contents"][0]["text"] for row in history["messages"] if row["message"]["role"] == "user"
+        ] == expected
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "error"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_remote_restore_partial_answer_and_retry(remote_turns, outcome: str) -> None:
+    command, workspace, requests = remote_turns
+    app = RemoteApp(command, str(workspace))
+    status = InterruptedMessage if outcome == "cancel" else ErrorMessage
+    async with app.run_test():
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        await _send(app, "A check", interrupt=outcome == "cancel")
+        assert isinstance(app.chat.failed_turn_status(), status)
+        assert app.chat.query_one(AgentMessage).text == "Checked."
+        sid = app.remote.session_id
+        history = await app.remote.extensions.history(str(workspace))
+        assert "_interrupted_by" in json.dumps(history["messages"])
+    app = RemoteApp(command, str(workspace), sid)
+    async with app.run_test():
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        assert app.chat.query_one(AgentMessage).text == "Checked."
+        assert isinstance(app.chat.failed_turn_status(), status)
+        assert len(requests) == 1
+        assert not any("unknown" in str(m.content) for m in app.chat.query(SystemMessage))
+        await _send(app, "/retry")
+        assert app.chat.failed_turn_status() is None
+        assert app.chat.query_one(AgentMessage).text == "All checks passed."
+        retried = await app.remote.extensions.history(str(workspace))
+        assert retried["turns"] == history["turns"]
+        assert "_interrupted_by" not in json.dumps(retried["messages"])
+    app = RemoteApp(command, str(workspace), sid)
+    async with app.run_test():
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        assert app.chat.failed_turn_status() is None
+        assert app.chat.query_one(AgentMessage).text == "All checks passed."
+        assert len(requests) == 2
+        assert not any("unknown" in str(m.content) for m in app.chat.query(SystemMessage))
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_remote_distinguishes_rejected_started_and_unconfirmed_prompts() -> None:
+    peer = (
+        _PEER_IO
+        + """
+caps = {"_meta":{"chrys":{"apiVersion":2,"notifications":["chrys/turn_started"]}}}
+reply(hello, protocolVersion=hello["params"]["protocolVersion"], agentCapabilities=caps)
+reply(read(), sessionId="session")
+def reject(req, data):
+    send(id=req["id"], error={"code":-32603,"message":"Rejected","data":data})
+def start(item):
+    send(method="_chrys/turn_started", params={"sessionId":"session","turnNumber":1,"turnId":item,
+        "isRetry":False,"openingItemId":item})
+reject(read(), {"turnId":None, "code":"other"})
+reject(read(), {"code":"working_dir_missing"})
+req = read()
+start("item-a")
+reject(req, {"code":"working_dir_missing"})
+reject(read(), {"code":"unknown"})
+req = read()
+send(method="_chrys/user_messages_dropped", params={"sessionId":"session","retiredTurnId":"item-a","itemIds":["item-a"]})
+start("item-c")
+reply(req, stopReason="end_turn")
+reply(read(), stopReason="cancelled", _meta={"chrys":{}})
+read()
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+    async with app.run_test():
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        app.entry.text = "rejected"
+        app.action_submit()
+        app.entry.text = "  newer draft\n "
+        await wait_for(lambda: not app._busy)
+        assert app.entry.text == "  newer draft\n "
+        assert not app.chat.query(UserMessage)
+        await _send(app, "old host")
+        assert app.entry.text == "old host"
+        assert not app.chat.query(UserMessage)
+        for draft in ("A", "B"):
+            await _send(app, draft)
+            assert app.entry.text == ""
+            assert isinstance(app.chat.failed_turn_status(), ErrorMessage)
+        assert [(m.text, m.history_item_id) for m in app.chat.query(UserMessage)] == [("A", "item-a"), ("B", None)]
+        await _send(app, "C")
+        assert [(m.text, m.history_item_id) for m in app.chat.query(UserMessage)] == [("B", None), ("C", "item-c")]
+        await _send(app, "D")
+        assert isinstance(app.chat.failed_turn_status(), InterruptedMessage)
+        assert app.entry.text == ""
+        await _send(app, "E")
+        assert not app._online
+        assert app.entry.text == ""
+        assert [m.text for m in app.chat.query(UserMessage)] == ["B", "C", "D", "E"]
+
+
+@pytest.mark.parametrize("receipt", ["session", "turn", "retry", "legacy", "image", "mixed", "malformed"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_remote_matches_replay_status_to_the_last_turn(receipt: str) -> None:
+    peer = (
+        _PEER_IO
+        + """
+case = sys.argv[1]
+reply(hello, protocolVersion=hello["params"]["protocolVersion"], agentCapabilities={"loadSession":True})
+load = read()
+def emit(kind, content):
+    chunk = {"sessionUpdate":kind+"_message_chunk", "content":content,
+             "_meta":{"chrys":{"turnId":"current"}}}
+    if case == "malformed" and content["type"] == "image":
+        chunk["_meta"]["chrys"] = None
+    send(method="session/update", params={"sessionId":"session","update":chunk})
+if case not in ("image", "malformed"):
+    emit("user", {"type":"text","text":"question"})
+if case in ("image", "mixed", "malformed"):
+    emit("user", {"type":"image","mimeType":"image/png","data":"aQ=="})
+emit("agent", {"type":"text","text":"answer"})
+if case == "retry":
+    send(method="_chrys/turn_started", params={"sessionId":"session","turnId":"current","turnNumber":1,"isRetry":True})
+tail = {"status":"failed","reason":"stale failure", "sessionId":"other" if case=="session" else "session",
+        "turnId":"other" if case=="turn" else "current"}
+reply(load, _meta={"chrys":{"lastTurn":tail}} if case!="legacy" else {})
+reply(read())
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer, receipt], "/remote", "session")
+    async with app.run_test():
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        if receipt == "malformed":
+            # As with missing metadata, don't invent a turn for an unattached image.
+            assert not app.chat.query(UserMessage)
+            assert app.chat.failed_turn_status() is None
+        elif receipt in ("image", "mixed"):
+            assert isinstance(app.chat.failed_turn_status(), ErrorMessage)
+            assert [m.text for m in app.chat.query(UserMessage)] == [
+                "[image/png]" if receipt == "image" else "question"
+            ]
+        else:
+            assert app.chat.failed_turn_status() is None
+        assert app.chat.query_one(AgentMessage).text == "answer"
+        unknown = any("unknown" in str(m.content) for m in app.chat.query(SystemMessage))
+        assert unknown == (receipt in ("session", "turn", "legacy", "malformed"))

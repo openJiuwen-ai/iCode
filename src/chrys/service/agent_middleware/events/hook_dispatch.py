@@ -523,7 +523,7 @@ def finish_result_hooks(
     """Commit the result and return the card text and the model-visible text."""
     if decision.withheld:
         if (flags := tool_output_flags.get()) is not None:
-            flags.add("withheld")
+            flags.withheld = True
         decision.extra_context.clear()
         context.metadata.pop(TOOL_HOOK_EVIDENCE_KEY, None)
         _record_tool_hook_evidence(context, hook_override="", extension_override="")

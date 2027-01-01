@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from chrys.foundation import tool_result_metadata
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
-from chrys.foundation.tool_result_metadata import tool_output_flags, tool_payload_observation
+from chrys.foundation.tool_result_metadata import ToolOutputFlags, tool_output_flags, tool_payload_observation
 from chrys.kernel import _result_ceiling
 from chrys.kernel._result_ceiling import apply_result_ceiling
 from chrys.kernel.types import Content
@@ -150,10 +150,10 @@ def test_only_a_first_observation_measures_the_original_content() -> None:
     ) as collect:
         for result in (source, [Content.from_text("中" * 1000)]):
             for observation in (None, {"original_bytes": 0}):
-                flags: set[str] = set()
+                flags = ToolOutputFlags()
                 with tool_payload_observation.set(observation), tool_output_flags.set(flags):
                     assert apply_result_ceiling(result, 100) is not result
-                assert flags == {"truncated"}
+                assert flags == ToolOutputFlags(truncated=True)
                 if observation is not None:
                     assert observation == {"original_bytes": 0, "truncated": True}
         collect.assert_not_called()
@@ -194,10 +194,10 @@ def test_a_result_that_fits_reports_nothing() -> None:
     assert _observed(Content.from_text("short"), 100) == {}
     small = {"payload": "ok"}
     observation: dict[str, object] = {}
-    flags: set[str] = set()
+    flags = ToolOutputFlags()
     with tool_payload_observation.set(observation), tool_output_flags.set(flags):
         assert apply_result_ceiling(small, 100) is small
-    assert not observation and not flags
+    assert not observation and flags == ToolOutputFlags()
 
 
 def test_the_first_bounding_pass_owns_the_original_size() -> None:

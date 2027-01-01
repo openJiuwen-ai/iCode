@@ -132,6 +132,49 @@ class TestRollbackFileRevert:
         path.write_text(f"after-{path.stem}", encoding="utf-8")
         tracker.record_after(mutation)
 
+    @pytest.mark.parametrize("partial", [True, False])
+    async def test_batch_rollback_keeps_save_during_another_restore(
+        self, tmp_path: Path, engine_services, monkeypatch: pytest.MonkeyPatch, partial: bool
+    ) -> None:
+        engine = _make_engine(tmp_path, engine_services=engine_services)
+        engine.session.install_workspace(plan_workspace(Workspace.from_cwd(str(tmp_path))))
+        engine_services(engine).history.bind(_state_after_turns(1))
+        tracker = MutationTracker(SnapshotStore(tmp_path / "mutation_store"))
+        tracker.start_turn(1)
+        paths = [tmp_path / f"{name}.txt" for name in ("a", "b", "c")]
+        for path in paths:
+            path.write_bytes(b"before")
+            self._record_modify(tracker, path)
+        engine.session.mutation_tracker = tracker
+        engine.lifecycle.reset_session_to_welcome = fake_reset(engine, engine_services=engine_services)  # type: ignore[assignment]
+
+        selected = paths[:2] if partial else paths
+        restore = tracker.store.restore
+        edited = []
+
+        def save_after_first_restore(snapshot, **kwargs):
+            result = restore(snapshot, **kwargs)
+            if result.changed and not edited:
+                other = next(path for path in selected if str(path) != result.path)
+                saved = tmp_path / "editor.tmp"
+                saved.write_bytes(b"editor")
+                saved.replace(other)
+                edited.append(other)
+            return result
+
+        monkeypatch.setattr(tracker.store, "restore", create_autospec(restore, side_effect=save_after_first_restore))
+        event = UserRollback(
+            target_turn=0, revert_changes=True, selected_paths=list(map(str, selected)) if partial else None
+        )
+        await engine._on_user_rollback(event)
+        assert event.result.committed and event.result.rollback.files_reverted == len(selected) - 1
+        (changed,) = edited
+        assert [row.path for row in event.result.rollback.restore_results if not row.ok] == [str(changed)]
+        assert changed.read_bytes() == b"editor"
+        assert all(path.read_bytes() == b"before" for path in selected if path != changed)
+        if partial:
+            assert paths[2].read_bytes() == b"after-c"
+
     async def test_welcome_partial_file_rollback_reports_unselected_paths(
         self, tmp_path: Path, *, engine_services
     ) -> None:

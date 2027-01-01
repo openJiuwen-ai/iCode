@@ -34,6 +34,7 @@ from chrys.foundation.platform.files import (
     verify_owner_only_fd,
 )
 from chrys.foundation.util.lock import FileLock
+from chrys.service.state._fork_spills import spill_copy_function
 from chrys.service.state.store import (
     RAW_HTTP_LOG_FILE_NAME,
     legacy_session_files,
@@ -326,16 +327,16 @@ def _copy_session_dir(item: MigrationItem) -> None:
                         excluded.add(name)
             return excluded
 
+        # Owner-only writes must match the handle's final path, including
+        # spill files created during the copy under an aliased parent.
         shutil.copytree(
             item.source,
-            partial,
+            partial_resolved,
             symlinks=True,
             ignore=_migration_ignore,
-            copy_function=_copy_file_privately,
+            copy_function=spill_copy_function(item.source, _copy_file_privately, legacy_import=True),
             dirs_exist_ok=True,
         )
-        # The owner-only writers compare each file's final path with the one
-        # they were given, so hand them the partial's real spelling.
         reharden_document_image_artifacts(item.source, partial_resolved, legacy_import=True)
         # Revalidate the complete root raw-log inventory and identities right before publication
         # so late additions or same-name replacements during copytree/rehardening never publish stale data.

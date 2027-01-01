@@ -30,8 +30,8 @@ Storage layout::
 Reclassification (read side) is **retroactive, idempotent, and runs at
 every opportunity** — own finalize, pre-summary display refresh, and
 rollback-plan construction.  Matching uses write *intervals* (never
-point timestamps) on *canonical* path keys (``realpath`` +
-``normcase``).  Conflict rules per overlapping path:
+point timestamps) on directory entry keys, resolving parent aliases
+while keeping a symlink distinct from its target. Conflict rules:
 
     ========== ============================== ===========================
     local row  evidence                       result
@@ -65,20 +65,23 @@ from typing import TYPE_CHECKING, Any
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.platform import get_platform
 from chrys.foundation.platform.files import atomic_write_text
+from chrys.service.mutations.git_state import entry_path
 from chrys.service.mutations.path_identity import normalized_spelling, same_directory_entry, spelling_key
 from chrys.service.mutations.types import (
     FileMutation,
     MutationProvenance,
+    MutationSource,
     RollbackExclusionReason,
     RollbackPlan,
     RollbackWarning,
+    ShellEndpoint,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
     from chrys.service.mutations.tracker import MutationTracker
-    from chrys.service.mutations.types import MutationLog
+    from chrys.service.mutations.types import MutationLog, RestoreResult
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +133,11 @@ def canonical_key(path: str) -> str:
     return fold_case(_physical_path(path))
 
 
+def _claim_key(path: str) -> str:
+    """A mutation replaces the entry itself, even when it restores a symlink."""
+    return fold_case(entry_path(path))
+
+
 def _physical_path(path: str) -> str:
     try:
         return os.path.realpath(path)
@@ -165,8 +173,26 @@ def _registry_id(root: str) -> str:
     return hashlib.sha256(fold_case(root).encode("utf-8")).hexdigest()[:16]
 
 
-def _scope_key(path: str) -> str:
-    return fold_case(normalized_spelling(_physical_path(path)))
+def _folded_registry_id(root: str) -> str:
+    """A discovery bucket only. Individual entries still need filesystem evidence."""
+    return _registry_id(unicodedata.normalize("NFC", root.casefold()))
+
+
+def _legacy_root_alias(key: str, peers: Iterable[PeerRegistry]) -> str | None:
+    """Recover the shared lookup key from a pre-mirroring registry's own paths."""
+    for peer in peers:
+        paths = {path for window in peer.windows for path in window.scope}
+        for claim in peer.claims:
+            paths.update((claim.path, claim.key))
+            paths.update(p for p in (claim.old_path, claim.old_key) if isinstance(p, str))
+        for path in paths:
+            # Only a non-ASCII spelling can differ from the shared bucket.
+            # A move or multi-root window may have unrelated paths in this file.
+            while not path.isascii():
+                if _registry_id(path) == key:
+                    return _folded_registry_id(path)
+                path = os.path.dirname(path)
+    return None
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -221,6 +247,7 @@ class MutationClaim:
     source: str = ""
     old_path: str | None = None
     old_key: str | None = None
+    claim_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -232,6 +259,8 @@ class MutationClaim:
             "t1": self.t1,
             "source": self.source,
         }
+        if self.claim_id:
+            d["claim_id"] = self.claim_id
         if self.old_path is not None:
             d["old_path"] = self.old_path
         if self.old_key is not None:
@@ -242,7 +271,7 @@ class MutationClaim:
     def from_dict(cls, d: dict[str, Any]) -> MutationClaim:
         return cls(
             path=str(d["path"]),
-            key=str(d.get("key") or canonical_key(str(d["path"]))),
+            key=str(d.get("key") or _claim_key(str(d["path"]))),
             after_hash=d.get("after_hash"),
             after_exists=bool(d.get("after_exists", d.get("after_hash") is not None)),
             t0=float(d["t0"]),
@@ -250,6 +279,7 @@ class MutationClaim:
             source=str(d.get("source", "")),
             old_path=d.get("old_path"),
             old_key=d.get("old_key"),
+            claim_id=claim if isinstance(claim := d.get("claim_id"), str) else None,
         )
 
 
@@ -297,21 +327,55 @@ class PeerRegistry:
         return self.closed_at is None and _is_pid_alive(self.pid)
 
 
-def _claims_by_path(peers: Iterable[PeerRegistry], paths: Iterable[str]) -> dict[str, list[MutationClaim]]:
+# Match the published raw spellings, interval, source and after-state.
+# Canonical keys are discovery hints and can change as symlinks move.
+type _ClaimDetails = tuple[str, str | None, float, float, str, str | None, bool]
+
+
+def _claims_by_path(
+    peers: Iterable[PeerRegistry],
+    paths: Iterable[str],
+    *,
+    protect_missing: bool = False,
+    published: dict[str, _ClaimDetails] | None = None,
+    reverted: frozenset[str] = frozenset(),
+) -> dict[str, list[MutationClaim]]:
     """Match both endpoints of peer writes, including spellings never used locally."""
-    buckets: dict[str, dict[tuple[str, str], list[MutationClaim]]] = {}
+    buckets: dict[str, dict[str, list[MutationClaim]]] = {}
     for peer in peers:
         for claim in peer.claims:
+            # A fork inherits the writer's ledger. Remove only a publication
+            # accounted for there, before it can also poison an overlapping
+            # observation or the opposite side of a move. Legacy rows and
+            # claims without an identity keep the conservative conflict rule.
+            identity = f"{peer.session_id}:{claim.claim_id}"
+            if claim.claim_id and identity in reverted:
+                continue
+            if (
+                published
+                and claim.claim_id
+                and published.get(identity)
+                == (claim.path, claim.old_path, claim.t0, claim.t1, claim.source, claim.after_hash, claim.after_exists)
+            ):
+                continue
             for key, raw in ((claim.key, claim.path), (claim.old_key, claim.old_path)):
                 if isinstance(key, str) and isinstance(raw, str) and key and raw:
-                    buckets.setdefault(spelling_key(key), {}).setdefault((key, raw), []).append(claim)
+                    # Legacy writers resolved a final symlink to its target.
+                    # Keep the stored key and also index the entry that was replaced.
+                    keys = {spelling_key(key)}
+                    if not claim.claim_id:
+                        keys.add(spelling_key(_claim_key(raw)))
+                    for candidate in keys:
+                        buckets.setdefault(candidate, {}).setdefault(raw, []).append(claim)
 
     matches: dict[str, list[MutationClaim]] = {}
     if buckets:
         for path in dict.fromkeys(paths):
-            key = canonical_key(path)
-            for (stored, raw), claims in buckets.get(spelling_key(key), {}).items():
-                if key == stored or same_directory_entry(path, raw):
+            key = _claim_key(path)
+            # Registry keys fold case even on case-sensitive macOS volumes.
+            # A matching bucket alone cannot identify the directory entry.
+            for raw, claims in buckets.get(spelling_key(key), {}).items():
+                if path == raw or same_directory_entry(path, raw, protect_missing=protect_missing):
                     matches.setdefault(path, []).extend(claims)
     return matches
 
@@ -352,6 +416,79 @@ class _TreeState:
 # ---------------------------------------------------------------------------
 # Coordinator
 # ---------------------------------------------------------------------------
+
+
+def _has_net_change(m: FileMutation) -> bool:
+    # A write can replace a symlink with its own target text.
+    if m.before_symlink and m.after_symlink is False and m.after_hash is not None:
+        return True
+    before_exists = m.before_hash is not None or m.before_skip is not None
+    after_exists = m.after_hash is not None or m.after_skip is not None
+    return m.before_hash != m.after_hash or before_exists != after_exists
+
+
+def _rollback_history(
+    log: MutationLog, plan: RollbackPlan, session_id: str | None
+) -> tuple[dict[str, float], dict[str, ShellEndpoint], frozenset[str]]:
+    """Local evidence for inherited file checks and optional peer comparison."""
+    wanted = {path for path, _ in plan.entries}
+    spellings: dict[str, list[str]] = {}
+    for path in wanted:
+        spellings.setdefault(spelling_key(path), []).append(path)
+
+    last: dict[str, float] = {}
+    latest: dict[str, FileMutation] = {}
+    inherited: set[str] = set()
+    own_prefix = f"{session_id}:"
+    for turn in log.periods:
+        for m in turn.mutations:
+            # Superseding a peer requires evidence of a change. An
+            # interrupted call or two skipped endpoints may still
+            # need rollback, but cannot establish a newer write.
+            if m.provenance is MutationProvenance.FOREIGN:
+                continue
+            # An open interval can end up observing the peer's bytes.
+            # Keep the timestamp fallback only for legacy rows.
+            if m.t_start is not None and m.t_end is None:
+                continue
+            if m.old_path is None and not _has_net_change(m):
+                continue
+            end = m.t_end if m.t_end is not None else m.timestamp
+            # Older forks only carry the original publisher.
+            copied = m.inherited or (m.published_claim and not m.published_claim.startswith(own_prefix))
+            for raw in (m.path, m.old_path) if m.old_path else (m.path,):
+                p = plan.path_for(raw)
+                if copied:
+                    # A name outside the selection can still protect a
+                    # later edit. Never merge its timestamps or backups.
+                    for candidate in spellings.get(spelling_key(p), ()):
+                        if candidate == p or same_directory_entry(candidate, p, protect_missing=True):
+                            inherited.add(candidate)
+                if p not in wanted:
+                    continue
+                if end > last.get(p, float("-inf")):
+                    last[p] = end
+                    latest[p] = m
+
+    # Untraced shell edits have no peer claim. Verify the latest output
+    # on inherited paths even when the fork edited them again, so a
+    # single rollback and a sequence of smaller ones agree.
+    guards = {
+        path: m.rollback_endpoint(file_tool=True)
+        for path, m in latest.items()
+        if path in inherited
+        and path not in plan.endpoints
+        and m.source in (MutationSource.WRITE_FILE, MutationSource.EDIT_FILE)
+    }
+    return last, guards, frozenset(log.reverted_claims)
+
+
+def guard_inherited_files(tracker: MutationTracker, plan: RollbackPlan, session_id: str | None) -> RollbackPlan:
+    """Forks must verify local content even when peer coordination is off."""
+    if not plan.entries:
+        return plan
+    _, guards, _ = tracker.with_locked_log(lambda log: _rollback_history(log, plan, session_id))
+    return replace(plan, endpoints=plan.endpoints | guards) if guards else plan
 
 
 class MutationCoordinator:
@@ -395,6 +532,7 @@ class MutationCoordinator:
         # repo_key + local log signature at the last completed pass.
         self._last_peer_sig: dict[str, tuple] = {}
         self._last_local_sig: tuple | None = None
+        self._legacy_aliases: dict[str, tuple[tuple, str | None]] = {}
         self._unsaved_reclassification = False
         self._closed_at: float | None = None
 
@@ -440,10 +578,45 @@ class MutationCoordinator:
             keys[identity] = identity
             if not physical.isascii():
                 keys[_registry_id(physical)] = identity
+                if get_platform().is_macos:
+                    # APFS may resolve Straße and Strasse to the same
+                    # directory. Share a lookup bucket, never the evidence
+                    # for which entry changed. Keep legacy keys above.
+                    keys[_folded_registry_id(primary)] = identity
                 decomposed = unicodedata.normalize("NFD", physical)
                 if decomposed not in (primary, physical) and normalized_spelling(decomposed) == primary:
                     keys[_registry_id(decomposed)] = identity
         return keys
+
+    def _include_legacy_trees(self, keys: dict[str, str]) -> None:
+        """Discover old macOS spellings even when our own path is entirely ASCII.
+
+        Old directory names are one-way hashes. Index only on rollback, reuse the
+        result until peer files change, and never publish to a discovered alias.
+        """
+        if not keys or not get_platform().is_macos:
+            return
+        try:
+            with os.scandir(self._root) as entries:
+                candidates = [
+                    e.name
+                    for e in entries
+                    if e.name not in keys
+                    and len(e.name) == 16
+                    and all(c in "0123456789abcdef" for c in e.name)
+                    and e.is_dir(follow_symlinks=False)
+                ]
+        except OSError:
+            return
+        for key in candidates:
+            signature = self._peer_dir_signature(key)
+            cached = self._legacy_aliases.get(key)
+            if cached is None or cached[0] != signature:
+                cached = (signature, _legacy_root_alias(key, self._read_peers(key)))
+                self._legacy_aliases[key] = cached
+            alias = cached[1]
+            if alias is not None and alias in keys:
+                keys[key] = keys[alias]
 
     # -- Own-file serialization ----------------------------------------
 
@@ -568,6 +741,8 @@ class MutationCoordinator:
         condition — did the tool actually execute and succeed for
         write/edit — is the caller's to enforce by not passing such
         mutations at all (the pipeline sees the tool result; we don't).
+        Stamp the ledger row with the publisher and a fresh claim ID.
+        Forks copy that identity unchanged, even through older snapshots.
         Over-publishing falsely poisons peers' rollbacks via contested
         marks, while under-publishing only costs missed demotions.
         """
@@ -582,32 +757,68 @@ class MutationCoordinator:
             for m in eligible:
                 t0 = m.t_start if m.t_start is not None else m.timestamp
                 t1 = m.t_end if m.t_end is not None else self._now()
+                claim_id = uuid.uuid4().hex
                 claim = MutationClaim(
+                    claim_id=claim_id,
                     path=m.path,
-                    key=canonical_key(m.path),
+                    key=_claim_key(m.path),
                     after_hash=m.after_hash,
                     after_exists=m.after_hash is not None or m.after_skip is not None,
                     t0=t0,
                     t1=t1,
                     source=m.source.value,
                     old_path=m.old_path,
-                    old_key=canonical_key(m.old_path) if m.old_path else None,
+                    old_key=_claim_key(m.old_path) if m.old_path else None,
                 )
-                # A same-tree MOVE or mirrored registry still represents one
-                # publication. Append only once to each physical registry.
-                paths = (m.path, m.old_path) if m.old_path else (m.path,)
-                repo_keys = self._repo_keys_for_paths(paths, fallback_root)
-                published += len(set(repo_keys.values()))
-                for repo_key in sorted(repo_keys):
-                    state = self._state_for(repo_key)
-                    state.claims.append(claim)
-                    if len(state.claims) > self._max_claims:
-                        # Bounded by count, not age — FIFO.
-                        del state.claims[: len(state.claims) - self._max_claims]
-                    touched.add(repo_key)
+                if count := self._append_claim(claim, touched, fallback_root):
+                    m.published_claim = f"{self._session_id}:{claim_id}"
+                    published += count
             for repo_key in touched:
                 self._write_state(repo_key)
         return published
+
+    def publish_restores(
+        self, plan: RollbackPlan, results: list[RestoreResult], *, started: float, fallback_root: str | None = None
+    ) -> set[str]:
+        """Publish actual disk changes and return their identities for future forks."""
+        changed = {row.path for row in results if row.changed}
+        if not self._enabled or not changed:
+            return set()
+        finished = self._now()
+        published: set[str] = set()
+        with self._lock:
+            touched: set[str] = set()
+            for path, snapshot in plan.entries:
+                if path not in changed:
+                    continue
+                claim = MutationClaim(
+                    claim_id=uuid.uuid4().hex,
+                    path=path,
+                    key=_claim_key(path),
+                    after_hash=snapshot.content_hash,
+                    after_exists=snapshot.existed,
+                    t0=started,
+                    t1=finished,
+                    source="rollback",
+                )
+                if self._append_claim(claim, touched, fallback_root):
+                    published.add(f"{self._session_id}:{claim.claim_id}")
+            for repo_key in touched:
+                self._write_state(repo_key)
+        return published
+
+    def _append_claim(self, claim: MutationClaim, touched: set[str], fallback_root: str | None) -> int:
+        paths = (claim.path, claim.old_path) if claim.old_path else (claim.path,)
+        repo_keys = self._repo_keys_for_paths(paths, fallback_root)
+        for repo_key in sorted(repo_keys):
+            state = self._state_for(repo_key)
+            state.claims.append(claim)
+            if len(state.claims) > self._max_claims:
+                # Bounded by count, not age — FIFO.
+                del state.claims[: len(state.claims) - self._max_claims]
+            touched.add(repo_key)
+        # A same-tree MOVE or mirrored registry still represents one publication.
+        return len(set(repo_keys.values()))
 
     @staticmethod
     def _claim_eligible(m: FileMutation) -> bool:
@@ -618,13 +829,7 @@ class MutationCoordinator:
         proves nothing and publishes nothing.  ``ASSUMED`` inferences
         are never published.
         """
-        return m.provenance is MutationProvenance.PROVEN and MutationCoordinator._has_net_change(m)
-
-    @staticmethod
-    def _has_net_change(m: FileMutation) -> bool:
-        before_exists = m.before_hash is not None or m.before_skip is not None
-        after_exists = m.after_hash is not None or m.after_skip is not None
-        return m.before_hash != m.after_hash or before_exists != after_exists
+        return m.provenance is MutationProvenance.PROVEN and _has_net_change(m)
 
     def close(self) -> None:
         """Stamp ``closed_at`` on every tree file this session wrote.
@@ -675,7 +880,7 @@ class MutationCoordinator:
         for name in names:
             try:
                 payload = (self._tree_dir(repo_key) / name).read_text(encoding="utf-8")
-            except OSError:
+            except OSError, UnicodeError:
                 continue
             peer = parse_registry_payload(payload)
             if peer is not None and peer.session_id != self._session_id:
@@ -714,25 +919,39 @@ class MutationCoordinator:
 
         # Collect the candidate rows and their trees under the tracker
         # lock; read peer files outside it; apply matches under it again.
-        def _collect(log: MutationLog) -> tuple[tuple, list[str]]:
+        def _collect(log: MutationLog) -> tuple[tuple, list[str], dict[str, _ClaimDetails], frozenset[str]]:
             paths: list[str] = []
+            published: dict[str, _ClaimDetails] = {}
+            own_prefix = f"{self._session_id}:"
             for turn in log.periods:
                 for m in turn.mutations:
                     if m.provenance is MutationProvenance.FOREIGN:
                         continue
                     if m.t_start is None or m.t_end is None:
                         continue  # legacy row — no interval, never matches
+                    if m.published_claim and not m.published_claim.startswith(own_prefix) and self._claim_eligible(m):
+                        published[m.published_claim] = (
+                            m.path,
+                            m.old_path,
+                            m.t_start,
+                            m.t_end,
+                            m.source.value,
+                            m.after_hash,
+                            m.after_hash is not None or m.after_skip is not None,
+                        )
                     paths.append(m.path)
                     if m.old_path:
                         paths.append(m.old_path)
-            return self._local_log_signature(log), paths
+            return self._local_log_signature(log), paths, published, frozenset(log.reverted_claims)
 
-        local_sig, paths = tracker.with_locked_log(_collect)
+        local_sig, paths, published, reverted = tracker.with_locked_log(_collect)
         if not paths:
             return False
 
         with self._lock:
             repo_keys = self._repo_keys_for_paths(paths, fallback_root)
+            if force:
+                self._include_legacy_trees(repo_keys)
             peer_sigs = {k: self._peer_dir_signature(k) for k in repo_keys}
             if (
                 not force
@@ -742,7 +961,7 @@ class MutationCoordinator:
                 return False
 
         peers = (peer for key in repo_keys for peer in self._read_peers(key))
-        claims_by_path = _claims_by_path(peers, paths)
+        claims_by_path = _claims_by_path(peers, paths, published=published, reverted=reverted, protect_missing=True)
         changed = False
         if claims_by_path:
 
@@ -771,6 +990,9 @@ class MutationCoordinator:
                                 # our row's content.  Fall to contested.
                                 and claim.old_path is None
                                 and self._content_identity(m, claim)
+                                # A possible alias of a deleted entry warrants
+                                # a conflict, never transfer of ownership.
+                                and (m.path == claim.path or same_directory_entry(m.path, claim.path))
                             ):
                                 # Foreign by policy: identity proves the peer
                                 # wrote these bytes; preferring under-claiming
@@ -848,43 +1070,22 @@ class MutationCoordinator:
           :class:`RollbackWarning` — covering the one case attribution
           cannot: writes on disk whose claims don't exist yet.
         """
-        if not self._enabled or (not plan.entries and not plan.exclusions):
+        if not self._enabled:
+            return guard_inherited_files(tracker, plan, self._session_id)
+        if not plan.entries and not plan.exclusions:
             return plan
 
-        # Last local write end per plan path (from the log, under lock).
         entry_paths = [path for path, _snap in plan.entries]
-        wanted = set(entry_paths)
-
-        def _last_writes(log: MutationLog) -> dict[str, float]:
-            last: dict[str, float] = {}
-            for turn in log.periods:
-                for m in turn.mutations:
-                    # Superseding a peer requires evidence of a change. An
-                    # interrupted call or two skipped endpoints may still
-                    # need rollback, but cannot establish a newer write.
-                    if m.provenance is MutationProvenance.FOREIGN:
-                        continue
-                    # An open interval can end up observing the peer's bytes.
-                    # Keep the timestamp fallback only for legacy rows.
-                    if m.t_start is not None and m.t_end is None:
-                        continue
-                    if m.old_path is None and not self._has_net_change(m):
-                        continue
-                    end = m.t_end if m.t_end is not None else m.timestamp
-                    for raw in (m.path, m.old_path) if m.old_path else (m.path,):
-                        p = plan.path_for(raw)
-                        if p in wanted and end > last.get(p, float("-inf")):
-                            last[p] = end
-            return last
-
-        last_write = tracker.with_locked_log(_last_writes)
-
+        last_write, guards, reverted = tracker.with_locked_log(
+            lambda log: _rollback_history(log, plan, self._session_id)
+        )
         reference_paths = [*entry_paths, *plan.aliases, *(path for path, _ in plan.exclusions), *(scope_paths or [])]
         with self._lock:
             repo_keys = self._repo_keys_for_paths(reference_paths, fallback_root)
+            self._include_legacy_trees(repo_keys)
         peers = [peer for repo_key in repo_keys for peer in self._read_peers(repo_key)]
 
-        claims_by_path = _claims_by_path(peers, [*entry_paths, *plan.aliases])
+        claims_by_path = _claims_by_path(peers, [*entry_paths, *plan.aliases], reverted=reverted, protect_missing=True)
         for alias, path in plan.aliases.items():
             if alias in claims_by_path:
                 claims_by_path.setdefault(path, []).extend(claims_by_path[alias])
@@ -896,11 +1097,12 @@ class MutationCoordinator:
             threshold = last_write.get(path, float("-inf"))
             if any(c.t0 > threshold for c in claims):
                 added_exclusions.append((path, RollbackExclusionReason.PEER_MODIFIED_SINCE))
+                guards.pop(path, None)
             else:
                 kept.append((path, snap))
 
         warnings = list(plan.warnings)
-        our_scope = [_scope_key(p) for p in reference_paths]
+        our_scope = [_physical_path(p) for p in reference_paths]
         warned_sessions: set[str] = set()
         for peer in peers:
             if not peer.is_active or peer.session_id in warned_sessions:
@@ -919,23 +1121,25 @@ class MutationCoordinator:
                     )
                     break
 
-        if not added_exclusions and len(warnings) == len(plan.warnings):
+        if not guards and not added_exclusions and len(warnings) == len(plan.warnings):
             return plan
         return replace(
             plan,
             entries=kept,
+            endpoints=plan.endpoints | guards,
             exclusions=sorted([*plan.exclusions, *added_exclusions], key=lambda item: item[0]),
             warnings=warnings,
         ).exclude_blocked_moves()
 
     @staticmethod
-    def _scopes_overlap(peer_scope: list[str], our_scope_keys: list[str]) -> bool:
-        """Ancestor-or-equal containment in either direction, canonically."""
+    def _scopes_overlap(peer_scope: list[str], our_scope: list[str]) -> bool:
+        """Compare the ancestor at the same depth, verifying spelling collisions on disk."""
         for raw in peer_scope:
-            p = _scope_key(raw)
-            for q in our_scope_keys:
-                if p == q:
-                    return True
-                if q.startswith(p.rstrip(os.sep) + os.sep) or p.startswith(q.rstrip(os.sep) + os.sep):
+            peer = _physical_path(raw)
+            for local in our_scope:
+                left, right = Path(peer).parts, Path(local).parts
+                depth = min(len(left), len(right))
+                a, b = os.path.join(*left[:depth]), os.path.join(*right[:depth])
+                if a == b or (spelling_key(a) == spelling_key(b) and same_directory_entry(a, b, protect_missing=True)):
                     return True
         return False

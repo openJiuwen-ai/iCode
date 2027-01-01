@@ -18,7 +18,7 @@ from .memory import MemorySource, retired_notice
 from .skills import SkillsSource
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from chrys.kernel import Message
 
@@ -119,6 +119,30 @@ def append_reminders(properties: dict[str, Any], items: Sequence[ReminderItem]) 
             properties[HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY] = remaining
         else:
             properties.pop(HistoryMarkerKind.PENDING_HOOK_NOTICES_KEY)
+
+
+def record_prepared_reminders(properties: dict[str, Any], items: Sequence[ReminderItem]) -> Callable[[], None] | None:
+    """Defer the switch until the first response, keeping its place in wire order.
+
+    A rejected prompt can be retried by another agent. Its unconfirmed tool
+    list must not become part of the prompt's replayable history.
+    """
+    index = next((i for i, item in enumerate(items) if item.kind == "switch"), None)
+    if index is None:
+        append_reminders(properties, items)
+        return None
+
+    key = HistoryMarkerKind.SYSTEM_REMINDERS_KEY
+    previous = properties.get(key)
+    position = (len(previous) if isinstance(previous, list) else 0) + index
+    append_reminders(properties, [*items[:index], *items[index + 1 :]])
+
+    def confirm() -> None:
+        records = list(properties[key])
+        records.insert(position, items[index].to_record())
+        properties[key] = records
+
+    return confirm
 
 
 def find_user_message(messages: Sequence[Message]) -> tuple[Message | None, int]:

@@ -1843,6 +1843,34 @@ async def test_rollback_progress_unexpected_failure_reports_before_dismissing(mo
         assert notices == [("Discard failed: unexpected [failure]", "error", False)]
 
 
+@pytest.mark.parametrize("source", [MutationSource.WRITE_FILE, MutationSource.SHELL])
+async def test_cancelled_edits_confirm_without_authorizing_any_file_writes(
+    tmp_path: Path, source: MutationSource
+) -> None:
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    path = tmp_path / "note"
+    path.write_bytes(b"original")
+    for turn, content in enumerate((b"one", b"two", b"one"), 1):
+        tracker.start_turn(turn)
+        if source is MutationSource.SHELL:
+            tracker.pre_snapshot([str(path)])
+            path.write_bytes(content)
+            tracker.record(str(path), MutationOp.MODIFY, source, str(turn))
+        else:
+            row = tracker.record(str(path), MutationOp.MODIFY, source, str(turn))
+            assert row is not None
+            path.write_bytes(content)
+            tracker.record_after(row, settled=True)
+    modal = _mk_modal(tracker, tmp_path)
+    host = _ModalHostApp(modal)
+    async with host.run_test() as pilot:
+        await _wait_for_content_ready(modal, pilot)
+        assert not modal.query_one("#revert-checkbox", Checkbox).display
+        await click_when_settled(pilot, "#btn-rollback")
+        await wait_for(lambda: host.dismiss_result != "<unset>", pilot=pilot)
+        assert host.dismiss_result == (1, True, [])
+
+
 async def test_missing_backup_preview_explicitly_discards_only_conversation(tmp_path: Path) -> None:
     tracker = _make_tracker_with_two_changes(tmp_path)
     for blob in (tmp_path / "mutations").iterdir():

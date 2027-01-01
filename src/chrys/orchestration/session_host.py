@@ -84,6 +84,7 @@ from chrys.foundation.events.types import (
 from chrys.foundation.events.workflow import WORKFLOW_RUN_EVENTS
 from chrys.foundation.i18n import DisplayBlock, DisplaySequence, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
+from chrys.foundation.models.invocations import UnsentSubagentReports
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workflow_session import (
     WorkflowDraft,
@@ -294,6 +295,7 @@ class HeadlessRunResult:
     text: str
     session_id: str
     events: list[Event] = field(default_factory=list)
+    unsent_subagent_reports: UnsentSubagentReports | None = None
 
 
 class HeadlessRunError(RuntimeError):
@@ -743,7 +745,7 @@ class ChrysSessionHost:
                 if isinstance(item, Event):
                     yield item
                 elif raise_for_outcome:
-                    self._final_text(item)
+                    self._require_end_turn(item)
 
     def _bind_retry_owner(self, request: UserRetry) -> None:
         lease = self._engine.turns.turn_state.lease
@@ -924,7 +926,13 @@ class ChrysSessionHost:
             outcome = await self.turns.prompt(
                 message, on_event=observe if on_event is not None or keep_events else None
             )
-            return HeadlessRunResult(text=self._final_text(outcome), session_id=self.session_id or "", events=events)
+            completed = self._require_end_turn(outcome)
+            return HeadlessRunResult(
+                text=completed.final_text,
+                session_id=self.session_id or "",
+                events=events,
+                unsent_subagent_reports=completed.unsent_subagent_reports,
+            )
 
         if timeout is None:
             return await _run()
@@ -1342,13 +1350,14 @@ class ChrysSessionHost:
             restore_session_id is not None and event.session_id == restore_session_id
         )
 
-    def _final_text(self, outcome: TurnOutcome) -> str:
+    @staticmethod
+    def _require_end_turn(outcome: TurnOutcome) -> EndTurn:
         if isinstance(outcome, Errored | Refused):
             raise HeadlessRunError(outcome.error)
         if isinstance(outcome, Cancelled):
             error_message = outcome.reason or "Agent run was cancelled."
             raise RuntimeError(error_message)
-        return outcome.final_text
+        return outcome
 
     def _resolve_run_outcome(
         self,
@@ -1380,7 +1389,7 @@ class ChrysSessionHost:
         if error is not None:
             return Errored(error=error)
         if final is not None:
-            return EndTurn(final_text=final.text)
+            return EndTurn(final_text=final.text, unsent_subagent_reports=final.unsent_subagent_reports)
         # Attachment checks can refuse admission with a warning. Only the
         # receipt identifies it as this input's refusal, not a run diagnostic.
         if receipt is not None and isinstance(receipt.refusal, Warning):

@@ -10,8 +10,10 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict
 
+from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.plugins import MANAGED_PLUGIN_BINDINGS_KEY
 from chrys.foundation.recovery import RecoveryPersistOutcome
+from chrys.foundation.trajectory.metadata import read_analytics_item_id
 from chrys.service.agent_middleware.system_reminder import SERVICE_CATALOGS_KEY
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
 from chrys.service.session import checkpoint as session_checkpoint
@@ -152,7 +154,14 @@ class SessionWriter:
             ),
         )
 
-    def _record_plugin_bindings(self, state: dict[str, Any]) -> None:
+    def _record_build_state(self, loaded: LoadedAgent) -> None:
+        state = loaded.bindings.backend.history_state
+        # Only the latest switch can be pending. A rejected request may
+        # already have added messages without ever carrying the handoff.
+        if switches := state.get("agent_profile_switches"):
+            switches[-1]["pending"] = (
+                loaded.reminder_middleware.sources.profile_switch.snapshot_pending_switch() is not None
+            )
         # Historical influence survives disable. Only the last build needs a readable catalog on restore.
         if self._current.has_plugin_bindings():
             state[MANAGED_PLUGIN_BINDINGS_KEY] = True
@@ -171,7 +180,7 @@ class SessionWriter:
         await self.flush()
         if self._current.loaded is None or self._session.suppress_save:
             return False
-        self._record_plugin_bindings(self._current.loaded.bindings.backend.history_state)
+        self._record_build_state(self._current.loaded)
         # Serialize mutation tracker into session state
         if self._session.mutation_tracker is not None:
             self._current.loaded.bindings.backend.history_state["chrys_mutations"] = (
@@ -281,7 +290,7 @@ class SessionWriter:
         # between recovers the input without one: the retry rebuilds the turn's
         # reminders (one prompt-cache miss at the tail), while an injection's
         # hook reminders, which lived only in the lost process, are not re-sent.
-        self._record_plugin_bindings(self._current.loaded.bindings.backend.history_state)
+        self._record_build_state(self._current.loaded)
         snapshot = session_checkpoint.build_recovery_state(
             self._current.loaded.bindings.backend.history_state,
             self._current.loaded.loop_recorder,
@@ -297,12 +306,22 @@ class SessionWriter:
             compaction=_capture_compaction(self._current.loaded),
             todos=self._session.todo_tracker.serialize() if self._session.todo_tracker is not None else None,
         )
-        if snapshot is not None:
-            # An empty-input poll can confirm a rolled-back request before
-            # the next tool checkpoint. Finalization still needs the same records.
-            self._current.loaded.reminder_middleware.reapply_confirmed_deliveries(
-                snapshot.get("messages", []), snapshot=True
-            )
+        if snapshot is None:
+            return None
+        # An empty-input poll can confirm a rolled-back request before
+        # the next tool checkpoint. Finalization still needs the same records.
+        middleware = self._current.loaded.reminder_middleware
+        messages = snapshot.get("messages", [])
+        middleware.reapply_confirmed_deliveries(messages, snapshot=True)
+        # The first response confirms the handoff before the runner labels
+        # history. Label the same input or retained tool in this copy.
+        switched_to = middleware.sources.profile_switch.consumed_switch_to
+        item_id = current_input.profile_switch_item_id
+        if switched_to and item_id:
+            for message in reversed(messages):
+                if read_analytics_item_id(message.additional_properties) == item_id:
+                    message.additional_properties[HistoryMarkerKind.PROFILE_SWITCH_TO_KEY] = switched_to
+                    break
         return snapshot
 
     async def persist_now(self) -> bool:

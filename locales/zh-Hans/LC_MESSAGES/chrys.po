@@ -12945,6 +12945,12 @@ msgstr "连接已断开。消息不会重发。按 Ctrl+Q 退出。"
 msgid "tui.remote.hint"
 msgstr "输入消息或 /help · Ctrl+C 取消 · Ctrl+Q 退出"
 
+#. English: The outcome of the last saved turn is unknown.
+#. chrys-meta={"fingerprint":"f14a631dde2ecc50391afa8b1f194c329065a7b913990c992acbc7af2e14e197","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.replay_unknown"
+msgstr "无法确认上次保存的对话轮次是否正常结束。"
+
 #. English: Remote
 #. chrys-meta={"fingerprint":"1b171394061a7b54933fd33705362132c426e5cef072d5c13365ba6d8abfb03a","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/remote.py

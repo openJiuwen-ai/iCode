@@ -450,6 +450,94 @@ async def test_slow_reader_keeps_the_saved_turn_across_session_changes(monkeypat
         await host.shutdown()
 
 
+@pytest.mark.parametrize("failed", [False, True], ids=["answer", "error"])
+@pytest.mark.parametrize("reported", [True, False], ids=["usage", "no-usage"])
+@pytest.mark.parametrize("close_error", [False, True])
+async def test_recall_usage_joins_session_once_without_replacing_main_context(
+    monkeypatch, tmp_path, failed, reported, close_error
+):
+    from unittest.mock import AsyncMock
+
+    from chrys.foundation.errors import ProviderResponseError
+    from chrys.foundation.events.types import UsageUpdate
+    from chrys.kernel import UsageDetails
+    from chrys.sdk import EndTurn
+    from chrys.service.llm import clients
+
+    main_usage = UsageDetails(input_token_count=1000, output_token_count=50, total_token_count=1050)
+    main = MockChatClient(
+        responses=[
+            MockResponse(text="Recorded", usage_details=main_usage),
+            MockResponse(
+                tool_calls=[("compress_context", "fold", {"marker_id": "turn_1", "summary": "Order"})],
+                usage_details=main_usage,
+            ),
+            MockResponse(text="Archived", usage_details=main_usage),
+            MockResponse(
+                tool_calls=[("recall_context", "recall", {"turn": 1, "question": "Which order?"})],
+                usage_details=main_usage,
+            ),
+            MockResponse(text="Done", usage_details=main_usage),
+        ]
+    )
+    _patch_runtime(monkeypatch, [main], [])
+    # Cache reads are part of the input. A provider can omit the separate total.
+    usage = (
+        UsageDetails(input_token_count=2100, output_token_count=25, cache_read_input_token_count=700)
+        if reported
+        else None
+    )
+    recall = ErrorMockChatClient(
+        [
+            ProviderResponseError("failed", "Recall failed", retryable=False, usage_details=usage)
+            if failed
+            else MockResponse(text="Order 123", usage_details=usage)
+        ]
+    )
+    if close_error:
+        monkeypatch.setattr(recall, "aclose", AsyncMock(side_effect=OSError("close failed")))
+    monkeypatch.setattr(clients, "create_client", create_autospec(clients.create_client, return_value=recall))
+    profile = _make_profile(approval_default="skip")
+    profile.compaction.enabled = True
+    settings, models = _make_settings_and_models()
+    host = ChrysSessionHost(
+        profile_name=profile.name,
+        settings=settings,
+        agent_registry=_make_agent_registry(profile),
+        model_registry=models,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+    )
+    events: list[Event] = []
+
+    async def observe(event: Event) -> None:
+        events.append(event)
+
+    try:
+        for prompt in ("Record order 123", "Archive it", "Which order?"):
+            assert isinstance(await host.turns.prompt(prompt, on_event=observe), EndTurn)
+    finally:
+        await host.shutdown()
+
+    assert recall.call_count == 1
+    (result,) = [
+        e.result for e in events if isinstance(e, InvocationToolCallResult) and e.tool_name == "recall_context"
+    ]
+    if failed or close_error:
+        assert result.startswith("Error:")
+    else:
+        assert result == "Order 123"
+    updates = [e for e in events if isinstance(e, UsageUpdate)]
+    # Three main calls before this turn, then the recall between two more main calls.
+    expected = [1050, 2100, 3150, 4200]
+    expected.extend([6325, 7375] if reported else [5250])
+    assert [e.total_session_tokens for e in updates] == expected
+    assert all((e.input_tokens, e.output_tokens, e.total_tokens) == (1000, 50, 1050) for e in updates)
+    final = updates[-1]
+    assert final.total_session_input_tokens == (7100 if reported else 5000)
+    assert final.total_session_output_tokens == (275 if reported else 250)
+    assert final.total_session_cache_hit_tokens == (700 if reported else None)
+
+
 async def test_first_retry_stream_uses_the_requested_restore_session(monkeypatch, tmp_path):
     first = ErrorMockChatClient([FrameworkBoom("retry this")])
     restored = MockChatClient(responses=[MockResponse(text="retried")])

@@ -24,33 +24,24 @@ session. The terminal sends text only. Pasting a local path sends its name,
 without uploading the file. To try two processes on the same machine, use
 `icode remote -C "$PWD" -- icode acp`.
 
-Press Enter to send. Further typing stays in the next draft. Shift+Enter adds
-a line break, including before the input to `/workflow ID` or `/retry`.
-When idle, Ctrl+C copies selected text. During a turn or workflow, Ctrl+C
-cancels it, including while an approval or question is open. If you cancel
-before a turn starts or a retry resumes, or if iCode rejects your input,
-the message or retry note stays out of the conversation. It returns to the
-editor unless you've started a new draft. `/retry` still targets the
-previous interrupted or failed turn. Press Ctrl+Q to exit.
+Press **Enter** to send or **Shift+Enter** for a new line. **Ctrl+C** cancels the current task or copies selected text while idle. Press **Ctrl+Q** to exit.
+
+If the host rejects a message or retry note, it returns to the editor only if the field is empty.
 
 Type `/help` for supported commands. Leading spaces are ignored when checking
 commands. Unknown commands stay local. Use `//` at the start of a message
 to send a literal slash.
 
 - `/approval` lists modes. `/approval manual` changes this session only.
-- `/retry` resumes an interrupted or failed turn, optionally with a note. If the note references an image, the host rejects it without resuming the turn. Remove the image reference and retry.
+- `/retry` resumes the last interrupted or failed chat turn. You can add a text note without image references.
 - `/workflows` lists workflows. `/workflow ID [input]` runs a built-in or a
   workflow already confirmed on the host.
 
 A completed subagent card marked as not included in the reply means the main model did not receive that report.
 
-While restoring history, the terminal pauses reading when its display buffer
-fills. During a live turn, a full buffer causes the terminal to disconnect
-to avoid showing an incomplete result as final.
-If disconnected, check the result on the host before repeating any action.
-Nothing is resent automatically. To restore a session, insert `-s FULL_UUID`
-before `--`, using the ID shown in the status line. File attachments, profile
-editing and rollback are available in the local TUI only.
+Messages are not resent automatically after a disconnect. To resume, add `-s FULL_UUID` before `--` using the session ID in the status line. If the last task’s status is unknown, check the result on the host before trying again.
+
+File attachments, profile editing and rollback are available in the local TUI only.
 
 ## Connect to iCode
 
@@ -98,7 +89,8 @@ Append any of these options after `acp`:
 - **Streaming and retries**: Replies and readable main-agent reasoning stream in real time (subagent reasoning is omitted). If a reply fails partway, partial text stays visible, and retrying continues or regenerates while keeping completed tool calls. Canceling from the client interrupts the active task.
 - **Errors and subagents**: Failures report the underlying cause (for example, `Error code: 402 - Insufficient Balance`) along with error category and retry hints. Subagent failures return to the main agent unless the client supports pausing for **Retry** / **Abort**.
 - **Image input**: With vision-capable models, prompts accept PNG, JPEG, GIF, or WebP images up to 32 MB each and about 35 MB total per prompt (other formats are rejected; exceeding the total limit breaks the connection). Images exceeding the configured size limit (256 KB by default) are automatically compressed before being sent to the model; see [Create a model profile](../configuration/models.md#create-a-model-profile).
-- **Session management**: When supported by the client, closed sessions can be restored in the same directory; deleting a session permanently removes iCode's local record.
+- **Session management**: If your client supports it, reopen the session in the same directory. Wait for history to load before continuing. Deleting a session permanently removes iCode’s local record.
+
 - **Questions and approvals**:
   - Agent questions require client support for the `_chrys/request_input` extension request (exposed as `chrys/request_input` in SDKs that auto-prefix underscores), bounded by `--ask-user-timeout`.
   - Approval requests wait indefinitely by default; to auto-decline unanswered requests, configure a [human approval timeout](../configuration/approval.md#set-the-human-approval-timeout).

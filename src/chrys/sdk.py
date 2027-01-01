@@ -56,6 +56,7 @@ from chrys.foundation.events.types import (
     WorkflowRunRequest,
     WorkspaceChange,
 )
+from chrys.foundation.models.invocations import UnsentSubagentReports
 from chrys.foundation.models.workspace_operations import WorkspaceOperation
 from chrys.orchestration.rollback_picker import RollbackChanged, RollbackPicker, RollbackReadState
 from chrys.orchestration.session_defaults import SessionDefaults, SettingSnapshot
@@ -238,6 +239,7 @@ class EndTurn:
 
     kind: Literal["end_turn"] = "end_turn"
     final_text: str = ""
+    unsent_subagent_reports: UnsentSubagentReports | None = None
 
 
 @dataclass(frozen=True)

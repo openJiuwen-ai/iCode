@@ -121,7 +121,7 @@ class SessionUsagePublisher:
         usage_source_id: str = "",
         max_context_tokens: int | None = None,
     ) -> None:
-        """Callback from Phase-4 LAST_WORDS generators — fold side-call spend into session totals.
+        """Fold context recall and Phase-4 LAST_WORDS spend into session totals.
 
         Side-call responses are consumed inside the client and never reach the
         middleware chain, so their provider-reported usage is fed here directly

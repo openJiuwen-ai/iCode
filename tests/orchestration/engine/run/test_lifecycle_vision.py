@@ -345,20 +345,17 @@ class _MutableHistory(_History):
         self.messages = messages
         self.state = {"messages": self.messages, "turn_counter": 1}
 
+        self.manager = SessionHistoryManager()
+        self.manager.bind(self.state)
+
     def has_trailing_error_markers(self) -> bool:
-        for message in reversed(self.messages):
-            chrys_kind = message.additional_properties.get(HistoryMarkerKind.KEY)
-            if chrys_kind == HistoryMarkerKind.TURN:
-                continue
-            return chrys_kind in HistoryMarkerKind.STATUS_MARKERS
-        return False
+        return self.manager.has_trailing_error_markers()
+
+    def fresh_turn_replay_prefix(self, *, other_records_present: bool = False) -> list[Message]:
+        return self.manager.fresh_turn_replay_prefix(other_records_present=other_records_present)
 
     def prepare_fresh_turn(self, *, other_records_present: bool = False) -> FreshTurnCleanup:
-        manager = SessionHistoryManager()
-        manager.bind(self.state)
-        removed = manager.prepare_fresh_turn(other_records_present=other_records_present)
-        self.messages = manager.messages
-        return removed
+        return self.manager.prepare_fresh_turn(other_records_present=other_records_present)
 
     def ensure_user_message(self, *_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("ensure_user_message should not be called")
@@ -704,6 +701,7 @@ async def test_run_and_save_text_only_rejects_existing_image_history(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     host = _Host(tmp_path, monkeypatch=monkeypatch, vision=False)
+    host._history = _MutableHistory([])
     host._history.messages.append(
         Message(
             "user",

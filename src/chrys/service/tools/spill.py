@@ -32,6 +32,7 @@ from chrys.foundation.tool_result_metadata import (
     record_payload_truncation,
     result_text_exit_code,
     result_text_without_exit_code,
+    tool_output_flags,
     tool_payload_observation,
 )
 from chrys.kernel.tools import SyncToolCancelledAfterCompletion
@@ -59,6 +60,9 @@ class SpillInfo:
 
 def discard_spill(info: SpillInfo) -> None:
     """Best-effort cleanup when a defensive truncation path loses its notice."""
+    flags = tool_output_flags.get()
+    if flags is not None and flags.spill_name == info.path.name:
+        flags.spill_name = None
     if info.path.exists() and not secure_unlink_owner_verified(info.path):
         logger.warning("Failed to discard unreferenced tool-output spill %s", info.path)
 
@@ -97,7 +101,12 @@ def format_spill_notice(path: Path, text: str, *, kept_only: bool = False) -> st
     )
 
 
-_SPILL_NOTICE_PATTERN = re.compile(r"\[(?:Full|Kept) output saved to: (?P<path>[^\n]+)\n[^\n\]]*\]")
+# Match format_spill_notice exactly. In particular, a path printed in the
+# retained head or tail of the same result must stay byte-for-byte intact.
+SPILL_NOTICE_PATTERN = re.compile(
+    r"(?m)^\[(?:Full|Kept) output saved to: (?P<path>[^\n]+)\n"
+    r"(?P<lines>[0-9]+) lines, ~(?P<tokens>[0-9]+) tokens\. Use read_file or shell tools to inspect it\.\]"
+)
 
 
 def split_spill_notice(text: str) -> tuple[str, str | None]:
@@ -106,7 +115,7 @@ def split_spill_notice(text: str) -> tuple[str, str | None]:
     Inverse of :func:`format_spill_notice`, for callers that shorten a result
     further and must keep the pointer to the full output.
     """
-    matches = list(_SPILL_NOTICE_PATTERN.finditer(text))
+    matches = list(SPILL_NOTICE_PATTERN.finditer(text))
     if not matches:
         return text, None
     match = matches[-1]

@@ -24,7 +24,7 @@ from chrys.foundation.models.hook_confirmations import (
     RefusedInput,
 )
 from chrys.foundation.models.hook_executions import HookExecutionView
-from chrys.foundation.models.invocations import ContentChannel, ContentStatus, InvocationOrigin
+from chrys.foundation.models.invocations import ContentChannel, ContentStatus, InvocationOrigin, UnsentSubagentReports
 from chrys.foundation.models.plugins import ManagedComponentPin
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.side_questions import SideQuestionEntry
@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from chrys.foundation.models.workspace_operations import WorkspaceDefinitionEdit
     from chrys.service.mutations.types import RestoreResult
     from chrys.service.state.store import SessionReplay
+    from chrys.service.tools.approval_targets import OverwriteSource
     from chrys.service.workspaces.registry import RegistrySnapshot
 
 AGENT_LOAD_PHASE_MODEL = "model"
@@ -392,6 +393,9 @@ class ApprovalResponse(Event):
     outcome: Literal["user", "judge", "timeout", "cancelled", "error"] = "user"
     """Existing direct replies are user choices. Adapters must tag unanswered requests."""
 
+    previewed_overwrite: OverwriteSource | None = field(default=None, repr=False)
+    """Version shown in a local whole-file preview. Other callers leave the original check in force."""
+
 
 @dataclass
 class ApprovalCancelled(Event):
@@ -718,6 +722,7 @@ class InvocationMessage(InvocationEvent):
     structured_output_completed: bool = False
     segment_id: str | None = None
     """The last readable answer segment in the accepted snapshot, if it was projected."""
+    unsent_subagent_reports: UnsentSubagentReports | None = None
 
 
 @dataclass

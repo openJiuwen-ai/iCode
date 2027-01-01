@@ -16,6 +16,16 @@ type ContentStatus = Literal["completed", "failed", "interrupted"]
 
 
 @dataclass(frozen=True, slots=True)
+class UnsentSubagentReports:
+    """The parent's finish reason and child outcomes for reports left out of its requests."""
+
+    finish_reason: str | None
+    completed: int
+    failed: int
+    cancelled: int
+
+
+@dataclass(frozen=True, slots=True)
 class InvocationOrigin:
     """A logical caller operation, including its explicitly bound ancestry."""
 

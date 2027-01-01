@@ -448,7 +448,10 @@ class ManagedSession:
     # acquire this lock before shutdown so a host cannot be torn down while a
     # prompt is still draining its terminal events.
     prompt_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    # Turns admitted or waiting for the lock above. The lock alone cannot tell
+    # Close may retire a slow load without waiting for its client. Keep the
+    # per-host replay fence independent from the locks needed for shutdown.
+    _load_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
+    # Turns admitted or waiting for prompt_lock. The lock alone cannot tell
     # the two apart from the outside: ``locked()`` reads False between a release
     # and the next waiter's acquisition, and again while a waiter is queued, so
     # a turn admitted exclusively has to be counted, not inferred.
@@ -514,6 +517,16 @@ class ManagedSession:
             session_id is not None and session_id == self.host.active_workflow_session_id
         )
 
+    @contextlib.asynccontextmanager
+    async def replaying_history(self) -> AsyncGenerator[None]:
+        """Serialize loads and exclude history changes until the final update."""
+        async with self._load_lock:
+            # Rollback releases its reservation inside prompt_lock and keeps
+            # the latter through synchronization. Check both before sending.
+            if self.turns_reserved or self.prompt_lock.locked():
+                raise AcpSessionError("Session is busy. Wait for the current operation to finish and try again.")
+            yield
+
     def reserve_turn(self) -> bool:
         """Admit one turn under this session, refusing a second.
 
@@ -521,6 +534,10 @@ class ManagedSession:
         the reservation are one step, so no caller can act on a reading that
         another request invalidates before it acts.
         """
+        if self._load_lock.locked():
+            raise AcpSessionError(
+                "Session history replay is in progress. Wait for session/load to finish and try again."
+            )
         if self._turns_reserved:
             return False
         self._turns_reserved += 1
@@ -2333,7 +2350,9 @@ def _same_dir(left: str, right: str) -> bool:
     if not left or not right:
         return False
     try:
-        return Path(left).expanduser().resolve(strict=True) == Path(right).expanduser().resolve(strict=True)
+        # A strict resolve can retain the caller's spelling on a caseless volume.
+        # Require both paths to exist, including when both spellings are identical.
+        return Path(left).expanduser().samefile(Path(right).expanduser())
     except OSError:
         return False
 

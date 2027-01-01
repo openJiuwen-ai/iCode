@@ -406,7 +406,7 @@ async def test_catalog_no_longer_offered_is_withdrawn(monkeypatch: pytest.Monkey
 async def test_continuation_poll_adds_records_and_consumes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     """A poll's messages are ignored by the provider, so nothing counts as delivered."""
     middleware = _middleware(monkeypatch)
-    middleware.sources.profile_switch.set_profile_switch("Code", "QA")
+    middleware.sources.profile_switch.set_profile_switch("Code", "Code", "QA")
     opener = _user("first")
     middleware.prepare_turn()
 
@@ -431,7 +431,7 @@ async def test_profile_switch_before_a_retry_is_sent_and_then_consumed(monkeypat
 
     # The failed turn's agent is rebuilt for the new profile, pending switch included.
     rebuilt = _middleware(monkeypatch, hints=("turn again",))
-    rebuilt.sources.profile_switch.set_profile_switch("Code", "QA")
+    rebuilt.sources.profile_switch.set_profile_switch("Code", "Code", "QA")
     rebuilt.prepare_turn(preserve_turn_reminders=True)
     retry = await enrich_call(rebuilt, [opener])
 
@@ -458,7 +458,7 @@ async def test_switching_back_and_forth_across_retries_sends_every_switch(monkey
     to_code = "[Agent profile switched from 'QA' to 'Code']"
     for source, target in (("Code", "QA"), ("QA", "Code"), ("Code", "QA")):
         rebuilt = _middleware(monkeypatch)
-        rebuilt.sources.profile_switch.set_profile_switch(source, target)
+        rebuilt.sources.profile_switch.set_profile_switch(source, source, target)
         rebuilt.prepare_turn(preserve_turn_reminders=True)
         wire = await enrich_call(rebuilt, [opener])
         assert rebuilt.sources.profile_switch.consumed_switch_to == target

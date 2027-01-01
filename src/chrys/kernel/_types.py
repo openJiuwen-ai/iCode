@@ -62,6 +62,8 @@ from .exceptions import AdditionItemMismatch, ContentError
 from .identity import ContentList
 
 if TYPE_CHECKING:
+    from chrys.foundation.models.invocations import UnsentSubagentReports
+
     from .tools import FunctionTool as _OwnedFunctionTool
 else:
     _OwnedFunctionTool = object
@@ -892,6 +894,7 @@ class ChatResponse(SerializationMixin, Generic[ResponseModelT]):
         # propagated or restored. Private attributes are excluded from
         # serialization.
         self._chrys_service_state_invalidated = False
+        self._chrys_unsent_reports: UnsentSubagentReports | None = None
 
     def to_dict(self, *, exclude: set[str] | None = None, exclude_none: bool = True) -> dict[str, Any]:
         """Serialize, preserving an explicitly-unavailable latest usage.
@@ -1376,6 +1379,12 @@ class AgentResponse(SerializationMixin, Generic[ResponseModelT]):
         # (see ChatResponse.__init__); the agent's streaming post-hook reads it
         # to skip restoring a service session handle the loop invalidated.
         self._chrys_service_state_invalidated = False
+        self._chrys_unsent_reports: UnsentSubagentReports | None = None
+
+    @property
+    def unsent_subagent_reports(self) -> UnsentSubagentReports | None:
+        """Runtime-only delivery receipt for the completed tool loop."""
+        return self._chrys_unsent_reports
 
     @property
     def text(self) -> str:
@@ -1552,6 +1561,7 @@ def _build_agent_response_from_chat_response(
         raw_representation=response,
         additional_properties=response.additional_properties,
     )
+    agent_response._chrys_unsent_reports = response._chrys_unsent_reports
     if response._value_parsed:
         agent_response._value = response._value
         agent_response._value_parsed = True

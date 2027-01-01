@@ -1735,7 +1735,9 @@ async def test_submit_button_closes_prompt_history_and_discards_held_selection(
 
     async with app.run_test() as pilot:
         screen = app.main_screen
-        monkeypatch.setattr(screen._input_flow, "submit_user_text", lambda text, _draft=None: submitted.append(text))
+        monkeypatch.setattr(
+            screen._input_flow, "submit_user_text", lambda text, draft=None, *, retained=None: submitted.append(text)
+        )
         monkeypatch.setattr(screen._input_flow, "request_retry", lambda text, _draft=None: retried.append(text))
         input_bar = screen.query_one(InputBar)
         input_bar.retry_mode = retry

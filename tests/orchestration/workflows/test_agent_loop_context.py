@@ -282,8 +282,17 @@ async def test_loop_agent_preserves_context_across_skipped_middle_iteration(
     assert (t3.turn_index, t3.inherited_from_activation) == (1, "coder@iter#1")
 
 
+@pytest.mark.parametrize(
+    "recall_usage",
+    [
+        UsageDetails(input_token_count=40, output_token_count=10, total_token_count=50),
+        UsageDetails(input_token_count=40, output_token_count=10, cache_read_input_token_count=8),
+        UsageDetails(total_token_count=50),
+    ],
+    ids=["with_total", "without_total", "total_only"],
+)
 async def test_loop_agent_exposes_context_management_tools_and_recalls_folded_turns(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recall_usage: UsageDetails
 ) -> None:
     project = make_workdir(tmp_path)
     profile = make_profile(builtins=[])
@@ -325,7 +334,7 @@ async def test_loop_agent_exposes_context_management_tools_and_recalls_folded_tu
             assert "ALPHA-99" in messages[-1].text
             return ChatResponse(
                 messages=[Message("assistant", ["The secret token was ALPHA-99."])],
-                usage_details={"input_token_count": 40, "output_token_count": 10, "total_token_count": 50},
+                usage_details=recall_usage,
             )
 
     @asynccontextmanager
@@ -402,6 +411,8 @@ async def test_loop_agent_exposes_context_management_tools_and_recalls_folded_tu
     recall_usage_events = [event for event in usage_events if event.usage_source_id.endswith(":context_recall")]
     assert len(recall_usage_events) == 1
     assert recall_usage_events[0].total_tokens == 50
+    assert recall_usage_events[0].cache_hit_tokens == recall_usage.get("cache_read_input_token_count")
+    assert usage_events[-1].total_session_tokens == u4.usage_tokens
     assert not any(event.usage_source_id.endswith(":last_words") for event in usage_events)
 
 

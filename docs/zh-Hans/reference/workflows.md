@@ -246,7 +246,9 @@ agent(
 
 ##### 输入、输出与循环上下文续接
 
-智能体节点以传入的 `WorkflowValue.text` 作为用户输入，不会自动附带 `WorkflowValue.data`。输出为 `WorkflowValue(text=回复文本, data=None)`；若最终回复无正文，则按顺序拼接本次执行中输出的过程文本。连线不会在不同节点之间传递对话历史或工具调用记录。
+智能体节点以传入的 `WorkflowValue.text` 作为用户输入，不会自动附带 `WorkflowValue.data`。通常输出为 `WorkflowValue(text=回复文本, data=None)`。若最终回复无正文，则按顺序拼接本次执行中输出的过程文本。连线不会在不同节点之间传递对话历史或工具调用记录。
+
+如果主模型没收到全部子任务报告，工作流默认仍会继续。下游 Python 节点可以用 `(value.data or {}).get("unsent_subagent_reports")` 检查是否有遗漏，再决定是否继续。
 
 默认情况下（`context_mode="isolated"`），节点的每次执行（包括 `loop()` 中的每一轮迭代）都会开启全新独立上下文。在 `loop()` 循环体内的普通 iCode 智能体节点上显式设置 `context_mode="loop"` 后，该节点会在同一次循环内跨轮续接自身对话上下文：
 

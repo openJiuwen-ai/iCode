@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
 from chrys.foundation.hosted_tools import HostedToolStatus, normalize_hosted_tool_status
@@ -35,15 +36,25 @@ truncation would otherwise go unobserved.
 """
 
 
-tool_output_flags: ContextVar[set[str] | None] = ContextVar("tool_output_flags", default=None)
-"""Changes to the visible result, tracked only for a live execution observer."""
+@dataclass(slots=True)
+class ToolOutputFlags:
+    """Facts shared by a call's output writers and its result checkpoints."""
+
+    truncated: bool = False
+    withheld: bool = False
+    spill_name: str | None = None
+
+
+tool_output_flags: ContextVar[ToolOutputFlags | None] = ContextVar("tool_output_flags", default=None)
 
 
 TOOL_RESULT_FACTS_KEY = "_chrys_tool_result_facts"
 """Per-result facts persisted on ``function_result`` contents for extension observers.
 
 A dict holding any of ``kind`` and ``target_binding_id`` (str), ``truncated`` and
-``withheld`` (bool). A fact that was never recorded is absent, never guessed.
+``withheld`` (bool). A truncated result records ``spill_name`` (a basename or
+False for no file), so a fork can distinguish old notices from quoted text.
+A fact that was never recorded is absent, never guessed.
 """
 
 
@@ -99,7 +110,9 @@ def record_payload_truncation(
     and intervening newlines without joining or widening the whole output.
     """
     if (flags := tool_output_flags.get()) is not None:
-        flags.add("truncated")
+        flags.truncated = True
+        if artifact_name:
+            flags.spill_name = artifact_name
     observation = tool_payload_observation.get(None)
     if observation is None:
         return

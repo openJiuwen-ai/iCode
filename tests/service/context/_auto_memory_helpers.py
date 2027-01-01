@@ -4,15 +4,91 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 from chrys.foundation.auto_memory_paths import auto_memory_index_path
 from chrys.foundation.config.settings import Settings
+from chrys.foundation.util.git_env import isolated_git_env
+from chrys.service.context import auto_memory as auto_memory_module
 from chrys.service.context.auto_memory import prepare_auto_memory, workspace_scope_id
 from tests.support.secure_files import plant_owner_only_bytes
+
+
+def _run_git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        env=isolated_git_env(None),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def _managed_git_adapter(
+    context_factory: Callable[[], contextlib.AbstractAsyncContextManager[object]],
+):
+    """Adapt a no-arg subprocess context factory to the exact production Git call."""
+
+    @contextlib.asynccontextmanager
+    async def adapter(
+        executable: str,
+        change_dir_flag: str,
+        cwd: str,
+        subcommand: str,
+        work_tree_flag: str,
+        common_dir_flag: str,
+        *,
+        stdin: int | None = None,
+        stdout: int | None = None,
+        stderr: int | None = None,
+        env: dict[str, str] | None = None,
+        creationflags: int = 0,
+        startupinfo: object | None = None,
+    ):
+        async with context_factory() as proc:
+            yield proc
+
+    return adapter
+
+
+def _fake_git_context(*, returncode: int, stdout: bytes = b"", stderr: bytes = b""):
+    stdout_bytes = stdout
+    stderr_bytes = stderr
+
+    @contextlib.asynccontextmanager
+    async def context():
+        class Proc:
+            def __init__(self) -> None:
+                self.returncode = returncode
+
+            async def communicate(self) -> tuple[bytes, bytes]:
+                return stdout_bytes, stderr_bytes
+
+        yield Proc()
+
+    return _managed_git_adapter(context)
+
+
+def _replay_workspace_probes(monkeypatch: pytest.MonkeyPatch, *folders: Path) -> None:
+    """Keep Git process startup out of the shared discovery deadline in rendering tests."""
+    flags = ("rev-parse", "--is-inside-work-tree", "--git-common-dir")
+    outputs = {folder: (_run_git(folder, *flags) + "\n").encode() for folder in folders}
+
+    def replay(executable, change_dir, cwd, *args, **kwargs):
+        assert (executable, change_dir, args) == ("git", "-C", flags)
+        probe = _fake_git_context(returncode=0, stdout=outputs[Path(cwd)])
+        return probe(executable, change_dir, cwd, *args, **kwargs)
+
+    monkeypatch.setattr(auto_memory_module, "managed_subprocess", replay)
 
 
 def _write_bytes(path: Path, data: bytes) -> Path:

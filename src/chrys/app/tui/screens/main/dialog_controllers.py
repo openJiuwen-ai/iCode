@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, ClassVar, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from chrys.app.tui.screens.dialogs.agent_load import (
     load_count_failed_message,
@@ -46,6 +46,9 @@ from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 from chrys.foundation.models.invocations import InvocationOrigin
+
+if TYPE_CHECKING:
+    from chrys.service.tools.approval_targets import OverwriteSource
 
 logger = logging.getLogger(__name__)
 
@@ -339,6 +342,8 @@ class ApprovalQueueController:
 
     def show_next(self) -> None:
         """Show the next queued approval, draining cached AUTO verdicts."""
+        from chrys.app.tui.screens.dialogs.approval import ApprovalBody
+
         while self.queue:
             if not self._can_open():
                 self.dialog_open = False
@@ -352,6 +357,7 @@ class ApprovalQueueController:
                 continue
 
             self.dialog_open = True
+            source = approval_body.previewed_overwrite if isinstance(approval_body, ApprovalBody) else None
 
             def _on_result(
                 result: tuple[bool, str, dict[str, Any] | None] | None,
@@ -359,6 +365,7 @@ class ApprovalQueueController:
                 _call_id: str = event.call_id,
                 _args: dict[str, Any] = event.args,
                 _judging: bool = event.judging,
+                _source: OverwriteSource | None = source,
             ) -> None:
                 self._cancel_timeout(_req)
                 dialog = self.open_dialogs.pop(_req, None)
@@ -386,6 +393,7 @@ class ApprovalQueueController:
                         reason=reason,
                         modified_args=modified_args,
                         remember_choice=remember_choice,
+                        previewed_overwrite=_source,
                         outcome="judge"
                         if approved and _judging and dialog is not None and not dialog.user_decision_submitted
                         else "user",

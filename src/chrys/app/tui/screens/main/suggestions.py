@@ -1867,8 +1867,13 @@ class SuggestionHandler:
                 if execute:
                     if self._state.transition_busy:
                         return
-                    self._view.consume_suggestion_input()
-                    self._callbacks.submit_user_text(f"/{text}")
+                    invocation = f"/{text}"
+                    if self._state.run.agent_running:
+                        # Lock the completed invocation, not the query that selected it.
+                        self._view.expand_prompt_in_input(ChatDraft(invocation))
+                    else:
+                        self._view.consume_suggestion_input()
+                    self._callbacks.submit_user_text(invocation)
                 else:
                     self._view.replace_input_trigger_text("/", f"/{text} ")
                 return

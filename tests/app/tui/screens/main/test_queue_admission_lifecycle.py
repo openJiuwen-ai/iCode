@@ -226,8 +226,9 @@ async def test_queue_worker_cannot_send_to_a_replacement_session(
 
 
 @pytest.mark.parametrize("outcome", ["fresh_turn", "consumed"])
+@pytest.mark.parametrize("undo", [False, True])
 async def test_edit_before_submit_message_dispatch_survives_successful_admission(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, undo: bool
 ) -> None:
     bus = EventBus()
     messages: list[UserMessage] = []
@@ -271,6 +272,9 @@ async def test_edit_before_submit_message_dispatch_survives_successful_admission
             area = bar.query_one(TextArea)
             assert area.post_message(events.Key("x", "x"))
             await wait_for(lambda: bar.value == "queued originalx", description="later key updates the draft")
+            if undo:
+                area.action_undo()
+                assert bar.value == "queued original"
         finally:
             release.set()
         await wait_for(
@@ -285,5 +289,40 @@ async def test_edit_before_submit_message_dispatch_survives_successful_admission
                 UserInjectResult(text=messages[0].text, injection_id=messages[0].injection_id, consumed=True),
                 raise_handler_errors=True,
             )
-        assert bar.value == "queued originalx"
+        assert bar.value == ("queued original" if undo else "queued originalx")
         assert not bar.locked
+
+
+@pytest.mark.parametrize("outcome", ["refused", "session_changed"])
+async def test_follow_up_that_cannot_start_preserves_the_composer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    bus = EventBus()
+    messages: list[UserMessage] = []
+
+    async def refuse(event: UserMessage) -> None:
+        messages.append(event)
+
+    await bus.subscribe(UserMessage, refuse)
+    settings, registry = make_mock_settings_and_registry()
+    app = make_chrys_app(tmp_path, event_bus=bus, settings=settings, model_registry=registry)
+    async with app.run_test(size=(100, 30)) as pilot:
+        main = app._main_screen
+        assert main is not None
+        main._set_agent_running(True)
+        bar = main.query_one(InputBar)
+        bar.value = "follow-up"
+        generation = 1
+        monkeypatch.setattr(main._services, "session_generation", lambda: generation)
+        # End the run in the same tick, before the posted message can reach the screen.
+        bar.submit_input()
+        main._set_agent_running(False)
+        if outcome == "session_changed":
+            generation += 1
+            bar.value = "new draft"
+        await pilot.pause()
+        for worker in list(main.workers):
+            await worker.wait()
+        assert [m.text for m in messages] == (["follow-up"] if outcome == "refused" else [])
+        assert bar.value == ("follow-up" if outcome == "refused" else "new draft")
+        assert not bar.locked and not main._state.submit.active

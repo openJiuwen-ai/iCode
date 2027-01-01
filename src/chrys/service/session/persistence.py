@@ -44,6 +44,20 @@ class _SerializableMessageLike(Protocol):
     def to_dict(self) -> dict[str, Any]: ...
 
 
+def _profile_history(state: dict[str, Any]) -> list[str] | None:
+    """An explicit empty list clears a cancelled switch. Older saves can have metadata alone."""
+    switches = state.get("agent_profile_switches")
+    if switches is None:
+        return None
+    names: list[str] = []
+    for switch in switches:
+        for side in ("from", "to"):
+            label = switch.get(f"{side}_display") or switch.get(side)
+            if label and (not names or names[-1] != label):
+                names.append(label)
+    return names
+
+
 def _model_api_style_for_persistence(model_profile: ModelProfile | None) -> str | None:
     """Return non-sensitive API-style provenance for persisted session metadata."""
     if model_profile is None:
@@ -240,16 +254,6 @@ class SessionPersistence:
             if not has_real_messages(history_state):
                 return False
 
-            # Extract agent profile history from switch records
-            agent_profile_history: list[str] = []
-            last_profile = ""
-            for sw in history_state.get("agent_profile_switches", []):
-                for key in [("from_display", "from"), ("to_display", "to")]:
-                    name = sw.get(key[0]) or sw.get(key[1]) or ""
-                    if name and name != last_profile:
-                        agent_profile_history.append(name)
-                        last_profile = name
-
             working_dirs: list[str] = []
             primary_cwd = ""
             if workspace is not None:
@@ -292,7 +296,7 @@ class SessionPersistence:
                 agent_profile_fingerprint=agent_profile_fingerprint,
                 primary_cwd=primary_cwd,
                 working_dirs=working_dirs,
-                agent_profile_history=agent_profile_history or None,
+                agent_profile_history=_profile_history(history_state),
                 model_provider=model_provider,
                 model_api_style=model_api_style,
                 model_id=model_id,
@@ -370,15 +374,6 @@ class SessionPersistence:
         if self._state_store is None or session_id is None or not has_real_messages(history_state):
             return False
 
-        agent_profile_history: list[str] = []
-        last_profile = ""
-        for sw in history_state.get("agent_profile_switches", []):
-            for key in [("from_display", "from"), ("to_display", "to")]:
-                name = sw.get(key[0]) or sw.get(key[1]) or ""
-                if name and name != last_profile:
-                    agent_profile_history.append(name)
-                    last_profile = name
-
         working_dirs: list[str] = []
         primary_cwd = ""
         if workspace is not None:
@@ -415,7 +410,7 @@ class SessionPersistence:
             agent_profile_fingerprint=agent_profile_fingerprint,
             primary_cwd=primary_cwd,
             working_dirs=working_dirs,
-            agent_profile_history=agent_profile_history or None,
+            agent_profile_history=_profile_history(history_state),
             model_provider=model_provider,
             model_api_style=model_api_style,
             model_id=model_id,
@@ -448,9 +443,19 @@ class SessionPersistence:
         """Load the verified checkpoint while the session lifecycle owns the active lock."""
         if self._state_store is None:
             return None
-        return await self._state_store.load_chat_for_restore(
+        checkpoint = await self._state_store.load_chat_for_restore(
             session_id, prefer_recovery=prefer_recovery, ignore_recovery=ignore_recovery, repair=repair
         )
+        # Empty switch lists are omitted on disk. Preserve a recovery's explicit
+        # reset so its next save cannot inherit the older primary's last agent.
+        if (
+            checkpoint is not None
+            and checkpoint.recovered_from_sidecar
+            and checkpoint.meta is not None
+            and not checkpoint.meta.agent_profile_history
+        ):
+            checkpoint.state.setdefault("agent_profile_switches", [])
+        return checkpoint
 
     async def load_session_meta(self, session_id: str, *, prefer_recovery: bool = False):
         """Load metadata for one session by id."""

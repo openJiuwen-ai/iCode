@@ -9,6 +9,7 @@ import errno
 import json
 import logging
 import os
+import secrets
 import shutil
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
@@ -42,6 +43,7 @@ from chrys.service.session.sub_agent_logs import (
     scan_bounded_json_files,
     validate_acp_state_file_references,
 )
+from chrys.service.state._fork_spills import ForkSpills, spill_copy_function
 from chrys.service.state._session_files import (
     RAW_HTTP_LOG_FILE_NAME,
     SESSION_BACKUP_FILE_NAME,
@@ -55,7 +57,6 @@ from chrys.service.state._session_files import (
     SessionNotFoundError,
     _atomic_write_text,
     _is_string_keyed_dict,
-    _session_short_id,
     atomic_copy_file,
     make_junction_dropping_ignore,
     session_active_lock_path,
@@ -150,10 +151,14 @@ class SessionForkMixin:
                     except SessionForkError as exc:
                         last_collision = exc
                         continue
-                    tmp_dir = self._new_fork_temp_dir(new_session_id)
+                    tmp_dir = self._new_fork_temp_dir()
                     try:
                         shutil.copytree(
-                            parent_dir, tmp_dir, symlinks=True, ignore=self._make_fork_copy_ignore(parent_dir)
+                            parent_dir,
+                            tmp_dir,
+                            symlinks=True,
+                            ignore=self._make_fork_copy_ignore(parent_dir),
+                            copy_function=spill_copy_function(parent_dir, shutil.copy2),
                         )
                         _copy_learning_progress(parent_dir, tmp_dir)
                         reharden_document_image_artifacts(parent_dir, tmp_dir)
@@ -212,9 +217,11 @@ class SessionForkMixin:
             if os.path.lexists(path):
                 raise SessionForkError(f"Fork destination collision at {path}")
 
-    def _new_fork_temp_dir(self, session_id: str) -> Path:
+    def _new_fork_temp_dir(self) -> Path:
         for _attempt in range(SESSION_FORK_MAX_ID_ATTEMPTS):
-            path = self._dir / f".{_session_short_id(session_id)}.fork.{uuid4().hex}.tmp"
+            # Archive rewrites need room for the atomic writer's own temporary
+            # suffix on Windows. Keep 128 random bits without repeating the id.
+            path = self._dir / f".fork.{secrets.token_urlsafe(16)}.tmp"
             if not path.exists():
                 return path
         raise SessionForkError("Could not allocate a temporary fork directory")
@@ -261,14 +268,16 @@ class SessionForkMixin:
             strict=False
         )
         fork_clipboard_root = (dest_dir / "attachments" / "clipboard").resolve(strict=False)
+        spills = ForkSpills(self._session_dir(parent_session_id), tmp_dir, dest_dir)
         primary = tmp_dir / SESSION_FILE_NAME
-        self._rewrite_fork_envelope_file(
+        parent_is_fork = self._rewrite_fork_envelope_file(
             primary,
             parent_session_id=parent_session_id,
             new_session_id=new_session_id,
             updated_at=updated_at,
             parent_clipboard_root=parent_clipboard_root,
             fork_clipboard_root=fork_clipboard_root,
+            spills=spills,
             last_surface=last_surface,
         )
         backup = tmp_dir / SESSION_BACKUP_FILE_NAME
@@ -280,6 +289,7 @@ class SessionForkMixin:
                 updated_at=updated_at,
                 parent_clipboard_root=parent_clipboard_root,
                 fork_clipboard_root=fork_clipboard_root,
+                spills=spills,
                 last_surface=last_surface,
             )
             if not rewritten:
@@ -293,6 +303,7 @@ class SessionForkMixin:
                 updated_at=updated_at,
                 parent_clipboard_root=parent_clipboard_root,
                 fork_clipboard_root=fork_clipboard_root,
+                spills=spills,
                 last_surface=last_surface,
             )
             if not rewritten:
@@ -303,8 +314,11 @@ class SessionForkMixin:
             new_session_id=new_session_id,
             parent_clipboard_root=parent_clipboard_root,
             fork_clipboard_root=fork_clipboard_root,
+            spills=spills,
+            parent_is_fork=parent_is_fork,
             artifact_names=copied_sub_agent_artifacts,
         )
+        spills.rewrite_archives()
         return fork_updated_at
 
     @staticmethod
@@ -485,6 +499,8 @@ class SessionForkMixin:
         new_session_id: str,
         parent_clipboard_root: Path,
         fork_clipboard_root: Path,
+        spills: ForkSpills | None = None,
+        parent_is_fork: bool = False,
         artifact_names: list[str] | None = None,
     ) -> None:
         sessions_dir = tmp_dir / "sub_agents" / "sessions"
@@ -555,6 +571,10 @@ class SessionForkMixin:
                     parent_clipboard_root=parent_clipboard_root,
                     fork_clipboard_root=fork_clipboard_root,
                 )
+                if spills is not None:
+                    spills.rewrite(
+                        cls._messages(state), manifest=state.get("last_words_manifest"), inherited=parent_is_fork
+                    )
                 edit.commit(state)
             try:
                 serialized = json.dumps(envelope, indent=2, ensure_ascii=False, allow_nan=False)
@@ -579,21 +599,25 @@ class SessionForkMixin:
         updated_at: str,
         parent_clipboard_root: Path,
         fork_clipboard_root: Path,
+        spills: ForkSpills,
         last_surface: SessionSurface | None = None,
-    ) -> None:
+    ) -> bool:
+        """Return the primary's original ancestry for its subagent audits."""
         envelope = self._read_json_file(path)
         if envelope is None:
             raise SessionForkError(f"Cannot rewrite invalid session envelope: {path}")
-        self._rewrite_fork_envelope(
+        parent_is_fork = self._rewrite_fork_envelope(
             envelope,
             parent_session_id=parent_session_id,
             new_session_id=new_session_id,
             updated_at=updated_at,
             parent_clipboard_root=parent_clipboard_root,
             fork_clipboard_root=fork_clipboard_root,
+            spills=spills,
             last_surface=last_surface,
         )
         _atomic_write_text(path, json.dumps(envelope, indent=2, ensure_ascii=False))
+        return parent_is_fork
 
     def _try_rewrite_auxiliary_fork_envelope_file(
         self,
@@ -604,6 +628,7 @@ class SessionForkMixin:
         updated_at: str,
         parent_clipboard_root: Path,
         fork_clipboard_root: Path,
+        spills: ForkSpills,
         last_surface: SessionSurface | None = None,
     ) -> bool:
         envelope = self._read_json_file(path)
@@ -618,6 +643,7 @@ class SessionForkMixin:
                 updated_at=updated_at,
                 parent_clipboard_root=parent_clipboard_root,
                 fork_clipboard_root=fork_clipboard_root,
+                spills=spills,
                 last_surface=last_surface,
             )
         except SessionForkError:
@@ -636,8 +662,10 @@ class SessionForkMixin:
         updated_at: str,
         parent_clipboard_root: Path,
         fork_clipboard_root: Path,
+        spills: ForkSpills,
         last_surface: SessionSurface | None = None,
-    ) -> None:
+    ) -> bool:
+        """Rewrite this envelope and report whether its source was itself a fork."""
         meta = envelope.get("meta")
         if not isinstance(meta, dict):
             raise SessionForkError("Session envelope is missing metadata")
@@ -675,15 +703,36 @@ class SessionForkMixin:
                 item_ids.append(ensure_analytics_item_id(props))
             origins = user_message_origins(state, item_ids, session_id=parent_session_id, is_fork=parent_is_fork)
             fork_turn_registry(state, origin_session_id=parent_session_id, inherited_user_items=origins)
+            # A retry can append new writes to an inherited turn. Mark just
+            # the rows copied into this fork, including unpublished edits.
+            ledger = state.get("chrys_mutations")
+            if ledger is not None:
+                turns = ledger.get("turns", []) if isinstance(ledger, dict) else None
+                if not isinstance(turns, list):
+                    raise SessionForkError("Invalid mutation ledger in session envelope")
+                for turn in turns:
+                    rows = turn.get("mutations", []) if isinstance(turn, dict) else None
+                    if not isinstance(rows, list):
+                        raise SessionForkError("Invalid mutation turn in session envelope")
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            raise SessionForkError("Invalid mutation entry in session envelope")
+                        row["inherited"] = True
             cls._rewrite_clipboard_mentions_in_state(
                 state,
                 parent_clipboard_root=parent_clipboard_root,
                 fork_clipboard_root=fork_clipboard_root,
             )
+            spills.rewrite(cls._messages(state), manifest=state.get("last_words_manifest"), inherited=parent_is_fork)
             edit.commit(state)
+        return parent_is_fork
+
+    @classmethod
+    def _user_messages(cls, state: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        return (message for message in cls._messages(state) if is_human_user_message(message))
 
     @staticmethod
-    def _user_messages(state: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    def _messages(state: dict[str, Any]) -> Iterator[dict[str, Any]]:
         """Visit every saved copy, including archive twins and pre-compaction messages."""
         groups = [state.get("messages")]
         blocks = state.get("compressed_msgs")
@@ -692,7 +741,7 @@ class SessionForkMixin:
         for messages in groups:
             if isinstance(messages, list):
                 for message in messages:
-                    if isinstance(message, dict) and is_human_user_message(message):
+                    if isinstance(message, dict):
                         yield message
 
     @classmethod

@@ -32,6 +32,7 @@ from chrys.service.session.runtime_metadata import (
     TOTAL_SESSION_INPUT_TOKENS_KEY,
     TOTAL_SESSION_OUTPUT_TOKENS_KEY,
     TOTAL_SESSION_TOKENS_KEY,
+    UNSENT_SUBAGENT_STATUSES_KEY,
 )
 from chrys.service.trajectory.state import TRAJECTORY_STATE_KEY
 
@@ -41,6 +42,7 @@ from chrys.service.trajectory.state import TRAJECTORY_STATE_KEY
 _COPY_AS_DICT_KEYS = (
     SERVICE_CATALOGS_KEY,
     LAST_USAGE_KEY,
+    UNSENT_SUBAGENT_STATUSES_KEY,
     CONTEXT_CALIBRATION_KEY,
 )
 _COPY_AS_LIST_KEYS = ("agent_profile_switches",)

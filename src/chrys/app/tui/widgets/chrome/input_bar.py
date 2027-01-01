@@ -194,6 +194,14 @@ def _suggestion_key(key: str, *, history: bool) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
+class RetainedDraft:
+    """Identify the editable draft left in the composer when submitting during a run."""
+
+    revision: int
+    place: object
+
+
+@dataclass(frozen=True, slots=True)
 class InputDraftSnapshot:
     """The chat draft, whole, with its cursor and revision, captured before opening the message editor."""
 
@@ -780,9 +788,10 @@ class InputBar(Widget):
     class UserSubmitted(Message):
         """Posted when the user submits text: *text* stripped, *draft* the composer's whole draft it came from."""
 
-        def __init__(self, text: str, draft: ChatDraft | None = None) -> None:
+        def __init__(self, text: str, draft: ChatDraft | None = None, *, retained: RetainedDraft | None = None) -> None:
             self.text = text
             self.draft = draft if draft is not None else ChatDraft(text)
+            self.retained = retained
             super().__init__()
 
     class ReferenceOpened(Message):
@@ -1426,11 +1435,12 @@ class InputBar(Widget):
         # The one place text leaves the composer: its labels expand here, and the
         # draft rides along whole for whatever hands it back.
         sent = draft.sent_text() if text else ""
+        retained = self.draft_identity() if route == "message" and self.agent_running else None
         if route == "continue":
             self.post_message(self.RetryRequested(text=sent, draft=draft if text else None))
         else:
-            self.post_message(self.UserSubmitted(sent, draft))
-        if route != "message" or not self.agent_running:
+            self.post_message(self.UserSubmitted(sent, draft, retained=retained))
+        if retained is None:
             ta.leave_draft()
         self._refresh_interaction_state()
 
@@ -1789,6 +1799,10 @@ class InputBar(Widget):
         if self.display and screen.is_active and screen.focused is None:
             # Set focus in this callback: a queued focus could overwrite a later request.
             screen.set_focus(self.query_one("#chat-input", _ChatTextArea))
+
+    def draft_identity(self) -> RetainedDraft:
+        """Identify the current revision in its session and working folder."""
+        return RetainedDraft(self.draft_revision, self._draft_place_now())
 
     def snapshot_draft(self) -> InputDraftSnapshot:
         """Capture the current chat draft and cursor without mutating them."""

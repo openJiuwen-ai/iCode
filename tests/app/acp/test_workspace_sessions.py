@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -18,7 +17,6 @@ from acp import RequestError, text_block
 from acp import schema as acp_schema
 
 from chrys.app.acp import session_manager
-from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionError
 from chrys.foundation.config.settings_store import load_settings
 from chrys.foundation.config.user_settings import user_settings_path
@@ -34,6 +32,8 @@ from chrys.service.state.store import JsonFileStateStore
 from chrys.service.workspaces import paths as workspace_paths
 from chrys.service.workspaces import registry as registry_module
 from chrys.service.workspaces.registry import WorkspaceRegistry
+from tests.app.acp._workspace_fixtures import _acp_connection
+from tests.app.acp._workspace_fixtures import acp_wire as acp_wire
 from tests.app.acp._workspace_fixtures import connected_acp as connected_acp
 from tests.app.acp._workspace_fixtures import save_acp_chat as save_acp_chat
 from tests.app.acp._workspace_fixtures import workspace_acp as workspace_acp
@@ -536,58 +536,6 @@ async def test_acp_unspecified_change_keeps_the_destination_unspecified(registry
     assert reply == {"sessionId": session_id, "primaryCwd": str(target), "workingDirs": [], "referenceFiles": []}
     assert not registry.snapshot().sessions
     await server.close_session(session_id)
-
-
-@pytest.fixture
-async def acp_wire(workspace_acp, monkeypatch):
-    async with _acp_connection(workspace_acp, monkeypatch) as connection:
-        yield connection
-
-
-@asynccontextmanager
-async def _acp_connection(workspace_acp, monkeypatch):
-    """Run the production ACP transport over a local stream pair."""
-    import asyncio
-    import socket
-
-    from chrys.app.cli import acp as acp_cli
-    from tests.support.async_tasks import running_task
-
-    agent_socket, client_socket = socket.socketpair()
-    agent_input, agent_output = await asyncio.open_connection(sock=agent_socket)
-    client_input, client_output = await asyncio.open_connection(sock=client_socket)
-
-    async def streams(**kwargs):
-        return agent_input, agent_output
-
-    monkeypatch.setattr(acp_cli, "stdio_streams", streams)
-    server = ChrysAcpServer(workspace_acp, initial_vision=False)
-    next_id = 0
-
-    async def request(method, **params):
-        nonlocal next_id
-        next_id += 1
-        frame = {"jsonrpc": "2.0", "id": next_id, "method": method, "params": params}
-        client_output.write(json.dumps(frame).encode() + b"\n")
-        await client_output.drain()
-        notices = []
-        async with asyncio.timeout(10):
-            while line := await client_input.readline():
-                message = json.loads(line)
-                if message.get("id") == next_id:
-                    return message, notices
-                notices.append(message)
-        pytest.fail(f"ACP stream closed before answering {method}")
-
-    try:
-        async with running_task(acp_cli._serve_agent(server)):
-            initialized, _ = await request("initialize", protocolVersion=1)
-            assert "result" in initialized
-            yield server, request
-    finally:
-        for writer in (client_output, agent_output):
-            writer.close()
-        await asyncio.gather(client_output.wait_closed(), agent_output.wait_closed())
 
 
 @pytest.mark.parametrize("event_type", [SetApprovalMode, ApprovalModeUpdated])

@@ -404,17 +404,12 @@ async def test_fork_excludes_root_raw_http_log_and_keeps_parents_copy(
     audit.write_text('{"scope":"parent"}\n', encoding="utf-8")
     copied_names: list[str] = []
     real_copy2 = shutil.copy2
-    real_copytree = shutil.copytree
 
     def _recording_copy2(src: str | Path, dst: str | Path, **kwargs: object) -> object:
         copied_names.append(Path(src).name)
         return real_copy2(src, dst, **kwargs)  # type: ignore[arg-type]
 
-    def _recording_copytree(src, dst, **kwargs):
-        kwargs.setdefault("copy_function", _recording_copy2)
-        return real_copytree(src, dst, **kwargs)
-
-    monkeypatch.setattr(shutil, "copytree", _recording_copytree)
+    monkeypatch.setattr(shutil, "copy2", _recording_copy2)
 
     fork_id = store.fork_session("parent")
 
@@ -647,3 +642,20 @@ async def test_fork_excludes_only_session_root_tmp(tmp_path: Path) -> None:
     assert not (fork / "tmp").exists()
     assert (fork / "extra" / "tmp" / "check").is_file()
     assert (parent / "tmp" / "check").is_file()
+
+
+@pytest.mark.parametrize("file", ["session.json", "session.json.bak", "snapshots/turn_1.json"])
+async def test_fork_rejects_invalid_mutation_rows_only_in_the_primary_session(tmp_path: Path, file: str) -> None:
+    store = JsonFileStateStore(tmp_path)
+    root = store.session_dir("parent")
+    await store.save_session("parent", {"messages": [Message("user", ["hello"])]})
+    data = json.loads((root / "session.json").read_text(encoding="utf-8"))
+    data["state"]["chrys_mutations"] = {"turns": [{"turn_id": 1, "mutations": [None]}]}
+    (root / file).parent.mkdir(exist_ok=True)
+    (root / file).write_text(json.dumps(data), encoding="utf-8")
+    if file == "session.json":
+        with pytest.raises(SessionForkError):
+            store.fork_session("parent")
+    else:
+        state = await store.load_session(store.fork_session("parent"))
+        assert state and state["messages"][0].text == "hello"

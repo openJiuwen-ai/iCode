@@ -8,7 +8,6 @@ import asyncio
 import hashlib
 import json
 from dataclasses import asdict, replace
-from pathlib import Path
 from time import time
 from typing import TYPE_CHECKING, Any
 
@@ -16,7 +15,7 @@ from chrys.foundation import guard
 from chrys.foundation.events.types import WorkflowRollbackRequest, WorkflowRollbackResult
 from chrys.foundation.models.mutation_scope import WorkflowRunScope
 from chrys.service.mutations.coordination import ATTRIBUTION_DIR_NAME, MutationCoordinator
-from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
+from chrys.service.mutations.store import ConfirmedEntry, SnapshotPolicy, SnapshotStore, entry_version
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import (
     FileMutation,
@@ -29,15 +28,6 @@ from chrys.service.mutations.types import (
 if TYPE_CHECKING:
     from chrys.foundation.config.settings import Settings
     from chrys.orchestration.workflows.session import WorkflowSessionOwner
-
-
-def _file_revision(path: str) -> tuple[int, ...] | None:
-    """Fence editor writes and endpoint replacements without reading large files."""
-    try:
-        entry = Path(path).lstat()
-    except FileNotFoundError, NotADirectoryError:
-        return None
-    return (entry.st_dev, entry.st_ino, entry.st_mode, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns)
 
 
 async def rollback_files(
@@ -76,10 +66,10 @@ async def rollback_files(
         # The rollback may remove a copy only while its source still holds
         # the recorded version. Bind each shared input once to the preview,
         # including it in the final pre-write revision check below.
-        revisions = {path: _file_revision(path) for path, _ in plan.entries}
+        revisions = {path: entry_version(path) for path, _ in plan.entries}
         sources = {source for path in revisions for source in plan.live_copies.get(path, {})}
         if sources:
-            revisions.update((source, _file_revision(source)) for source in sources)
+            revisions.update((source, entry_version(source)) for source in sources)
         plan = tracker.preview_rollback(plan)
         # An excluded output no longer authorizes any writes. Keep shared
         # dependencies if another selected output needs them.
@@ -128,13 +118,18 @@ async def rollback_files(
                 started = time()
                 # Capture the pre-image and restore in the same workflow workspace.
                 with guard.current().session_scope(request.session_id, scope_paths, cwd):
-                    before = {path: snapshots.probe(path) for path, _ in plan.entries}
-                    if any(_file_revision(path) != revision for path, revision in revisions.items()):
+                    before = {path: ConfirmedEntry(revisions[path], snapshots.probe(path)) for path, _ in plan.entries}
+                    if any(entry_version(path) != revision for path, revision in revisions.items()):
                         raise ValueError(
                             "Files changed while preparing rollback. Review the updated plan before confirming."
                         )
                     recovery_paths: list[str] = []
-                    restored = tracker.restore_files(plan, blob_contents=blob_contents, recovery_paths=recovery_paths)
+                    restored = tracker.restore_files(
+                        plan,
+                        blob_contents=blob_contents,
+                        recovery_paths=recovery_paths,
+                        confirmed_versions=before,
+                    )
                     # A late failure can report the same export both for the batch and for a file.
                     recovery_paths.extend(item.recovery_path for item in restored if item.recovery_path)
                     for path in dict.fromkeys(recovery_paths):
@@ -149,7 +144,7 @@ async def rollback_files(
                                 MutationOp.DELETE
                                 if not snapshot.existed
                                 else MutationOp.MODIFY
-                                if before[path].existed
+                                if before[path].probe.existed
                                 else MutationOp.CREATE
                             ),
                             source=MutationSource.IMPLICIT,
@@ -158,8 +153,8 @@ async def rollback_files(
                             timestamp=finished,
                             t_start=started,
                             t_end=finished,
-                            before_hash=before[path].content_hash,
-                            before_skip=before[path].skip_reason,
+                            before_hash=before[path].probe.content_hash,
+                            before_skip=before[path].probe.skip_reason,
                             after_hash=snapshot.content_hash,
                             after_skip=snapshot.skip_reason,
                         )

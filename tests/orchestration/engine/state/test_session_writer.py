@@ -13,6 +13,7 @@ import pytest
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.recovery import RecoveryPersistOutcome
+from chrys.orchestration.engine.state.profile_switch import pending_origin
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.state.store import JsonFileStateStore
 from tests.orchestration.engine._recovery_helpers import CheckpointComponents, _profile, make_checkpoint_components
@@ -96,6 +97,39 @@ async def test_checkpoint_operations_write_and_flush_the_captured_history(tmp_pa
     restored = await store.load_recovery_session(operation)
     assert restored is not None
     assert any(content.result == "done" for message in restored["messages"] for content in message.contents)
+
+
+def test_legacy_handoff_requires_a_switch_at_the_saved_message_boundary() -> None:
+    switch = {"from": "Code", "from_display": "Code Agent", "to": "QA", "at_message_index": 1}
+    state = {"messages": ["first"], "agent_profile_switches": [switch]}
+    assert pending_origin(state, "QA") == ("Code", "Code Agent")
+    assert pending_origin(state, "Code") is None
+    state["messages"].append("later")
+    assert pending_origin(state, "QA") is None
+
+
+async def test_recovery_preserves_handoff_until_the_request_carries_it(tmp_path: Path) -> None:
+    store = JsonFileStateStore(tmp_path)
+    components = make_checkpoint_components(store, "pending")
+    loaded = components.current.require_loaded()
+    loaded.bindings.backend.history_state["agent_profile_switches"] = [
+        {"from": "Code", "to": "QA", "at_message_index": 0}
+    ]
+    source = loaded.reminder_middleware.sources.profile_switch
+    source.set_profile_switch("Code", "Code", "QA")
+    switch = source.snapshot_pending_switch()
+    assert switch is not None
+    await components.writer.save_checkpoint()
+    source.carried(switch)
+    await components.writer.flush()
+    saved = await store.load_recovery_session("pending")
+    assert saved is not None and len(saved["messages"]) > 0
+    assert pending_origin(saved, "QA") == ("Code", "Code")
+
+    await components.writer.save_checkpoint()
+    await components.writer.flush()
+    delivered = await store.load_recovery_session("pending")
+    assert delivered is not None and pending_origin(delivered, "QA") is None
 
 
 async def test_queued_checkpoint_keeps_its_session_identity_after_session_change(tmp_path: Path) -> None:

@@ -8,6 +8,7 @@ import asyncio
 import threading
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import create_autospec
 
 import pytest
 from acp import RequestError
@@ -226,6 +227,7 @@ async def test_prompt_errored_outcome_carries_usage_in_request_error_data() -> N
         await server.prompt([text_block("run")], session_id="s1")
 
     assert exc_info.value.data["code"] == "model_failed"
+    assert exc_info.value.data["turnId"] is None
     # The cause is the message; an error nothing classified reports no verdict.
     assert str(exc_info.value) == "provider stopped"
     assert {key: exc_info.value.data[key] for key in ("kind", "retryable", "statusCode", "hint")} == dict.fromkeys(
@@ -818,25 +820,34 @@ async def test_overlapping_reloads_keep_retry_targets_of_latest_replay(monkeypat
     manager = _FakeLoadManager(reused_existing=True)
     server = ChrysAcpServer(manager, initial_vision=False)
     server.on_connect(_FakeClient())
-    first_started, second_started = asyncio.Event(), asyncio.Event()
-    finish_second = asyncio.Event()
+    first_started, finish_first = asyncio.Event(), asyncio.Event()
+    second_started = asyncio.Event()
 
-    async def replay(*args, **kwargs):
+    async def restored(session_id):
         if not first_started.is_set():
             first_started.set()
-            await second_started.wait()
-            return {"seg": ("first",)}
-        second_started.set()
-        await finish_second.wait()
-        return {"seg": ("second",)}
+            await finish_first.wait()
+        else:
+            assert manager.session.answer_message_ids == {"seg": ("first",)}
 
-    monkeypatch.setattr(server_module, "replay_session_history", replay)
+    async def load_again():
+        second_started.set()
+        return await server.load_session(session_id="s1", cwd="/workspace")
+
+    monkeypatch.setattr(server, "_send_session_restored", restored)
+    answers = [{"seg": ("first",)}, {"seg": ("second",)}]
+    monkeypatch.setattr(
+        server_module,
+        "replay_session_history",
+        create_autospec(server_module.replay_session_history, side_effect=answers),
+    )
     async with running_task(server.load_session(session_id="s1", cwd="/workspace")) as first:
         await wait_for_started(first_started, first, description="first history replay")
-        async with running_task(server.load_session(session_id="s1", cwd="/workspace")) as second:
-            await wait_for_started(second_started, second, description="second history replay")
+        async with running_task(load_again()) as second:
+            await wait_for_started(second_started, second, description="second load request")
+            assert not first.done() and not second.done()
+            finish_first.set()
             await first
-            finish_second.set()
             await second
     assert manager.session.answer_message_ids == {"seg": ("second",)}
 
@@ -973,7 +984,7 @@ async def test_cleanup_follows_first_successful_open(monkeypatch, kind):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("error", [RuntimeError("replay failed"), asyncio.CancelledError()])
+@pytest.mark.parametrize("error", [RuntimeError("replay failed"), ConnectionError(), asyncio.CancelledError()])
 async def test_failed_open_preserves_cleanup_opportunity(monkeypatch, error):
     calls = []
     manager = _FakeLoadManager(reused_existing=True)

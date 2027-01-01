@@ -23,7 +23,7 @@ from chrys.app.tui.screens.main.ports import InputFlowView, InputSubmission, Sta
 from chrys.app.tui.screens.main.state import DirectSubmit, MainScreenServices, MainScreenState, SubmitKind
 from chrys.app.tui.support.gc_freeze import GcAbsorbReason, GcAbsorbRequested
 from chrys.app.tui.widgets.chat.replay import contents_text
-from chrys.app.tui.widgets.chrome.input_bar import INPUT_CONTINUE
+from chrys.app.tui.widgets.chrome.input_bar import INPUT_CONTINUE, RetainedDraft
 from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
 from chrys.app.tui.widgets.chrome.status_bar import STATUS_THINKING
 from chrys.foundation.events.types import (
@@ -165,18 +165,20 @@ class InputFlowController:
             return False
         return True
 
-    def submit_user_text(self, text: str, draft: ChatDraft | None = None) -> None:
+    def submit_user_text(
+        self, text: str, draft: ChatDraft | None = None, *, retained: RetainedDraft | None = None
+    ) -> None:
         """Submit normal user text as a new turn or mid-run injection; *draft* is the composer's whole draft."""
         if self._state.pending_injection.active:
             if self._view.restore_input_draft(draft if draft is not None else text):
                 self._view.flash_submit_still_sending()
             return
         if self._state.run.agent_running:
-            queued = self._begin_injection(text, draft)
+            queued = self._begin_injection(text, draft, retained=retained)
             if queued is not None:
                 self._start_worker(partial(self._publish_queued_injection, text, queued))
             return
-        self._start_worker(partial(self.send_user_message, text, draft))
+        self._start_worker(partial(self.send_user_message, text, draft, retained=retained))
 
     def request_retry(self, text: str = "", draft: ChatDraft | None = None) -> None:
         """Schedule retry/continue from a sync Textual event handler; *draft* is the composer's whole draft."""
@@ -270,7 +272,9 @@ class InputFlowController:
         self._state.submit.publish_from_current_task()
         return await self._inputs.submit(event)
 
-    async def send_user_message(self, text: str, draft: ChatDraft | None = None) -> None:
+    async def send_user_message(
+        self, text: str, draft: ChatDraft | None = None, *, retained: RetainedDraft | None = None
+    ) -> None:
         """Publish and render a normal user message, a prompt shortcut's draft included.
 
         A draft that switches the agent or model has the engine do that first,
@@ -278,16 +282,20 @@ class InputFlowController:
         session. Shortcut drafts keep their origin. The engine expands any
         native shortcut commands while admitting the message.
         """
+        if retained is not None and retained.place != self.place():
+            return
         if self._state.transition_busy:
             # A load or foreground transition began after the keypress, before this worker ran: keep the draft.
             self._view.restore_input_draft(draft if draft is not None else text)
             return
         if not self._claim_submit(text, kind="turn", draft=draft):
             return
+        self._state.submit.retained = retained
         await self._send_claimed(text, draft)
 
     async def _send_claimed(self, text: str, draft: ChatDraft | None) -> None:
         submit = self._state.submit
+        retained = submit.retained
         ref = _shortcut_ref(draft)
         event = UserMessage(text=text, injection_id=submit.message_id, prompt_shortcut=ref)
         receipt = None
@@ -317,6 +325,10 @@ class InputFlowController:
             await self._finish_unrendered()
             self._debug("UserMessage (no turn)", text[:60])
             return
+        # The previous turn can end while UserSubmitted is in transit. This
+        # fresh turn then owns only the draft retained at the original gesture.
+        if retained is not None and draft is not None and retained.place == self.place():
+            self._view.clear_submitted_input(InputSubmission(draft, retained.revision))
         await self._open_turn(receipt, ref)
         self._debug("UserMessage", text[:60])
 
@@ -408,7 +420,9 @@ class InputFlowController:
         if queued is not None:
             await self._publish_queued_injection(text, queued)
 
-    def _begin_injection(self, text: str, draft: ChatDraft | None) -> _QueuedSubmit | None:
+    def _begin_injection(
+        self, text: str, draft: ChatDraft | None, *, retained: RetainedDraft | None = None
+    ) -> _QueuedSubmit | None:
         """Reserve the draft synchronously before another Enter or action can arrive."""
         if draft is not None and draft.is_managed_shortcut:
             self._view.restore_input_draft(draft)
@@ -417,6 +431,7 @@ class InputFlowController:
             return None
         injection_id = uuid4().hex[:12]
         self._state.submit.message_id = injection_id
+        self._state.submit.retained = retained
         self._state.pending_injection.begin(injection_id, text)
         try:
             submission = self._view.lock_input_with_text()
@@ -425,7 +440,7 @@ class InputFlowController:
             self._state.pending_injection.clear()
             self._state.submit.clear()
             raise
-        owns_draft = (
+        owns_draft = (retained is None or submission.revision == retained.revision) and (
             submission.draft.same_identity(draft) if draft is not None else submission.draft.sent_text() == text
         )
         if not owns_draft:

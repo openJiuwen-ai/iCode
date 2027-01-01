@@ -366,6 +366,8 @@ asyncio.run(run())
     ("tool", "alternate_case"),
     [
         ("write_file", False),
+        ("write_file_preview", False),
+        ("write_file_fork", False),
         ("edit_file", False),
         ("shell", False),
         ("shell_sibling", False),
@@ -455,6 +457,13 @@ async def main():
         try:
             await host.start()
             for i, path in enumerate((target, second)):
+                if i and tool == "write_file_fork":
+                    from chrys.foundation.events.types import SessionFork, SessionForked
+                    from tests.support.event_capture import capture_events
+                    forks = await capture_events(host.event_bus, SessionForked)
+                    await host.event_bus.publish(SessionFork(session_id=host.engine.session_id), raise_handler_errors=True)
+                    (fork,) = forks
+                    await host.restore_session(fork.new_session_id)
                 await host.run_until_final(f"Update note {i}", timeout=ENGINE_TURN_TIMEOUT)
                 results["sizes"].append(path.stat().st_size)
             tracker = host.engine.mutation_tracker
@@ -464,7 +473,13 @@ async def main():
                 results["plans"].append([len(plan.entries), [reason.value for _, reason in plan.exclusions]])
             steps = ((0, target),) if os.environ["ROLLBACK_BOTH"] == "1" else ((1, second), (0, target))
             for turn, path in steps:
-                await host.event_bus.publish(UserRollback(target_turn=turn, revert_changes=True), raise_handler_errors=True)
+                undo = UserRollback(target_turn=turn, revert_changes=True)
+                if tool == "write_file_preview":
+                    view = await host.engine.rollback.preview(turn)
+                    assert view.paths == (str(path),) and not view.exclusions
+                    assert client.current_scope.get() is None
+                    undo.preview_id = view.preview_id
+                await host.event_bus.publish(undo, raise_handler_errors=True)
                 results["sizes"].append(path.stat().st_size)
                 assert client.current_scope.get() is None
                 assert client.workspace_reader.get() is None
@@ -483,7 +498,10 @@ asyncio.run(main())
     )
     second_kind = "shell" if tool.startswith("shell") else "filesystem.write"
     sandbox_prompts = ["sandbox.write"] if external_grant else []
-    assert results["prompts"] == [*sandbox_prompts, "filesystem.write", second_kind]
+    if tool == "write_file_fork":
+        assert results["prompts"] == ["sandbox.write", "filesystem.write"] * 2
+    else:
+        assert results["prompts"] == [*sandbox_prompts, "filesystem.write", second_kind]
     if tool == "shell_git":
         assert results["plans"] == [[0, ["unverified_content"]], [1, ["unverified_content"]]]
         assert results["rollbacks"] == [[True, 0, 1], [True, 1, 0]]

@@ -13,7 +13,6 @@ import shutil
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -62,6 +61,7 @@ from chrys.foundation.util.session_ids import session_short_id
 from chrys.orchestration.engine.state import lifecycle_permits
 from chrys.orchestration.engine.state.active_session import ActiveSession, session_pin_overrides
 from chrys.orchestration.engine.state.machine import Trigger
+from chrys.orchestration.engine.state.profile_switch import pending_origin, profile_changed, record_profile_switch
 from chrys.orchestration.engine.transitions import (
     TransitionRejected,
     current_transition,
@@ -103,9 +103,10 @@ from chrys.service.profiles.models.resolver import active_model_profile_fields
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES, is_model_profile_selectable
 from chrys.service.session.history import stamp_history_item_ids
 from chrys.service.session.persistence import has_real_messages
-from chrys.service.session.runtime_metadata import SessionRuntimeMetadata
+from chrys.service.session.runtime_metadata import UNSENT_SUBAGENT_STATUSES_KEY, SessionRuntimeMetadata
 from chrys.service.session.side_questions import BTW_FILE_NAME
 from chrys.service.session.sub_agent_logs import SubAgentSessionArtifactService
+from chrys.service.session.sub_agent_transcript import recovered_unsent_reports
 from chrys.service.state._session_files import session_dir_has_artifacts
 from chrys.service.state.locks import SESSION_RESTORE_ACTIVE_LOCK_TIMEOUT_SECONDS
 from chrys.service.state.store import (
@@ -125,6 +126,7 @@ from chrys.service.state.store import (
 )
 from chrys.service.todos.tracker import TodoTracker
 from chrys.service.trajectory.preparation import PreparationOutcome
+from chrys.service.trajectory.state import turn_records
 from chrys.service.workspaces.paths import MissingWorkspacePrimary, resolve_workspace_directory
 from chrys.service.workspaces.registry import RegistrySnapshot, WorkspaceRegistryError, retry_workspace_write
 
@@ -317,31 +319,6 @@ _NEW_SESSION_CHOOSE_WORKSPACE = msg(
 _CLEAR_SESSION_FAILED = msg(
     "engine.clear_session_failed", fallback="Could not clear the session. The original session has been kept: {detail}"
 )
-
-
-def _restore_profile_override_switch(
-    state: dict | None,
-    *,
-    from_profile: str,
-    from_display: str,
-    to_profile: str,
-    to_display: str,
-) -> bool:
-    """Record an explicit restore-time profile override in session state."""
-    if state is None or not from_profile or from_profile == to_profile:
-        return False
-    switches = state.setdefault("agent_profile_switches", [])
-    switches.append(
-        {
-            "from": from_profile,
-            "to": to_profile,
-            "from_display": from_display or from_profile,
-            "to_display": to_display or to_profile,
-            "at_message_index": len(state.get("messages", [])),
-            "timestamp": datetime.now(UTC).isoformat(),
-        },
-    )
-    return True
 
 
 def _check_rollback_directory(cwd: str, files: RollbackFiles) -> None:
@@ -2584,6 +2561,7 @@ class SessionLifecycle:
             warned_registry = bool(registry_error) and not for_rollback
             early_workspace = snapshot.session_workspace(membership_session_id)
             acp_cold_load = event.workspace_snapshot is not None and self._session.surface is SessionSurface.ACP
+            check_saved_folder = acp_cold_load and early_workspace is None and not for_rollback
             prevalidated_cwd = acp_cold_load or (
                 event.workspace_operation is WorkspaceOperation.SELECT
                 and self._session.session_id is None
@@ -2633,8 +2611,7 @@ class SessionLifecycle:
                     )
                     return False
                 if changed or (
-                    acp_cold_load
-                    and early_workspace is None
+                    check_saved_folder
                     and not await run_abandonable(
                         "icode-workspace-folders", _same_saved_folder, saved_cwd, event.primary_cwd
                     )
@@ -2687,67 +2664,15 @@ class SessionLifecycle:
                     await refuse_missing_cwd(early_workspace.primary_cwd, primary_error=exc)
                     return
 
-            profile_name = event.profile_name or (meta.agent_profile if meta else "")
-            saved_profile_id = meta.agent_profile_id if meta else ""
-            profile_selector = event.profile_name or saved_profile_id or profile_name
-            profile: AgentProfile | None = None
-            profile_switch: tuple[str, str] | None = None
-            profile_resolution_warning: Warning | None = None
-            if profile_selector and self._agent_registry:
-                registry = self._agent_registry
-                managed = (
-                    is_managed_agent_selector(event.profile_name)
-                    if event.profile_name
-                    else is_managed_agent_name(profile_name)
-                )
-                if managed:
-                    cwd = opened_cwd or requested_cwd or (early_workspace.primary_cwd if early_workspace else saved_cwd)
-                    if for_rollback:
-                        cwd = self.rollback_agent_cwd(saved_cwd)
-                    resolved = await self.resolve_managed_restore_agent(
-                        profile_name, "" if event.profile_name else saved_profile_id, cwd
-                    )
-                elif event.profile_name:
-                    resolved = registry.resolve_selector(event.profile_name)
-                else:
-                    resolved = self._saved_native_profile(profile_name, saved_profile_id)
-                if resolved is not None:
-                    profile = resolved
-                    profile_name = resolved.name
-                    if event.profile_name and meta and meta.agent_profile and meta.agent_profile != resolved.name:
-                        from_display = meta.agent_display_name or meta.agent_profile
-                        to_display = resolved.display_name or resolved.name
-                        if _restore_profile_override_switch(
-                            state,
-                            from_profile=meta.agent_profile,
-                            from_display=from_display,
-                            to_profile=resolved.name,
-                            to_display=to_display,
-                        ):
-                            profile_switch = (from_display, to_display)
-                elif event.profile_name or managed:
-                    logger.warning(
-                        "Requested agent profile '%s' could not be resolved; stopping session restore",
-                        profile_name,
-                    )
-                    await reject_restore(
-                        Error(
-                            code="requested_agent_profile_unresolved",
-                            message=(
-                                f"Requested agent profile '{profile_name}' could not be resolved; "
-                                "session restore was stopped."
-                            ),
-                            display_message=_RESTORE_REQUESTED_AGENT_PROFILE_UNRESOLVED.bind(profile=profile_name),
-                            session_id=event.session_id,
-                        )
-                    )
-                    return
-
             def restore_workspace(cwd: str) -> Workspace:
                 if event.working_dirs is not None:
                     paths = list(dict.fromkeys((cwd, *(path for path in event.working_dirs if path))))
                 elif event.primary_cwd and event.primary_cwd != saved_cwd:
+                    # ACP already confirmed this is the saved folder under a new spelling.
+                    # Only an actual move should drop the saved reference directories.
                     paths = []
+                    if check_saved_folder and meta is not None and meta.working_dirs:
+                        paths = [cwd, *_extra_roots(meta.working_dirs, saved_cwd)]
                 else:
                     paths = list(meta.working_dirs) if meta is not None else []
                 return Workspace(cwd, [WorkingDir(path=path, is_primary=path == cwd) for path in paths])
@@ -2828,6 +2753,51 @@ class SessionLifecycle:
                         workspace=source_workspace,
                         snapshot=RegistrySnapshot(),
                     )
+
+            profile_name = event.profile_name or (meta.agent_profile if meta else "")
+            saved_profile_id = meta.agent_profile_id if meta else ""
+            profile_selector = event.profile_name or saved_profile_id or profile_name
+            profile: AgentProfile | None = None
+            profile_resolution_warning: Warning | None = None
+            if profile_selector and self._agent_registry:
+                registry = self._agent_registry
+                managed = (
+                    is_managed_agent_selector(event.profile_name)
+                    if event.profile_name
+                    else is_managed_agent_name(profile_name)
+                )
+                if managed:
+                    # A replacement folder can leave the saved workspace. Resolve in
+                    # the same directory that will supply settings and build the agent.
+                    resolved = await self.resolve_managed_restore_agent(
+                        profile_name,
+                        "" if event.profile_name else saved_profile_id,
+                        workspace_plan.workspace.primary_cwd,
+                    )
+                elif event.profile_name:
+                    resolved = registry.resolve_selector(event.profile_name)
+                else:
+                    resolved = self._saved_native_profile(profile_name, saved_profile_id)
+                if resolved is not None:
+                    profile = resolved
+                    profile_name = resolved.name
+                elif event.profile_name or managed:
+                    logger.warning(
+                        "Requested agent profile '%s' could not be resolved; stopping session restore",
+                        profile_name,
+                    )
+                    await reject_restore(
+                        Error(
+                            code="requested_agent_profile_unresolved",
+                            message=(
+                                f"Requested agent profile '{profile_name}' could not be resolved; "
+                                "session restore was stopped."
+                            ),
+                            display_message=_RESTORE_REQUESTED_AGENT_PROFILE_UNRESOLVED.bind(profile=profile_name),
+                            session_id=event.session_id,
+                        )
+                    )
+                    return
 
             # The restore crosses into the target session's working directory trust domain:
             # its settings are re-derived for that root so the build below reads
@@ -2960,7 +2930,6 @@ class SessionLifecycle:
                     checkpoint=checkpoint,
                     profile=profile,
                     profile_name=profile_name,
-                    profile_switch=profile_switch,
                     profile_resolution_warning=profile_resolution_warning,
                     cwd_warning=cwd_warning,
                     workspace_plan=workspace_plan,
@@ -3103,7 +3072,13 @@ class SessionLifecycle:
         )
         mutations = state.get("chrys_mutations")
         target.mutation_tracker = (
-            MutationTracker.deserialize(mutations, snapshot_store) if mutations else MutationTracker(snapshot_store)
+            MutationTracker.deserialize(
+                mutations,
+                snapshot_store,
+                inherited_turns=frozenset(t.turn_number for t in turn_records(state) if t.origin_session_id),
+            )
+            if mutations
+            else MutationTracker(snapshot_store)
         )
         target.todo_tracker = TodoTracker()
         if state:
@@ -3203,7 +3178,6 @@ class SessionLifecycle:
         checkpoint: ChatRestoreData,
         profile: AgentProfile | None,
         profile_name: str,
-        profile_switch: tuple[str, str] | None,
         profile_resolution_warning: Warning | None,
         cwd_warning: str,
         workspace_plan: WorkspacePlan,
@@ -3238,6 +3212,7 @@ class SessionLifecycle:
             self._session.mutation_coordinator = None
 
         prepared_build = prepared_restore.build if prepared_restore is not None else None
+        restored_history_changed = False
         if profile is not None:
             if prepared_restore is not None and prepared_build is not None:
                 self._session.begin(agent_profile=profile)
@@ -3263,8 +3238,28 @@ class SessionLifecycle:
                     session=choices,
                     commit_workspace=commit_workspace,
                 )
-            if profile_switch is not None and self._current.loaded is not None:
-                self._current.loaded.reminder_middleware.sources.profile_switch.set_profile_switch(*profile_switch)
+            if meta and meta.agent_profile and self._current.loaded is not None:
+                origin = pending_origin(state, meta.agent_profile, meta.agent_profile_id)
+                # Automatic resolution can rename the pending target or fall
+                # back to the origin. Save the actual destination before reopening.
+                if (origin or event.profile_name) and profile_changed(
+                    meta.agent_profile, meta.agent_profile_id, profile
+                ):
+                    origin = record_profile_switch(
+                        state,
+                        previous=meta.agent_profile,
+                        previous_id=meta.agent_profile_id,
+                        registry=self._agent_registry,
+                        previous_label=meta.agent_display_name,
+                        target=profile,
+                        pending=origin,
+                    )
+                    # Returning to the origin also changes history: it removes the pending entry.
+                    restored_history_changed = True
+                if origin:
+                    self._current.loaded.reminder_middleware.sources.profile_switch.set_profile_switch(
+                        *origin, profile.display_name or profile.name
+                    )
         elif prepared_restore is None and workspace_plan.workspace_id is None and commit_workspace is None:
             self._settings_handle.install(staged_loaded)
         else:
@@ -3344,7 +3339,6 @@ class SessionLifecycle:
                     )
                 )
 
-        restored_history_changed = profile_switch is not None
         paused_records: list[dict[str, Any]] = []
         injected_paused_results = 0
         artifact_service = (
@@ -3421,6 +3415,13 @@ class SessionLifecycle:
                 if orphaned:
                     logger.info("Session restore: marked %d subagent audit log(s) orphaned", orphaned)
 
+            if recovered_from_sidecar and self._session.session_dir is not None:
+                unsent = await asyncio.to_thread(
+                    recovered_unsent_reports, self._session.session_dir, self._history.messages
+                )
+                if unsent:
+                    self._history.state.setdefault(UNSENT_SUBAGENT_STATUSES_KEY, {}).update(unsent)
+                    restored_history_changed = True
             restored_history_changed = self._history.close_unfinished_turn() or restored_history_changed
             self._restore_terminal_fsm_from_history()
 

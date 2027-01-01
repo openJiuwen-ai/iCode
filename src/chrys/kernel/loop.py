@@ -1836,8 +1836,8 @@ class _LoopRun:
     The run's transcript state — echo registry, prepped and accumulated loop
     messages, tool ordinal, error and call counters, aggregated usage — lives
     for the run; the caller's history is read when a driver starts. Only the
-    streaming driver writes ``_latest_usage``, ``_final_messages`` and
-    ``_service_state_invalidated``, which ``finalize_stream`` reads, and
+    streaming driver writes ``_latest_usage``, ``_latest_finish_reason``, ``_final_messages``
+    and ``_service_state_invalidated``, which ``finalize_stream`` reads, and
     ``_reading``, which ``close_abandoned_read`` reads and clears.
 
     Writes outside the run: ``tool_choice`` in the run's options, and
@@ -1899,13 +1899,14 @@ class _LoopRun:
         self._wire_request_observer = _wire_request_observer(self._echo_registry, request_message_observer)
         self._prepped_messages: list[Message] = []
         self._fcc_messages: list[Message] = []
-        self._delegations = Delegations()
+        self._delegations = Delegations(session.unsent_subagent_statuses if session is not None else None)
         self._continue_for_delegations = False
         self._next_tool_ordinal = 0
         self._errors_in_a_row = 0
         self._total_function_calls = 0
         self._aggregated_usage: UsageDetails | None = None
         self._latest_usage: UsageDetails | None = None
+        self._latest_finish_reason: str | None = None
         # Authoritative streamed transcript, recorded by each loop exit: the final response
         # reuses these already-assembled Message objects instead of re-merging
         # raw updates, so kernel-stamped call provenance survives streaming.
@@ -2231,7 +2232,10 @@ class _LoopRun:
 
     async def run_blocking(self) -> ChatResponse:
         async with self:
-            return await self._blocking_iterations()
+            response = await self._blocking_iterations()
+        # A child may still settle during __aexit__. Only the drained queue is final.
+        response._chrys_unsent_reports = self._delegations.unsent_reports(response.finish_reason)
+        return response
 
     async def _blocking_iterations(self) -> ChatResponse:
         response: ChatResponse | None = None
@@ -2307,7 +2311,10 @@ class _LoopRun:
 
     # -- streaming driver ---------------------------------------------------
 
-    def _count_streamed_usage(self, response: ChatResponse) -> None:
+    def _record_streamed_response(self, response: ChatResponse) -> None:
+        # The aggregate keeps the last non-null reason across calls. A receipt needs
+        # the last call's own reason, including None when that call omitted it.
+        self._latest_finish_reason = response.finish_reason
         latest_usage = response.latest_usage_details
         if latest_usage is None:
             latest_usage = response.usage_details
@@ -2363,7 +2370,7 @@ class _LoopRun:
                 _remove_echo_emptied_message_shells(response)
                 self._land(response)
                 _record_stream_fragment_identities(logical_stream, self._echo_registry)
-                self._count_streamed_usage(response)
+                self._record_streamed_response(response)
                 consumed_injection_messages = self._take_consumed_injections()
                 self._queue_consumed_injections(response, consumed_injection_messages)
 
@@ -2504,7 +2511,7 @@ class _LoopRun:
             # A synthetic terminal update can be the consumer's last pull.
             # Present it before closing the response's segments, but always
             # settle the accepted tail, including on aclose() at the yield.
-            self._count_streamed_usage(final_response)
+            self._record_streamed_response(final_response)
             self._take_consumed_injections()
             try:
                 if terminal is not None:
@@ -2551,6 +2558,7 @@ class _LoopRun:
             response.messages = list(self._final_messages)
         response.usage_details = self._aggregated_usage
         response.latest_usage_details = self._latest_usage
+        response._chrys_unsent_reports = self._delegations.unsent_reports(self._latest_finish_reason)
         if self._service_state_invalidated:
             # ``from_updates`` restored the handles from raw updates; the
             # run withheld them (exhaustion strip or middleware termination)

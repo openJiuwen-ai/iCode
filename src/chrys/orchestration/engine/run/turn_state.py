@@ -38,6 +38,7 @@ class CurrentTurnInput:
     contents: list[Any] | None = None
     created_at: datetime | str | None = None
     kind: UserMessageKind = "opener"
+    profile_switch_item_id: str | None = None
 
 
 @dataclass(frozen=True)

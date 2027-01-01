@@ -296,7 +296,9 @@ class LiveTranscriptRenderer:
             if unanswered_end:
                 await remove_all_shielded(tail[:unanswered_end])
 
-    async def apply_fresh_turn_cleanup(self, *, retired_previous_turn: bool, removed_item_ids: tuple[str, ...]) -> None:
+    async def apply_fresh_turn_cleanup(
+        self, *, retired_previous_turn: bool, removed_item_ids: tuple[str, ...], require_item_match: bool = False
+    ) -> None:
         """Project the backend's cleanup result onto the preceding turn, without judging its output.
 
         A retired turn goes whole; otherwise only the notes history removed go, matched by their history items.
@@ -306,17 +308,20 @@ class LiveTranscriptRenderer:
         if pending is None or pending not in children:
             return
         previous = children[: children.index(pending)]
-        opener = next(
-            (
-                index
-                for index, widget in reversed(list(enumerate(previous)))
-                if isinstance(widget, UserMessage) and not widget.is_injection
-            ),
-            None,
-        )
-        if opener is None:
+        # An unconfirmed RPC may have left a newer, unbound opener on screen.
+        # When the host names a retired opener, never transfer that cleanup to its neighbour.
+        dropped = {item for item in removed_item_ids if item}
+        end = len(previous)
+        for index in range(end - 1, -1, -1):
+            widget = previous[index]
+            if not isinstance(widget, UserMessage) or widget.is_injection:
+                continue
+            if not (retired_previous_turn and require_item_match) or widget.history_item_id in dropped:
+                break
+            end = index
+        else:
             return
-        preceding_turn = previous[opener:]
+        preceding_turn = previous[index:end]
         if retired_previous_turn:
             removed = [
                 widget
@@ -324,7 +329,6 @@ class LiveTranscriptRenderer:
                 if isinstance(widget, (UserMessage, ThinkingMessage, ErrorMessage, InterruptedMessage, RetryMessage))
             ]
         elif removed_item_ids:
-            dropped = set(removed_item_ids)
             selected = [
                 widget
                 for widget in preceding_turn

@@ -320,6 +320,63 @@ def test_startup_symlink_retarget_after_chdir_keeps_the_task_working_directory(r
     assert registry.snapshot().workspace_id_for_session(TARGET) == definition.id
 
 
+@pytest.mark.parametrize("case", ["moved", "present", "source-only", "unspecified", "explicit", "native"])
+def test_run_resolves_the_requested_agent_in_the_restore_destination(
+    registry, store, monkeypatch, tmp_path, capsys, case
+):
+    from unittest.mock import create_autospec
+
+    from tests.support.workspace_registry import install_workdir_agent
+
+    source, target = make_workdirs(tmp_path, "source", "target")
+    profile = install_workdir_agent(tmp_path / "package", source if case == "source-only" else target)
+    first = registry.create("Source", str(source))
+    second = registry.create("Dest", str(target))
+    asyncio.run(
+        save_chat_session(
+            store,
+            TARGET,
+            source,
+            profile="Code",
+            messages=[Message("user", ["saved history"]), Message("assistant", ["previous reply"])],
+        )
+    )
+    if case != "unspecified":
+        registry.set_session_workspace(TARGET, first.id)
+    if case not in ("present", "source-only"):
+        source.rename(tmp_path / "moved")
+    checkpoint = store.session_dir(TARGET) / "session.json"
+    original = checkpoint.read_bytes(), registry.path.read_bytes()
+    settings, models = host_helpers._make_settings_and_models()
+    client = MockChatClient(responses=[MockResponse(text="done")])
+    host_helpers._patch_runtime(monkeypatch, [client], [])
+    prepare = create_autospec(run_cli.headless.prepare_runtime, return_value=_prepared_runtime(settings))
+    monkeypatch.setattr(run_cli.headless, "prepare_runtime", prepare)
+    profiles = AgentProfileRegistry()
+    profiles.load_builtins()
+    patch_headless_host(monkeypatch, profiles, models, store)
+    monkeypatch.chdir(tmp_path)
+    selection = ["--workspace", "Dest"] if case == "explicit" else ["-C", str(target)]
+    agent = "Code" if case == "native" else profile
+
+    result = run_cli.main(["continue", "-a", agent, "-s", TARGET, *selection, "--json"])
+    output = capsys.readouterr()
+    if case == "source-only":
+        assert result == 1
+        assert json.loads(output.err)["code"] == "requested_agent_profile_unresolved"
+        assert not client.call_history
+        assert (checkpoint.read_bytes(), registry.path.read_bytes()) == original
+        return
+
+    assert result == 0, output.err
+    assert json.loads(output.out)["session_id"] == TARGET
+    assert registry.snapshot().workspace_id_for_session(TARGET) == (second.id if case == "explicit" else None)
+    ((messages, options),) = client.call_history
+    assert ("Review local changes." in options["instructions"]) == (case != "native")
+    assert any("saved history" in m.text for m in messages)
+    assert any(f"Working directory: {json.dumps(str(target), ensure_ascii=False)}\n" in m.text for m in messages)
+
+
 def test_run_workspace_moves_saved_session_and_reports_selection(registry, store, monkeypatch, tmp_path, capsys):
     source, destination = make_workdirs(tmp_path, "source", "destination")
     first = registry.create("First", str(source))

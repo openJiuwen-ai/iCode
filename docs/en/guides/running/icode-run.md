@@ -133,6 +133,8 @@ Success output (`stdout`):
 
 `session_id` is the session ID, `result` is the final reply, and `duration` is the runtime in seconds.
 
+A command can succeed even if the main model missed a subagent report. iCode warns you in text mode. With `--json`, check for `unsent_subagent_reports` before relying on the reply.
+
 Error output (`stderr`, e.g. missing task file):
 
 ```shell

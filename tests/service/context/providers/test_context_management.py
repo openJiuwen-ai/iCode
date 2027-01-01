@@ -972,6 +972,54 @@ class TestContextManagerWiring:
 
 
 class TestRecallSideCallUsageAndScope:
+    @pytest.mark.parametrize(
+        ("ending", "output_tokens"),
+        [("complete", 25), ("early_eof", 1), ("reset_after_start", 1), ("reset_after_delta", 25)],
+    )
+    async def test_streamed_recall_reports_latest_usage_once(
+        self, monkeypatch: pytest.MonkeyPatch, ending: str, output_tokens: int
+    ) -> None:
+        from dataclasses import replace
+
+        from tests.support.mock_provider_turns import mock_provider_profile
+        from tests.support.scripted_wire import ScriptedWire, pin_wire_inputs, route_clients_to
+        from tests.support.wire_cases._kit import anth_events, anth_message, sse_reply
+
+        pin_wire_inputs(monkeypatch)
+        message = anth_message(
+            message_id="msg_recall",
+            content=[{"type": "text", "text": "Order 123"}],
+            usage={"input_tokens": 2100, "output_tokens": 25},
+        )
+        # Only the start carries input usage. The delta replaces the initial output count.
+        events = anth_events(message)
+        if ending in ("early_eof", "reset_after_start"):
+            events = events[:1]
+        elif ending == "reset_after_delta":
+            events = events[:-1]
+        wire = ScriptedWire([replace(sse_reply(events), breaks_off=ending.startswith("reset"))])
+        route_clients_to(wire.transport, monkeypatch)
+
+        reported: list[dict[str, Any]] = []
+        provider = ContextManagementProvider(
+            mock_provider_profile("anthropic", stream=True),
+            strategy=UnifiedContextStrategy(),
+            on_side_call_usage=lambda usage: reported.append(dict(usage)),
+        )
+        state = _build_state(2)
+        _bind_session(provider, state)
+        CompressibleHistoryProvider.compress(state, "turn_1", "Summary")
+        answer = await provider._recall_context(question="Which order?", turn=1)
+
+        assert len(wire.requests) == 1
+        if ending == "complete":
+            assert answer == "Order 123"
+        else:
+            assert answer.startswith("Error:")
+        (usage,) = reported
+        assert usage["input_token_count"] == 2100
+        assert usage["output_token_count"] == output_tokens
+
     @pytest.mark.asyncio
     async def test_recall_forwards_request_scope_and_reports_side_call_usage(self) -> None:
         from contextlib import asynccontextmanager

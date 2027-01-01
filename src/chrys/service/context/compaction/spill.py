@@ -13,7 +13,7 @@ import os
 import re
 import threading
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Literal, cast
@@ -1268,9 +1268,7 @@ def _render_record(
             else:
                 label = "### Arguments (as requested)" if stamp is None else "### Arguments (requested/effective)"
                 lines.extend([label, "```json", _pretty_arguments(requested), "```", ""])
-            lines.extend([f"Outcome: `{_structured_outcome(result, stamp)}`", "", "## Result", ""])
-            lines.append(_result_record_text(result) if result is not None else "(missing result)")
-            lines.append("")
+            lines.extend([render_result_section(result, stamp), ""])
     else:
         lines.extend(["## Assistant text", "", assistant_context, ""])
     supplemental = _supplemental_group_contents(group, matched_result_ids)
@@ -1280,6 +1278,12 @@ def _render_record(
             lines.extend([f"### {content.type}", "", _render_result_value(content) or "(empty)", ""])
     lines.append(_RECORD_TERMINATOR.rstrip("\n"))
     return _cap_record_bytes("\n".join(lines) + "\n")
+
+
+def render_result_section(result: Content | None, stamp: Mapping[str, str] | None) -> str:
+    """Return the complete section a fork can identify from the original tool result."""
+    body = _result_record_text(result) if result is not None else "(missing result)"
+    return f"Outcome: `{_structured_outcome(result, stamp)}`\n\n## Result\n\n{body}"
 
 
 def _render_note_record(
@@ -1920,12 +1924,33 @@ def _rebuild_manifest_projections(
         atomic_write_text(directory / MANIFEST_FILE_NAME, "\n".join(lines))
 
 
-def _write_workflow_catalog(catalog_path: Path, records: Sequence[CatalogRecord]) -> None:
+def _write_catalog(catalog_path: Path, records: Sequence[CatalogRecord]) -> None:
     catalog_path.parent.mkdir(parents=True, exist_ok=True)
     body = "".join(
         json.dumps(record.to_catalog_line(), ensure_ascii=False, sort_keys=True) + "\n" for record in records
     )
     atomic_write_text(catalog_path, body)
+
+
+def finalize_fork_archives(root: Path, sizes: Mapping[str, int]) -> None:
+    """Keep the copied catalog writable and refresh changed sizes in FIFO order."""
+    catalog = _validated_catalog_path(root, relative_path=CATALOG_RELATIVE_PATH)
+    # The shared catalog can live outside a subagent's archive directory.
+    if not get_platform().is_windows and not catalog.parent.stat().st_mode & 0o200:
+        catalog.parent.chmod(0o700)
+    if not sizes:
+        return
+    records = [
+        replace(record, bytes=sizes[record.relative_path]) if record.relative_path in sizes else record
+        for record in _read_live_catalog(root)
+    ]
+    _write_catalog(catalog, records)
+    try:
+        _rebuild_manifest_projections(root, live_records=records, relative_dirs={Path(path).parent for path in sizes})
+    except OSError, RuntimeError:
+        # The authoritative catalog is durable. Reconciliation can rebuild
+        # this convenience copy when the session is next opened.
+        logger.warning("Unable to rebuild fork spill manifests under %s", root, exc_info=True)
 
 
 def _sync_workflow_catalog_projections(
@@ -1954,7 +1979,7 @@ def _sync_workflow_catalog_projections(
             continue
         records = quota.catalog_records_under(dropped_root)
         if records:
-            _write_workflow_catalog(catalog_path, records)
+            _write_catalog(catalog_path, records)
         else:
             catalog_path.unlink(missing_ok=True)
 
@@ -1992,7 +2017,7 @@ def _reconcile_workflow_catalog_projections(
         if not records:
             catalog_path.unlink(missing_ok=True)
             continue
-        _write_workflow_catalog(catalog_path, records)
+        _write_catalog(catalog_path, records)
 
 
 def _policy_entries(

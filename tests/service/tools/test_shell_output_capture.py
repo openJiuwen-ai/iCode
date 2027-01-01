@@ -338,7 +338,7 @@ def _large_writer_lines() -> list[bytes]:
 
 @pytest.fixture
 def progress_waits_for_the_end(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Nothing is shown before the program ends, so every line waits.
+    # Suppress timer-driven emissions. Shell exit can still precede the last PTY read.
     monkeypatch.setattr(shell_mod, "_PROGRESS_THROTTLE_INTERVAL", 3600)
 
 
@@ -446,10 +446,19 @@ async def test_pty_progress_keeps_only_the_newest_waiting_lines(tmp_path: Path) 
         "    sys.stdout.buffer.write(b'line-%03d-' % i + b'p' * 10 + b'\\n')\n"
     )
 
-    [batch] = await _pty_progress(tmp_path, source)
-
-    assert batch == _SHORT_LINES[-len(batch) :]
-    assert _waiting_size(batch) <= 1000 < _waiting_size([_SHORT_LINES[0], *batch])
+    # The shell can exit while the PTY still has unread bytes. Each flush
+    # must contain exactly the newest lines that fit since the previous one.
+    start = 0
+    capacity = 1000 // _waiting_size(_SHORT_LINES[:1])
+    batches = await _pty_progress(tmp_path, source)
+    assert 1 <= len(batches) <= 2
+    assert sum(map(len, batches)) < len(_SHORT_LINES)
+    for batch in batches:
+        end = _SHORT_LINES.index(batch[-1], start) + 1
+        assert batch == _SHORT_LINES[max(start, end - capacity) : end]
+        assert _waiting_size(batch) <= 1000
+        start = end
+    assert start == len(_SHORT_LINES)
 
 
 @pytest.mark.skipif(not IS_UNIX, reason="PTY execution is Unix-only")
@@ -457,7 +466,8 @@ async def test_pty_progress_keeps_only_the_newest_waiting_lines(tmp_path: Path) 
 async def test_pty_progress_drops_the_start_of_a_long_unfinished_line(tmp_path: Path) -> None:
     source = "import sys\nsys.stdout.buffer.write(b'x' * 200000 + b'\\nEND\\n')\n"
 
-    [[long_line, end]] = await _pty_progress(tmp_path, source)
+    batches = await _pty_progress(tmp_path, source)
+    long_line, end = [line for batch in batches for line in batch]
 
     assert end == "END"
     assert set(long_line) == {"x"} and len(long_line) <= 100 + 64 * 1024

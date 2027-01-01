@@ -58,6 +58,8 @@ Tool calls requiring approval open the **Approval Required** dialog showing the 
 - In automatic mode, **Reviewing** appears while the judge evaluates a call; safe calls run silently, while flagged calls open the dialog with **Flagged by Auto-Review** explaining why. To view every call as it is evaluated, disable **Show the approval dialog only when Auto-Review flags a call** under **F10 → Settings → Safety**.
 - While a dialog awaits your input, the terminal tab prefixes its title with `?` (see [Follow a task in the terminal tab](../daily-use/sessions.md#follow-a-task-in-the-terminal-tab)).
 
+In the local terminal, wait for the preview before approving a file overwrite. If the file changes during review, iCode asks you to review the changes again or stops the write.
+
 ## Remember approvals
 
 For Shell commands and file edits, you can remember an approved request so identical calls do not ask again:

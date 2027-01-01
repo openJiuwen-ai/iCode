@@ -73,6 +73,7 @@ from chrys.foundation.tool_result_metadata import (
     TOOL_POST_PROCESSING_INTERRUPTED_METADATA_KEY,
     TOOL_RESULT_FACTS_KEY,
     TOOL_RESULT_METADATA_KEY,
+    ToolOutputFlags,
     merge_tool_result_facts,
     tool_output_flags,
 )
@@ -565,7 +566,12 @@ def _failure_record_text(exc: BaseException) -> str:
 def _record_output_flags(properties: dict[str, Any]) -> None:
     """Snapshot a checkpoint or the final result after the last ceiling pass."""
     if (flags := tool_output_flags.get()) is not None:
-        merge_tool_result_facts(properties, truncated="truncated" in flags, withheld="withheld" in flags)
+        merge_tool_result_facts(
+            properties,
+            truncated=flags.truncated,
+            withheld=flags.withheld,
+            spill_name=(flags.spill_name or False) if flags.truncated and not flags.withheld else None,
+        )
 
 
 def _result_additional_properties(
@@ -1123,7 +1129,7 @@ async def _invoke_function_call(
     except MiddlewareTermination as term_exc:
         # Re-raise to signal loop termination, capturing any middleware-set
         # result first.
-        withheld = "withheld" in (tool_output_flags.get() or ())
+        withheld = (flags := tool_output_flags.get()) is not None and flags.withheld
         if context.result is not None and (withheld or not term_exc.prebuilt_result_exposed):
             # A withheld prebuilt result must also drop its private metadata and annotations.
             failed = isinstance(term_exc.result, Content) and term_exc.result.exception is not None
@@ -1169,7 +1175,7 @@ async def _invoke_function_call(
             )
         raise
     except Exception as exc:
-        withheld = "withheld" in (tool_output_flags.get() or ())
+        withheld = (flags := tool_output_flags.get()) is not None and flags.withheld
         evidence = context.metadata.get(TOOL_HOOK_EVIDENCE_KEY)
         replaced = isinstance(evidence, dict) and evidence.get("hook_override") is not None
         logger.warning(
@@ -1309,7 +1315,7 @@ async def _execute_function_calls(
     observed: set[int] = set()
 
     async def observe_call(call: Content, commit: ToolResultCommit | None) -> tuple[Content, bool]:
-        with tool_output_flags.set(set()):
+        with tool_output_flags.set(ToolOutputFlags()):
             if observer is None:
                 return await invoke_with_termination_handling(call, commit)
             try:

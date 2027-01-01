@@ -139,6 +139,24 @@ async def save_chat_session(
     )
 
 
+def install_workdir_agent(package: Path, *folders: Path) -> str:
+    """Install the same agent in just the requested working directories."""
+    from chrys.foundation.platform import get_platform
+    from chrys.service.plugins.plan import apply_plan, plan_install
+
+    package.mkdir()
+    (package / "icode.plugin.yaml").write_text(
+        "plugin_api: 1\nid: acme/review-kit\nversion: 1.0.0\ncomponents:\n  agent/reviewer: {path: reviewer.yaml}\n",
+        encoding="utf-8",
+    )
+    (package / "reviewer.yaml").write_text("name: Reviewer\ninstructions: Review local changes.\n", encoding="utf-8")
+    directory = get_platform().config_dir
+    for folder in folders:
+        plan, source = plan_install(directory, str(package), scope="workdir", primary_cwd=folder)
+        apply_plan(directory, plan, fetched_source=source, confirm_digest=plan.plan_digest)
+    return "acme/review-kit:agent/reviewer"
+
+
 def write_launch_settings(primary: Path, report: Path, *, event: str) -> None:
     """A selected folder supplies a distinguishable setting and an executable hook."""
     from chrys.foundation.platform import get_platform

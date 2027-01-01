@@ -111,7 +111,7 @@ if TYPE_CHECKING:
     from typing import Any
 
     from chrys.foundation.events.bus import EventBus
-    from chrys.foundation.models.invocations import ContentStatus
+    from chrys.foundation.models.invocations import ContentStatus, UnsentSubagentReports
     from chrys.foundation.trajectory.context import TrajectoryContext
     from chrys.kernel import AgentResponse, ChatResponse, LoopRecorder, Message
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
@@ -182,6 +182,7 @@ class TurnBindings:
     _max_retries_override: int | None = None
     _hosted_bridge: HostedPresentationBridge | None = None
     _projector: ContentProjector | None = None
+    _unsent_reports: UnsentSubagentReports | None = None
     # The wait the last retry notice announced, until the sleep after it ends.
     _retry_wait: _RetryWait | None = None
 
@@ -661,6 +662,7 @@ class TurnBindings:
         self._attempt_trace.reset()
         self._hosted_run_generation = next_hosted_run_generation()
         emitter = self._emitter
+        self._unsent_reports = None
         self._projector = ContentProjector(emitter)
         self._hosted_bridge = HostedPresentationBridge(
             lambda operation: self._publish_hosted_operation(operation, emitter=emitter),
@@ -886,6 +888,7 @@ class TurnBindings:
         the last message's answer, which was already shown as it arrived. It
         is emitted even when the final text is empty.
         """
+        self._unsent_reports = result.unsent_subagent_reports
         if self._response_has_hosted_contents(result) and self._hosted_bridge is not None:
             await self._hosted_bridge.reconcile_accepted(result.messages, final=True)
             return
@@ -905,6 +908,7 @@ class TurnBindings:
                 text=operation.text,
                 is_final=True,
                 structured_output_completed=operation.structured_output_completed,
+                unsent_subagent_reports=self._unsent_reports,
                 segment_id=operation.answer_segment_id,
                 **self._assistant_message_event_kwargs(),
                 session_id=self._session_id,
