@@ -1350,6 +1350,30 @@ async def test_observer_cannot_change_chat_model_or_default(acp: Acp, observer: 
     assert model_in_use(session) == B
 
 
+async def test_model_pick_during_shutdown_leaves_the_default_unchanged(
+    acp: Acp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.sdk import pick_chat_model
+
+    host = (await acp.open("one")).host
+    assert (await host.turns.prompt("hello")).kind == "end_turn"
+    before = acp.settings.read_bytes()
+    store = acp.manager.state_store
+    save = store.save_session
+    picks = []
+
+    async def final_save(*args: Any, **kwargs: Any) -> Any:
+        picks.append(await pick_chat_model(host.engine, B))
+        return await save(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_session", final_save)
+    async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+        await host.shutdown()
+    assert picks == [None]
+    assert get_model_pointer()[0] == A
+    assert acp.settings.read_bytes() == before
+
+
 async def test_legacy_reader_cannot_await_its_own_rebuild(acp: Acp) -> None:
     session = await acp.open("one")
     host = session.host

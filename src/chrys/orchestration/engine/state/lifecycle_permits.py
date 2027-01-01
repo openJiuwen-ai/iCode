@@ -312,10 +312,11 @@ class LifecyclePermits:
 
     @property
     def rebuild_busy(self) -> bool:
-        """Would a rebuild have to wait for an operation that may be calling us inline?"""
+        """A rebuild cannot start immediately during shutdown or while its prerequisites are busy."""
         lease = self._turn_state.lease
         return (
-            self._rebuild_gate_lock.locked()
+            self._session.shutting_down
+            or self._rebuild_gate_lock.locked()
             or self._agent_loading
             or lease.active_admission_count() > 0
             or lease.active_injection_commits > 0
