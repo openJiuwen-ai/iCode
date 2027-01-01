@@ -52,6 +52,7 @@ _REMOTE = msg("tui.remote.title", fallback="Remote")
 _RESUME = msg("tui.remote.resume", fallback="Resume a remote chat")
 _EMPTY = msg("tui.remote.empty", fallback="No saved chats in this workspace. Press Esc to exit.")
 _BUSY = msg("tui.remote.busy", fallback="Running")
+_DUPLICATE_MODELS = msg("tui.remote.duplicate_models", fallback="The remote host returned duplicate model IDs.")
 _UNKNOWN = msg("tui.remote.unknown", fallback="Unknown command. Use /help or type // to send a leading slash.")
 
 
@@ -196,7 +197,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         self._phase: Literal["idle", "pending", "command", "running", "not_started"] = "idle"
         self._mode = ""
         self._replay_turn_id: str | None = None
-        self._dialogs: dict[str, asyncio.Future[Any]] = {}
+        self._dialogs: dict[str | None, asyncio.Future[Any]] = {}
         self._modal = asyncio.Lock()
         self._tools: dict[str, str] = {}
         self._stopping: asyncio.Task[None] | None = None
@@ -285,6 +286,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         if self._online:
             localizer = widget_localizer(self)
             fields = [render_str(localizer, _REMOTE.bind()), self.remote.cwd, self.remote.session_id, self._mode]
+            if self.remote.models:
+                fields.append(self.remote.models.current_model_id)
             if label := sandbox_label(self.remote.extensions.sandbox):
                 fields.insert(1, render_str(localizer, label.bind()))
             if self._busy:
@@ -292,8 +295,12 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             self.status.update(sanitize_legacy_scalar(" · ".join(filter(None, fields))))
 
     async def _error(self, exc: Exception, *, notice_only: bool = False) -> None:
-        show = self.chat.add_error_notice if notice_only else self.chat.add_error
-        await show(sanitize_terminal_block(str(exc) or type(exc).__name__), action_label=None)
+        text = sanitize_terminal_block(str(exc) or type(exc).__name__)
+        if notice_only:
+            # Error cards replace the last turn's retry status, even for a failed command.
+            await self.chat.add_system(text)
+        else:
+            await self.chat.add_error(text, action_label=None)
 
     @property
     def _online(self) -> bool:
@@ -335,7 +342,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             except ConnectionError:
                 # The connection owner reports disconnects, including display overload.
                 return
-            await self._error(exc)
+            await self._error(exc, notice_only=self._phase == "command")
         finally:
             if self._stopping is not None:
                 self._stopping.cancel()
@@ -366,10 +373,13 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
         command, arg = _split_argument(stripped)
         # Only turns and workflow runs support remote cancellation.
         self._phase = "running" if command in {"/retry", "/workflow"} else "command"
+        models = self.remote.models
         if command == "/help":
             commands = ["/help", "/quit"]
             if self.remote.modes:
                 commands.append("/approval [mode]")
+            if models and models.available_models:
+                commands.append("/model")
             if "session/diff" in ext.methods:
                 commands.append(FILE_DIFF_USAGE)
             if "session/retry" in ext.methods:
@@ -379,6 +389,19 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             if "workflows/run" in ext.methods:
                 commands.append("/workflow ID [input]")
             await self.chat.add_system(" · ".join(commands))
+        elif command == "/model" and not arg and models and models.available_models:
+            from chrys.app.tui.screens.models.picker import ModelsScreen
+
+            rows = [
+                (m.model_id, m.name if m.name == m.model_id else f"{m.name} ({m.model_id})")
+                for m in models.available_models
+            ]
+            if len({model_id for model_id, _ in rows}) != len(rows):
+                await self.chat.add_system(render_str(widget_localizer(self), _DUPLICATE_MODELS.bind()))
+                return
+            selected = await self._show(None, ModelsScreen(rows, models.current_model_id))
+            if selected and self._online:
+                await self.remote.set_model(selected)
         elif command == "/approval" and self.remote.modes:
             if arg:
                 receipt = await ext.set_mode(arg.strip())
@@ -545,6 +568,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
     async def notice(self, method: str, params: dict[str, Any]) -> None:
         if method == "chrys/runtime_update":
             runtime = params["runtime"]
+            self._refresh_status()
             if name := runtime.get("displayName") or runtime.get("agentProfile"):
                 self.chat.profile_name = sanitize_legacy_scalar(name)
         elif method == "chrys/turn_started":
@@ -577,7 +601,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                 self._turn_warnings.add(code)
             await self.chat.add_system(sanitize_terminal_block(params.get("message") or params.get("code", method)))
 
-    async def _show[T](self, key: str, dialog: ModalScreen[T]) -> T | None:
+    async def _show[T](self, key: str | None, dialog: ModalScreen[T]) -> T | None:
         # Register before waiting so a queued question can expire behind another dialog.
         future = asyncio.get_running_loop().create_future()
         self._dialogs[key] = future
@@ -598,12 +622,12 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                     if self.is_running and dialog in self.screen_stack:
                         if isinstance(dialog, AskUserDialog):
                             dialog.dismiss_due_to_timeout()
-                        elif isinstance(dialog, _Permission):
+                        elif isinstance(dialog, BaseDialog):
                             dialog.dismiss_when_topmost()
         finally:
             self._dialogs.pop(key, None)
 
-    def _withdraw(self, key: str) -> None:
+    def _withdraw(self, key: str | None) -> None:
         future = self._dialogs.get(key)
         if future is not None and not future.done():
             future.set_result(None)

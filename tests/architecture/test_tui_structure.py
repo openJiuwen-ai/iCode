@@ -821,6 +821,8 @@ def test_main_chat_uses_the_session_boundary() -> None:
         "self._engine.shutdown(",
     ):
         assert call not in source
+    config = (MAIN_SCREEN / "config_actions.py").read_text(encoding="utf-8")
+    assert "activate_model_profile" not in config and ":model/" not in config
     handlers = (MAIN_SCREEN / "session_handlers.py").read_text(encoding="utf-8")
     assert "MutationTracker" not in handlers
     assert "load_session_for_replay" not in handlers

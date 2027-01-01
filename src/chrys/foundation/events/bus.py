@@ -173,6 +173,8 @@ class EventStream:
     async def __aexit__(self, *exc: object) -> None:
         self._bus._streams.remove(self)
         self.finish()
+        # The reader can still be in a callback after the producer has finished.
+        self._queue.reader = None
 
     @property
     def reader(self) -> asyncio.Task[object] | None:
@@ -186,7 +188,6 @@ class EventStream:
     def finish(self, *, discard: bool = False) -> None:
         """Release publishers. Only a closing host discards undeliverable updates."""
         self.release_backpressure()
-        self._queue.reader = None
         self._queue.shutdown(immediate=discard)
 
     def __aiter__(self) -> AsyncIterator[Event]:

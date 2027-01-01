@@ -60,7 +60,7 @@ from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workspace import Workspace
 from chrys.orchestration.engine.session_lifecycle import SESSION_RESTART_FAILED
 from chrys.orchestration.engine.state.lifecycle_permits import RebuildPermitDenied
-from chrys.sdk import TurnInputs
+from chrys.sdk import InputReceipt, SettingsReceipt, TurnInputs, pick_chat_model
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import ModelConfig
@@ -693,17 +693,36 @@ async def test_a_fallback_switch_keeps_the_default_agent_unless_the_default_was_
         _assert_defaults(engine, agent="QA")
 
 
+async def test_model_pick_can_recover_after_leaving_a_bound_agent_and_failing_to_start(
+    agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bound = dataclasses.replace(_profile("Bound"), model=ModelConfig(profile_id=SAVED_MODEL))
+    started = await _start(agent_engine, monkeypatch, tmp_path, agents=(*_AGENTS, bound))
+    engine = started.engine
+    await _switch(engine, agent="Bound")
+    started.clients.fail_builds = 1
+    await engine.event_bus.publish(SessionNew())
+    assert engine.current.loaded is None and _agent(engine) == "Code"
+    receipt = await pick_chat_model(engine, OTHER_MODEL)
+    assert isinstance(receipt, SettingsReceipt) and receipt.applied
+    assert engine.current.loaded is not None and _model(engine) == OTHER_MODEL
+
+
 async def test_a_dollar_pick_drops_the_session_model_and_becomes_the_default(
     agent_engine: AgentEngineFactory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     started = await _start(agent_engine, monkeypatch, tmp_path)
     engine = started.engine
-    await _switch(engine, model=OTHER_MODEL)
 
-    # What the ``$`` list does: activate the picked profile, then ask for a reload saying a model was chosen.
-    await asyncio.to_thread(activate_model_profile, SAVED_MODEL)
-    await _publish(engine, SettingsReload(model_chosen=True))
+    managed_id = "acme/review:model/fast"
+    started.models.managed[managed_id] = _mock_model(managed_id)
+    switch = await pick_chat_model(engine, managed_id)
+    assert isinstance(switch, InputReceipt) and switch.status == "switched"
+    assert _model(engine) == _session_model(engine) == managed_id
+    assert _default_model(engine) == DEFAULT_MODEL
 
+    receipt = await pick_chat_model(engine, SAVED_MODEL)
+    assert isinstance(receipt, SettingsReceipt) and receipt.applied
     assert _model(engine) == SAVED_MODEL
     assert _session_model(engine) == ""
     assert _default_model(engine) == SAVED_MODEL

@@ -11823,6 +11823,12 @@ msgstr[0] "已隐藏 {count} 个不完整配置"
 msgid "tui.model_picker.manage"
 msgstr "管理模型…"
 
+#. English: Models · This session only
+#. chrys-meta={"fingerprint":"9241b6c0a09b96b28726a9dd26f9f6e49c643de3320889c3c459a2d40b7989ea","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/models/picker.py
+msgid "tui.model_picker.session"
+msgstr "模型 · 仅当前会话"
+
 #. English: Models
 #. chrys-meta={"fingerprint":"990b201324d8a1ae9fa621621cfe70a972e277ffd50eb573508a6ed1b8253e61","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/models/picker.py
@@ -12939,6 +12945,12 @@ msgstr "正在连接远程智能体…"
 #: src/chrys/app/tui/remote.py
 msgid "tui.remote.disconnected"
 msgstr "连接已断开。消息不会重发。按 Ctrl+Q 退出。"
+
+#. English: The remote host returned duplicate model IDs.
+#. chrys-meta={"fingerprint":"b8898f05b4425dde60ed83ba71b930338fe49283a91952e60b70d303df9dcee3","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.duplicate_models"
+msgstr "远端返回了重复的模型 ID。"
 
 #. English: No saved chats in this workspace. Press Esc to exit.
 #. chrys-meta={"fingerprint":"2ac66f6f93b5956a89a2439f525f37e0043a0d8d0e829f346321de7630f4bb3d","multiline":false,"placeholders":[]}

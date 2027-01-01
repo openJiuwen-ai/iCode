@@ -57,7 +57,6 @@ from chrys.app.tui.screens.main.event_handlers import BackendEventCallbacks, Bac
 from chrys.app.tui.screens.main.input_flow import InputFlowController
 from chrys.app.tui.screens.main.model_indicator import (
     compute_model_indicator_state,
-    is_model_selection_locked,
 )
 from chrys.app.tui.screens.main.navigation import MainNavigationController
 from chrys.app.tui.screens.main.ports import StatusMessage
@@ -510,7 +509,6 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 debug=self._debug,
                 notification_service=self._notification_service,
                 settings_coordinator=self._settings_coordinator,
-                pick_model=lambda profile_id: self._input_flow.pick_model(profile_id=profile_id),
                 user_picked=self._on_user_picked_agent_or_model,
             ),
             profile_descriptions=self._runtime_info,
@@ -3395,29 +3393,9 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
     @work(thread=False)
     async def _switch_model_profile(self, profile_id: str) -> None:
         """Commit a Chat model suggestion only while its owner remains active."""
-        if self._workflow.workflow_mode or not self._model_selection_is_committable(profile_id):
+        if self._workflow.workflow_mode:
             return
         await self._config_actions.on_model_picked(profile_id)
-
-    def _model_selection_is_committable(self, profile_id: str) -> bool:
-        """Re-check every guard the displayed suggestion rows were built on.
-
-        The suggestion popup outlives a pushed screen, so between the rows
-        being built and one being chosen F4 can retire the profile and F2 can
-        hand model ownership to an agent. ``activate_model_profile`` persists
-        whatever id it is handed, so the last word has to be taken here rather
-        than trusted from a row that may have gone stale on screen.
-        """
-        if self._state.run.agent_running or self._state.transition_busy or self._services.execution_busy():
-            return False
-        if is_model_selection_locked(
-            self._state.runtime.details.model,
-            runtime_confirmed=self._state.runtime.details_confirmed,
-        ):
-            return False
-        registry = self._services.model_registry
-        profile = None if registry is None else registry.get(profile_id)
-        return profile is not None and is_model_profile_selectable(profile)
 
     # ------------------------------------------------------------------ #
     # Model config (/model)
