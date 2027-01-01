@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "chrys-tfs-provenance"
+version = "0.1.0"
+description = "Non-invasive Token Flow Steering (TFS-MLS) provenance layering extension for iCode"
+requires-python = ">=3.14"
+
+[project.entry-points."chrys.extensions"]
+tfs_provenance = "tfs_provenance:extension"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tfs_provenance"]
