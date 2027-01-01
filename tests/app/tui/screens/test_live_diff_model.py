@@ -269,12 +269,14 @@ def test_merge_live_entries_into_all_marks_merged_entry_when_live_side_skipped()
     or became binary): the merged row must not be dropped by the
     None-hash comparison, and it carries the skip marker."""
     existing = _entry("/repo/notes.txt", "small", "bigger", before_hash="hash-a", after_hash="hash-b")
-    live = _entry("/repo/notes.txt", "bigger", "", before_hash="hash-b", content_omitted="too_large")
+    mutations = {existing.path: _live("bigger", "", "modify", before_hash="hash-b", content_omitted="too_large")}
+    live = build_live_diff_entries(mutations, "/repo")
 
-    merged = merge_live_entries_into_all([existing], [live])
+    merged = merge_live_entries_into_all([existing], live, live_mutations=mutations)
 
     assert len(merged) == 1
     assert merged[0].content_omitted == "too_large"
+    assert not merged[0].after_available
     assert merged[0].bytes_changed is True
     assert merged[0].before_text == "small"
 

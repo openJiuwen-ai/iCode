@@ -164,7 +164,11 @@ class SessionDiff:
     async def load_current(
         self, request: DiffRequest, *, persisted: DiffLoadResult | None = None, include_content: bool = False
     ) -> CurrentDiffLoad:
-        """Load the change list, resolving snapshots only when requested."""
+        """Load the change list, resolving snapshots only when requested.
+
+        Reuse ``persisted`` for live tool updates within the same session. Invalidate
+        it on SessionSaved, restore or rollback so the next call reads the new baseline.
+        """
         if persisted is None:
             await self.refresh()
         engine, task = self._engine, request._task

@@ -271,7 +271,7 @@ def merge_live_entries_into_all(
         live_policy = "" if live.content_omitted == CONTENT_OMITTED_BACKUP_REMOVED else live.content_omitted
         policy_omitted = live_policy or existing_policy
         # A missing intermediate backup does not invalidate either surviving endpoint.
-        live_mut = live_mutations.get(live.path) if live_mutations is not None else None
+        live_mut = live_mutations.get(live.path) if live_mutations and not policy_omitted else None
         recovered = live_mut if live_mut is not None and not live_mut.after_missing else None
         net = DiffFileEntry(
             path=existing.path,
@@ -279,7 +279,7 @@ def merge_live_entries_into_all(
             operation=net_op,
             old_path=existing.old_path,
             before_text=existing.before_text,
-            after_text=recovered.after_text if recovered and not policy_omitted else live.after_text,
+            after_text=recovered.after_text if recovered else live.after_text,
             is_binary=existing.is_binary or live.is_binary,
             encoding=existing.encoding,
             bytes_changed=net_bytes_changed,
