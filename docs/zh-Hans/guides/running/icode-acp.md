@@ -31,7 +31,15 @@ icode remote -C /srv/project -- ssh -T -o BatchMode=yes dev icode acp
 
 子智能体卡片显示已完成但未纳入答复时，表示主模型没有收到这份报告。
 
-断线后不会自动重发消息。要恢复会话，请在 `--` 前加上 `-s 完整会话ID`，使用状态栏显示的 ID。若上次任务的状态不明，请先在远端核实结果，以免重复执行。
+要从远端工作区选择已保存的聊天，请在 `--` 前加上 `--resume`。
+
+```sh
+icode remote --resume -C /srv/project -- ssh -T -o BatchMode=yes dev icode acp
+```
+
+用方向键和 **Enter** 选择聊天或翻页。按 **Esc** 退出，不会打开会话。远端需同时支持 `session/list` 和 `session/load`。如果已知状态栏显示的完整会话 ID，可将 `--resume` 换成 `-s 完整会话ID` 直接恢复。省略这两个选项时新建聊天。
+
+断线后不会自动重发消息。若上次任务的状态不明，请先在远端核实结果，以免重复执行。
 
 文件附件、配置编辑和回滚请使用本地 TUI。
 

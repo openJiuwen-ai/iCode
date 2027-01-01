@@ -14,7 +14,7 @@ from textual.pilot import Pilot
 from textual.widget import Widget
 from textual.widgets import Static
 
-from chrys.app.tui.remote import RemoteApp, _Permission
+from chrys.app.tui.remote import RemoteApp, _Permission, _SessionPicker
 from chrys.app.tui.screens.dialogs.ask_user import AskUserDialog
 from chrys.app.tui.widgets.chat.messages import (
     AgentMessage,
@@ -352,6 +352,140 @@ def send(**fields):
     print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
 hello = read()
 """
+_RESUME_PEER = (
+    _PEER_IO
+    + """
+caps = {"loadSession": True, "sessionCapabilities": {"list": {}}}
+reply(hello, protocolVersion=hello["params"]["protocolVersion"], agentCapabilities=caps)
+listing = read()
+assert listing["method"] == "session/list" and listing["params"]["cwd"] == "/remote"
+row = {"sessionId":"shared-prefix-1", "cwd":"/remote", "title":"[red]Same title"}
+"""
+)
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_resume_pages_use_host_cursors_and_full_ids() -> None:
+    peer = (
+        _RESUME_PEER
+        + """
+for cursor in (None, "host-token", None, "host-token"):
+    assert listing["method"] == "session/list" and listing["params"].get("cursor") == cursor
+    if cursor:
+        reply(listing, sessions=[row, dict(row, sessionId="shared-prefix-2")])
+    else:
+        reply(listing, sessions=[row], nextCursor="host-token")
+    listing = read()
+assert listing["method"] == "session/load" and listing["params"]["sessionId"] == "shared-prefix-2"
+reply(listing)
+reply(read())
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote", resume=True)
+    async with app.run_test() as pilot:
+        for previous, key in ((False, "end"), (True, "end"), (False, "end"), (True, "down")):
+            await wait_for(
+                lambda previous=previous: (
+                    isinstance(app.screen, _SessionPicker) and app.screen.is_mounted and app.screen.previous == previous
+                ),
+                pilot=pilot,
+            )
+            assert app.entry.disabled and not app._online
+            await pilot.press(key, "enter")
+        await wait_for(lambda: app._online)
+        assert app.remote.session_id == "shared-prefix-2"
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_resume_unrepresentable_time_does_not_block_other_chats() -> None:
+    peer = (
+        _RESUME_PEER
+        + """
+reply(listing, sessions=[
+    dict(row, sessionId="old", updatedAt="0001-01-01T00:00:00+14:00"),
+    dict(row, sessionId="recent", updatedAt="2026-12-30T01:02:03Z"),
+])
+load = read()
+assert load["method"] == "session/load" and load["params"]["sessionId"] == "recent"
+reply(load)
+reply(read())
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote", resume=True)
+    async with app.run_test() as pilot:
+        await wait_for(lambda: isinstance(app.screen, _SessionPicker) and app.screen.is_mounted, pilot=pilot)
+        await pilot.press("down", "enter")
+        await wait_for(lambda: app._online)
+        assert app.remote.session_id == "recent"
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_resume_preserves_list_error_when_peer_closes_stdout() -> None:
+    peer = (
+        _RESUME_PEER
+        + """
+send(id=listing["id"], error={"code":-32602, "message":"Workspace not found"})
+os.close(1)
+sys.stdin.read()
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote", resume=True)
+    async with app.run_test() as pilot:
+        await wait_for(lambda: bool(app.chat.query(ErrorMessage)), pilot=pilot)
+        assert any("Workspace not found" in str(row.content) for row in app.chat.query(Static))
+        assert not app.remote.session_id and app.entry.disabled
+
+
+@pytest.mark.parametrize("case", ["empty", "cancel", "disconnect"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_resume_leaves_unselected_sessions_alone(case: str, tmp_path: Path) -> None:
+    peer = (
+        _RESUME_PEER
+        + """
+from pathlib import Path
+reply(listing, sessions=[] if sys.argv[1] == "empty" else [row])
+if line := sys.stdin.readline():
+    Path(sys.argv[2]).write_text(line)
+"""
+    )
+    opened = tmp_path / "unwanted"
+    app = RemoteApp([sys.executable, "-u", "-c", peer, case, str(opened)], "/remote", resume=True)
+    async with app.run_test() as pilot:
+        await wait_for(lambda: isinstance(app.screen, _SessionPicker) and app.screen.is_mounted, pilot=pilot)
+        if case == "disconnect":
+            app.remote._state.reject_all_outgoing(ConnectionError("EOF"))
+            await wait_for(lambda: bool(app.chat.query(ErrorMessage)), pilot=pilot)
+            assert not isinstance(app.screen, _SessionPicker)
+            await pilot.press("ctrl+q")
+        else:
+            await pilot.press("escape")
+            await wait_for(lambda: not app.is_running)
+    assert app.return_value == (1 if case == "disconnect" else 0)
+    assert not opened.exists()
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_resume_rejected_load_does_not_start_a_new_chat() -> None:
+    peer = (
+        _RESUME_PEER
+        + """
+reply(listing, sessions=[row])
+load = read()
+assert load["method"] == "session/load"
+send(id=load["id"], error={"code":-32602,"message":"Session no longer available"})
+if line := sys.stdin.readline():
+    print("Unexpected fallback", file=sys.stderr, flush=True)
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote", resume=True)
+    async with app.run_test() as pilot:
+        await wait_for(lambda: isinstance(app.screen, _SessionPicker) and app.screen.is_mounted, pilot=pilot)
+        await pilot.press("enter")
+        await wait_for(lambda: bool(app.chat.query(ErrorMessage)), pilot=pilot)
+        assert app.entry.disabled and not app._online
+        assert not app.remote.stderr_tail
+
+
 _PEER = (
     _PEER_IO
     + """
@@ -843,6 +977,31 @@ async def _send(app: RemoteApp, draft: str, *, interrupt: bool = False) -> None:
         assert app._busy
         app.action_stop()
     await wait_for(lambda: not app._busy, timeout=ENGINE_TURN_TIMEOUT)
+
+
+@pytest.mark.parametrize("outcome", ["complete"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_resume_chooses_once_then_continues_the_same_chat(remote_turns) -> None:
+    command, workspace, requests = remote_turns
+    first = RemoteApp(command, str(workspace))
+    async with first.run_test():
+        await wait_for(lambda: first._online, timeout=ENGINE_TURN_TIMEOUT)
+        await _send(first, "Before resume")
+        sid = first.remote.session_id
+
+    app = RemoteApp(command, str(workspace), resume=True)
+    async with app.run_test() as pilot:
+        await wait_for(
+            lambda: isinstance(app.screen, _SessionPicker) and app.screen.is_mounted,
+            timeout=ENGINE_TURN_TIMEOUT,
+            pilot=pilot,
+        )
+        await pilot.press("enter")
+        await wait_for(lambda: app._online, timeout=ENGINE_TURN_TIMEOUT)
+        assert app.remote.session_id == sid and len(requests) == 1
+        assert [m.text for m in app.chat.query(UserMessage)] == ["Before resume"]
+        await _send(app, "Continue here")
+        assert len(requests) == 2 and "Before resume" in json.dumps(requests[-1]["messages"])
 
 
 @pytest.mark.parametrize("outcome", ["complete"])

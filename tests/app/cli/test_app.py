@@ -783,8 +783,28 @@ def test_remote_preserves_host_paths_and_command_arguments(monkeypatch: pytest.M
     assert cli_app.main() == 0
 
 
+def test_remote_resume_selects_on_the_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chrys.app.tui.remote import RemoteApp
+
+    def capture(app: RemoteApp) -> int:
+        assert app.remote.resume and not app.remote.session_id
+        assert app.remote.cwd == "/remote"
+        return 0
+
+    monkeypatch.setattr(RemoteApp, "run", capture)
+    monkeypatch.setattr(sys, "argv", [APP_COMMAND, "remote", "--resume", "-C", "/remote", "--", "icode", "acp"])
+    assert cli_app.main() == 0
+
+
 @pytest.mark.parametrize(
-    "args", [[], ["--"], ["-s", "a" * 12, "--", "icode", "acp"], ["--sandbox", "--", "icode", "acp"]]
+    "args",
+    [
+        [],
+        ["--"],
+        ["-s", "a" * 12, "--", "icode", "acp"],
+        ["--sandbox", "--", "icode", "acp"],
+        ["--resume", "-s", "a" * 32, "--", "icode", "acp"],
+    ],
 )
 def test_remote_requires_command_and_unambiguous_session(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> None:
     monkeypatch.setattr(sys, "argv", [APP_COMMAND, "remote", "-C", "/srv", *args])

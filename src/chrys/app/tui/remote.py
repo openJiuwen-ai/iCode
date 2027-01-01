@@ -17,20 +17,25 @@ from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static
 
-from chrys.app.acp.remote import RemoteSession
+from chrys.app.acp.remote import RemoteSession, SelectionCancelled, SessionChoice
 from chrys.app.tui.binding_display import CANCEL_BINDING, QUIT_BINDING, localized_binding
 from chrys.app.tui.i18n import LocaleController, render_str, widget_localizer
 from chrys.app.tui.screens.dialogs.ask_user import AskUserDialog
-from chrys.app.tui.screens.dialogs.base import BaseDialog
+from chrys.app.tui.screens.dialogs.base import BaseDialog, ask_dialog
 from chrys.app.tui.theme import TuiVariableDefaultsMixin
 from chrys.app.tui.util.file_diff import FILE_DIFF_USAGE, prepare_file_diff
+from chrys.app.tui.util.formatting import elide_end
+from chrys.app.tui.util.time_ago import last_interaction_display
 from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chrome.sandbox_indicator import sandbox_label
+from chrys.app.tui.widgets.option_menu import MenuOption, MenuOptionList, OptionMenu
+from chrys.app.tui.widgets.page_navigator import NEXT_PAGE, PREVIOUS_PAGE
 from chrys.app.tui.widgets.text_area import EnhancedTextArea
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar, sanitize_terminal_block
 from chrys.foundation.models.history_markers import EXECUTION_FAILED_MESSAGE
 from chrys.foundation.tool_result_metadata import TOOL_FAILED_METADATA_KEY
+from chrys.foundation.util.time import parse_created_at
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable
@@ -44,6 +49,8 @@ _DISCONNECTED = msg(
 _HINT = msg("tui.remote.hint", fallback="Message or /help · Ctrl+C to cancel · Ctrl+Q to exit")
 _REPLAY_UNKNOWN = msg("tui.remote.replay_unknown", fallback="The outcome of the last saved turn is unknown.")
 _REMOTE = msg("tui.remote.title", fallback="Remote")
+_RESUME = msg("tui.remote.resume", fallback="Resume a remote chat")
+_EMPTY = msg("tui.remote.empty", fallback="No saved chats in this workspace. Press Esc to exit.")
 _BUSY = msg("tui.remote.busy", fallback="Running")
 _UNKNOWN = msg("tui.remote.unknown", fallback="Unknown command. Use /help or type // to send a leading slash.")
 
@@ -118,6 +125,50 @@ class _Permission(BaseDialog[str]):
         self.dismiss(self.options[event.option_index].option_id)
 
 
+class _SessionPicker(BaseDialog[SessionChoice]):
+    DEFAULT_CSS = """
+    _SessionPicker { align: center middle; }
+    _SessionPicker OptionMenu { width: 80; }
+    """
+    BINDINGS: ClassVar[list] = [localized_binding("escape", "dismiss", CANCEL_BINDING, show=False, priority=True)]
+
+    def __init__(self, sessions: list[schema.SessionInfo], *, previous: bool, more: bool) -> None:
+        super().__init__()
+        self.sessions = sessions
+        self.previous = previous
+        self.more = more
+
+    def compose(self) -> ComposeResult:
+        localizer = widget_localizer(self)
+        with OptionMenu() as menu:
+            menu.border_title = Text(render_str(localizer, _RESUME.bind()))
+            items = []
+            for row in self.sessions:
+                title = elide_end(sanitize_legacy_scalar(row.title or ""), 72)
+                updated = parse_created_at(row.updated_at)
+                stamp = last_interaction_display(updated) if updated else ""
+                identity = sanitize_legacy_scalar(row.session_id)
+                detail = " · ".join(filter(None, (stamp, identity)))
+                items.append(MenuOption(title or identity, detail if title else stamp))
+            if self.more:
+                items.append(MenuOption(render_str(localizer, NEXT_PAGE.bind()), id="next"))
+            if self.previous:
+                items.append(MenuOption(render_str(localizer, PREVIOUS_PAGE.bind()), id="previous"))
+            if items:
+                choices = MenuOptionList(items)
+                choices.highlighted = 0
+                yield choices
+            else:
+                yield Static(Text(render_str(localizer, _EMPTY.bind())))
+
+    @on(OptionList.OptionSelected)
+    def selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option.id in ("previous", "next"):
+            self.dismiss(event.option.id)
+        else:
+            self.dismiss(self.sessions[event.option_index])
+
+
 class RemoteApp(TuiVariableDefaultsMixin, App[int]):
     """One terminal, one connection. Session operations never run on the UI message pump."""
 
@@ -132,10 +183,10 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
     #remote-input { height: auto; min-height: 3; max-height: 30%; border: round $accent; }
     """
 
-    def __init__(self, command: list[str], cwd: str, session_id: str | None = None) -> None:
+    def __init__(self, command: list[str], cwd: str, session_id: str | None = None, *, resume: bool = False) -> None:
         super().__init__()
         self.command = command
-        self.remote = RemoteSession(self, cwd, session_id)
+        self.remote = RemoteSession(self, cwd, session_id, resume=resume)
         self.locale_controller = LocaleController()
         self.chat = ChatPanel(locale_controller=self.locale_controller)
         self.status = Static(id="remote-status", markup=False)
@@ -170,18 +221,27 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             with suppress(asyncio.CancelledError):
                 await self._connection
 
+    async def pick_session(
+        self, sessions: list[schema.SessionInfo], *, previous: bool, more: bool
+    ) -> SessionChoice | None:
+        return await ask_dialog(self.push_screen, _SessionPicker(sessions, previous=previous, more=more))
+
     async def _connect(self) -> None:
         try:
             async with self.remote.connect(self.command) as disconnected:
                 if self.remote.modes:
                     self._mode = self.remote.modes.current_mode_id
                 await self._finish_replay()
-                self._disconnect = disconnected
-                self._refresh_status()
-                self.entry.disabled = False
-                self.entry.focus()
-                await disconnected.wait()
+                if not disconnected.is_set():
+                    self._disconnect = disconnected
+                    self._refresh_status()
+                    self.entry.disabled = False
+                    self.entry.focus()
+                    await disconnected.wait()
                 self._disconnected()
+        except SelectionCancelled:
+            self.exit(0)
+            return
         except Exception as exc:
             self._disconnected()
             await self._error(exc)
@@ -387,7 +447,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             await self.chat.add_agent_message("")
 
     async def action_quit(self) -> None:
-        self.exit(0 if self._online else 1)
+        self.exit(0 if self._online or isinstance(self.screen, _SessionPicker) else 1)
 
     def action_stop(self) -> None:
         if self._phase == "pending":

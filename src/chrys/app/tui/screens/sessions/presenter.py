@@ -119,11 +119,6 @@ def format_tokens(count: int) -> str:
     return str(count)
 
 
-def last_interaction_display(dt: datetime) -> str:
-    """Absolute local-timezone timestamp (tooltip counterpart of time_ago)."""
-    return dt.astimezone().strftime("%Y/%m/%d %H:%M")
-
-
 def profile_display(meta: ChatSessionMeta) -> str:
     """User-facing profile name for a session row."""
     if meta.agent_profile_history:
