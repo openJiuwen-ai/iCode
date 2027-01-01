@@ -281,6 +281,36 @@ def _agent_editor() -> tuple[RuntimeConfigController, AgentProfileRegistry, Even
     return controller, registry, bus, view
 
 
+@pytest.mark.parametrize("change", ["none", "session", "edit"])
+async def test_agent_editor_close_yields_while_locked_and_applies_only_the_current_edit(change: str) -> None:
+    from chrys.foundation.events.types import AgentProfileSwitch
+    from chrys.foundation.util.lock import FileLock
+
+    controller, registry, bus, view = _agent_editor()
+    runtime = controller._state.runtime
+    lock = FileLock(registry.directory / ".profiles.lock")
+
+    async def resume() -> None:
+        try:
+            assert controller._state.transition_busy
+            await controller.switch_agent_profile("QA")
+            if change == "session":
+                runtime.main_usage_source_id = "new-session"
+            elif change == "edit":
+                controller.on_agent_config_saved(None, registry.get("QA"))
+        finally:
+            lock.release()
+
+    async with capture_event_sequence(bus, SettingsReload, AgentProfileSwitch) as requests:
+        lock.acquire()
+        await asyncio.gather(controller.on_agent_config_result("updated"), resume())
+    assert not view.notifications or view.notifications[0][2] != "error"
+    assert not controller._state.transition_busy
+    assert [type(event) for event in requests] == ([SettingsReload] if change == "none" else [])
+    if change == "edit":
+        assert runtime.pending_agent_switch == registry.get("QA")
+
+
 @pytest.mark.parametrize("rename", [True, False])
 async def test_committed_edit_retries_on_close_after_a_lock_timeout(
     monkeypatch: pytest.MonkeyPatch, rename: bool
@@ -309,7 +339,7 @@ async def test_committed_edit_retries_on_close_after_a_lock_timeout(
     await bus.subscribe(AgentProfileSwitch, apply)
     await bus.subscribe(SettingsReload, apply)
     with monkeypatch.context() as patch:
-        patch.setattr(serializer, "profile_directory_lock", busy)
+        patch.setattr(serializer, "async_profile_directory_lock", busy)
         await controller.on_agent_config_result("updated")
     assert not requests and view.notifications[0][2] == "error"
     # Closing retries the committed edit exactly once, even if F2 is opened again.
@@ -338,7 +368,7 @@ async def test_model_pick_after_lock_timeout_does_not_replace_the_directory_resc
         raise TimeoutError("profiles locked")
 
     with monkeypatch.context() as patch:
-        patch.setattr(serializer, "profile_directory_lock", busy)
+        patch.setattr(serializer, "async_profile_directory_lock", busy)
         await controller.on_agent_config_result("updated")
     assert view.notifications[0][2] == "error"
 

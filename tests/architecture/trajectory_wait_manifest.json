@@ -6227,12 +6227,32 @@
       ]
     },
     "chrys.service.mutations.diff": {
+      "DiffSnapshots.load": [
+        ["thread_pool", "await asyncio.to_thread(self.resolve, entry)", "unresolved"]
+      ],
       "SessionDiff.entries": [
         ["wrapper", "await self.refresh()", "unresolved", "chrys.service.mutations.diff.SessionDiff.refresh"],
-        ["thread_pool", "await asyncio.to_thread(_read_entries, tracker, turn, path, cwd, max_bytes)", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(_read_entries, tracker, turn, path, cwd, max_bytes, include_content)", "unresolved"]
+      ],
+      "SessionDiff.load_current": [
+        ["wrapper", "await self.refresh()", "unresolved", "chrys.service.mutations.diff.SessionDiff.refresh"],
+        ["awaitable", "await read()", "unresolved"],
+        ["wrapper", "await _lifecycle_task_completed_successfully(task)", "unresolved", "chrys.service.mutations.diff._lifecycle_task_completed_successfully"],
+        ["awaitable", "await read()", "unresolved"],
+        ["thread_pool", "await asyncio.to_thread(self.merge_live, persisted, request.cwd, request._live, request._period, saved, request._scope, request.session_id, include_content=include_content)", "unresolved"]
+      ],
+      "SessionDiff.load_current.read": [
+        ["thread_pool", "await asyncio.to_thread(self.load, request.session_id, request.cwd, include_content=include_content)", "unresolved"]
       ],
       "SessionDiff.refresh": [
         ["awaitable", "await self._engine.refresh_mutation_attribution()", "unresolved"]
+      ],
+      "SessionDiff.workflow.load": [
+        ["thread_pool", "await asyncio.to_thread(load_diff_entries_by_period, self._store, session_id, cwd, mutations_data=snapshot)", "unresolved"]
+      ],
+      "_lifecycle_task_completed_successfully": [
+        ["timeout", "async with asyncio.timeout(timeout_seconds)", "unresolved"],
+        ["shield", "await asyncio.shield(task)", "unresolved"]
       ]
     },
     "chrys.service.mutations.git_state": {
@@ -6299,6 +6319,11 @@
     "chrys.service.plugins.managed_hooks": {
       "_ManagedHookManager._prepare_hook": [
         ["thread_pool", "await asyncio.to_thread(_authorize, hook.managed, hook, payload)", "unresolved"]
+      ]
+    },
+    "chrys.service.profiles.agents.registry": {
+      "AgentProfileRegistry.reload_main_after_edit": [
+        ["wrapper", "async with async_profile_directory_lock(self.directory)", "unresolved", "chrys.service.profiles.agents.serializer.async_profile_directory_lock"]
       ]
     },
     "chrys.service.profiles.agents.serializer": {

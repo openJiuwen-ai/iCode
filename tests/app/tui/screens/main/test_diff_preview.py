@@ -25,6 +25,7 @@ from chrys.app.tui.theme import TuiVariableDefaultsMixin
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
 from chrys.app.tui.widgets.sidebar.diff_preview import DiffPreview, SidebarChatPanel
 from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
+from chrys.service.mutations.diff import DiffSnapshots
 from chrys.service.mutations.diff_entries import DiffFileEntry, DiffLoadResult
 from chrys.service.mutations.types import MutationOp
 from tests.support.pilot_barrier import screen_is_settled
@@ -57,8 +58,7 @@ class RefreshHarness:
         self.loader = create_autospec(DiffController, instance=True, spec_set=True)
         self.disk = data("disk.py")
         self.loader.load_current.return_value = CurrentDiffLoad(self.disk, self.disk)
-        self.loader.preview_entries.side_effect = lambda data, _sid: sorted_preview_entries(data)
-        self.loader.preview_directory.return_value = None
+        self.loader.snapshots.return_value = DiffSnapshots(None)
         self.controller = DiffPreviewController(
             diff=self.loader,
             owner=lambda: self.owner,
@@ -95,7 +95,7 @@ async def test_tool_refresh_merges_cached_disk_and_hidden_requests_keep_the_rere
     h.visible = True
     h.controller.screen_resumed()
     await h.drain()
-    assert h.loader.load_current.call_args.kwargs == {"persisted": None, "include_content": False}
+    assert h.loader.load_current.call_args.kwargs == {"persisted": None}
 
 
 @pytest.mark.parametrize("reread_again", [False, True])
@@ -105,7 +105,7 @@ async def test_inflight_read_shows_progress_and_only_repeats_a_new_reread(reread
     first = data("first.py")
     calls = 0
 
-    async def load(*, request=None, persisted=None, include_content=True):
+    async def load(*, persisted=None):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -140,7 +140,7 @@ async def test_continuous_tool_results_publish_each_completed_computation_withou
     final_began, release = asyncio.Event(), asyncio.Event()
     calls = 0
 
-    async def load(*, request=None, persisted=None, include_content=True):
+    async def load(*, persisted=None):
         nonlocal calls
         calls += 1
         current = calls
@@ -174,7 +174,7 @@ async def test_session_or_cwd_change_clears_immediately_and_discards_inflight_re
     await h.drain()
     began, release = asyncio.Event(), asyncio.Event()
 
-    async def load(*, request=None, persisted=None, include_content=True):
+    async def load(*, persisted=None):
         began.set()
         await release.wait()
         return CurrentDiffLoad(h.disk, data("new.py"))
@@ -226,7 +226,7 @@ async def test_newer_request_runs_after_the_previous_computation_raises() -> Non
     began, release = asyncio.Event(), asyncio.Event()
     calls = 0
 
-    async def load(*, request=None, persisted=None, include_content=True):
+    async def load(*, persisted=None):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -317,7 +317,8 @@ async def test_diff_preview_controller_resumes_deferred_refresh_after_hidden_rou
         )
 
         h = RefreshHarness()
-        h.loader.preview_entries.side_effect = lambda _data, _sid: (replace(entry("old.py"), line_count_result=(1, 1)),)
+        old = data("old.py")
+        h.loader.load_current.return_value = CurrentDiffLoad(old, old)
         h.controller = DiffPreviewController(
             diff=h.loader,
             owner=lambda: h.owner,
@@ -345,9 +346,8 @@ async def test_diff_preview_controller_resumes_deferred_refresh_after_hidden_rou
                 app.screen._on_timer_update()
             assert not is_widget_shown_on_active_screen(chat)
 
-            h.loader.preview_entries.side_effect = lambda _data, _sid: (
-                replace(entry("new.py"), line_count_result=(2, 1)),
-            )
+            new = data("new.py")
+            h.loader.load_current.return_value = CurrentDiffLoad(new, new)
             h.controller.request_refresh(reread=True)
             assert h.loader.load_current.call_count == calls_before
 

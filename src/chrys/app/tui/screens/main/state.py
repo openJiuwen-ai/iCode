@@ -184,10 +184,6 @@ class MainScreenServices:
         """The live turn's lifecycle task (run, save, after-turn hooks), if any."""
         return self.engine_provider().turn_lifecycle_task if self.engine_provider is not None else None
 
-    def was_turn_lifecycle_saved(self, task: asyncio.Task[None]) -> bool:
-        """Whether *task*'s turn completed its final session save successfully; False without an engine."""
-        return self.engine_provider().was_turn_lifecycle_saved(task) if self.engine_provider is not None else False
-
 
 def running_model(state: MainScreenState, services: MainScreenServices) -> str:
     """The model profile the current build runs, as a selector ("" when unknown): the one place the main screen reads it.

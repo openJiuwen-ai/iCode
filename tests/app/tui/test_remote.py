@@ -24,6 +24,7 @@ from chrys.app.tui.widgets.chat.messages import (
     UserMessage,
 )
 from tests.app.acp.test_chrys_in_chrys import _ScriptedOpenAiServer, _workflow_workspace
+from tests.support.tui_helpers import visible_widget_rows
 from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
 
 
@@ -172,18 +173,33 @@ async def test_terminal_approves_asks_cancels_and_retries(tmp_path: Path, monkey
                 lambda: not app._busy and any("/diff" in str(m.content) for m in app.chat.query(SystemMessage))
             )
             assert app.entry.has_focus
-            app.entry.text = "/diff result.txt"
-            await pilot.press("enter")
-            await wait_for(
-                lambda: isinstance(app.screen, DiffScreen) and app.screen.is_mounted and app.screen._content_ready,
-                pilot=pilot,
-            )
-            diff = app.screen.query_one(DiffView)
-            assert diff.code_after == "nested permission bridge"
-            assert not diff.comments_enabled
-            await pilot.press("escape")
-            assert app.entry.has_focus
-            assert len(server.main_requests) == requests
+            for command in ("/diff result.txt", "/diff"):
+                app.entry.text = command
+                await pilot.press("enter")
+                await wait_for(
+                    lambda: (
+                        isinstance(app.screen, DiffScreen)
+                        and app.screen.is_mounted
+                        and bool(app.screen.query(DiffView))
+                    ),
+                    pilot=pilot,
+                )
+                diff = app.screen.query_one(DiffView)
+                assert diff.code_after == "nested permission bridge"
+                assert not diff.comments_enabled
+                tree = app.screen.query_one(".workspace-tree")
+                await wait_for(
+                    lambda diff=diff, tree=tree: (
+                        diff.is_mounted
+                        and any("result.txt" in row.text for row in visible_widget_rows(tree))
+                        and any(diff.code_after in row.text for row in visible_widget_rows(diff))
+                    ),
+                    pilot=pilot,
+                    description=f"{command} file tree and recorded content on screen",
+                )
+                await pilot.press("escape")
+                assert app.entry.has_focus
+                assert len(server.main_requests) == requests
             # Escaping a slash sends literal text, even if ACP recognizes a workspace command.
             requests = len(server.main_requests)
             app.entry.text = "//workspace new demo"

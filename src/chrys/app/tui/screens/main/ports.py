@@ -312,6 +312,7 @@ class DiffView(Protocol):
         session_id: str,
         all_entries: list[DiffFileEntry],
         load_data: Callable[[], Awaitable[DiffLoadResult]] | None = None,
+        load_entry: Callable[[DiffFileEntry], Awaitable[DiffFileEntry]] | None = None,
         focus: DiffFocus | None = None,
         draft: DiffDraft | None = None,
         comments: list[DiffComment] | None = None,

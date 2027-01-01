@@ -4,12 +4,18 @@
 
 from __future__ import annotations
 
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.guard import GuardStatus
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
 from chrys.sdk import ApprovalModeResult, RollbackPreview, WorkflowSummary
-from chrys.service.mutations.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, DiffFileEntry
+from chrys.service.mutations.diff_entries import (
+    CONTENT_OMITTED_BACKUP_REMOVED,
+    DiffFileEntry,
+    DiffLoadResult,
+    entry_has_visible_change,
+)
 from chrys.service.mutations.types import MutationOp
 from chrys.service.workflows.discovery import SkippedSource
 
@@ -31,6 +37,7 @@ class SessionExtensions:
         metadata = capabilities.field_meta if capabilities else None
         api = (metadata or {}).get("chrys")
         supported = api if isinstance(api, dict) and api.get("apiVersion") == 2 else {}
+        self.diff_metadata = supported.get("diffMetadata") is True
         self.mode_result = supported.get("modeResult") is True
         sandbox = supported.get("sandbox") or {}
         self.sandbox = GuardStatus(state=sandbox.get("state", "inactive"), requested=sandbox.get("requested") is True)
@@ -83,25 +90,29 @@ class SessionExtensions:
     async def diff_entries(self, *, path: str, turn: int | None = None) -> list[DiffFileEntry]:
         """Decode one recorded file for the same viewer used by the local session."""
         result = await self.diff(path=path, turn=turn)
-        return [
-            DiffFileEntry(
-                path=sanitize_legacy_scalar(row["path"]),
-                rel_path=sanitize_legacy_scalar(row.get("relPath", row["path"])),
-                operation=MutationOp(row["operation"]),
-                old_path=None,
-                before_text=row["beforeText"],
-                after_text=row["afterText"],
-                is_binary=row["isBinary"],
-                encoding=sanitize_legacy_scalar(row.get("encoding", "")),
-                bytes_changed=row["bytesChanged"],
-                before_hash=row["beforeHash"],
-                after_hash=row["afterHash"],
-                contested=row.get("contested", False),
-                inferred=row.get("inferred", False),
-                content_omitted=CONTENT_OMITTED_BACKUP_REMOVED if row.get("contentUnavailable") else "",
-            )
-            for row in result["entries"]
-        ]
+        return [_diff_entry(row) for row in result["entries"]]
+
+    async def diff_summary(self) -> DiffLoadResult:
+        """Request net changes only from peers that can omit file contents."""
+        if not self.diff_metadata:
+            raise NotImplementedError("The peer does not support diff metadata.")
+        result = await self._call("session/diff", includeContent=False)
+        entries = (_diff_entry(row, metadata=True) for row in result["entries"])
+        return DiffLoadResult([entry for entry in entries if entry_has_visible_change(entry)], {}, 0)
+
+    async def diff_detail(self, entry: DiffFileEntry) -> DiffFileEntry:
+        """Never attach a newer revision of a file to an open change list."""
+        rows = await self.diff_entries(path=entry.path)
+        if len(rows) == 1:
+            detail = rows[0]
+            if (detail.path, detail.operation, detail.before_hash, detail.after_hash) == (
+                entry.path,
+                entry.operation,
+                entry.before_hash,
+                entry.after_hash,
+            ):
+                return detail
+        raise ValueError("This file has changed. Reopen /diff to refresh the list.")
 
     async def history(self, cwd: str) -> dict[str, Any]:
         return await self._call("session/history", cwd=cwd)
@@ -155,3 +166,27 @@ class SessionExtensions:
             revertChanges=revert_changes,
             selectedPaths=selected_paths,
         )
+
+
+def _diff_entry(row: dict[str, Any], *, metadata: bool = False) -> DiffFileEntry:
+    path = row["path"]
+    relative = row.get("relPath", path)
+    # The recorded absolute path identifies the host's separators even on a different OS.
+    host_path = PurePosixPath(relative) if path.startswith("/") else PureWindowsPath(relative)
+    return DiffFileEntry(
+        path=path,
+        rel_path=sanitize_legacy_scalar(relative),
+        host_parts=() if host_path.anchor or host_path.parts[:1] == ("..",) else host_path.parts,
+        operation=MutationOp(row["operation"]),
+        old_path=None,
+        before_text="" if metadata else row["beforeText"],
+        after_text="" if metadata else row["afterText"],
+        is_binary=False if metadata else row["isBinary"],
+        encoding=sanitize_legacy_scalar(row.get("encoding", "")),
+        bytes_changed=row["bytesChanged"],
+        before_hash=row["beforeHash"],
+        after_hash=row["afterHash"],
+        contested=row.get("contested", False),
+        inferred=row.get("inferred", False),
+        content_omitted=CONTENT_OMITTED_BACKUP_REMOVED if row.get("contentUnavailable") else "",
+    )
