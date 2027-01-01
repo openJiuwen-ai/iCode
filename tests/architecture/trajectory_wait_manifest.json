@@ -1124,13 +1124,16 @@
       ],
       "RollbackController._files_under_permit": [
         ["wrapper", "await finish_close(asyncio.create_task(self._lifecycle.refresh_mutation_attribution(force=True)))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
-        ["wrapper", "await finish_close(asyncio.create_task(asyncio.to_thread(self._project_files, target)))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
-        ["thread_pool", "asyncio.to_thread(self._project_files, target)", "unresolved"]
+        ["wrapper", "await finish_close(asyncio.create_task(asyncio.to_thread(self._project_files, target, render=render)))", "unresolved", "chrys.foundation.util.once_close.finish_close"],
+        ["thread_pool", "asyncio.to_thread(self._project_files, target, render=render)", "unresolved"]
       ],
       "RollbackController._prepare_user_rollback_with_permit": [
         ["awaitable", "await self._permits.wait_for_agent_load_idle()", "unresolved"],
         ["wrapper", "await await_task_quiescence(lifecycle_task)", "unresolved", "chrys.foundation.util.async_tasks.await_task_quiescence"],
         ["wrapper", "await self._confirm_preview(event, sid, target_turn)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._confirm_preview"]
+      ],
+      "RollbackController._project_preview": [
+        ["wrapper", "await self._files_under_permit(target_turn, render=render)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._files_under_permit"]
       ],
       "RollbackController._publish_rollback_snapshot": [
         ["awaitable", "await self._lifecycle.check_rollback_bindings(agent, files=files)", "unresolved"]
@@ -1153,8 +1156,11 @@
         ["thread_pool", "asyncio.to_thread(self.available_turns)", "unresolved"],
         ["wrapper", "await self.project_files(target_turn)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController.project_files"]
       ],
+      "RollbackController.project_entries": [
+        ["wrapper", "await self._project_preview(target_turn, render=True)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._project_preview"]
+      ],
       "RollbackController.project_files": [
-        ["wrapper", "await self._files_under_permit(target_turn)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._files_under_permit"]
+        ["wrapper", "await self._project_preview(target_turn, render=False)", "unresolved", "chrys.orchestration.engine.rollback.RollbackController._project_preview"]
       ],
       "_stage_recovery": [
         ["shield", "await asyncio.shield(export)", "unresolved"]
@@ -3003,8 +3009,7 @@
         ["wrapper", "await self._project(session_id, generation, read)", "unresolved", "chrys.orchestration.rollback_picker.RollbackPicker._project"]
       ],
       "RollbackPicker.open.load_preview.read": [
-        ["awaitable", "await engine.rollback.project_files(target)", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(render_plan_entries, tracker, target, state.workspace_cwd, plan)", "unresolved"]
+        ["awaitable", "await engine.rollback.project_entries(target)", "unresolved"]
       ],
       "RollbackPicker.targets": [
         ["thread_pool", "await asyncio.to_thread(self._engine.available_rollback_turns)", "unresolved"]

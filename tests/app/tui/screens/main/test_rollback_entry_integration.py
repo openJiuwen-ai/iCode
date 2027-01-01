@@ -46,7 +46,7 @@ from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import RestoreOutcome, RestoreResult
 from chrys.service.state.folds import FoldItem
-from tests.app.tui.screens._rollback_preview import project_files
+from tests.app.tui.screens._rollback_preview import project_entries
 from tests.support.async_tasks import running_task
 from tests.support.event_capture import capture_events, collect_events
 from tests.support.rollback_spec import ask
@@ -84,9 +84,9 @@ class _FirstTurnEngine(ShutdownOnlyEngine):
     def rollback(self):
         return self
 
-    async def project_files(self, target_turn: int):
+    async def project_entries(self, target_turn: int):
         assert self.fenced
-        return project_files(self.mutation_tracker, target_turn, self.workspace_primary_cwd)
+        return await project_entries(self.mutation_tracker, target_turn, self.workspace_primary_cwd)
 
     def available_rollback_turns(self) -> list[int]:
         return [0]

@@ -26,7 +26,7 @@ from chrys.sdk import RollbackReadState
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
-from tests.app.tui.screens._rollback_preview import plan_loader, project_files
+from tests.app.tui.screens._rollback_preview import plan_loader, project_entries
 from tests.support.rollback_spec import ask
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.waiting import wait_for
@@ -52,10 +52,10 @@ class _EntryEngine:
     def rollback(self):
         return self
 
-    async def project_files(self, target_turn):
+    async def project_entries(self, target_turn):
         assert self.fenced
         self.previews.append(target_turn)
-        return project_files(self.mutation_tracker, target_turn, self.workspace_primary_cwd)
+        return await project_entries(self.mutation_tracker, target_turn, self.workspace_primary_cwd)
 
     def available_rollback_turns(self) -> list[int]:
         self.target_threads.append(threading.get_ident())
@@ -649,7 +649,13 @@ async def test_pruned_picker_omits_session_start_and_preselects_latest_retained_
 
 
 @pytest.mark.parametrize("external_edit", [False, True])
-async def test_picker_confirmation_goes_back_to_the_projecting_engine(workspace_case, tmp_path, external_edit):
+async def test_picker_confirmation_goes_back_to_the_projecting_engine(
+    workspace_case, tmp_path, external_edit, monkeypatch
+):
+    from contextlib import contextmanager
+    from contextvars import ContextVar
+
+    from chrys.foundation import guard
     from tests.app.tui.screens.test_rollback_modal import _ModalHostApp, _wait_for_content_ready
 
     class View(_EntryView):
@@ -670,6 +676,24 @@ async def test_picker_confirmation_goes_back_to_the_projecting_engine(workspace_
     edit = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
     target.write_bytes(b"after")
     tracker.record_after(edit)
+    # Observe the real thread boundary without changing the guard's decision.
+    scope = ContextVar("preview_scope", default=None)
+    scopes = []
+    guard_type = type(guard.current())
+    enter_scope = guard_type.session_scope
+    preview_file = SnapshotStore.preview_file
+
+    @contextmanager
+    def scoped(instance, session_id, roots, cwd):
+        with enter_scope(instance, session_id, roots, cwd), scope.set((session_id, tuple(roots), cwd)):
+            yield
+
+    def observe_read(store, snapshot):
+        scopes.append(scope.get())
+        return preview_file(store, snapshot)
+
+    monkeypatch.setattr(guard_type, "session_scope", scoped)
+    monkeypatch.setattr(SnapshotStore, "preview_file", observe_read)
     view = View()
     controller = _controller(engine, view, engine.event_bus)
     controller.show_rollback("")
@@ -678,6 +702,8 @@ async def test_picker_confirmation_goes_back_to_the_projecting_engine(workspace_
     host = _ModalHostApp(modal)
     async with host.run_test() as pilot:
         await _wait_for_content_ready(modal, pilot)
+        assert scopes
+        assert all(s is not None and s[0] == engine.session_id and s[2] == str(tmp_path) for s in scopes), scopes
         if external_edit:
             target.write_bytes(b"other")
         modal.query_one("#btn-rollback", Button).press()

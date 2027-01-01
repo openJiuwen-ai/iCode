@@ -23,5 +23,6 @@ def build_preview_state(tracker, target, cwd):
     return rollback_entries.render_plan_entries(tracker, target, cwd, preview_plan(tracker, target, cwd, None))
 
 
-def project_files(tracker, target, cwd):
-    return SimpleNamespace(preview_id="latest-preview"), preview_plan(tracker, target, cwd, None)
+async def project_entries(tracker, target, cwd):
+    entries, plan = await asyncio.to_thread(build_preview_state, tracker, target, cwd)
+    return SimpleNamespace(preview_id="latest-preview"), entries, plan

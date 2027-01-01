@@ -44,7 +44,7 @@ from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.mutations.types import MutationOp, MutationSource, RollbackExclusionReason
 from chrys.service.state.store import JsonFileStateStore
-from tests.app.tui.screens._rollback_preview import build_preview_state, plan_loader, project_files
+from tests.app.tui.screens._rollback_preview import build_preview_state, plan_loader, project_entries
 from tests.support.async_tasks import running_task, wait_for_started
 from tests.support.pilot_barrier import screen_is_settled
 from tests.support.tui_app_harness import SessionGenerationEngine
@@ -579,9 +579,9 @@ async def test_populated_main_screen_rollback_opens_before_snapshot_scan_without
         def rollback(self):
             return self
 
-        async def project_files(self, target_turn):
+        async def project_entries(self, target_turn):
             assert self.rollback_projection_fenced
-            return project_files(tracker, target_turn, str(tmp_path))
+            return await project_entries(tracker, target_turn, str(tmp_path))
 
         async def begin_rollback_projection(
             self,

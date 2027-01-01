@@ -54,7 +54,7 @@ Enter `/rollback` and select the first turn to undo. Once you confirm, iCode rem
 - **Keep your files as they are.** Clear the checkbox at the bottom, if shown, then click **Discard chat only**. You won’t be able to restore files from those turns later.
 - **Restore files too.** Click **Discard & restore** to return the checked files to their state before the selected turn.
 
-If a file changes after you preview it, reopen `/rollback` to review the latest changes. [Learn how to find backups](../../reference/tui-slash-commands.md#before-restoring-files).
+The preview uses the same session permissions as the restore, including access to approved files outside the workspace. If a file changes after you preview it, reopen `/rollback` to review the latest changes. [Learn how to find backups](../../reference/tui-slash-commands.md#before-restoring-files).
 
 ## Add guidance while the agent runs
 

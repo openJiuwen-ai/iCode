@@ -417,6 +417,8 @@ REGULAR_RULES = (
             "tests/service/mutations/test_trace.py",
             "src/chrys/foundation/guard.py",
             "src/chrys/orchestration/engine/loader.py",
+            "src/chrys/orchestration/engine/rollback.py",
+            "src/chrys/orchestration/rollback_picker.py",
             "src/chrys/orchestration/workflows/**",
             "src/chrys/service/agent_middleware/events/**",
             "src/chrys/service/tools/builtins/filesystem.py",

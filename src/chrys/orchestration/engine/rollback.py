@@ -40,6 +40,7 @@ from chrys.orchestration.engine.transitions import (
 )
 from chrys.service.mutations.git_state import canonical_path, entry_path
 from chrys.service.mutations.restore_view import RollbackFiles
+from chrys.service.mutations.rollback_entries import render_plan_entries
 from chrys.service.mutations.rollback_preview import FileEvidence, RollbackPreview, peer_check, preview_plan
 from chrys.service.mutations.snapshot_files import (
     intermediate_rollback_notices,
@@ -81,6 +82,7 @@ if TYPE_CHECKING:
     from chrys.orchestration.engine.state.machine import EngineStateMachine
     from chrys.orchestration.engine.state.session_writer import SessionWriter
     from chrys.orchestration.engine.trajectory import TrajectoryRecorder
+    from chrys.service.mutations.diff_entries import DiffFileEntry
     from chrys.service.mutations.snapshot_files import RollbackSnapshot
     from chrys.service.mutations.store import SnapshotStore
     from chrys.service.mutations.tracker import MutationTracker
@@ -459,19 +461,27 @@ class RollbackController:
         roots = [workspace.primary_cwd, *(wd.path for wd in workspace.working_dirs)] if workspace else []
         return self._session.session_id, roots, self._session.workspace_cwd()
 
-    def _project_files(self, target: int) -> tuple[FileEvidence, RollbackPlan | None]:
+    def _project_files(
+        self, target: int, *, render: bool
+    ) -> tuple[FileEvidence, list[DiffFileEntry], RollbackPlan | None]:
         tracker = self._session.mutation_tracker
         if tracker is None:
-            return FileEvidence(), None
+            return FileEvidence(), [], None
         augment = peer_check(tracker, self._session.mutation_coordinator, self._session.session_id)
         with guard.current().session_scope(*self._file_scope()):
-            plan = preview_plan(tracker, target, self._session.workspace_cwd(), augment)
-            return FileEvidence.capture(tracker, plan)
+            cwd = self._session.workspace_cwd()
+            files, plan = FileEvidence.capture(tracker, preview_plan(tracker, target, cwd, augment))
+            # Rendering probes the live file too. Keep it in this same session
+            # scope and worker, without loading bodies for SDK previews or confirmation.
+            entries = render_plan_entries(tracker, target, cwd, plan)[0] if render else []
+            return files, entries, plan
 
-    async def _files_under_permit(self, target: int) -> tuple[FileEvidence, RollbackPlan | None]:
+    async def _files_under_permit(
+        self, target: int, *, render: bool = False
+    ) -> tuple[FileEvidence, list[DiffFileEntry], RollbackPlan | None]:
         await finish_close(asyncio.create_task(self._lifecycle.refresh_mutation_attribution(force=True)))
         # A cancelled worker still reads the live ledger. Keep the permit until it exits.
-        return await finish_close(asyncio.create_task(asyncio.to_thread(self._project_files, target)))
+        return await finish_close(asyncio.create_task(asyncio.to_thread(self._project_files, target, render=render)))
 
     async def preview(self, target_turn: int) -> RollbackPreview:
         """Keep only the newest preview. Never hold the permit while a user decides."""
@@ -495,12 +505,24 @@ class RollbackController:
             self.finish_rollback_projection(owner)
 
     async def project_files(self, target_turn: int) -> tuple[RollbackPreview, RollbackPlan | None]:
-        """Pin the exact plan used for rendering under the caller's projection permit."""
+        """Pin a plan without reading the diff bodies."""
+        view, _, plan = await self._project_preview(target_turn, render=False)
+        return view, plan
+
+    async def project_entries(
+        self, target_turn: int
+    ) -> tuple[RollbackPreview, list[DiffFileEntry], RollbackPlan | None]:
+        """Pin and render one plan under the caller's projection permit."""
+        return await self._project_preview(target_turn, render=True)
+
+    async def _project_preview(
+        self, target_turn: int, *, render: bool
+    ) -> tuple[RollbackPreview, list[DiffFileEntry], RollbackPlan | None]:
         sid = self._session.session_id
         if not sid:
             raise RuntimeError("No active session.")
         version = self._version()
-        files, plan = await self._files_under_permit(target_turn)
+        files, entries, plan = await self._files_under_permit(target_turn, render=render)
         if self._version() != version or self._session.session_id != sid:
             raise RuntimeError("Session changed while preparing rollback.")
         view = RollbackPreview(
@@ -514,7 +536,7 @@ class RollbackController:
             blocked=files.blocked,
         )
         self._preview = _PendingRollback(view, version, files)
-        return view, plan
+        return view, entries, plan
 
     async def _confirm_preview(self, event: UserRollback, sid: str, target: int) -> FileEvidence | None:
         pending = self._preview
@@ -535,7 +557,7 @@ class RollbackController:
         copies = set(event.recovery_only).difference(view.recovery_only)
         if not copies.issubset(set(view.paths) - requested):
             return None
-        files, _ = await self._files_under_permit(target)
+        files, _, _ = await self._files_under_permit(target)
         if files != pending.files or self._version() != pending.version:
             return None
         # Explicitly pin the write set. A later peer check may narrow it but
