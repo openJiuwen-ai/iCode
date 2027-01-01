@@ -115,7 +115,6 @@ async def test_live_tool_paths_use_workspace_for_grouping_and_merging(
         live_diff=live,
         view=create_autospec(DiffView, instance=True, spec_set=True),
         workspace_cwd=lambda: str(workspace),
-        is_agent_running=lambda: True,
         run_generation=lambda: 1,
         session_generation=lambda: 1,
     )

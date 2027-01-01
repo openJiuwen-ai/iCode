@@ -17,7 +17,6 @@ import pytest
 
 from chrys.app.tui.screens.main.diff_controller import (
     DiffController,
-    _lifecycle_task_completed_successfully,
 )
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState
 from chrys.app.tui.screens.main.view_adapter import MainScreenViewAdapter
@@ -27,7 +26,11 @@ from chrys.foundation.auto_memory_paths import ReservedPathScan, auto_memory_glo
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import InvocationToolCallResult
 from chrys.foundation.models.mutation_scope import ChatTurnScope
-from chrys.service.mutations.diff import _build_period_entries, _build_session_entries
+from chrys.service.mutations.diff import (
+    _build_period_entries,
+    _build_session_entries,
+    _lifecycle_task_completed_successfully,
+)
 from chrys.service.mutations.diff_entries import DiffFileEntry, DiffLoadResult, filter_diff_entry
 from chrys.service.mutations.live_diff import LiveDiffOwner, LiveDiffTracker, LiveFileMutation
 from chrys.service.mutations.store import SnapshotStore
@@ -144,7 +147,6 @@ def test_show_diff_passes_focus_and_live_draft_to_the_loading_screen(focus: Diff
         live_diff=LiveDiffTracker(),
         view=view,
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: False,
         run_generation=lambda: 0,
         session_generation=lambda: 1,
     )
@@ -165,7 +167,6 @@ def test_quotes_name_a_turn_by_the_user_message_read_when_the_comment_is_added(w
         live_diff=LiveDiffTracker(),
         view=view,
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: False,
         run_generation=lambda: 0,
         session_generation=lambda: 1,
     )
@@ -188,7 +189,6 @@ def test_comments_survive_a_repeated_session_id_and_clear_at_a_session_change() 
         live_diff=LiveDiffTracker(),
         view=view,
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: False,
         run_generation=lambda: 0,
         session_generation=lambda: 1,
     )
@@ -215,7 +215,6 @@ def test_workflow_diff_opens_without_a_comment_draft() -> None:
         live_diff=LiveDiffTracker(),
         view=view,
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: False,
         run_generation=lambda: 0,
         session_generation=lambda: 1,
     )
@@ -302,7 +301,6 @@ async def test_single_file_diff_ignores_a_result_from_a_previous_session(monkeyp
         live_diff=LiveDiffTracker(),
         view=view,
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: False,
         run_generation=lambda: 0,
         session_generation=lambda: generation,
     )
@@ -329,7 +327,6 @@ def test_show_diff_pushes_first_and_loads_persisted_entries_off_event_loop(monke
         live_diff=LiveDiffTracker(),
         view=view,
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: False,
         run_generation=lambda: 0,
         session_generation=lambda: 1,
     )
@@ -360,7 +357,6 @@ def test_deferred_diff_keeps_request_time_live_turn_when_agent_finishes(monkeypa
         return DiffLoadResult(all_entries=[], per_period_entries={}, total_periods=1)
 
     monkeypatch.setattr(diff_package, "load_diff_entries_by_period", fake_load)
-    running = [True]
     live_diff = LiveDiffTracker(
         owner=LiveDiffOwner(session_id="session-1", session_generation=1, run_generation=1),
         file_mutations={
@@ -375,6 +371,7 @@ def test_deferred_diff_keeps_request_time_live_turn_when_agent_finishes(monkeypa
     engine = SimpleNamespace(
         mutation_coordinator=None,
         mutation_tracker=_tracker_with_two_turns(),
+        turn_lifecycle_task=None,
     )
     view = _DiffView()
     controller = DiffController(
@@ -382,7 +379,6 @@ def test_deferred_diff_keeps_request_time_live_turn_when_agent_finishes(monkeypa
         live_diff=live_diff,
         view=view,
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: running[0],
         run_generation=lambda: 1,
         session_generation=lambda: 1,
     )
@@ -392,7 +388,7 @@ def test_deferred_diff_keeps_request_time_live_turn_when_agent_finishes(monkeypa
     async def finish_during_load() -> DiffLoadResult:
         task = asyncio.create_task(view.load_data())
         assert await asyncio.to_thread(load_started.wait, 2)
-        running[0] = False
+        engine.is_turn_active = False
         release_load.set()
         return await task
 
@@ -426,6 +422,7 @@ def test_deferred_diff_does_not_duplicate_live_turn_already_persisted(monkeypatc
     engine = SimpleNamespace(
         mutation_coordinator=None,
         mutation_tracker=_tracker_with_two_turns(),
+        turn_lifecycle_task=None,
     )
     view = _DiffView()
     controller = DiffController(
@@ -433,7 +430,6 @@ def test_deferred_diff_does_not_duplicate_live_turn_already_persisted(monkeypatc
         live_diff=live_diff,
         view=view,
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: True,
         run_generation=lambda: 1,
         session_generation=lambda: 1,
     )
@@ -446,8 +442,10 @@ def test_deferred_diff_does_not_duplicate_live_turn_already_persisted(monkeypatc
     assert loaded.all_entries == [persisted_entry]
 
 
-@pytest.mark.asyncio
-async def test_equal_turn_count_waits_for_captured_lifecycle_then_reloads_final_persistence(monkeypatch) -> None:
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_equal_turn_count_waits_for_captured_lifecycle_then_reloads_final_persistence(
+    monkeypatch, replaced
+) -> None:
     import chrys.service.mutations.diff as diff_package
 
     load_started = threading.Event()
@@ -469,7 +467,6 @@ async def test_equal_turn_count_waits_for_captured_lifecycle_then_reloads_final_
         return persisted[0]
 
     monkeypatch.setattr(diff_package, "load_diff_entries_by_period", fake_load)
-    running = [True]
     live_diff = LiveDiffTracker(
         owner=LiveDiffOwner(session_id="session-1", session_generation=1, run_generation=7),
         file_mutations={
@@ -494,6 +491,9 @@ async def test_equal_turn_count_waits_for_captured_lifecycle_then_reloads_final_
     engine = SimpleNamespace(
         mutation_coordinator=None,
         mutation_tracker=_tracker_with_two_turns(),
+        turn_lifecycle_task=lifecycle_task,
+        is_turn_active=True,
+        was_turn_lifecycle_saved=lambda task: task is lifecycle_task and task.done(),
     )
     view = _DiffView()
     controller = DiffController(
@@ -501,18 +501,19 @@ async def test_equal_turn_count_waits_for_captured_lifecycle_then_reloads_final_
         live_diff=live_diff,
         view=view,
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: running[0],
         run_generation=lambda: 7,
         session_generation=lambda: 1,
-        turn_lifecycle_task=lambda: lifecycle_task,
-        turn_lifecycle_saved=lambda task: task is lifecycle_task,
     )
     controller.show_diff()
     assert view.load_data is not None
 
     load_task = asyncio.create_task(view.load_data())
     assert await asyncio.to_thread(load_started.wait, 2)
-    running[0] = False
+    if replaced:
+        # A retry now owns execution. The viewer must still wait for the first save.
+        engine.turn_lifecycle_task = asyncio.current_task()
+    else:
+        engine.is_turn_active = False
     release_first_load.set()
     await asyncio.sleep(0.05)
     assert load_task.done() is False
@@ -561,7 +562,6 @@ def test_live_mutations_are_not_overlaid_across_session_or_rollback_boundaries(
         live_diff=live_diff,
         view=view,
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: False,
         run_generation=lambda: 4,
         session_generation=lambda: 2,
     )
@@ -608,6 +608,9 @@ async def test_completed_lifecycle_without_successful_save_keeps_live_snapshot(m
     engine = SimpleNamespace(
         mutation_coordinator=None,
         mutation_tracker=_tracker_with_two_turns(),
+        turn_lifecycle_task=lifecycle_task,
+        is_turn_active=False,
+        was_turn_lifecycle_saved=lambda task: False,
     )
     view = _DiffView()
     controller = DiffController(
@@ -615,11 +618,8 @@ async def test_completed_lifecycle_without_successful_save_keeps_live_snapshot(m
         live_diff=live_diff,
         view=view,
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: False,
         run_generation=lambda: 7,
         session_generation=lambda: 1,
-        turn_lifecycle_task=lambda: lifecycle_task,
-        turn_lifecycle_saved=lambda _task: False,
     )
 
     controller.show_diff()
@@ -672,6 +672,9 @@ async def test_successful_save_remains_authoritative_when_after_hook_fails(monke
     engine = SimpleNamespace(
         mutation_coordinator=None,
         mutation_tracker=_tracker_with_two_turns(),
+        turn_lifecycle_task=lifecycle_task,
+        is_turn_active=False,
+        was_turn_lifecycle_saved=lambda task: task is lifecycle_task and task.done(),
     )
     view = _DiffView()
     controller = DiffController(
@@ -679,11 +682,8 @@ async def test_successful_save_remains_authoritative_when_after_hook_fails(monke
         live_diff=live_diff,
         view=view,
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: False,
         run_generation=lambda: 7,
         session_generation=lambda: 1,
-        turn_lifecycle_task=lambda: lifecycle_task,
-        turn_lifecycle_saved=lambda task: task is lifecycle_task,
     )
 
     controller.show_diff()
@@ -760,7 +760,6 @@ def test_equal_turn_count_without_completed_persistence_overlays_captured_live_r
         live_diff=LiveDiffTracker(),
         view=_DiffView(),
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: False,
         run_generation=lambda: 1,
         session_generation=lambda: 1,
     )
@@ -799,7 +798,6 @@ def test_equal_turn_count_prefers_disk_only_with_completed_persistence_boundary(
         live_diff=LiveDiffTracker(),
         view=_DiffView(),
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: False,
         run_generation=lambda: 1,
         session_generation=lambda: 1,
     )
@@ -839,7 +837,6 @@ def test_equal_turn_count_overlays_fresher_live_rows_on_partial_persistence() ->
         live_diff=LiveDiffTracker(),
         view=_DiffView(),
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: True,
         run_generation=lambda: 1,
         session_generation=lambda: 1,
     )
@@ -888,7 +885,6 @@ def test_live_overlay_preserves_persisted_only_row_metadata() -> None:
         live_diff=LiveDiffTracker(),
         view=_DiffView(),
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: True,
         run_generation=lambda: 1,
         session_generation=lambda: 1,
     )
@@ -927,7 +923,6 @@ def test_known_new_live_turn_is_not_deduplicated_against_identical_prior_turn() 
         live_diff=LiveDiffTracker(),
         view=_DiffView(),
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: True,
         run_generation=lambda: 1,
         session_generation=lambda: 1,
     )
@@ -963,7 +958,6 @@ def test_persistence_newer_than_captured_live_turn_remains_authoritative() -> No
         live_diff=LiveDiffTracker(),
         view=_DiffView(),
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: True,
         run_generation=lambda: 1,
         session_generation=lambda: 1,
     )
@@ -990,7 +984,6 @@ def _show_diff_for_test_screen(
     screen: SimpleNamespace,
     *,
     state_store: object | None,
-    agent_running: bool,
     file_mutations: dict[str, LiveFileMutation],
 ) -> None:
     session_id = screen.query_one(object).session_id
@@ -1003,7 +996,6 @@ def _show_diff_for_test_screen(
         live_diff=live_diff,
         view=MainScreenViewAdapter(screen, state=MainScreenState()),  # type: ignore[arg-type]
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: agent_running,
         run_generation=lambda: 0,
         session_generation=lambda: 0,
     )
@@ -1039,7 +1031,7 @@ def test_action_show_diff_opens_when_only_all_entries_survive(monkeypatch) -> No
         notify=lambda *args, **kwargs: notifications.append((args, kwargs)),
     )
 
-    _show_diff_for_test_screen(screen, state_store=object(), agent_running=False, file_mutations={})
+    _show_diff_for_test_screen(screen, state_store=object(), file_mutations={})
 
     assert notifications == []
     assert len(pushed) == 1
@@ -1074,7 +1066,7 @@ def test_action_show_diff_keeps_live_metadata_only_change() -> None:
         )
     }
 
-    _show_diff_for_test_screen(screen, state_store=None, agent_running=True, file_mutations=file_mutations)
+    _show_diff_for_test_screen(screen, state_store=None, file_mutations=file_mutations)
 
     assert notifications == []
     assert len(pushed) == 1
@@ -1129,7 +1121,7 @@ def test_action_show_diff_drops_all_entry_when_live_change_restores_original_byt
         ),
     }
 
-    _show_diff_for_test_screen(screen, state_store=object(), agent_running=True, file_mutations=file_mutations)
+    _show_diff_for_test_screen(screen, state_store=object(), file_mutations=file_mutations)
 
     assert len(pushed) == 1
     assert isinstance(pushed[0], DiffScreen)
@@ -1174,7 +1166,6 @@ def test_show_diff_opens_loading_screen_before_attribution_refresh(
         live_diff=LiveDiffTracker(),
         view=MainScreenViewAdapter(screen, state=MainScreenState()),  # type: ignore[arg-type]
         workspace_cwd=lambda: "/repo/workspace",
-        is_agent_running=lambda: False,
         run_generation=lambda: 0,
         session_generation=lambda: 0,
     )
@@ -1195,31 +1186,36 @@ def test_show_diff_opens_loading_screen_before_attribution_refresh(
 async def test_already_saved_turn_reads_once_and_cached_refresh_stays_in_memory(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def complete() -> None:
-        return
-
-    lifecycle = asyncio.create_task(complete())
-    await lifecycle
+    finish_hook = asyncio.Event()
+    lifecycle = asyncio.create_task(finish_hook.wait())
     live = LiveDiffTracker(owner=LiveDiffOwner("session-1", 1, 7))
     live.accumulate_live_mutation("/repo/async.py", "before\n", "after\n")
+    engine = SimpleNamespace(
+        mutation_coordinator=None,
+        mutation_tracker=_tracker_with_two_turns(),
+        turn_lifecycle_task=lifecycle,
+        is_turn_active=False,
+        was_turn_lifecycle_saved=lambda task: task is lifecycle,
+    )
     controller = DiffController(
-        services=MainScreenServices(bus=EventBus()),
+        services=MainScreenServices(bus=EventBus(), engine_provider=lambda: engine),
         live_diff=live,
         view=_DiffView(),
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: False,
         run_generation=lambda: 7,
         session_generation=lambda: 1,
-        turn_lifecycle_task=lambda: lifecycle,
-        turn_lifecycle_saved=lambda task: task is lifecycle,
     )
-    disk = DiffLoadResult([_entry()], {1: [_entry()]}, 1)
+    disk = DiffLoadResult([_entry()], {2: [_entry()]}, 2)
     from chrys.sdk import SessionDiff
 
     read = create_autospec(SessionDiff.load, return_value=disk)
     monkeypatch.setattr(SessionDiff, "load", read)
-    assert (await controller.load_current()).merged == disk
-    assert read.call_count == 1
+    try:
+        assert (await controller.load_current()).merged == disk
+        assert read.call_count == 1
+    finally:
+        finish_hook.set()
+        await lifecycle
     assert (await controller.load_current(persisted=disk)).merged == disk
     assert read.call_count == 1
 
@@ -1249,7 +1245,6 @@ def test_diff_controller_hides_memory_from_saved_and_live_rows_without_mutating_
         live_diff=LiveDiffTracker(),
         view=_DiffView(),
         workspace_cwd=lambda: "/repo",
-        is_agent_running=lambda: True,
         run_generation=lambda: 1,
         session_generation=lambda: 1,
     )

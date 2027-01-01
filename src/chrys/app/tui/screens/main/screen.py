@@ -1258,11 +1258,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
             live_diff=self._live_diff,
             view=self._view_adapter,
             workspace_cwd=self._workspace_cwd,
-            is_agent_running=lambda: self._state.run.agent_running,
             run_generation=lambda: self._state.run.generation,
             session_generation=self._services.session_generation,
-            turn_lifecycle_task=self._services.turn_lifecycle_task,
-            turn_lifecycle_saved=self._services.was_turn_lifecycle_saved,
         )
 
     def _new_rollback_controller(self) -> RollbackController:

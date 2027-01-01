@@ -12,7 +12,7 @@ import pytest
 
 from chrys.app.tui.util.diff_content import PreviewCountCache, compute_preview_counts
 from chrys.app.tui.widgets.diff_view import DiffView
-from chrys.service.mutations.diff import load_diff_entries_by_period
+from chrys.service.mutations.diff import DiffSnapshots, load_diff_entries_by_period
 from chrys.service.mutations.diff_entries import DiffFileEntry, read_diff_content
 from chrys.service.mutations.store import SnapshotPolicy, SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
@@ -23,9 +23,10 @@ from chrys.service.state.store import JsonFileStateStore
 def counted_entries(
     cache: PreviewCountCache, entries: list[DiffFileEntry], directory: Path | None
 ) -> tuple[DiffFileEntry, ...]:
-    cache.fill(entries, directory)
+    snapshots = DiffSnapshots(directory)
+    cache.fill(entries, snapshots)
     while (entry := cache.next_pending()) is not None:
-        assert cache.accept(compute_preview_counts(entry, directory), directory)
+        assert cache.accept(compute_preview_counts(entry, snapshots), snapshots)
     return cache.entries
 
 
@@ -241,7 +242,7 @@ def test_metadata_fill_is_pending_without_reading_snapshots(tmp_path: Path, monk
         pytest.fail("publishing the file list must not read snapshots")
 
     monkeypatch.setattr(SnapshotStore, "read_blob", unexpected_read)
-    rows = PreviewCountCache().fill([entry], directory)
+    rows = PreviewCountCache().fill([entry], DiffSnapshots(directory))
     assert rows[0].line_count_result == "pending"
     assert rows[0].line_counts is None
 
@@ -267,7 +268,7 @@ def test_over_twenty_thousand_lines_never_calls_the_diff_algorithm(
     counted = counted_entries(cache, [entry], directory)[0]
     assert counted.line_counts is None
     assert counted.line_count_result == "large"
-    assert cache.fill([entry], directory)[0].line_count_result == "large"
+    assert cache.fill([entry], DiffSnapshots(directory))[0].line_count_result == "large"
     assert cache.next_pending() is None
 
 
@@ -276,13 +277,13 @@ def test_over_twenty_thousand_lines_never_calls_the_diff_algorithm(
 def test_exactly_twenty_thousand_lines_are_counted(tmp_path: Path, ending: str, trailing_break: bool) -> None:
     text = ending.join(["line"] * 20000) + (ending if trailing_break else "")
     entry = snapshot_entry(SnapshotStore(tmp_path), tmp_path / "limit.txt", None, text, MutationOp.CREATE)
-    result = compute_preview_counts(entry, tmp_path)
+    result = compute_preview_counts(entry, DiffSnapshots(tmp_path))
     assert result.line_counts == (20000, 0)
 
 
 def test_unicode_separators_and_long_lines_follow_the_full_viewer_not_splitlines(tmp_path: Path) -> None:
     entry = snapshot_entry(SnapshotStore(tmp_path), tmp_path / "long.txt", None, "word\u2028" * 30000)
-    assert compute_preview_counts(entry, tmp_path).line_counts == (1, 0)
+    assert compute_preview_counts(entry, DiffSnapshots(tmp_path)).line_counts == (1, 0)
 
 
 def test_live_endpoint_text_is_part_of_cache_identity(tmp_path: Path) -> None:
@@ -290,7 +291,7 @@ def test_live_endpoint_text_is_part_of_cache_identity(tmp_path: Path) -> None:
     cache = PreviewCountCache()
     assert counted_entries(cache, [entry], None)[0].line_counts == (1, 0)
     changed = replace(entry, after_text="one\ntwo\n")
-    assert cache.fill([changed], None)[0].line_count_result == "pending"
+    assert cache.fill([changed], DiffSnapshots(None))[0].line_count_result == "pending"
     assert counted_entries(cache, [changed], None)[0].line_counts == (2, 0)
 
 
@@ -303,11 +304,11 @@ def test_unavailable_results_are_retried_on_next_refresh(tmp_path: Path) -> None
     result = counted_entries(cache, [entry], tmp_path)[0]
     assert result.line_counts is None
     assert result.line_count_result == "unavailable"
-    cached = cache.fill([entry], tmp_path)[0]
+    cached = cache.fill([entry], DiffSnapshots(tmp_path))[0]
     assert cached.line_count_result == "pending"
     assert not cached.content_omitted
-    cache.fill([], tmp_path)
-    assert cache.fill([entry], tmp_path)[0].line_count_result == "pending"
+    cache.fill([], DiffSnapshots(tmp_path))
+    assert cache.fill([entry], DiffSnapshots(tmp_path))[0].line_count_result == "pending"
 
 
 def test_same_hash_pair_in_a_different_snapshot_directory_needs_a_new_count(tmp_path: Path) -> None:
@@ -316,7 +317,7 @@ def test_same_hash_pair_in_a_different_snapshot_directory_needs_a_new_count(tmp_
     b = snapshot_entry(SnapshotStore(second), tmp_path / "file.txt", "before\n", "after\n")
     cache = PreviewCountCache()
     counted_entries(cache, [a], first)
-    assert cache.fill([b], second)[0].line_count_result == "pending"
+    assert cache.fill([b], DiffSnapshots(second))[0].line_count_result == "pending"
 
 
 def test_preview_counts_recover_after_missing_blobs_are_recreated(tmp_path: Path) -> None:

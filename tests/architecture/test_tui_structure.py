@@ -840,7 +840,16 @@ def test_main_chat_uses_the_session_boundary() -> None:
         assert "MutationTracker" not in source and "begin_rollback_projection" not in source
         assert ".bus.publish(" not in source
     diff = (MAIN_SCREEN / "diff_controller.py").read_text(encoding="utf-8")
-    assert ".mutation_tracker" not in diff and "SnapshotStore" not in diff
+    counts = (TUI / "util" / "diff_content.py").read_text(encoding="utf-8")
+    for dependency in (
+        ".mutation_tracker",
+        "SnapshotStore",
+        ".session_dir(",
+        "turn_lifecycle_task",
+        "engine_provider",
+        "state_store",
+    ):
+        assert dependency not in diff and dependency not in counts
     assert "SnapshotStore" not in (MAIN_SCREEN / "event_handlers.py").read_text(encoding="utf-8")
     file_diff = (TUI / "util" / "file_diff.py").read_text(encoding="utf-8")
     for dependency in ("AgentEngine", "EventBus", "SnapshotStore", "StateStore", "asyncio.Task", "chrys.app.acp"):

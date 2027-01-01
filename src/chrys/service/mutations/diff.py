@@ -7,8 +7,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from dataclasses import replace
-from typing import TYPE_CHECKING, Protocol
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Protocol
 
 from chrys.foundation.models.mutation_scope import MutationScope
 from chrys.foundation.platform.paths import display_relpath
@@ -25,17 +26,28 @@ from chrys.service.mutations.diff_entries import (
     merge_mutation_source as _merge_source,
 )
 from chrys.service.mutations.git_state import entry_display_path
-from chrys.service.mutations.live_diff import LiveFileMutation, build_live_diff_entries, merge_live_entries_into_all
+from chrys.service.mutations.live_diff import (
+    LiveDiffTracker,
+    LiveFileMutation,
+    build_live_diff_entries,
+    merge_live_entries_into_all,
+)
 from chrys.service.mutations.projection import MutationPathClassifier, project_mutation_endpoints
 from chrys.service.mutations.types import FileHashDiff, MutationOp, MutationProvenance
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from chrys.service.mutations.store import SnapshotStore
     from chrys.service.mutations.tracker import MutationTracker
     from chrys.service.mutations.types import MutationPeriod
     from chrys.service.state.store import StateStore
 
 logger = logging.getLogger(__name__)
+
+
+class _WorkflowDiff(Protocol):
+    def mutation_snapshot(self, session_id: str) -> dict[str, Any] | None: ...
 
 
 class DiffEngine(Protocol):
@@ -54,6 +66,89 @@ class DiffEngine(Protocol):
 
     def turn_prompt_previews(self) -> dict[int, str]: ...
 
+    @property
+    def workflows(self) -> _WorkflowDiff: ...
+
+    @property
+    def turn_lifecycle_task(self) -> asyncio.Task[None] | None: ...
+
+    @property
+    def is_turn_active(self) -> bool: ...
+
+    def was_turn_lifecycle_saved(self, task: asyncio.Task[None]) -> bool: ...
+
+
+@dataclass(frozen=True)
+class CurrentDiffLoad:
+    """Keep the disk baseline separate from the live overlay so it can be reused."""
+
+    persisted: DiffLoadResult
+    merged: DiffLoadResult
+
+
+@dataclass(frozen=True)
+class DiffRequest:
+    """The live overlay and its exact save boundary, captured before the first await."""
+
+    session_id: str
+    cwd: str
+    _live: dict[str, LiveFileMutation]
+    _period: int | None
+    _scope: MutationScope | None
+    _task: asyncio.Task[None] | None
+
+
+async def _lifecycle_task_completed_successfully(
+    task: asyncio.Task[None],
+    *,
+    timeout_seconds: float = 1.0,
+) -> bool:
+    """Bound one lifecycle wait without cancelling it or swallowing caller cancellation."""
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            await asyncio.shield(task)
+    except TimeoutError:
+        logger.debug("Timed out waiting for captured turn lifecycle; using live diff snapshot")
+        return False
+    except asyncio.CancelledError:
+        waiter = asyncio.current_task()
+        if waiter is not None and waiter.cancelling():
+            raise
+        if not task.cancelled():
+            raise
+        logger.debug("Captured turn lifecycle was cancelled before final persistence")
+        return False
+    except Exception:
+        logger.debug("Captured turn lifecycle failed before final persistence", exc_info=True)
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class DiffSnapshots:
+    """Read recorded endpoints in one snapshot namespace, without consulting the working tree."""
+
+    _directory: Path | None
+
+    def resolve(self, entry: DiffFileEntry) -> DiffFileEntry:
+        from chrys.service.mutations.store import SnapshotStore
+
+        if entry.content_omitted or entry.is_binary or not (entry.before_hash or entry.after_hash):
+            return entry
+        if self._directory is None:
+            return replace(entry, content_omitted=CONTENT_OMITTED_BACKUP_REMOVED)
+        content = read_diff_content(SnapshotStore(self._directory), entry.before_hash, entry.after_hash)
+        if not content.available:
+            return replace(entry, content_omitted=CONTENT_OMITTED_BACKUP_REMOVED)
+        return replace(
+            entry,
+            before_text=content.before_text if entry.before_hash else entry.before_text,
+            after_text=content.after_text if entry.after_hash else entry.after_text,
+            before_available=content.before_available,
+            is_binary=content.is_binary,
+            encoding=content.encoding,
+        )
+
 
 class SessionDiff:
     """Capture live period identity before deferring file reads."""
@@ -62,12 +157,79 @@ class SessionDiff:
         self._store = store
         self._engine = engine
 
-    def live_period(self) -> tuple[int | None, MutationScope | None]:
-        tracker = self._engine.mutation_tracker if self._engine is not None else None
-        if tracker is None:
-            return None, None
-        period = tracker.current_period
-        return len(tracker.get_all_turns()), period.scope if period is not None else None
+    def capture(self, session_id: str, cwd: str, live: LiveDiffTracker | None) -> DiffRequest:
+        mutations = live.snapshot_file_mutations() if live else {}
+        engine = self._engine
+        tracker = engine.mutation_tracker if mutations and engine else None
+        period = tracker.current_period if tracker else None
+        return DiffRequest(
+            session_id,
+            cwd,
+            mutations,
+            len(tracker.get_all_turns()) if tracker else None,
+            period.scope if period else None,
+            engine.turn_lifecycle_task if mutations and engine else None,
+        )
+
+    async def load_current(
+        self, request: DiffRequest, *, persisted: DiffLoadResult | None = None, include_content: bool = True
+    ) -> CurrentDiffLoad:
+        """Recheck a racing final save, never waiting for a replacement turn."""
+        if persisted is None:
+            await self.refresh()
+        engine, task = self._engine, request._task
+        # A fresh read sees a completed save even while after-turn hooks are
+        # running. A cached baseline may predate that save.
+        saved = (
+            task is not None
+            and engine is not None
+            and (persisted is None or task.done())
+            and engine.was_turn_lifecycle_saved(task)
+        )
+
+        async def read() -> DiffLoadResult:
+            return await asyncio.to_thread(self.load, request.session_id, request.cwd, include_content=include_content)
+
+        if persisted is None:
+            persisted = await read()
+        if (
+            task is not None
+            and engine is not None
+            and not saved
+            and (engine.turn_lifecycle_task is not task or not engine.is_turn_active)
+        ):
+            await _lifecycle_task_completed_successfully(task)
+            # Hooks can fail after a durable save. Only the save marker is authoritative.
+            saved = engine.was_turn_lifecycle_saved(task)
+            if saved:
+                persisted = await read()
+        merged = await asyncio.to_thread(
+            self.merge_live,
+            persisted,
+            request.cwd,
+            request._live,
+            request._period,
+            saved,
+            request._scope,
+            request.session_id,
+        )
+        return CurrentDiffLoad(persisted, merged)
+
+    def workflow(self, session_id: str, cwd: str) -> Callable[[], Awaitable[DiffLoadResult]]:
+        """Freeze the selected run before its viewer mounts."""
+        snapshot = self._engine.workflows.mutation_snapshot(session_id) if self._engine and session_id else None
+
+        async def load() -> DiffLoadResult:
+            if not session_id or self._store is None:
+                return DiffLoadResult.empty()
+            return await asyncio.to_thread(
+                load_diff_entries_by_period, self._store, session_id, cwd, mutations_data=snapshot
+            )
+
+        return load
+
+    def snapshots(self, session_id: str) -> DiffSnapshots:
+        return DiffSnapshots(self._store.session_dir(session_id) if session_id and self._store else None)
 
     def turn_prompt(self, turn: int) -> str | None:
         return self._engine.turn_prompt_previews().get(turn) if self._engine is not None else None

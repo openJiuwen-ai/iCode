@@ -23,6 +23,7 @@ from chrys.app.tui.widgets.sidebar.diff_preview import DiffPreview
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import SessionReady
 from chrys.foundation.platform.process import windows_hidden_subprocess_kwargs
+from chrys.service.mutations.diff import DiffSnapshots
 from chrys.service.mutations.diff_entries import DiffLoadResult
 from tests.app.tui.screens.main.test_diff_preview import RefreshHarness, data, entry
 from tests.support.pilot_barrier import screen_is_settled
@@ -176,7 +177,7 @@ async def test_new_endpoints_cannot_receive_the_old_count(tmp_path: Path, held_d
     old = snapshot_entry(store, tmp_path / "same.py", "held", "old")
     if not snapshots:
         old = replace(old, before_hash=None, after_hash=None, before_text="held", after_text="old")
-    h.loader.preview_directory.return_value = directory
+    h.loader.snapshots.return_value = DiffSnapshots(directory)
     loaded = DiffLoadResult([old], {}, 1)
     h.loader.load_current.return_value = CurrentDiffLoad(loaded, loaded)
     h.controller.request_refresh()
@@ -232,13 +233,13 @@ async def test_snapshot_directory_change_cannot_adopt_the_old_directorys_count(
     old = snapshot_entry(SnapshotStore(first), tmp_path / "same.py", "held", "after")
     new = snapshot_entry(SnapshotStore(second), tmp_path / "same.py", "held", "after")
     loaded = DiffLoadResult([old], {}, 1)
-    h.loader.preview_directory.return_value = first
+    h.loader.snapshots.return_value = DiffSnapshots(first)
     h.loader.load_current.return_value = CurrentDiffLoad(loaded, loaded)
     h.controller.request_refresh()
     try:
         await wait_for(held_diff.started.is_set, description="first snapshot directory's count held")
         changed = DiffLoadResult([new], {}, 1)
-        h.loader.preview_directory.return_value = second
+        h.loader.snapshots.return_value = DiffSnapshots(second)
         h.loader.load_current.return_value = CurrentDiffLoad(changed, changed)
         h.controller.request_refresh()
         refresh = h.tasks[-1]
@@ -306,7 +307,7 @@ async def test_one_unreadable_count_does_not_block_other_rows_and_is_retried_on_
 async def test_hundred_thousand_line_snapshot_does_not_hold_up_a_new_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from chrys.app.tui.util import diff_content
+    from chrys.service.mutations import diff as diff_content
     from chrys.service.mutations.store import SnapshotStore
     from tests.app.tui.util.test_diff_content import snapshot_entry
 
@@ -314,7 +315,7 @@ async def test_hundred_thousand_line_snapshot_does_not_hold_up_a_new_change(
     directory = tmp_path / "session"
     big = snapshot_entry(SnapshotStore(directory), tmp_path / "big.txt", "line\n" * 100000, "changed\n" * 100000)
     loaded = DiffLoadResult([big], {}, 1)
-    h.loader.preview_directory.return_value = directory
+    h.loader.snapshots.return_value = DiffSnapshots(directory)
     h.loader.load_current.return_value = CurrentDiffLoad(loaded, loaded)
     began, release = threading.Event(), threading.Event()
     thread: threading.Thread | None = None
