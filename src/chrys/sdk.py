@@ -642,7 +642,7 @@ def is_model_selection_locked(details: RuntimeModelDetails, *, runtime_confirmed
 
 
 async def pick_chat_model(engine: AgentEngine, profile_id: str) -> SettingsReceipt | InputReceipt | None:
-    """Commit a local picker row. Stale rows and picks from turn observers return None.
+    """Commit a local picker row. Stale rows, busy sessions and turn observers return None.
 
     A settings receipt means the default was saved, even if the rebuild failed.
     Managed models only switch the current session. ACP explicit overrides use SetModelProfile.
@@ -660,8 +660,8 @@ async def pick_chat_model(engine: AgentEngine, profile_id: str) -> SettingsRecei
     if profile is None:
         return None
     bus, session_id = engine.event_bus, engine.session_id
-    # An observer cannot await its own producer. Reject before either rebuild or default write.
-    if bus.in_stream_callback():
+    # Inline observers run inside the turn. Stream readers can outlive its final save.
+    if engine.execution_busy() or bus.in_stream_callback():
         return None
     if registry.managed.get(profile.id) is profile:
         return await TurnInputs(bus).submit(SessionOnlySwitch(model_profile=profile.id, session_id=session_id))

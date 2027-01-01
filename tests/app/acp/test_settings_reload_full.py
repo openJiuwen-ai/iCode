@@ -1299,9 +1299,9 @@ async def test_turn_observer_cannot_wait_for_its_own_rebuild(acp: Acp, child_tas
     assert (await host.session_settings.apply(ev.SetModelProfile(profile_id=B))).applied
 
 
-@pytest.mark.parametrize("switch_session", [False, True], ids=["during-turn", "after-session-change"])
-async def test_turn_observer_cannot_change_chat_model_or_default(acp: Acp, switch_session: bool) -> None:
-    from chrys.sdk import pick_chat_model
+@pytest.mark.parametrize("observer", ["inline", "stream", "after-session-change"])
+async def test_turn_observer_cannot_change_chat_model_or_default(acp: Acp, observer: str) -> None:
+    from chrys.sdk import EventSubscription, SessionEvents, pick_chat_model
 
     session = await acp.open("one")
     host = session.host
@@ -1312,7 +1312,7 @@ async def test_turn_observer_cannot_change_chat_model_or_default(acp: Acp, switc
 
     async def observe(event: ev.Event) -> None:
         if isinstance(event, ev.TurnStarted):
-            if switch_session:
+            if observer == "after-session-change":
                 await host.engine.wait_for_run_task()
                 await host.transitions.apply(ev.SessionNew())
                 assert host.session_id != event.session_id
@@ -1320,7 +1320,15 @@ async def test_turn_observer_cannot_change_chat_model_or_default(acp: Acp, switc
                 results.append(await pick_chat_model(host.engine, target))
 
     async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
-        outcome = await host.turns.prompt("hello", on_event=observe)
+        if observer == "inline":
+            events = SessionEvents(host.event_bus)
+            await events.observe(EventSubscription(ev.TurnStarted, observe))
+            try:
+                outcome = await host.turns.prompt("hello")
+            finally:
+                await events.close()
+        else:
+            outcome = await host.turns.prompt("hello", on_event=observe)
     assert outcome.kind == "end_turn"
     assert results == [None, None]
     assert model_in_use(session) == get_model_pointer()[0] == A
