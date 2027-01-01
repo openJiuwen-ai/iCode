@@ -189,7 +189,21 @@ class SessionEvents:
 
     async def respond(self, response: SessionResponse) -> None:
         """Send a decision or interactive command directly, even while the view is rendering another event."""
-        await self._bus.publish(response)
+        # A cancelled dependency in one listener must not strand a one-shot
+        # reply behind it. Cancellation of the publishing task still propagates.
+        if isinstance(
+            response,
+            (
+                ApprovalResponse,
+                ApprovalAutoFulfillBlocked,
+                AskUserResponse,
+                HookConfirmationResponse,
+                WorkflowNodeAnswer,
+            ),
+        ):
+            await self._bus.publish(response, isolate_handler_cancellation=True)
+        else:
+            await self._bus.publish(response)
 
     async def close(self) -> None:
         """Detach only this consumer, leaving other views and the session running."""
