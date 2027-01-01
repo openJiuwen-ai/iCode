@@ -4507,7 +4507,8 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
 
     @on(WorkflowPanel.StartRequested)
     def _on_workflow_start(self) -> None:
-        self._workflow.run_control.collect_input()
+        if not self._state.transition_busy:
+            self._workflow.run_control.collect_input()
 
     @on(WorkflowPanel.NewSessionRequested)
     def _on_workflow_new(self) -> None:

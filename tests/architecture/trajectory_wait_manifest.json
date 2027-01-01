@@ -6301,6 +6301,11 @@
         ["thread_pool", "await asyncio.to_thread(_authorize, hook.managed, hook, payload)", "unresolved"]
       ]
     },
+    "chrys.service.profiles.agents.registry": {
+      "AgentProfileRegistry.reload_main_after_edit": [
+        ["wrapper", "async with async_profile_directory_lock(self.directory)", "unresolved", "chrys.service.profiles.agents.serializer.async_profile_directory_lock"]
+      ]
+    },
     "chrys.service.profiles.agents.serializer": {
       "async_profile_directory_lock": [
         ["sleep", "await asyncio.sleep(0.05)", "unresolved"]
