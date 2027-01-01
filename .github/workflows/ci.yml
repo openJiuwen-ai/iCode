@@ -96,6 +96,12 @@ jobs:
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
         run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
+      - name: Validate Brief plugin
+        if: ${{ !cancelled() && matrix.artifact == 'linux' }}
+        run: uv run icode plugin validate plugins/brief
+      - name: Run Brief tests
+        if: ${{ !cancelled() && matrix.artifact == 'linux' }}
+        run: uv run pytest -q --tb=short --junitxml=test-results-brief.xml -n 0 -m "not integration and not gc_calibration" plugins/brief/tests
       - name: Typecheck (ty)
         # Keep test and type diagnostics independent; run once after tests,
         # even if they failed, but stop when the workflow is cancelled.
@@ -106,7 +112,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results-${{ matrix.artifact }}
-          path: test-results-${{ matrix.artifact }}.xml
+          path: |
+            test-results-${{ matrix.artifact }}.xml
+            test-results-brief.xml
 
   test_macos:
     name: Unix shard (${{ matrix.label }})

@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1150" height="556" viewBox="0 0 1150 556" role="img" aria-labelledby="io-t io-d" lang="zh-CN">
+<title id="io-t">Brief 在 iCode 中的输入、处理与输出</title>
+<desc id="io-d">输入包括用户原话、工具调用与结果、智能体回复，以及模型配置与客户端。运行实例保存记录、执行维护并准备简报。输出包括工具说明、简报、查询与复核结果和状态弹窗。模型配置与客户端、状态弹窗使用 iCode 内部接口，其余使用公开扩展接口。</desc>
+<style>
+.io text{font-family:"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#15202f}.io .l{font-size:14px;font-weight:600;fill:#586577}.io .a{fill:#1d4cd0}.io .h{font-size:16.5px;font-weight:600}.io .i{font-size:14px}.io .s{font-size:13px;fill:#586577}.io .c{font-family:ui-monospace,"SF Mono",Menlo,Consolas,"PingFang SC","Microsoft YaHei",monospace;font-size:12px;fill:#586577}.io .id{font-family:ui-monospace,"SF Mono",Menlo,Consolas,"PingFang SC","Microsoft YaHei",monospace;font-size:13px;font-weight:700}.io .g{fill:#17713f}.io .w{fill:#fff;font-size:13px;font-weight:700}.io .node{fill:#fff;stroke:#8995a5;stroke-width:1.2}.io .main{fill:#fff;stroke:#1d4cd0;stroke-width:2}.io .in{fill:#fff;stroke:#c9d3ea}.io .int{fill:#fffaf0;stroke:#a86a00;stroke-width:1.4;stroke-dasharray:6 4}.io .ln{fill:none;stroke:#15202f;stroke-width:1.4}.io .fl{fill:none;stroke:#1d4cd0;stroke-width:2}.io .dl{fill:none;stroke:#a86a00;stroke-width:1.6;stroke-dasharray:6 4}
+</style>
+<g class="io">
+<defs><marker id="iob" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1d4cd0"/></marker><marker id="iok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#15202f"/></marker><marker id="ioo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#a86a00"/></marker></defs>
+<rect x="0" y="0" width="1150" height="556" fill="#f4f6f9" rx="12"/>
+<text x="170" y="32" class="l" text-anchor="middle">输入：从 iCode 获取</text>
+<text x="530" y="32" class="l" text-anchor="middle">处理</text>
+<text x="864" y="32" class="l" text-anchor="middle">输出</text>
+<text x="1082" y="32" class="l" text-anchor="middle">接收方</text>
+<rect class="node" x="20" y="50" width="300" height="94" rx="8"/><text x="36" y="80" class="h">用户原话</text><text x="36" y="104" class="c">@extension.on_user_input</text><text x="36" y="127" class="s">每条用户消息</text>
+<path class="fl" d="M320 97H395" marker-end="url(#iob)"/>
+<rect class="node" x="20" y="164" width="300" height="94" rx="8"/><text x="36" y="194" class="h">工具调用与结果</text><text x="36" y="218" class="c">after_tool · on_tool_result</text><text x="36" y="241" class="s">参数、输出和退出码</text>
+<path class="fl" d="M320 211H395" marker-end="url(#iob)"/>
+<rect class="node" x="20" y="278" width="300" height="94" rx="8"/><text x="36" y="308" class="h">智能体回复</text><text x="36" y="332" class="c">@extension.after_model</text><text x="36" y="355" class="s">每次模型回复</text>
+<path class="fl" d="M320 325H395" marker-end="url(#iob)"/>
+<rect class="int" x="20" y="392" width="300" height="94" rx="8"/><text x="36" y="422" class="h">模型配置与客户端</text><text x="36" y="446" class="c">chrys.service.profiles · llm</text><text x="36" y="469" class="s">用于发送维护请求</text>
+<path class="dl" d="M320 439H395" marker-end="url(#ioo)"/>
+<rect class="main" x="400" y="50" width="260" height="436" rx="10"/>
+<text x="530" y="78" class="h" text-anchor="middle">Brief 运行实例</text>
+<text x="530" y="100" class="c" text-anchor="middle">@extension.runtime</text>
+<rect x="414" y="114" width="232" height="286" rx="8" fill="#e5ebfb"/>
+<rect class="in" x="426" y="126" width="208" height="80" rx="6"/>
+<text x="530" y="153" class="h" text-anchor="middle">记录</text>
+<text x="530" y="176" class="s" text-anchor="middle">要求 · 证据 · 回复 · 结论</text>
+<text x="530" y="195" class="s" text-anchor="middle">随会话保存和恢复</text>
+<rect class="in" x="426" y="216" width="208" height="80" rx="6"/>
+<text x="530" y="243" class="h" text-anchor="middle">维护</text>
+<text x="530" y="266" class="s" text-anchor="middle">提取要求，整理结论</text>
+<text x="530" y="285" class="s" text-anchor="middle">生成新版简报</text>
+<rect class="in" x="426" y="306" width="208" height="80" rx="6"/>
+<text x="530" y="333" class="h" text-anchor="middle">待投递的简报</text>
+<text x="530" y="356" class="s" text-anchor="middle">等待下一次模型请求</text>
+<text x="530" y="375" class="s" text-anchor="middle"></text>
+<rect class="in" x="414" y="414" width="110" height="56" rx="6"/>
+<text x="469" y="447" class="s" text-anchor="middle">会话开始时创建</text>
+<rect class="in" x="536" y="414" width="110" height="56" rx="6"/>
+<text x="591" y="447" class="s" text-anchor="middle">会话关闭时释放</text>
+<path class="fl" d="M660 97H735" marker-end="url(#iob)"/>
+<rect class="node" x="740" y="50" width="248" height="94" rx="8"/><text x="756" y="80" class="h">工具说明</text><text x="756" y="104" class="c">@extension.context</text><text x="756" y="127" class="s">每回合提供一次</text>
+<path class="fl" d="M988 97H1031" marker-end="url(#iob)"/>
+<path class="fl" d="M660 211H735" marker-end="url(#iob)"/>
+<rect class="node" x="740" y="164" width="248" height="94" rx="8"/><text x="756" y="194" class="h">简报</text><text x="756" y="218" class="c">@extension.before_model</text><text x="756" y="241" class="s">有新版本时加入模型上下文</text>
+<path class="fl" d="M988 211H1031" marker-end="url(#iob)"/>
+<path class="fl" d="M660 325H735" marker-end="url(#iob)"/>
+<rect class="node" x="740" y="278" width="248" height="94" rx="8"/><text x="756" y="308" class="h">查询与复核结果</text><text x="756" y="332" class="c">@extension.tool</text><text x="756" y="355" class="s">四个工具的返回值</text>
+<path class="fl" d="M988 325H1031" marker-end="url(#iob)"/>
+<path class="dl" d="M660 439H735" marker-end="url(#ioo)"/>
+<rect class="int" x="740" y="392" width="248" height="94" rx="8"/><text x="756" y="422" class="h">状态弹窗</text><text x="756" y="446" class="c">chrys.app.tui</text><text x="756" y="469" class="s">在终端界面中显示</text>
+<path class="dl" d="M988 439H1031" marker-end="url(#ioo)"/>
+<rect class="node" x="1036" y="50" width="94" height="322" rx="8"/>
+<text x="1083" y="216" class="h" text-anchor="middle">智能体</text>
+<rect class="node" x="1036" y="392" width="94" height="94" rx="8"/>
+<text x="1083" y="445" class="h" text-anchor="middle">用户</text>
+<path class="fl" d="M20 524H60"/>
+<text x="70" y="529" class="s">公开扩展接口</text>
+<path class="dl" d="M200 524H240"/>
+<text x="250" y="529" class="s">iCode 内部接口，升级 iCode 后需要重新验证</text>
+</g></svg>
