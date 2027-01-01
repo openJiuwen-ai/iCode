@@ -417,6 +417,48 @@ reply(read())
 
 
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_remote_duplicate_model_ids_leave_chat_usable() -> None:
+    peer = _MODEL_PEER.replace("org/x:model/two", "one") + "reply(read())\n"
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online)
+        app.entry.text = "/model"
+        await pilot.press("enter")
+        await wait_for(
+            lambda: (
+                not app._busy and any("duplicate model IDs" in str(m.content) for m in app.chat.query(SystemMessage))
+            ),
+            pilot=pilot,
+        )
+        assert app._online
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_failed_runtime_update_does_not_confirm_model_change() -> None:
+    from chrys.app.tui.screens.models.picker import ModelsScreen
+
+    peer = (
+        _MODEL_PEER
+        + """
+change = read()
+send(method="_chrys/runtime_update", params={"sessionId":"s","runtime":None})
+reply(change)
+reply(read())
+"""
+    )
+    app = RemoteApp([sys.executable, "-u", "-c", peer], "/remote")
+    async with app.run_test() as pilot:
+        await wait_for(lambda: app._online)
+        app.entry.text = "/model"
+        await pilot.press("enter")
+        await wait_for(lambda: isinstance(app.screen, ModelsScreen) and app.screen.is_mounted, pilot=pilot)
+        await pilot.press("end", "enter")
+        await wait_for(lambda: not app._busy and not app._online, pilot=pilot)
+        assert "Remote display failed" in app.remote._state.failure
+        assert app.remote.models.current_model_id == "one"
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
 async def test_model_picker_closes_on_disconnect() -> None:
     from chrys.app.tui.screens.models.picker import ModelsScreen
 

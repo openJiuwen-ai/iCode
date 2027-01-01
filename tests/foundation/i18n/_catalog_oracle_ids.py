@@ -31,6 +31,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "tui.remote.busy",
     "tui.remote.connecting",
     "tui.remote.disconnected",
+    "tui.remote.duplicate_models",
     "tui.remote.empty",
     "tui.remote.hint",
     "tui.remote.replay_unknown",

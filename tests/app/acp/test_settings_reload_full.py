@@ -1299,6 +1299,29 @@ async def test_turn_observer_cannot_wait_for_its_own_rebuild(acp: Acp, child_tas
     assert (await host.session_settings.apply(ev.SetModelProfile(profile_id=B))).applied
 
 
+async def test_turn_observer_cannot_change_chat_model_or_default(acp: Acp) -> None:
+    from chrys.sdk import pick_chat_model
+
+    session = await acp.open("one")
+    host = session.host
+    managed_id = "acme/review:model/fast@origin"
+    host.engine.model_registry.managed[managed_id] = mock_model(managed_id, "Fast")
+    before = acp.settings.read_bytes()
+    results = []
+
+    async def observe(event: ev.Event) -> None:
+        if isinstance(event, ev.TurnStarted):
+            for target in (B, managed_id):
+                results.append(await pick_chat_model(host.engine, target))
+
+    async with asyncio.timeout(ENGINE_TURN_TIMEOUT):
+        outcome = await host.turns.prompt("hello", on_event=observe)
+    assert outcome.kind == "end_turn"
+    assert results == [None, None]
+    assert model_in_use(session) == get_model_pointer()[0] == A
+    assert acp.settings.read_bytes() == before
+
+
 async def test_legacy_reader_cannot_await_its_own_rebuild(acp: Acp) -> None:
     session = await acp.open("one")
     host = session.host

@@ -476,16 +476,16 @@ class RemoteSession:
             if method == "chrys/session_restored":
                 # Load accepts UUID aliases, but active sessions use the stored ID.
                 self.session_id = session_id
-        if method == "chrys/runtime_update" and self.models is not None:
-            model_id = params["runtime"].get("modelProfileId")
-            if isinstance(model_id, str):
-                self.models = self.models.model_copy(update={"current_model_id": model_id})
         if method == "chrys/turn_started":
             self.turn_started = True
             self.replay_tail = None
         if method == "chrys/workflow_event" and params.get("kind") == "accepted":
             self._run_id = params["runId"]
         with self._state.rendering():
+            if method == "chrys/runtime_update" and self.models is not None:
+                model_id = params["runtime"].get("modelProfileId")
+                if isinstance(model_id, str):
+                    self.models = self.models.model_copy(update={"current_model_id": model_id})
             await self.view.notice(method, params)
 
     async def request_permission(

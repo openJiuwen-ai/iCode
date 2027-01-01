@@ -52,6 +52,7 @@ _REMOTE = msg("tui.remote.title", fallback="Remote")
 _RESUME = msg("tui.remote.resume", fallback="Resume a remote chat")
 _EMPTY = msg("tui.remote.empty", fallback="No saved chats in this workspace. Press Esc to exit.")
 _BUSY = msg("tui.remote.busy", fallback="Running")
+_DUPLICATE_MODELS = msg("tui.remote.duplicate_models", fallback="The remote host returned duplicate model IDs.")
 _UNKNOWN = msg("tui.remote.unknown", fallback="Unknown command. Use /help or type // to send a leading slash.")
 
 
@@ -395,6 +396,9 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                 (m.model_id, m.name if m.name == m.model_id else f"{m.name} ({m.model_id})")
                 for m in models.available_models
             ]
+            if len({model_id for model_id, _ in rows}) != len(rows):
+                await self.chat.add_system(render_str(widget_localizer(self), _DUPLICATE_MODELS.bind()))
+                return
             selected = await self._show(None, ModelsScreen(rows, models.current_model_id))
             if selected and self._online:
                 await self.remote.set_model(selected)

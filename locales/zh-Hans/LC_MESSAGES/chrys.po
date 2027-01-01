@@ -12946,6 +12946,12 @@ msgstr "正在连接远程智能体…"
 msgid "tui.remote.disconnected"
 msgstr "连接已断开。消息不会重发。按 Ctrl+Q 退出。"
 
+#. English: The remote host returned duplicate model IDs.
+#. chrys-meta={"fingerprint":"b8898f05b4425dde60ed83ba71b930338fe49283a91952e60b70d303df9dcee3","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.duplicate_models"
+msgstr "远端返回了重复的模型 ID。"
+
 #. English: No saved chats in this workspace. Press Esc to exit.
 #. chrys-meta={"fingerprint":"2ac66f6f93b5956a89a2439f525f37e0043a0d8d0e829f346321de7630f4bb3d","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/remote.py
