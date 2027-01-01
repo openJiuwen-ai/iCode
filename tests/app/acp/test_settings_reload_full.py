@@ -1299,7 +1299,8 @@ async def test_turn_observer_cannot_wait_for_its_own_rebuild(acp: Acp, child_tas
     assert (await host.session_settings.apply(ev.SetModelProfile(profile_id=B))).applied
 
 
-async def test_turn_observer_cannot_change_chat_model_or_default(acp: Acp) -> None:
+@pytest.mark.parametrize("switch_session", [False, True], ids=["during-turn", "after-session-change"])
+async def test_turn_observer_cannot_change_chat_model_or_default(acp: Acp, switch_session: bool) -> None:
     from chrys.sdk import pick_chat_model
 
     session = await acp.open("one")
@@ -1311,6 +1312,10 @@ async def test_turn_observer_cannot_change_chat_model_or_default(acp: Acp) -> No
 
     async def observe(event: ev.Event) -> None:
         if isinstance(event, ev.TurnStarted):
+            if switch_session:
+                await host.engine.wait_for_run_task()
+                await host.transitions.apply(ev.SessionNew())
+                assert host.session_id != event.session_id
             for target in (B, managed_id):
                 results.append(await pick_chat_model(host.engine, target))
 
@@ -1320,6 +1325,7 @@ async def test_turn_observer_cannot_change_chat_model_or_default(acp: Acp) -> No
     assert results == [None, None]
     assert model_in_use(session) == get_model_pointer()[0] == A
     assert acp.settings.read_bytes() == before
+    assert not host.event_bus.in_stream_callback()
 
 
 async def test_legacy_reader_cannot_await_its_own_rebuild(acp: Acp) -> None:
