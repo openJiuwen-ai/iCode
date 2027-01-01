@@ -17,9 +17,11 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from time import time
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from chrys.foundation import guard
 from chrys.foundation.config.errors import config_error_display
 from chrys.foundation.events.types import Error, RollbackResult, SessionRestore, UserRollback, Warning
 from chrys.foundation.i18n import DisplayBlock, DisplayJoined, DisplayPath, MessageRef, msg
@@ -337,6 +339,19 @@ class _PendingRollback:
     files: FileEvidence
 
 
+type _FileScope = tuple[str | None, list[str], str]
+
+
+def _scoped_read[**P, T](scope: _FileScope, read: Callable[P, T]) -> Callable[P, T]:
+    """Probe files with the grants used for restoration, including approved external paths."""
+
+    def run(*args: P.args, **kwargs: P.kwargs) -> T:
+        with guard.current().session_scope(*scope):
+            return read(*args, **kwargs)
+
+    return run
+
+
 class RollbackController:
     """Validates rollback requests and restores session and workspace state."""
 
@@ -438,13 +453,20 @@ class RollbackController:
             self._session.workspace_cwd(),
         )
 
+    def _file_scope(self) -> _FileScope:
+        """Keep the same workspace and session grants for probes and deferred writes."""
+        workspace = self._session.workspace
+        roots = [workspace.primary_cwd, *(wd.path for wd in workspace.working_dirs)] if workspace else []
+        return self._session.session_id, roots, self._session.workspace_cwd()
+
     def _project_files(self, target: int) -> tuple[FileEvidence, RollbackPlan | None]:
         tracker = self._session.mutation_tracker
         if tracker is None:
             return FileEvidence(), None
-        augment = peer_check(tracker, self._session.mutation_coordinator)
-        plan = preview_plan(tracker, target, self._session.workspace_cwd(), augment)
-        return FileEvidence.capture(tracker, plan)
+        augment = peer_check(tracker, self._session.mutation_coordinator, self._session.session_id)
+        with guard.current().session_scope(*self._file_scope()):
+            plan = preview_plan(tracker, target, self._session.workspace_cwd(), augment)
+            return FileEvidence.capture(tracker, plan)
 
     async def _files_under_permit(self, target: int) -> tuple[FileEvidence, RollbackPlan | None]:
         await finish_close(asyncio.create_task(self._lifecycle.refresh_mutation_attribution(force=True)))
@@ -848,9 +870,20 @@ class RollbackController:
                     # reconstructed afterwards — execute from the pre-built
                     # plan and thread its report into the result event.
                     plan = await loop.run_in_executor(None, tracker.get_rollback_plan_for_turns, rollback_turn_ids)
+                    # Pin direct writes before the final peer check. A picker already
+                    # pinned the versions the user confirmed, including its omissions.
+                    file_scope = self._file_scope()
+                    if evidence is None:
+                        evidence = await asyncio.to_thread(
+                            _scoped_read(file_scope, FileEvidence.for_direct_writes), tracker, plan, only_paths
+                        )
                     local_plan = plan
-                    if augment := peer_check(tracker, coordinator):
-                        plan = await loop.run_in_executor(None, augment, plan, workspace_cwd)
+                    augment = peer_check(tracker, coordinator, self._session.session_id)
+                    plan = await loop.run_in_executor(None, augment, plan, workspace_cwd)
+                    if any(end.file_tool for end in plan.endpoints.values()):
+                        # Direct rollback skips the picker. Report stale inherited files
+                        # before committing, then recheck at the actual write boundary.
+                        plan = await asyncio.to_thread(_scoped_read(file_scope, tracker.preview_rollback), plan)
                     confirmed_plan = plan
                     plan = await loop.run_in_executor(
                         None,
@@ -902,7 +935,9 @@ class RollbackController:
                             continue
                         result.warnings.append(w.message)
                     entries = (
-                        await asyncio.to_thread(tracker.projected_restores, plan, only_paths, blob_contents)
+                        await asyncio.to_thread(
+                            _scoped_read(file_scope, tracker.projected_restores), plan, only_paths, blob_contents
+                        )
                         if selected and plan.endpoints
                         else [(path, snap) for path, snap in plan.entries if path in selected]
                     )
@@ -910,31 +945,30 @@ class RollbackController:
                         files = RollbackFiles(entries, blob_contents, tracker.store.read_content)
                     result.untouched_paths = work.untouched_paths
 
-                    from chrys.foundation import guard
-
-                    workspace = self._session.workspace
-                    rollback_roots = (
-                        [workspace.primary_cwd, *(wd.path for wd in workspace.working_dirs)] if workspace else []
-                    )
-                    rollback_session_id = self._session.session_id
-
                     def _apply_file_rollback() -> None:
                         result.untouched_paths = sorted(paths - selected)
                         try:
                             # Restore files under the same scope as the tool calls.
-                            with guard.current().session_scope(rollback_session_id, rollback_roots, workspace_cwd):
+                            with guard.current().session_scope(*file_scope):
                                 try:
                                     reminders.capture(tracker, turns, plan)
                                 except Exception:
                                     # Advisory evidence must never stop an approved restore.
                                     reminders.targets.clear()
                                     logger.warning("Could not capture prior rollback targets", exc_info=True)
+                                started = time()
                                 result.restore_results = tracker.rollback_turns(
                                     rollback_turn_ids,
                                     only_paths=only_paths,
-                                    plan=evidence.guard_writes(plan) if evidence is not None else plan,
+                                    plan=evidence.guard_writes(plan),
                                     blob_contents=blob_contents,
                                 )
+                                if coordinator is not None:
+                                    claims = coordinator.publish_restores(
+                                        plan, result.restore_results, started=started, fallback_root=workspace_cwd
+                                    )
+                                    # Older forks must see these writes. New forks inherit their effects.
+                                    tracker.with_locked_log(lambda log: log.reverted_claims.update(claims))
                                 if swap_group and swap_directory is not None and store is not None:
                                     restored = {row.path for row in result.restore_results if row.ok}
                                     if all(s.path in restored for s in guarded) and store.release_restored_swap(
@@ -944,7 +978,7 @@ class RollbackController:
                                 result.warnings.extend(recovery_notices(result.restore_results))
                                 if selected.difference(row.path for row in result.restore_results):
                                     result.warnings.append(RollbackFileWarning.RESTORE_UNKNOWN)
-                                if evidence is not None and result.untouched_paths:
+                                if event.preview_id is not None and result.untouched_paths:
                                     matched = evidence.matched_omissions(tracker, plan)
                                     result.untouched_paths = [p for p in result.untouched_paths if p not in matched]
                         except Exception as exc:
@@ -1285,7 +1319,8 @@ class RollbackController:
             keys = snapshot.moves.released_keys(result.restore_results)
             tracker = self._session.mutation_tracker
             parents = tracker.restored_chat_parents() if tracker else {}
-            if not keys and not parents:
+            reverted = tracker.with_locked_log(lambda log: sorted(log.reverted_claims)) if tracker else []
+            if not keys and not parents and not reverted:
                 return
             directory = self._session.session_dir
             lock = self._session.session_write_lock_path(sid)
@@ -1293,7 +1328,7 @@ class RollbackController:
                 raise OSError("session state store is unavailable")
             primary = directory / "session.json"
             with FileLock(lock, timeout=timeout):
-                payload = snapshot.release_payload(primary, keys, parents)
+                payload = snapshot.release_payload(primary, keys, parents, reverted)
                 write_checkpoint(primary, payload)
                 self._refresh_rollback_backup(primary, payload)
         except Exception:

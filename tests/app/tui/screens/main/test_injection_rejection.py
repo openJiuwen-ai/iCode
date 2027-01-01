@@ -541,7 +541,8 @@ async def test_mid_run_message_failing_before_its_publish_releases_the_submit(mo
     assert h.published == []
 
 
-async def test_use_paths_instead_rewrites_a_mid_run_message_refused_for_its_image(tmp_path: Path) -> None:
+@pytest.mark.parametrize("end", ["active", "before_dispatch", "during_admission", "edited", "edited_in_dialog"])
+async def test_use_paths_instead_rewrites_a_mid_run_message_refused_for_its_image(tmp_path: Path, end: str) -> None:
     """The message stays in the input box while it is sent, so the box is not
     empty when the refusal hands it back; the button still rewrites it."""
     app = make_chrys_app(tmp_path, engine=SessionGenerationEngine())
@@ -550,8 +551,16 @@ async def test_use_paths_instead_rewrites_a_mid_run_message_refused_for_its_imag
     sent: list[UserMessage] = []
 
     async def refuse_images(event: UserMessage) -> None:
-        # What the backend does with an image in a message sent while a turn runs.
         sent.append(event)
+        if end in ("during_admission", "edited", "edited_in_dialog"):
+            main._set_agent_running(False)
+            if end == "edited":
+                # A replacement with the same text is still a different draft.
+                input_bar.value = "later draft"
+                input_bar.value = event.text
+        if end != "active":
+            await app._bus.publish(Error(code="vision_unsupported", message="This model cannot receive images."))
+            return
         await app._bus.publish(
             Warning(
                 code="image_attachment_while_running", message="Images cannot be added while the agent is responding."
@@ -572,11 +581,22 @@ async def test_use_paths_instead_rewrites_a_mid_run_message_refused_for_its_imag
         input_bar.focus_input()
         await wait_for(lambda: input_bar.query_one("#chat-input").has_focus, pilot=pilot)
 
-        await pilot.press("enter")
+        if end == "before_dispatch":
+            input_bar.submit_input()
+            main._set_agent_running(False)
+        else:
+            await pilot.press("enter")
         await wait_for(lambda: isinstance(app.screen, VisionUnsupportedDialog) and app.screen.is_mounted, pilot=pilot)
-        assert [event.injection_id is not None for event in sent] == [True]
-        await click_when_settled(pilot, "#vision-unsupported-use-paths")
+        assert [event.injection_id is not None for event in sent] == [end != "before_dispatch"]
+        if end == "edited_in_dialog":
+            input_bar.value = "new draft"
+            input_bar.value = sent[0].text
+        if end == "edited":
+            assert not app.screen.query("#vision-unsupported-use-paths")
+            await click_when_settled(pilot, "#vision-unsupported-ok")
+        else:
+            await click_when_settled(pilot, "#vision-unsupported-use-paths")
         await wait_for(lambda: app.screen is main, pilot=pilot)
 
-        assert input_bar.value == f"look at {image}"
+        assert input_bar.value == (sent[0].text if end.startswith("edited") else f"look at {image}")
         assert not input_bar.locked

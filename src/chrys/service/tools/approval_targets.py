@@ -10,6 +10,7 @@ approval (or a remembered grant) never covers a different place.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 from collections.abc import Generator
@@ -19,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from chrys.foundation.platform.files import digest_bytes, secure_open_regular_binary
 from chrys.foundation.platform.paths import resolve_workspace_path
 
 if TYPE_CHECKING:
@@ -60,6 +62,25 @@ class FileWriteTarget:
 
 
 @dataclass(frozen=True)
+class OverwriteSource:
+    """Raw content covered by a whole-file review, including absence at a new path."""
+
+    digest: str | None
+
+    @classmethod
+    def capture(cls, target: FileWriteTarget) -> OverwriteSource:
+        source = Path(target.referent or target.path)
+        # Explicit overwrites can replace a dangling or looping symlink.
+        if not source.is_file():
+            return cls(None)
+        with secure_open_regular_binary(source) as stream:
+            digest = hashlib.sha256()
+            while chunk := stream.read(256 * 1024):
+                digest.update(chunk)
+            return cls(digest.hexdigest())
+
+
+@dataclass(frozen=True)
 class ApprovedTargets:
     """What one approval covers; None leaves that kind of target unchecked."""
 
@@ -67,6 +88,7 @@ class ApprovedTargets:
     cwd: str | None = None
     existed: bool | None = None
     session_tmp: SessionTmpFile | None = None
+    overwrite_source: OverwriteSource | None = None
 
 
 _approved: ContextVar[ApprovedTargets | None] = ContextVar("approved_targets", default=None)
@@ -142,6 +164,17 @@ def approved_write_path(path: str, *, base_cwd: str | None = None) -> str:
     if target not in approved.files:
         raise ValueError(CHANGED_AFTER_APPROVAL.format(target="File destination"))
     return target.path
+
+
+def check_approved_overwrite(raw: bytes | None) -> None:
+    """Compare the bytes used to plan publication, even after an executor or lock wait."""
+    approved = _approved.get()
+    if (
+        approved is not None
+        and approved.overwrite_source is not None
+        and digest_bytes(raw) != approved.overwrite_source.digest
+    ):
+        raise ValueError(CHANGED_AFTER_APPROVAL.format(target="File content"))
 
 
 def approved_tmp_file() -> SessionTmpFile | None:

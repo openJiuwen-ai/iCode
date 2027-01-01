@@ -16,6 +16,8 @@ every later call re-renders that record byte-identically — in later turns
 too — so the conversation prefix, and the provider's prompt cache over it,
 survives from one turn to the next.  Superseded memory stays in history but its body is omitted on replay.
 Replacement and withdrawal notices remain in the conversation.
+A switch joins the record only when the provider starts responding, so a
+rejected prompt can be retried after cancelling that switch.
 The message's own contents never hold a
 reminder: ``ChatContext.messages`` is a **shallow copy** of the tool loop's
 ``prepped_messages``, so enrichment replaces list elements, never the history
@@ -134,6 +136,7 @@ from .reminders.records import (
     append_reminders,
     find_user_message,
     history_newest_first,
+    record_prepared_reminders,
     recorded_reminders,
 )
 from .reminders.skills import SkillReferenceReminder
@@ -532,6 +535,8 @@ class _RequestCatalogs:
     fixed_tokens: int | None = None
     prepared_tokens: int = 0
     carriers: list[Message] = field(default_factory=list)
+    record_switch: Callable[[], None] | None = None
+    tool_update: bool = False
 
     def stage(self, carrier: Message, items: Sequence[ReminderItem]) -> None:
         """Keep changes off the history a fold may copy into an archive."""
@@ -543,7 +548,8 @@ class _RequestCatalogs:
         self.carriers = [carrier for carrier in self.carriers if _carrier_visible(carrier, messages)]
         for carrier, items in self.staged:
             if _carrier_visible(carrier, messages):
-                append_reminders(carrier.additional_properties, items)
+                if confirm := record_prepared_reminders(carrier.additional_properties, items):
+                    self.record_switch = confirm
                 if not any(c.additional_properties is carrier.additional_properties for c in self.carriers):
                     self.carriers.append(carrier)
         self.staged.clear()
@@ -1207,9 +1213,24 @@ class SystemReminderMiddleware(ChatMiddleware):
             # Wire preparation can be lazy. Compaction must see the captured
             # prefix there too, even after the outer middleware has returned.
             context.result.with_pull_context_manager(lambda: self._catalog_request(request))
+        if applied_switch is not None or request.tool_update:
+            # A lazy stream can fail before sending anything. The first
+            # update confirms delivery even if the stream later breaks.
+            def confirm_switch[T](response: T) -> T:
+                nonlocal applied_switch
+                if request.record_switch is not None:
+                    request.record_switch()
+                    request.record_switch = None
+                if applied_switch is not None:
+                    self._sources.profile_switch.carried(applied_switch)
+                    applied_switch = None
+                return response
+
+            if isinstance(context.result, ResponseStream):
+                context.result.with_update_filter(confirm_switch).with_result_hook(confirm_switch)
+            else:
+                confirm_switch(context.result)
         self._observe_answer(context, request, poll_id, force_stateless=force_stateless)
-        if applied_switch is not None:
-            self._sources.profile_switch.carried(applied_switch)
 
     def _prepare_creation(
         self, context: ChatContext, *, force_stateless: bool
@@ -1244,6 +1265,15 @@ class SystemReminderMiddleware(ChatMiddleware):
             in_view.setdefault(MemorySource.name, "")
         reminder_items = self._build_reminder_items(in_view)
         turn_recorded = self._turn_recorded(messages, records, target_idx) if target is not None else []
+        # A rebuilt agent can retry a turn that already carried a switch.
+        # Keep its historical prefix intact and correct only stale guidance.
+        update = None
+        if (previous := _latest_switch_notice(turn_recorded)) and not any(
+            item.kind == "switch" for item in reminder_items
+        ):
+            update = self._sources.profile_switch.tool_update(previous)
+            if update:
+                reminder_items.append(ReminderItem("switch", update))
         held_events = prefix.events if prefix else frozenset()
         new_items = (
             self._unsent_reminders(in_view, turn_recorded, reminder_items, held_events) if target is not None else []
@@ -1278,6 +1308,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         request = _RequestCatalogs(
             held=held,
             held_events=held_events,
+            tool_update=update is not None,
             track_events=not force_stateless and any(item.kind == "event" for item in (*turn_recorded, *new_items)),
             prefix_tokens=prefix.tokens if prefix else 0,
             previous_fixed_tokens=prefix.fixed_tokens if prefix else None,
@@ -1851,7 +1882,7 @@ class SystemReminderMiddleware(ChatMiddleware):
 
         # Profile switch (stable for this turn; sent as an event)
         if include_pending_switch:
-            state.switch = self._sources.profile_switch.snapshot()
+            state.switch = self._sources.profile_switch.snapshot_pending_switch()
 
         return state
 

@@ -35,6 +35,7 @@ from chrys.kernel import (
     Message,
     SessionContext,
 )
+from chrys.kernel.client import CallUsage
 from chrys.service.context.compaction.groups import _tool_call_name, _tool_result_text
 from chrys.service.context.providers.archive_listing import (
     ListingError,
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
     from chrys.foundation.util.chrys_headers import RequestScope
+    from chrys.kernel import ChatResponseUpdate
     from chrys.service.context.compaction import CompressInfo, UnifiedContextStrategy
     from chrys.service.profiles.models.schema import ModelProfile
 
@@ -494,21 +496,31 @@ class ContextManagementProvider(ContextProvider):
                 parent_session_id=self._parent_session_id,
                 session_dir=self._session_dir,
             ) as client:
-                with side_call_scope(ActorRole.COMPACTION):
-                    try:
+                # A reset can follow a usage update without a final response or
+                # provider error. Merge cumulative counters and publish once.
+                usage = CallUsage()
+
+                async def observe_usage(update: ChatResponseUpdate) -> None:
+                    usage.observe(update)
+
+                try:
+                    with side_call_scope(ActorRole.COMPACTION):
                         response = await get_final_response(
                             client,
                             messages,
                             stream=self._profile.stream,
                             options=chat_options,
                             timeout=self._profile.http_read_timeout,
+                            on_update=observe_usage if self._on_side_call_usage is not None else None,
                         )
-                    except ProviderResponseError as err:
-                        if err.usage_details and self._on_side_call_usage is not None:
-                            self._report_recall_usage(err.usage_details)
-                        raise
-            if self._on_side_call_usage is not None and response.usage_details:
-                self._report_recall_usage(response.usage_details)
+                    if self._on_side_call_usage is not None:
+                        usage.capture(response.usage_details)
+                except ProviderResponseError as err:
+                    usage.capture(err.usage_details)
+                    raise
+                finally:
+                    if usage.details:
+                        self._report_recall_usage(usage.details)
             return response.text or "No answer could be generated from the compressed context."
         except Exception as e:
             logger.warning("recall_context failed: %s", format_exception_log_summary(e))

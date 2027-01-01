@@ -71,7 +71,11 @@ class RollbackSnapshot:
     """The registry as of that turn; empty when the snapshot predates the registry."""
 
     def release_payload(
-        self, primary: Path, keys: list[str], parents: dict[tuple[int, int, str, float], ParentChain]
+        self,
+        primary: Path,
+        keys: list[str],
+        parents: dict[tuple[int, int, str, float], ParentChain],
+        reverted: list[str],
     ) -> str:
         """Under the write lock, preserve metadata edits but never patch another checkpoint."""
         _, current = read_session_envelope(primary)
@@ -83,6 +87,8 @@ class RollbackSnapshot:
         ):
             raise ValueError("Rollback checkpoint changed during file restoration")
         ledger = current["state"].get("chrys_mutations") or {}
+        if reverted and ledger.get("turns"):
+            ledger["reverted_claims"] = reverted
         for key in keys:
             del ledger["snapshots"][key]["from_before_unbacked_move"]
         if parents:

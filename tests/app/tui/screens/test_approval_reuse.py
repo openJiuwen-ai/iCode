@@ -14,8 +14,10 @@ from textual.app import App, ComposeResult
 from textual.widgets import Checkbox, Collapsible, RadioButton, Static
 
 from chrys.app.tui.screens.dialogs.approval import ApprovalDialog
+from chrys.app.tui.screens.dialogs.approval.bodies.file_edit import ApprovalDiffPreview
 from chrys.app.tui.screens.dialogs.approval.body import ApprovalBody
 from chrys.app.tui.screens.main import MainScreen
+from chrys.app.tui.widgets.diff_view import DiffView
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalRequest, Warning
 from chrys.foundation.models.approval_reuse import ApprovalReuseOffer
@@ -27,10 +29,12 @@ from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.reuse_binding import ApprovalReuseBinding
 from chrys.service.profiles.agents.schema import ApprovalConfig
+from chrys.service.tools.builtins.filesystem import FilesystemTools
 from chrys.service.tools.builtins.shell import ShellTools
+from tests.support.secure_files import plant_owner_only_bytes
 from tests.support.tui_app_harness import make_chrys_app
 from tests.support.tui_helpers import click_when_settled
-from tests.support.waiting import wait_for
+from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, MAIN_SCREEN_BUILD_TIMEOUT, wait_for, with_wait_deadline
 
 
 @pytest.mark.parametrize("save_ok", [True, False])
@@ -114,6 +118,152 @@ async def test_tui_remember_selection_persists_or_reports_failure(tmp_path, monk
         await middleware.close()
         await bus.unsubscribe(ApprovalRequest, record_request)
         await bus.unsubscribe(Warning, record_warning)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected_previews", "expected_file"),
+    [
+        ("keep", ["saved\n"], b"changed"),
+        ("undo", ["saved\n", "first"], b"first"),
+        ("session_tmp", ["saved\n"], b"first"),
+        ("before_write", ["saved\n"], b"first"),
+        ("delete", [""], b"changed"),
+        ("create", ["saved\n"], b"changed"),
+        ("pending", ["saved\n", "first"], b"first"),
+        ("failed", ["saved\n", "first"], b"first"),
+    ],
+)
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_overwrite_approval_follows_the_displayed_diff(
+    tmp_path, monkeypatch, change, expected_previews, expected_file
+):
+    runtime = SessionEnvironment.capture("session-a", Workspace.from_cwd(str(tmp_path)))
+    runtime = replace(runtime, platform=replace(runtime.platform, config_dir=tmp_path / "config"))
+    session_dir = tmp_path.resolve() / "sessions" / "session-a"
+    tool = FilesystemTools(runtime, session_dir, "session-a").write_file
+    temporary = change == "session_tmp"
+    target = (session_dir / "tmp" if temporary else tmp_path) / "notes.txt"
+    if temporary:
+        target.parent.mkdir(parents=True)
+        plant_owner_only_bytes(target, b"first")
+    elif change != "create":
+        target.write_bytes(b"first")
+    context = FunctionInvocationContext(
+        tool,
+        {
+            "path": str(target) if temporary else target.name,
+            "content": "" if temporary else "changed",
+            "overwrite": True,
+        },
+    )
+    bus = EventBus()
+    requests = []
+
+    blocked, release = asyncio.Event(), asyncio.Event()
+    original = DiffView.prepare
+
+    async def prepare(view):
+        if len(requests) == 2 and change in ("pending", "failed"):
+            blocked.set()
+            await release.wait()
+            if change == "failed":
+                raise OSError("preview failed")
+        await original(view)
+
+    monkeypatch.setattr(DiffView, "prepare", prepare)
+
+    async def save_before_preview(event: ApprovalRequest) -> None:
+        requests.append(event)
+        if len(requests) == 1:
+            if change == "delete":
+                await asyncio.to_thread(target.unlink)
+            else:
+                await asyncio.to_thread(target.write_bytes, b"saved\r\n")
+
+    async def execute() -> None:
+        if change == "before_write":
+            await asyncio.to_thread(target.write_bytes, b"first")
+        context.result = await context.function.invoke(context=context, skip_parsing=True)
+
+    await bus.subscribe(ApprovalRequest, save_before_preview)
+    middleware = ApprovalMiddleware(
+        ApprovalPolicy(ApprovalConfig(default="require")),
+        bus,
+        session_id="session-a",
+        workspace_cwd=str(tmp_path),
+        reuse=ApprovalReuseBinding(runtime, [tool]),
+    )
+    app = make_chrys_app(tmp_path / "ui-sessions", event_bus=bus)
+    task = None
+    try:
+        async with app.run_test(size=(120, 45)) as pilot:
+            await wait_for(
+                lambda: isinstance(app.screen, MainScreen) and app.screen.is_mounted,
+                pilot=pilot,
+                timeout=MAIN_SCREEN_BUILD_TIMEOUT,
+                description="main screen mounted",
+            )
+            task = asyncio.create_task(middleware.process(context, execute))
+            previews = []
+            previous = None
+            for choice in ("#approval-yes", "#approval-no"):
+                await wait_for(
+                    lambda previous=previous: (
+                        task.done()
+                        or (
+                            isinstance(app.screen, ApprovalDialog)
+                            and app.screen.is_mounted
+                            and app.screen is not previous
+                            and (
+                                blocked.is_set()
+                                or any(preview.is_ready for preview in app.screen.query(ApprovalDiffPreview))
+                            )
+                        )
+                    ),
+                    pilot=pilot,
+                    description="overwrite preview or finished write",
+                )
+                if task.done():
+                    break
+                previous = app.screen
+                previews.append(app.screen.query_one(ApprovalDiffPreview)._before)
+                if blocked.is_set():
+                    preview = app.screen.query_one(ApprovalDiffPreview)
+                    assert not preview.is_ready
+                    await pilot.press("y")
+                    await click_when_settled(pilot, "#approval-yes")
+                    assert app.screen is previous and not task.done()
+                    assert app.screen.query_one("#approval-yes").disabled
+                    release.set()
+                    await wait_for(
+                        lambda preview=preview: (
+                            preview.is_ready and app.screen.query_one("#approval-yes").disabled == (change == "failed")
+                        ),
+                        pilot=pilot,
+                        description="refreshed preview settled",
+                    )
+                if change in ("undo", "pending", "failed", "session_tmp") and len(previews) == 1:
+                    await asyncio.to_thread(target.write_bytes, b"first")
+                await click_when_settled(pilot, choice)
+            await wait_for(task.done, pilot=pilot, description="overwrite settled")
+            await task
+            assert previews == expected_previews
+            assert target.read_bytes() == expected_file
+            if change in ("before_write", "session_tmp"):
+                assert "changed after approval" in str(context.result)
+            if temporary:
+                assert len(requests) == 1
+                return
+            (record,) = middleware.drain_decisions()
+            action = json.loads(record["authorization"])["proposed_action"]
+            assert action["operation"] == ("file.create" if change == "delete" else "file.overwrite")
+    finally:
+        release.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await middleware.close()
+        await bus.unsubscribe(ApprovalRequest, save_before_preview)
 
 
 class _DialogHost(App):

@@ -164,13 +164,13 @@ class _Executor:
 
     @asynccontextmanager
     async def retry_request(self, additional_text: str = "", created_at: object = None, *, withdraw: object = None):
-        yield additional_text
+        yield SimpleNamespace(messages=[additional_text] if additional_text else [])
 
     def record_outcome(self, outcome):
         pass
 
     async def run(self, request) -> None:
-        self.resume_texts.append(request)
+        self.resume_texts.append(request.messages[0] if request.messages else "")
         if self.on_resume is not None:
             self.on_resume()
 

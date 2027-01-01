@@ -11,6 +11,7 @@ from typing import Any, NotRequired, Self, TypedDict, cast
 BASELINE_REPLY_COUNT_KEY = "chrys_baseline_reply_count"
 EXTENSION_USAGE_KEY = "extension_usage"
 LAST_USAGE_KEY = "last_usage"
+UNSENT_SUBAGENT_STATUSES_KEY = "unsent_subagent_statuses"
 TOTAL_SESSION_TOKENS_KEY = "total_session_tokens"
 TOTAL_SESSION_INPUT_TOKENS_KEY = "total_session_input_tokens"
 TOTAL_SESSION_OUTPUT_TOKENS_KEY = "total_session_output_tokens"

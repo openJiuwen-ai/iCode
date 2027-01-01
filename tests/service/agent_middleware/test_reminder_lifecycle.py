@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
-from chrys.kernel import EXCLUDED_KEY, ChatResponse, Message
+from chrys.kernel import EXCLUDED_KEY, ChatResponse, ChatResponseUpdate, Content, Message, ResponseStream
 from chrys.kernel.middleware import ChatContext
 from chrys.service.agent_middleware.reminders.archive_pointer import CATALOG_POINTER_RECORD_COUNT_STATE_KEY
 from chrys.service.agent_middleware.reminders.context_usage import CONTEXT_USAGE_WARNING
@@ -60,7 +60,7 @@ from tests.support.reminder_stack import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from chrys.foundation.models.session_env import SessionEnvironment
@@ -369,12 +369,14 @@ async def test_pre_prepare_target_goes_stale_when_another_turn_prepares() -> Non
 async def test_profile_switch_is_consumed_only_by_a_returning_call_that_carries_it() -> None:
     stack = _stack()
     mw, switch = stack.middleware, stack.switch
-    switch.set_profile_switch("Code", "QA")
+    switch.set_profile_switch("Code", "Code", "QA")
     mw.prepare_turn()
     u1 = user("one")
 
     await _call(stack, [u1], fail=True)
-    assert switch.snapshot_pending_switch() == {"from": "Code", "to": "QA"}
+    pending = switch.snapshot_pending_switch()
+    assert pending is not None
+    assert (pending.from_profile, pending.from_label, pending.to_label) == ("Code", "Code", "QA")
     assert switch.consumed_switch_to is None
 
     # The retry carries the notice through u1's record, not a new copy.
@@ -388,15 +390,63 @@ async def test_profile_switch_is_consumed_only_by_a_returning_call_that_carries_
     assert switch.consumed_switch_to is None
 
 
+@pytest.mark.parametrize("outcome", ["rejected", "interrupted", "empty"])
+async def test_streamed_switch_is_consumed_on_first_response(outcome: str) -> None:
+    stack = _stack()
+    mw, switch = stack.middleware, stack.switch
+    switch.set_profile_switch("Code", "Code", "QA")
+    mw.queue_hook_reminders(["hook"])
+    mw.prepare_turn()
+    opener = user("one")
+    context = ChatContext(client=None, messages=[opener], options={}, stream=True)
+
+    async def updates() -> AsyncIterator[ChatResponseUpdate]:
+        if outcome == "interrupted":
+            yield ChatResponseUpdate(contents=[Content.from_text("partial")], role="assistant")
+            raise _CallFailed
+
+    async def request() -> ResponseStream[ChatResponseUpdate, ChatResponse]:
+        await establish_request(context)
+        if outcome == "rejected":
+            raise _CallFailed
+        return ResponseStream(updates(), finalizer=lambda _: ChatResponse(messages=[]))
+
+    async def start() -> None:
+        context.result = ResponseStream.from_awaitable(request())
+
+    await mw.process(context, start)
+    assert isinstance(context.result, ResponseStream)
+    assert switch.snapshot_pending_switch() is not None
+    if outcome == "empty":
+        await context.result.get_final_response()
+    else:
+        with pytest.raises(_CallFailed):
+            await context.result.get_final_response()
+    assert switch.consumed_switch_to == (None if outcome == "rejected" else "QA")
+
+    mw.prepare_turn()
+    sent = await _call(stack, [opener, user("two")])
+    # A confirmed notice replays in its original position before the hook.
+    original = _texts(context.messages[0])
+    assert _texts(sent[0]) == [
+        text for text in original if outcome != "rejected" or not text.startswith(_SWITCH_NOTICE_START)
+    ]
+    notices = [text for text in _texts(sent[1]) if text.startswith(_SWITCH_NOTICE_START)]
+    assert len(notices) == (1 if outcome == "rejected" else 0)
+    assert switch.snapshot_pending_switch() is None
+
+
 async def test_profile_switch_changed_during_the_call_stays_pending() -> None:
     stack = _stack()
     mw, switch = stack.middleware, stack.switch
-    switch.set_profile_switch("Code", "QA")
+    switch.set_profile_switch("Code", "Code", "QA")
     mw.prepare_turn()
 
     await _call(stack, [user("one")], during=lambda: switch.update_profile_switch_to("Explore"))
 
-    assert switch.snapshot_pending_switch() == {"from": "Code", "to": "Explore"}
+    pending = switch.snapshot_pending_switch()
+    assert pending is not None
+    assert (pending.from_profile, pending.from_label, pending.to_label) == ("Code", "Code", "Explore")
     assert switch.consumed_switch_to == "QA"
 
 
@@ -443,14 +493,16 @@ async def test_held_catalogs_clear_for_the_call_and_survive_only_a_poll() -> Non
 async def test_lazy_call_leaves_the_pending_switch_and_hooks_for_the_next_prepare() -> None:
     stack = _stack()
     mw, switch = stack.middleware, stack.switch
-    switch.set_profile_switch("Code", "QA")
+    switch.set_profile_switch("Code", "Code", "QA")
     mw.queue_hook_reminders(["hook"])
     generation = reminder_generation(stack)
     u1 = user("one")
 
     sent = await _call(stack, [u1])
     assert _texts(sent[0]) == ["one"]
-    assert switch.snapshot_pending_switch() == {"from": "Code", "to": "QA"}
+    pending = switch.snapshot_pending_switch()
+    assert pending is not None
+    assert (pending.from_profile, pending.from_label, pending.to_label) == ("Code", "Code", "QA")
     assert reminder_generation(stack) == generation
 
     mw.prepare_turn()

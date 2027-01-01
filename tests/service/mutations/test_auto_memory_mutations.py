@@ -1153,7 +1153,8 @@ def test_restore_files_variant_alias_filters_share_one_scan_and_reevaluate(
         probes.append((left, right))
         return aliases[0]
 
-    def alias_map(_periods: list[object]) -> dict[str, str]:
+    def alias_map(_periods: list[object], *, protect_missing: bool = False) -> dict[str, str]:
+        assert not protect_missing
         return {candidates[index]: candidates[0] for index in range(1, len(candidates))}
 
     monkeypatch.setattr(auto_memory_paths_module, "directory_ignores_case", lambda _path: True)
@@ -1193,7 +1194,8 @@ def test_rollback_turns_variant_alias_and_landing_filters_share_one_scan_and_ree
         probes.append((left, right))
         return aliases[0]
 
-    def alias_map(_periods: list[object]) -> dict[str, str]:
+    def alias_map(_periods: list[object], *, protect_missing: bool = False) -> dict[str, str]:
+        assert protect_missing
         return {candidates[index]: candidates[0] for index in range(1, len(candidates))}
 
     monkeypatch.setattr(auto_memory_paths_module, "directory_ignores_case", lambda _path: True)

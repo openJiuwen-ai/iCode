@@ -68,7 +68,7 @@ from chrys.orchestration.engine.run.attachments import (
     with_message_text,
 )
 from chrys.orchestration.engine.run.finalizer import TurnFinalizer, _expire_current_run_scope
-from chrys.orchestration.engine.run.prompt_content import PromptContentPreparer
+from chrys.orchestration.engine.run.prompt_content import PromptContentPreparer, fresh_turn_cleanup_required
 from chrys.orchestration.engine.run.retry import RetryCoordinator
 from chrys.orchestration.engine.run.runner import TurnRunner
 from chrys.orchestration.engine.run.runtime_skills import RuntimeSkillRefresher
@@ -77,6 +77,7 @@ from chrys.orchestration.engine.run.turn_hooks import PromptSubmitGate, TurnHook
 from chrys.orchestration.engine.run.turn_state import CurrentTurnInput, TurnRuntimeState
 from chrys.orchestration.engine.run.working_dir import refuse_while_working_dir_missing
 from chrys.orchestration.engine.state.machine import EngineState, EngineStateMachine, Trigger
+from chrys.orchestration.engine.state.profile_switch import pending_origin
 from chrys.orchestration.engine.state.session_writer import SessionWriter
 from chrys.orchestration.engine.trajectory import TrajectoryRecorder
 from chrys.orchestration.invoker.contracts import AbortCause
@@ -673,10 +674,7 @@ class TurnCoordinator:
 
             # Promotion may still refuse this prompt. Remember only the old
             # terminal state; the admitted run owns every ledger edit.
-            cleanup_required = (
-                self._fsm.state in (EngineState.INTERRUPTED, EngineState.FAILED)
-                or self._history.has_trailing_error_markers()
-            )
+            cleanup_required = fresh_turn_cleanup_required(self._fsm, self._history)
 
             reminder_middleware = self._current.loaded.reminder_middleware if self._current.loaded is not None else None
             if reminder_middleware is None:
@@ -1247,6 +1245,14 @@ class TurnCoordinator:
                     self._session.turn_number,
                     self._history.state.get("turn_counter", 0),
                 )
+            # Stopping after the first reasoning update can drop the only
+            # handoff, on the opener or on a retry note after tool results.
+            if result.removed_profile_switch and (profile := self._session.agent_profile) is not None:
+                middleware = self._current.require_loaded().reminder_middleware
+                if middleware.sources.profile_switch.snapshot_pending_switch() is None and (
+                    origin := pending_origin(self._history.state, profile.name, profile.id, notice_dropped=True)
+                ):
+                    middleware.sources.profile_switch.set_profile_switch(*origin, profile.display_name or profile.name)
             retired = None
             if result.retired_previous_turn:
                 retired = discard_last_turn(self._history.state, turn_number=self._session.turn_number)

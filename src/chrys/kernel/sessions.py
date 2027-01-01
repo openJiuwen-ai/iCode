@@ -546,6 +546,9 @@ class AgentSession:
         self._response_continuation: ResponseContinuation | None = None
         self.ask_user_evidence = AskUserEvidenceRegistry()
         self.context_delivery: ContextDelivery | None = None
+        # A conversation can resume one logical turn across multiple tool
+        # loops. Only the run ids and outcomes survive a failed attempt.
+        self.unsent_subagent_statuses: dict[str, str] | None = None
 
     @property
     def scope_fingerprint(self) -> str | None:

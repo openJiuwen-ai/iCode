@@ -21,7 +21,6 @@ from chrys.foundation.events.types import (
     Warning,
 )
 from chrys.foundation.i18n import msg
-from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.platform import safe_getcwd
 from chrys.foundation.text.images import LoadedImage, shrink_image_data
 from chrys.orchestration.engine.run.attachments import (
@@ -120,7 +119,7 @@ class PromptContentPreparer:
         self._compression_timeout_seconds = compression_timeout_seconds
         self._image_send_limit = image_send_limit
         self._history = history
-        self._history_policy = ImageHistoryPolicy(history=history, fsm=fsm)
+        self._history_policy = ImageHistoryPolicy(session=session, history=history, fsm=fsm)
 
     async def prepare_fresh(
         self,
@@ -409,15 +408,22 @@ class PromptContentPreparer:
         return guard is None or guard()
 
 
+def fresh_turn_cleanup_required(fsm: EngineStateMachine, history: SessionHistoryManager) -> bool:
+    """Check the same live or restored failure boundary at preflight and admission."""
+    return fsm.state in (EngineState.INTERRUPTED, EngineState.FAILED) or history.has_trailing_error_markers()
+
+
 class ImageHistoryPolicy:
     """Image-content checks over replayable session history."""
 
     def __init__(
         self,
         *,
+        session: ActiveSession,
         history: SessionHistoryManager,
         fsm: EngineStateMachine,
     ) -> None:
+        self._session = session
         self._history = history
         self._fsm = fsm
 
@@ -435,35 +441,12 @@ class ImageHistoryPolicy:
 
     def replayable_history_messages(self) -> list[Any]:
         """Return the history shape a new turn will replay after pending cleanup."""
-        messages = list(self._history.messages)
-        if not self.pending_failed_turn_cleanup_would_run(messages):
-            return messages
-        while messages:
-            chrys_kind = messages[-1].additional_properties.get(HistoryMarkerKind.KEY)
-            if chrys_kind in HistoryMarkerKind.SESSION_COUNT_EXCLUDED:
-                messages.pop()
-                continue
-            break
-        if messages and messages[-1].role == "user":
-            messages.pop()
-        return messages
-
-    def pending_failed_turn_cleanup_would_run(self, messages: list[Any]) -> bool:
-        """Mirror the failed/interrupted cleanup gate without mutating history."""
-        return self._fsm.state in (
-            EngineState.INTERRUPTED,
-            EngineState.FAILED,
-        ) or self.messages_have_trailing_status_marker(messages)
-
-    @staticmethod
-    def messages_have_trailing_status_marker(messages: list[Any]) -> bool:
-        """Return True when trailing history carries a status marker, skipping turn markers."""
-        for message in reversed(messages):
-            chrys_kind = message.additional_properties.get(HistoryMarkerKind.KEY)
-            if chrys_kind == HistoryMarkerKind.TURN:
-                continue
-            return chrys_kind in HistoryMarkerKind.STATUS_MARKERS
-        return False
+        if not self._history.messages or not fresh_turn_cleanup_required(self._fsm, self._history):
+            return self._history.messages
+        tracker = self._session.mutation_tracker
+        return self._history.fresh_turn_replay_prefix(
+            other_records_present=tracker is not None and tracker.has_turn_work(self._session.turn_number)
+        )
 
     @staticmethod
     def content_is_image(content: Any) -> bool:

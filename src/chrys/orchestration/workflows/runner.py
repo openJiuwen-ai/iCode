@@ -24,7 +24,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
 from chrys.foundation.errors import (
@@ -101,7 +101,7 @@ from chrys.service.workflows.scheduler import (
 from chrys.service.workflows.scheduler import (
     activation_id as make_activation_id,
 )
-from chrys.service.workflows.sdk import SourceValue, WorkflowValue
+from chrys.service.workflows.sdk import JsonValue, SourceValue, WorkflowValue
 from chrys.service.workflows.store import (
     DATA_DROPPED_KEY,
     NODE_RECORD_INPUT,
@@ -803,7 +803,9 @@ class WorkflowRunner:
             self._storage_failed(str(exc))
             return
         if result.kind == "completed":
-            await self._complete(ref, WorkflowValue(text=result.text))
+            unsent = result.unsent_subagent_reports
+            data: JsonValue = {"unsent_subagent_reports": asdict(unsent)} if unsent is not None else None
+            await self._complete(ref, WorkflowValue(text=result.text, data=data))
         elif result.kind == "failed":
             if result.failure is None:
                 raise RuntimeError("A failed agent attempt requires a failure report.")

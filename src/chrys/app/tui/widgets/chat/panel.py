@@ -2639,7 +2639,9 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
                     # A detached delivery can finish after the turn's completion event.
                     await process.complete_live(late_injection=True)
 
-    async def apply_fresh_turn_cleanup(self, *, retired_previous_turn: bool, removed_item_ids: tuple[str, ...]) -> None:
+    async def apply_fresh_turn_cleanup(
+        self, *, retired_previous_turn: bool, removed_item_ids: tuple[str, ...], require_item_match: bool = False
+    ) -> None:
         """Apply backend cleanup after replay so queued entries cannot reappear."""
         viewport = self._history_viewport
         if self._replay_mount.has_pending and (
@@ -2652,7 +2654,9 @@ class ChatPanel(VerticalScroll, ChatTranscriptPanelMarker, can_focus=True):
         with self.app.batch_update():
             await self._live_renderer.withdraw_reminders(removed_item_ids)
             await self._live_renderer.apply_fresh_turn_cleanup(
-                retired_previous_turn=retired_previous_turn, removed_item_ids=removed_item_ids
+                retired_previous_turn=retired_previous_turn,
+                removed_item_ids=removed_item_ids,
+                require_item_match=require_item_match,
             )
 
     def apply_turn_started(self, turn_number: int, *, opening_item_id: str | None = None) -> None:

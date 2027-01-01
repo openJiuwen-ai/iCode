@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         QuestionDialogResult,
     )
     from chrys.app.tui.widgets import PromptDraft
+    from chrys.app.tui.widgets.chrome.input_bar import RetainedDraft
     from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
     from chrys.app.tui.widgets.chrome.status_bar import TrailCount
     from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionItem
@@ -76,7 +77,7 @@ class EngineProvider(Protocol):
 
 @dataclass(frozen=True)
 class InputRestore:
-    """Proof that one specific restore put its text into an empty composer.
+    """Proof that one specific restore returned its draft or found it still in place.
 
     Handed out by :meth:`restore_input_text` and redeemable exactly once, by
     :meth:`rewrite_restored_input`, for a follow-up that rewrites *that* text
@@ -87,6 +88,7 @@ class InputRestore:
 
     generation: int
     text: str
+    retained: RetainedDraft | None = None
 
 
 @dataclass(frozen=True)

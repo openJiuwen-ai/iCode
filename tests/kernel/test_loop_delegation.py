@@ -10,6 +10,7 @@ import json
 import pytest
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.invocations import UnsentSubagentReports
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY
 from chrys.kernel import RESPONSE_READY_KWARG, ChatResponse, ChatResponseUpdate, LoopRecorder, tool
@@ -152,7 +153,9 @@ async def test_terminal_reply_drains_without_extra_request(stream, reason):
         reply._chrys_refused = True
     if reason in ("length", "content_filter"):
         reply.finish_reason = reason
-    layer, wire = _stack([_call(stream), end], max_iterations=2 if reason == "budget" else 4)
+    first = _call(stream)
+    (first[0] if stream else first).finish_reason = "tool_calls"
+    layer, wire = _stack([first, end], max_iterations=2 if reason == "budget" else 4)
     options = {"tools": [child.start]}
     if reason == "disabled":
         options["tool_choice"] = {"mode": "none"}
@@ -166,6 +169,11 @@ async def test_terminal_reply_drains_without_extra_request(stream, reason):
         layer, [_user()], stream=stream, options=options, client_kwargs={RESPONSE_READY_KWARG: ready}
     )
     assert child.finished.is_set() and not child.cancelled
+    assert result._chrys_unsent_reports == UnsentSubagentReports(
+        reply.finish_reason, completed=1, failed=0, cancelled=0
+    )
+    # The aggregate still carries the last non-null reason across all streamed calls.
+    assert result.finish_reason == ("tool_calls" if stream and reply.finish_reason is None else reply.finish_reason)
     assert result.text == "terminal"
     assert len(wire.calls) == 2
 
@@ -260,6 +268,7 @@ async def test_serialized_report_budget_preserves_evidence_and_queue_order():
     for key, worker in (("r1", long_text), ("r2", failed)):
         assert runs.start(key, "<scan>", "read", worker, total_limit=2, profile_limit=2)
     await runs.close(abort=False)
+    assert runs.unsent_reports("length") == UnsentSubagentReports("length", completed=1, failed=1, cancelled=0)
     with pytest.raises(ValueError, match="subagent report"):
         runs.notices(remind=False, ceiling=3)
     with pytest.raises(ValueError, match="Shorten the input"):
@@ -276,8 +285,10 @@ async def test_serialized_report_budget_preserves_evidence_and_queue_order():
         if key == "r1":
             assert report["text"].startswith("<x>") and report["text"].endswith("</x>")
             assert "truncated" in report["text"]
+            assert runs.unsent_reports("length") == UnsentSubagentReports("length", completed=0, failed=1, cancelled=0)
             assert MixedLanguageTokenizer().count_tokens(message.text) >= 190
     assert not runs.pending
+    assert runs.unsent_reports("stop") is None
 
 
 @pytest.mark.parametrize("ceiling", [0, 65_536])

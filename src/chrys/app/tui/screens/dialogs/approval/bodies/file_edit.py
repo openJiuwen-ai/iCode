@@ -19,8 +19,10 @@ from chrys.app.tui.util.removal import remove_shielded
 from chrys.foundation import guard
 from chrys.foundation.i18n import DisplayBlock, DisplayPath, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message
+from chrys.foundation.platform.files import digest_bytes
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE
 from chrys.foundation.util.abandonable import run_abandonable
+from chrys.service.tools.approval_targets import OverwriteSource
 from chrys.service.tools.builtins.filesystem import FileToolPreviewError, plan_edit_file, plan_write_file
 
 if TYPE_CHECKING:
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
     from textual.app import ComposeResult
 
     from chrys.foundation.i18n import Localizer
+    from chrys.service.tools.builtins.filesystem import WriteFilePlan
 
 
 _PREPARING_DIFF = msg("tui.approval.file_edit.preparing_diff", fallback="Preparing diff for {path}...")
@@ -65,6 +68,7 @@ class ApprovalDiffPreview(VerticalGroup):
     ) -> None:
         super().__init__(classes="approval-diff-preview")
         self.is_ready = False
+        self.preparation_failed = False
         self._path = path
         self._before = before
         self._after = after
@@ -97,6 +101,7 @@ class ApprovalDiffPreview(VerticalGroup):
         try:
             await dv.prepare()
         except Exception as exc:
+            self.preparation_failed = True
             with suppress(Exception):
                 self.query_one(".approval-diff-placeholder", Static).update(
                     render_text(
@@ -166,9 +171,16 @@ async def _build_write_file_body(
     if path is None or content is None or overwrite is None:
         return None
 
-    plan = await _plan(
-        plan_write_file, path, content, overwrite, workspace_cwd=workspace_cwd, file_referent=file_referent
-    )
+    def preview(
+        *, base_cwd: str | None, read_referent: str | None = None
+    ) -> tuple[WriteFilePlan | FileToolPreviewError, OverwriteSource | None]:
+        plan = plan_write_file(path, content, overwrite, base_cwd=base_cwd, read_referent=read_referent)
+        if isinstance(plan, FileToolPreviewError) or not overwrite:
+            return plan, None
+        # The displayed text can hide encoding and line-ending changes. Pin the original bytes.
+        return plan, OverwriteSource(digest_bytes(plan.source_bytes))
+
+    plan, source = await _plan(preview, workspace_cwd=workspace_cwd, file_referent=file_referent)
     if isinstance(plan, FileToolPreviewError):
         return ApprovalBody(no_preview=plan.kind)
 
@@ -185,6 +197,7 @@ async def _build_write_file_body(
             )
         ],
         hidden_arg_keys=frozenset({"content"}),
+        previewed_overwrite=source,
     )
 
 

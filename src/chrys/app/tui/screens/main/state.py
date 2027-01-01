@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from chrys.app.tui.screens.main.ports import InputRestore
+    from chrys.app.tui.widgets.chrome.input_bar import RetainedDraft
     from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
     from chrys.foundation.config.settings_store import SettingsHandle
     from chrys.foundation.events.bus import EventBus
@@ -419,6 +420,7 @@ class SubmitCoordinator:
     # None for a submit of plain text. Either goes back at most once
     # (:meth:`take_draft_for`) when the submit does not go out.
     draft: ChatDraft | None = field(default=None, repr=False)
+    retained: RetainedDraft | None = None
     direct: DirectSubmit | None = None
     target_changed: bool = False
     returned: bool = False
@@ -491,6 +493,7 @@ class SubmitCoordinator:
         self.kind = "turn"
         self.publisher = None
         self.draft = None
+        self.retained = None
         self.direct = None
         self.target_changed = False
         self.returned = False

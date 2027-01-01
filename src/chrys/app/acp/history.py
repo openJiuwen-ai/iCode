@@ -155,6 +155,7 @@ async def replay_session_history(
     *,
     transcript: SessionTranscript | None = None,
     require_transcript: bool = False,
+    replay_meta: dict[str, Any] | None = None,
     prefer_recovery: bool = False,
     tool_kind_resolver: Callable[[str], str] | None = None,
     check_active: Callable[[], None] | None = None,
@@ -200,6 +201,10 @@ async def replay_session_history(
         await client.ext_notification("chrys/context_compressed", {"sessionId": session_id, **payload})
 
     owners, openers = labels[-1]
+    if replay_meta is not None:
+        # Use this replay's own turn alignment and snapshot. A second history read
+        # could observe a later retry and exceed a client's single-line limit.
+        replay_meta.update(_last_turn_meta(session_id, transcript.messages, owners))
     await _replay_segment(
         client,
         session_id,
@@ -212,6 +217,27 @@ async def replay_session_history(
         check_active=check_active,
     )
     return {segment: tuple(message_ids) for segment, message_ids in answer_message_ids.items()}
+
+
+def _last_turn_meta(
+    session_id: str, messages: list[dict[str, object]], owners: list[TurnRecord | None]
+) -> dict[str, Any]:
+    """Describe only the trailing status. Never attribute an unlabelled marker by position."""
+    for message, owner in zip(reversed(messages), reversed(owners), strict=True):
+        props = message_properties(message)
+        kind = props.get(HistoryMarkerKind.KEY)
+        if kind == HistoryMarkerKind.TURN:
+            continue
+        if owner is None:
+            break
+        tail = {"sessionId": session_id, "turnId": owner.turn_id, "status": "unmarked"}
+        if kind == HistoryMarkerKind.INTERRUPTED:
+            source = props.get("_interrupted_by")
+            tail["status"] = "failed" if source == "error" else "interrupted"
+            tail["source"] = source if isinstance(source, str) else ""
+            tail["reason"] = _bounded_text(_message_text(message))
+        return {"lastTurn": tail}
+    return {}
 
 
 def compressed_context_payload(

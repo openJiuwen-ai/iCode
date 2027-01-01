@@ -32,6 +32,7 @@ _message_ids: set[str | tuple[str, str]] = {
     "tui.remote.connecting",
     "tui.remote.disconnected",
     "tui.remote.hint",
+    "tui.remote.replay_unknown",
     "tui.remote.title",
     "tui.remote.unknown",
     "tui.chat.interrupted_rollback_button",

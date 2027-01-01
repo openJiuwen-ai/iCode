@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import create_autospec
@@ -52,6 +54,7 @@ from chrys.foundation.events.types import (
     UsageUpdate,
     UserInterrupt,
     UserMessage,
+    UserRetry,
     Warning,
 )
 from chrys.foundation.models.history_markers import HistoryMarkerKind
@@ -60,7 +63,7 @@ from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AgentProfile, ApprovalConfig, CompactionConfig, ToolsConfig
 from chrys.service.state.store import JsonFileStateStore
-from tests.support.event_capture import collect_events
+from tests.support.event_capture import capture_events, collect_events
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -315,6 +318,462 @@ async def test_profile_switch_preserves_history_and_events(
     assert meta.agent_display_name == "Docs Agent"
     assert meta.agent_profile_history == ["Code Agent", "Explore Agent", "Docs Agent"]
     assert meta.message_count >= 3  # at least 3 visible user+assistant pairs
+
+
+async def test_profile_handoff_before_first_message_tracks_origin_across_label_changes(
+    agent_engine, monkeypatch
+) -> None:
+    """Before any history exists, only returning to the original profile cancels the handoff."""
+    import chrys.orchestration.engine.build.builder as builder_module
+
+    registry = _make_registry()
+    registry.register(replace(_DOCS, display_name=_CODE.display_name))
+    create = create_autospec(builder_module.create_client, side_effect=[MockChatClient() for _ in range(4)])
+    monkeypatch.setattr(builder_module, "create_client", create)
+    bus = EventBus()
+    engine = agent_engine(bus, settings=Settings(), agent_registry=registry)
+    await engine.start(_CODE)
+    await bus.publish(AgentProfileSwitch(profile_name="Explore"), raise_handler_errors=True)
+    await bus.publish(AgentProfileSwitch(profile_name="docs"), raise_handler_errors=True)
+    pending = engine.current.require_loaded().reminder_middleware.sources.profile_switch.snapshot_pending_switch()
+    assert pending is not None
+    assert (pending.from_profile, pending.from_label, pending.to_label) == ("Code", "Code Agent", "Code Agent")
+
+    registry.register(replace(_CODE, display_name="Renamed Code"))
+    await bus.publish(AgentProfileSwitch(profile_name="Code"), raise_handler_errors=True)
+    loaded = engine.current.require_loaded()
+    assert engine.agent_profile is not None
+    assert engine.agent_profile.display_name == "Renamed Code"
+    assert not loaded.reminder_middleware.sources.profile_switch.has_pending_switch
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("first", "reopen", "retry_note"),
+    [(False, False, ""), (False, True, "please continue"), (True, True, None), (True, True, "")],
+    ids=["switch-back", "reopen-switch-back", "first-then-new", "first-then-switch-back"],
+)
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_rejected_handoff_follows_the_active_agent(
+    tmp_path: Path,
+    agent_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    first: bool,
+    reopen: bool,
+    retry_note: str | None,
+) -> None:
+    """An unanswered switch remains pending, but its tool list must not stick to a retried prompt."""
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.models.session_surface import SessionSurface
+    from tests.orchestration.engine._recovery_helpers import _model_registry
+    from tests.support.mock_provider_turns import mock_provider_profile
+    from tests.support.scripted_wire import ScriptedWire, route_clients_to
+    from tests.support.wire_cases._kit import cc_completion, cc_replies, json_reply
+
+    profile = mock_provider_profile("openai", stream=stream)
+    monkeypatch.setenv("CHRYS_MODEL_PROFILE", profile.id)
+    monkeypatch.setenv("CHRYS_SESSION_TITLE_AUTO", "false")
+    models = _model_registry(profile)
+    agents = _make_registry()
+    qa = replace(
+        _CODE,
+        name="QA",
+        id="agent-qa-id",
+        display_name="QA Agent",
+        instructions="You review code.",
+        tools=ToolsConfig(builtins=["search"]),
+    )
+    agents.register(qa)
+    store = JsonFileStateStore(tmp_path / "sessions")
+
+    def make_engine() -> AgentEngine:
+        return agent_engine(
+            EventBus(),
+            loaded_settings=load_settings(),
+            agent_registry=agents,
+            model_registry=models,
+            state_store=store,
+            surface=SessionSurface.TUI,
+        )
+
+    answers = [
+        cc_completion(
+            response_id=f"resp-{i}",
+            message={"role": "assistant", "content": "done"},
+            finish_reason="stop",
+            usage={"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+        )
+        for i in range(1 if first else 2)
+    ]
+    replies = list(cc_replies(answers, stream=stream))
+    rejection = json_reply({"error": {"message": "bad input", "type": "invalid_request_error", "code": "bad_input"}})
+    replies.insert(-1, replace(rejection, status=400))
+    wire = ScriptedWire(replies)
+    route_clients_to(wire.transport, monkeypatch)
+
+    engine = make_engine()
+    await engine.start(_CODE)
+    if not first:
+        await engine.event_bus.publish(UserMessage(text="baseline"), raise_handler_errors=True)
+        await _complete_turn(engine)
+    sid = engine.session_id
+    await engine.event_bus.publish(AgentProfileSwitch(profile_name="QA", session_id=sid), raise_handler_errors=True)
+    await engine.event_bus.publish(UserMessage(text="review this"), raise_handler_errors=True)
+    await _complete_turn(engine)
+    assert len(wire.requests) == len(replies) - 1
+    assert b"to 'QA Agent']" in wire.requests[-1].content
+
+    if reopen:
+        await engine.shutdown()
+        engine = make_engine()
+        await engine.prepare()
+        await engine.event_bus.publish(
+            SessionRestore(session_id=sid, apply_saved_model=True), raise_handler_errors=True
+        )
+    if retry_note is None:
+        await engine.event_bus.publish(UserMessage(text="new question"), raise_handler_errors=True)
+    else:
+        await engine.event_bus.publish(
+            AgentProfileSwitch(profile_name="Code", session_id=sid), raise_handler_errors=True
+        )
+        retry = UserRetry(text=retry_note)
+        await engine.event_bus.publish(retry, raise_handler_errors=True)
+        assert retry.accepted
+    await _complete_turn(engine)
+    await engine.shutdown()
+
+    assert len(wire.requests) == len(replies)
+    payload = json.loads(wire.requests[-1].content)
+    user_text = "\n".join(m["content"] for m in payload["messages"] if m["role"] == "user")
+    tools = [t["function"]["name"] for t in payload["tools"]]
+    if retry_note is None:
+        assert user_text.count("[Agent profile switched from 'Code Agent' to 'QA Agent']") == 1
+        assert f"Your currently available tools are: {', '.join(tools)}." in user_text
+    else:
+        assert "review this" in user_text
+        assert not {"grep", "glob"}.intersection(tools)
+        assert "[Agent profile switched" not in user_text
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+@pytest.mark.parametrize("route", ["opener", "retry-note", "bare-retry", "replay-note"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_retiring_thinking_only_prompt_preserves_profile_handoff(
+    tmp_path: Path, agent_engine, monkeypatch: pytest.MonkeyPatch, reopen: bool, route: str
+) -> None:
+    """A surviving tool result can carry a switch, but a discarded opener or note cannot."""
+    import chrys.orchestration.engine.build.builder as builder_module
+    from chrys.service.approval.policy import ApprovalMode
+    from tests.orchestration.engine.run._streaming_helpers import _HeldStreamClient, _Started, _wait_shown
+    from tests.orchestration.engine.run.test_steer import _HeldTool, _wait_entered
+    from tests.support.pipeline_helpers import make_mock_settings_and_registry
+    from tests.support.tool_packs import install_tools
+
+    tool = _HeldTool()
+    if route != "replay-note":
+        tool.release.set()
+    install_tools(monkeypatch, [tool.tool])
+    thinking = MockResponse(reasoning_text="thinking", text="never")
+    first = _HeldStreamClient(
+        [
+            MockResponse(text="Code answer"),
+            MockResponse(tool_calls=[("hold", "call-1", {"message": "ok"})]),
+            thinking,
+        ],
+        hold_after="text_reasoning",
+        hold_stream=3,
+    )
+    held = _HeldStreamClient([thinking, MockResponse(text="Explore answer")], hold_after="text_reasoning")
+    clients = [first, held, held, MockChatClient()]
+    monkeypatch.setattr(
+        builder_module, "create_client", create_autospec(builder_module.create_client, side_effect=clients)
+    )
+    settings, models = make_mock_settings_and_registry(stream=True)
+    bus = EventBus()
+    store = JsonFileStateStore(tmp_path / "sessions")
+    engine = agent_engine(
+        bus,
+        settings=settings,
+        agent_registry=_make_registry(),
+        model_registry=models,
+        state_store=store,
+        initial_approval_mode=ApprovalMode.BYPASS,
+    )
+
+    async def interrupt(event: UserMessage | UserRetry, client: _HeldStreamClient) -> None:
+        try:
+            await bus.publish(event, raise_handler_errors=True)
+            if isinstance(event, UserRetry):
+                assert event.accepted
+            started = _Started(engine, bus, [], store)
+            if client is first and route == "replay-note":
+                await _wait_entered(started, tool)
+                await bus.publish(UserMessage(text="discard me"), raise_handler_errors=True)
+                tool.release.set()
+            await _wait_shown(started, client)
+            await bus.publish(UserInterrupt(), raise_handler_errors=True)
+            await _complete_turn(engine)
+        finally:
+            client.release.set()
+        assert engine.state == EngineState.INTERRUPTED
+
+    await engine.start(_CODE)
+    await bus.publish(UserMessage(text="baseline"), raise_handler_errors=True)
+    await _complete_turn(engine)
+    previous = [("baseline", None)]
+    if route != "opener":
+        await interrupt(UserMessage(text="retained"), first)
+        previous.append(("retained", None))
+    sid = engine.session_id
+    await bus.publish(AgentProfileSwitch(profile_name="Explore", session_id=sid), raise_handler_errors=True)
+    bare = route == "bare-retry"
+    event = (
+        UserMessage(text="discard me")
+        if route == "opener"
+        else UserRetry(text="discard me" if route == "retry-note" else "")
+    )
+    await interrupt(event, held)
+    users = [(m.text, _switched_to(m)) for m in engine.history_messages if m.role == "user"]
+    assert users == (previous if bare else [*previous, ("discard me", "Explore Agent")])
+    if reopen:
+        await bus.publish(SessionRestore(session_id=sid), raise_handler_errors=True)
+    await bus.publish(UserMessage(text="fresh"), raise_handler_errors=True)
+    await _complete_turn(engine)
+    assert held.call_count == 2
+    await bus.publish(SessionRestore(session_id=sid), raise_handler_errors=True)
+    users = [(m.text, _switched_to(m)) for m in engine.history_messages if m.role == "user"]
+    assert users == [*previous, ("fresh", None if bare else "Explore Agent")]
+    assert any(m.text == "Explore answer" for m in engine.history_messages)
+    if route != "opener":
+        (result,) = [m for m in engine.history_messages if m.role == "tool"]
+        assert any(c.result == "held: ok" for c in result.contents)
+        assert _switched_to(result) == ("Explore Agent" if bare else None)
+    for messages, _ in held.call_history:
+        assert sum(m.text.count("[Agent profile switched from 'Code Agent' to 'Explore Agent']") for m in messages) == 1
+
+
+@pytest.mark.parametrize(
+    ("steps", "qa_label"),
+    [
+        (("QA", "$Bravo"), "QA Agent"),
+        (("QA", "/reload"), "QA Agent"),
+        (("$Bravo", "QA"), "QA Agent"),
+        (("QA",), "QA Agent"),
+        (("Explore", "/reload", "QA"), "QA Agent"),
+        (("Explore", "/reload", "QA"), "Code Agent"),
+        (("QA", "/reload", "Code"), "QA Agent"),
+        (("QA", "reopen"), "QA Agent"),
+        (("Explore", "QA", "reopen", "/reload"), "Code Agent"),
+        (("QA", "reopen", "Code"), "Code Agent"),
+        (("QA", "reopen", "Code"), "QA Agent"),
+        (("QA", "restore:Code", "reopen"), "QA Agent"),
+        (("Explore", "restore:QA", "reopen"), "Code Agent"),
+        (("QA", "replace-code", "reopen", "Code"), "New Agent"),
+        (("QA", "replace-code", "upgrade", "Code"), "New Agent"),
+        (("QA", "upgrade", "Code"), "QA Agent"),
+        (("QA", "rename-code", "upgrade", "Renamed"), "QA Agent"),
+        (("QA", "rename-qa", "reopen", "reopen"), "QA Agent"),
+        (("QA", "only-renamed-qa", "upgrade", "reopen"), "Code Agent"),
+        (("copy-code", "QA", "reopen"), "QA Agent"),
+        (("copy-code", "QA", "upgrade", "Code"), "Code Agent"),
+        (("Explore", "copy-code", "QA", "reopen"), "QA Agent"),
+    ],
+    ids=[
+        "model-after",
+        "manual-reload",
+        "model-before",
+        "agent-only",
+        "merged",
+        "same-label",
+        "cancelled",
+        "reopen",
+        "reopen-reload",
+        "reopen-cancel",
+        "reopen-cancel-distinct-label",
+        "restore-origin",
+        "restore-another",
+        "same-name-new-id",
+        "legacy-same-name-new-id",
+        "legacy-return",
+        "legacy-rename",
+        "same-id-new-name",
+        "legacy-removed-origin-same-label",
+        "duplicate-id",
+        "legacy-duplicate-id-return",
+        "duplicate-id-merged",
+    ],
+)
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_profile_handoff_survives_rebuild_and_replay(
+    tmp_path: Path, agent_engine, monkeypatch: pytest.MonkeyPatch, steps: tuple[str, ...], qa_label: str
+) -> None:
+    """The first request after a switch carries the handoff, even after another build."""
+    from chrys.app.tui.screens.sessions.presenter import profile_display
+    from chrys.app.tui.theme import TuiVariableDefaultsMixin
+    from chrys.app.tui.widgets.chat.messages import AgentMessage
+    from chrys.app.tui.widgets.chat.panel import ChatPanel
+    from chrys.foundation.config.settings_store import load_settings
+    from chrys.foundation.models.session_surface import SessionSurface
+    from chrys.service.profiles.models.env_bridge import activate_model_profile
+    from tests.orchestration.engine._recovery_helpers import _model_registry
+    from tests.support.mock_provider_turns import mock_provider_profile
+    from tests.support.scripted_wire import ScriptedWire, route_clients_to
+    from tests.support.tui_helpers import ChatPanelApp
+    from tests.support.wire_cases._kit import cc_completion, json_reply
+
+    wire = ScriptedWire(
+        [
+            json_reply(
+                cc_completion(
+                    response_id=f"response-{i}",
+                    message={"role": "assistant", "content": f"reply {i}"},
+                    finish_reason="stop",
+                    usage={"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+                )
+            )
+            for i in range(1, 5)
+        ]
+    )
+    route_clients_to(wire.transport, monkeypatch)
+    alpha = mock_provider_profile("openai", stream=False)
+    bravo = replace(alpha, id="bravo", name="Bravo", model_id="bravo-model")
+    models = _model_registry(alpha, bravo)
+    monkeypatch.setenv("CHRYS_MODEL_PROFILE", alpha.id)
+    monkeypatch.setenv("CHRYS_SESSION_TITLE_AUTO", "false")
+    qa = replace(
+        _CODE,
+        name="QA",
+        id="agent-qa-id",
+        display_name=qa_label,
+        instructions="You review code.",
+        tools=ToolsConfig(builtins=["search"]),
+    )
+    agents = _make_registry()
+    # A manual reload adds the search tools. The new notice must describe the new build.
+    agents.register(replace(qa, tools=ToolsConfig()) if "/reload" in steps else qa)
+    store = JsonFileStateStore(tmp_path / "sessions")
+
+    def make_engine() -> AgentEngine:
+        return agent_engine(
+            EventBus(),
+            loaded_settings=load_settings(),
+            agent_registry=agents,
+            model_registry=models,
+            state_store=store,
+            surface=SessionSurface.TUI,
+        )
+
+    async def ask(engine: AgentEngine, turn: int) -> None:
+        await engine.event_bus.publish(UserMessage(text=f"question {turn}"), raise_handler_errors=True)
+        await _complete_turn(engine)
+        assert len(wire.requests) == turn
+
+    engine = make_engine()
+    await engine.start(_CODE)
+    await ask(engine, 1)
+    sid = engine.session_id
+    for step in steps:
+        if step == "copy-code":
+            qa = replace(qa, id=_CODE.id)
+            agents.register(qa)
+            continue
+        if step == "replace-code":
+            agents = AgentProfileRegistry()
+            agents.register(qa)
+            agents.register(replace(qa, name="Code", id="other-id"))
+            continue
+        if step == "rename-code":
+            agents = AgentProfileRegistry()
+            agents.register(qa)
+            agents.register(replace(_CODE, name="Renamed"))
+            continue
+        if step in ("rename-qa", "only-renamed-qa"):
+            agents = _make_registry() if step == "rename-qa" else AgentProfileRegistry()
+            qa = replace(qa, name="QA2")
+            agents.register(qa)
+            continue
+        if step in ("reopen", "upgrade") or step.startswith("restore:"):
+            await engine.shutdown()
+            if step == "upgrade":
+                path = store.session_dir(sid) / "session.json"
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                (switch,) = saved["state"]["agent_profile_switches"]
+                for key in ("from_id", "to_id", "pending"):
+                    switch.pop(key, None)
+                path.write_text(json.dumps(saved), encoding="utf-8")
+            engine = make_engine()
+            await engine.prepare()
+            explicit = step.partition(":")[2]
+            await engine.event_bus.publish(
+                SessionRestore(session_id=sid, apply_saved_model=True, profile_name=explicit), raise_handler_errors=True
+            )
+            assert engine.session_id == sid
+            continue
+        if step == "$Bravo":
+            await asyncio.to_thread(activate_model_profile, bravo.id)
+            event = SettingsReload(model_chosen=True, session_id=sid)
+        elif step == "/reload":
+            agents.register(qa)
+            event = SettingsReload(manual=True, session_id=sid)
+        else:
+            event = AgentProfileSwitch(profile_name=step, session_id=sid)
+        await engine.event_bus.publish(event, raise_handler_errors=True)
+        assert event.applied
+    await ask(engine, 2)
+    await ask(engine, 3)
+    await engine.shutdown()
+
+    reopened = make_engine()
+    restored = await capture_events(reopened.event_bus, SessionRestored)
+    await reopened.prepare()
+    await reopened.event_bus.publish(SessionRestore(session_id=sid, apply_saved_model=True), raise_handler_errors=True)
+    (session,) = restored
+    if "rename-code" in steps:
+        target = agents.get("Renamed")
+    elif "replace-code" in steps:
+        target = agents.get("Code")
+    else:
+        target = _CODE if steps[-1] == "Code" or "restore:Code" in steps else qa
+    assert session.agent_profile == target.name
+    (meta,) = await store.list_sessions(kind="chat")
+    assert profile_display(meta) == target.display_name
+    await ask(reopened, 4)
+
+    switched = target.id != _CODE.id or ("copy-code" in steps and target.name != _CODE.name)
+    for request in wire.requests[1:]:
+        payload = json.loads(request.content)
+        assert payload["model"] == (bravo if "$Bravo" in steps else alpha).model_id
+        assert target.instructions in str([m for m in payload["messages"] if m["role"] == "system"])
+        user_text = "\n".join(m["content"] for m in payload["messages"] if m["role"] == "user")
+        # Past notices continue to appear in the cached prefix, never on a new turn.
+        assert user_text.count("[Agent profile switched") == int(switched)
+        if switched:
+            assert f"[Agent profile switched from 'Code Agent' to '{qa_label}']" in user_text
+            tools = [t["function"]["name"] for t in payload["tools"]]
+            assert {"glob", "grep"} <= set(tools)
+            assert f"Your currently available tools are: {', '.join(tools)}." in user_text
+
+    state = reopened.current.require_loaded().bindings.backend.history_state
+    users = [m for m in state["messages"] if m.role == "user"]
+    assert [m.text for m in users] == [f"question {i}" for i in range(1, 5)]
+    assert [_switched_to(m) for m in users] == [None, qa_label if switched else None, None, None]
+    switches = [(s["from"], s["to"]) for s in state.get("agent_profile_switches", [])]
+    assert switches == ([("Code", target.name)] if switched else [])
+    assert session.replay is not None
+
+    class ReplayApp(TuiVariableDefaultsMixin, ChatPanelApp):
+        pass
+
+    async with ReplayApp().run_test() as pilot:
+        panel = pilot.app.query_one(ChatPanel)
+        await panel.replay_history(session.replay.transcript.messages, initial_profile=session.initial_agent_profile)
+        await panel.wait_replay_complete()
+        assert [(m.profile_name, m.text) for m in panel.query(AgentMessage)] == [
+            ("Code Agent", "reply 1"),
+            (target.display_name, "reply 2"),
+            (target.display_name, "reply 3"),
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -971,6 +1430,7 @@ async def test_session_file_structure_after_switches(tmp_path: Path, agent_engin
     assert switches[0]["to_display"] == "Explore Agent"
     assert switches[1]["from"] == "Explore"
     assert switches[1]["to"] == "docs"
+    assert [switch["pending"] for switch in switches] == [False, True]
 
 
 # ---------------------------------------------------------------------------

@@ -71,6 +71,7 @@ from chrys.service import extension_state
 from chrys.service.agent_middleware.events.tool_events import ToolBatchRecord
 from chrys.service.agent_middleware.injection import ConsumedInjection
 from chrys.service.agent_middleware.reminders.hook_notices import plan_hook_cleanup
+from chrys.service.agent_middleware.reminders.records import recorded_reminders
 from chrys.service.session.message_metadata import (
     TOOL_RESULT_METADATA_KEY,
     normalize_created_at,
@@ -130,6 +131,11 @@ def copy_user_input_metadata(source: Mapping[str, Any] | None, message: Message)
     """Carry the same input identity through request creation, checkpoints and replay."""
     target = message.additional_properties
     copy_reminder_record(source, target)
+    # A rebuilt agent replays the notice without consuming the switch again.
+    # Keep its attribution on the same input through retry and recovery.
+    switched_to = source.get(HistoryMarkerKind.PROFILE_SWITCH_TO_KEY) if source else None
+    if isinstance(switched_to, str) and switched_to:
+        target[HistoryMarkerKind.PROFILE_SWITCH_TO_KEY] = switched_to
     shortcut = _shortcut_metadata(message.contents, source)
     if shortcut:
         target[MANAGED_SHORTCUT_RETRY_PIN_KEY] = shortcut[MANAGED_SHORTCUT_RETRY_PIN_KEY]
@@ -399,6 +405,15 @@ def stamp_history_item_ids(state: dict[str, Any]) -> None:
 
 
 @dataclass(frozen=True)
+class _FreshTurnPlan:
+    """Where the unanswered tail starts and whether its turn boundary goes with it."""
+
+    tail_start: int
+    retire_turn: bool = False
+    retained_other_records: bool = False
+
+
+@dataclass(frozen=True)
 class FreshTurnCleanup:
     """The history edits committed before admitting the next logical turn.
 
@@ -411,6 +426,7 @@ class FreshTurnCleanup:
     retained_other_records: bool = False
     removed_notices: tuple[str, ...] = ()
     removed_input_ids: tuple[str, ...] = ()
+    removed_profile_switch: bool = False
 
 
 def _trailing_marker_start(messages: Sequence[Message]) -> int:
@@ -624,7 +640,21 @@ class SessionHistoryManager:
         messages[start:] = retained
         if turns and not keep_turn_markers:
             state["turn_counter"] = max(0, state.get("turn_counter", 0) - len(turns))
-        return FreshTurnCleanup(removed_item_ids=removed, removed_notices=hooks.removed, removed_input_ids=inputs)
+        return FreshTurnCleanup(
+            removed_item_ids=removed,
+            removed_notices=hooks.removed,
+            removed_input_ids=inputs,
+            # A retry can repeat the opener's replay label without carrying
+            # a new handoff. Keep the original when only that note is trimmed.
+            removed_profile_switch=any(
+                m.additional_properties.get(HistoryMarkerKind.PROFILE_SWITCH_TO_KEY)
+                and (
+                    not keep_turn_markers
+                    or any(item.kind == "switch" for item in recorded_reminders(m.additional_properties))
+                )
+                for m in tail
+            ),
+        )
 
     def remove_trailing_markers(self) -> None:
         """Remove interrupted/error/awaiting markers and turn markers from end of history.
@@ -738,6 +768,21 @@ class SessionHistoryManager:
         if not isinstance(messages, list) or not messages:
             return FreshTurnCleanup()
 
+        plan = self._plan_fresh_turn(messages, other_records_present=other_records_present)
+        return replace(
+            self._trim_turn_tail(plan.tail_start, abandon_pending=True, keep_turn_markers=not plan.retire_turn),
+            retired_previous_turn=plan.retire_turn,
+            retained_other_records=plan.retained_other_records,
+        )
+
+    def fresh_turn_replay_prefix(self, *, other_records_present: bool = False) -> list[Message]:
+        """Preview the surviving history without editing it. Trailing structural markers never go on the wire."""
+        messages = self.messages
+        plan = self._plan_fresh_turn(messages, other_records_present=other_records_present)
+        return messages[: plan.tail_start]
+
+    @staticmethod
+    def _plan_fresh_turn(messages: list[Message], *, other_records_present: bool) -> _FreshTurnPlan:
         end = _trailing_marker_start(messages)
         start = current_turn_start(messages[:end])
         region = messages[start:end]
@@ -751,7 +796,7 @@ class SessionHistoryManager:
             for message in region
         )
         if not has_work and not other_records_present and any(opens_turn(message) for message in region):
-            return replace(self._trim_turn_tail(start, abandon_pending=True), retired_previous_turn=True)
+            return _FreshTurnPlan(start, retire_turn=True)
 
         # A retry's unanswered guidance belongs to this turn, but is not work
         # for the next prompt to inherit. Keep the opener even when malformed
@@ -770,10 +815,7 @@ class SessionHistoryManager:
                 tail -= 1
             else:
                 break
-        return replace(
-            self._trim_turn_tail(end, abandon_pending=True, keep_turn_markers=True),
-            retained_other_records=not has_work and other_records_present,
-        )
+        return _FreshTurnPlan(end, retained_other_records=not has_work and other_records_present)
 
     def close_unfinished_turn(self, *, completed_turn: int | None = None) -> bool:
         """Restore a missing turn boundary, using the verified turn for a rollback."""

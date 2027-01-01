@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import create_autospec
@@ -40,27 +39,18 @@ from chrys.service.context.auto_memory import (
     workspace_scope_id,
 )
 from tests.service.context._auto_memory_helpers import (
+    _fake_git_context,
     _isolate_git_home,
+    _managed_git_adapter,
     _patch_module_os,
     _prepare,
+    _replay_workspace_probes,
+    _run_git,
     _workspace_scope,
     _write_bytes,
     _write_index,
 )
 from tests.support.symlinks import symlink_or_skip
-
-
-def _run_git(repo: Path, *args: str) -> str:
-    result = subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        env=isolated_git_env(None),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return result.stdout.strip()
 
 
 def test_reserved_auto_memory_path_matches_whole_components_only(tmp_path: Path) -> None:
@@ -314,51 +304,6 @@ async def test_plain_directory_scope_is_isolated_by_real_directory_and_domain(tm
     assert first_scope == directory_scope_id(_canonical_directory(first))
     assert first_scope != workspace_scope_id(_canonical_directory(first))
     assert first_scope != await auto_memory_module._discover_workspace_scope(str(second))
-
-
-def _managed_git_adapter(
-    context_factory: Callable[[], contextlib.AbstractAsyncContextManager[object]],
-):
-    """Adapt a no-arg subprocess context factory to the exact production Git call."""
-
-    @contextlib.asynccontextmanager
-    async def adapter(
-        executable: str,
-        change_dir_flag: str,
-        cwd: str,
-        subcommand: str,
-        work_tree_flag: str,
-        common_dir_flag: str,
-        *,
-        stdin: int | None = None,
-        stdout: int | None = None,
-        stderr: int | None = None,
-        env: dict[str, str] | None = None,
-        creationflags: int = 0,
-        startupinfo: object | None = None,
-    ):
-        async with context_factory() as proc:
-            yield proc
-
-    return adapter
-
-
-def _fake_git_context(*, returncode: int, stdout: bytes = b"", stderr: bytes = b""):
-    stdout_bytes = stdout
-    stderr_bytes = stderr
-
-    @contextlib.asynccontextmanager
-    async def context():
-        class Proc:
-            def __init__(self) -> None:
-                self.returncode = returncode
-
-            async def communicate(self) -> tuple[bytes, bytes]:
-                return stdout_bytes, stderr_bytes
-
-        yield Proc()
-
-    return _managed_git_adapter(context)
 
 
 @pytest.mark.parametrize(
@@ -1090,11 +1035,14 @@ async def test_discover_scopes_external_cancel_cancels_and_awaits_children(
     assert active == 0
 
 
-async def test_prepare_loads_workspace_projects_with_labels_dedupe_and_order(git_repo_factory, tmp_path: Path) -> None:
+async def test_prepare_loads_workspace_projects_with_labels_dedupe_and_order(
+    git_repo_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     primary = git_repo_factory(tmp_path / "primary")
     nested = primary / "nested"
     nested.mkdir()
     reference = git_repo_factory(tmp_path / "reference")
+    _replay_workspace_probes(monkeypatch, primary, nested, reference)
     _write_index(auto_memory_project_dir(_workspace_scope(primary)), "primary row\n")
     _write_index(auto_memory_project_dir(_workspace_scope(reference)), "reference row\n")
     snapshot = await _prepare(
@@ -1117,12 +1065,13 @@ async def test_prepare_loads_workspace_projects_with_labels_dedupe_and_order(git
 
 @pytest.mark.skipif(get_platform().is_windows, reason="POSIX directory names can contain tab characters")
 async def test_prepare_prefers_displayable_reference_for_unsafe_primary_same_repo(
-    git_repo_factory, tmp_path: Path
+    git_repo_factory, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = git_repo_factory(tmp_path / "repo")
     other = git_repo_factory(tmp_path / "other")
     unsafe = repo / "bad\tname"
     unsafe.mkdir()
+    _replay_workspace_probes(monkeypatch, unsafe, repo, other)
     _write_index(auto_memory_project_dir(_workspace_scope(repo)), "shared row\n")
     _write_index(auto_memory_project_dir(_workspace_scope(other)), "other row\n")
     snapshot = await _prepare(

@@ -345,6 +345,13 @@ class RestoreResult:
     recovery_path: str = ""
     recovery_error: str = ""
 
+    @classmethod
+    def directory_conflict(cls, snapshot: FileSnapshot) -> RestoreResult:
+        operation = "overwrite" if snapshot.existed else "remove"
+        expected = "symlink" if snapshot.is_symlink else "file"
+        reason = f"refusing to {operation} directory at path (expected {expected})"
+        return cls(snapshot.path, RestoreOutcome.FAILED, reason)
+
     @property
     def changed(self) -> bool:
         """True when disk state was mutated (APPLIED only, not NOOP)."""
@@ -541,7 +548,10 @@ def _dependents(dependencies: Mapping[str, Collection[str]]) -> dict[str, list[s
 
 def blocked_landings(dependencies: Mapping[str, Collection[str]], available: set[str]) -> set[str]:
     """A missing source blocks its dependents, including the rest of its cycle."""
-    targets = _dependents(dependencies)
+    return _blocked_by_missing(_dependents(dependencies), available)
+
+
+def _blocked_by_missing(targets: dict[str, list[str]], available: set[str]) -> set[str]:
     pending = list(targets.keys() - available)
     blocked: set[str] = set()
     while pending:
@@ -554,7 +564,7 @@ def blocked_landings(dependencies: Mapping[str, Collection[str]], available: set
 
 @dataclass(frozen=True)
 class ShellEndpoint:
-    """Final shell observation, including explicit absence and withheld content."""
+    """Expected state before restore, including explicit absence and withheld content."""
 
     digest: str | None
     is_symlink: bool | None
@@ -562,6 +572,9 @@ class ShellEndpoint:
     revision: tuple[int, ...] = ()
     period_index: int | None = field(default=None, compare=False)
     output_revision: tuple[int, ...] = field(default=(), compare=False)
+    # A file-tool guard verifies one entry. It neither authorizes a shared
+    # inode write nor identifies a shell output to export.
+    file_tool: bool = field(default=False, compare=False)
 
     def matches(self, snapshot: FileSnapshot) -> bool:
         return (
@@ -591,6 +604,9 @@ class RollbackPlan:
     move_sources: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     endpoints: dict[str, ShellEndpoint] = field(default_factory=dict)
+    # Per-path authorization for this restore only. Missing key = not sampled,
+    # () = confirmed absent, None = inspection failed. Not part of content identity.
+    write_versions: dict[str, tuple[int, ...] | None] = field(default_factory=dict)
     live_copies: dict[str, dict[str, str]] = field(default_factory=dict)
 
     # These backups can have no mutation row and are never in-place restore targets.
@@ -598,6 +614,9 @@ class RollbackPlan:
     prepared_recovery: bool = False
     # File-tool sources already back at their pre-image when planning.
     matched_sources: frozenset[str] = frozenset()
+
+    # Settled edits with no net effect. Verify at commit, never offer as writes.
+    cancelled_edits: tuple[FileSnapshot, ...] = ()
 
     # Set once __post_init__ has removed reserved paths from every write surface.
     _sanitized: bool = field(default=False, init=False, repr=False, compare=False)
@@ -634,6 +653,7 @@ class RollbackPlan:
         # reintroduce a reserved path.  live_copies keeps its input dict objects.
         object.__setattr__(self, "entries", entries)
         object.__setattr__(self, "recovery_snapshots", recovery)
+        object.__setattr__(self, "cancelled_edits", tuple(s for s in self.cancelled_edits if ordinary(s.path)))
         object.__setattr__(self, "move_sources", moves)
         object.__setattr__(self, "endpoints", endpoints)
         object.__setattr__(self, "live_copies", copies)
@@ -705,6 +725,15 @@ class RollbackPlan:
                     pending.extend(self.move_sources.get(node, ()))
             yield group
 
+    def complete_cancellations(self, paths: set[str]) -> set[str]:
+        """Settle a move only if every connected name is back at its pre-image."""
+        if not paths or not self.move_sources:
+            return paths
+        neighbours = _dependents(self.move_sources)
+        for target, sources in self.move_sources.items():
+            neighbours.setdefault(target, []).extend(sources)
+        return paths - _blocked_by_missing(neighbours, paths)
+
     def without_matched(self, matched: set[str]) -> RollbackPlan:
         """Hide no-ops unless a pending restore still depends on them through a move."""
         retained = self.paths - matched
@@ -714,7 +743,21 @@ class RollbackPlan:
                 if source in matched and source not in retained:
                     retained.add(source)
                     pending.append(source)
-        return replace(self, entries=[row for row in self.entries if row[0] in retained])
+        # A hidden landing can be back at its pre-image while its source
+        # still needs a write. Only execution knows which moves completed.
+        cancelled = tuple(
+            snap
+            for path, snap in self.entries
+            if path not in retained
+            and path not in self.live_copies
+            and (end := self.endpoints.get(path)) is not None
+            and end.matches(snap)
+        )
+        return replace(
+            self,
+            entries=[row for row in self.entries if row[0] in retained],
+            cancelled_edits=self.cancelled_edits + cancelled,
+        )
 
     def exclude_blocked_moves(self) -> RollbackPlan:
         """Apply source exclusions to the preview, including later peer claims."""
@@ -915,7 +958,14 @@ class RollbackSelection:
 
         for path, snap in selected.items():
             end = self.plan.endpoints.get(path)
-            if path in self.blocked or not end or not end.digest or end.digest == empty or end.matches(snap):
+            if (
+                path in self.blocked
+                or not end
+                or end.file_tool
+                or not end.digest
+                or end.digest == empty
+                or end.matches(snap)
+            ):
                 continue
             for source in self.plan.move_sources.get(path, ()):
                 if source in selected and end.matches(selected[source]) and exportable_source(source):
@@ -1145,6 +1195,10 @@ class FileMutation:
     # File tools publish regular files, even when replacing a symlink
     # whose target text has exactly the same digest as the new file.
     before_symlink: bool = False
+    # The original publisher and its unique claim survive snapshots and forks.
+    published_claim: str | None = None
+    # Shell observations can be inherited even when they have no proven claim.
+    inherited: bool = False
     # A failed atomic publication may release only the rollback baseline
     # this attempt introduced. This ownership ends before serialization.
     provisional_snapshot: FileSnapshot | None = field(default=None, repr=False, compare=False)
@@ -1152,6 +1206,18 @@ class FileMutation:
     def __post_init__(self) -> None:
         if self.provenance is None:
             self.provenance = default_provenance(self.source)
+
+    def rollback_endpoint(self, *, period_index: int | None = None, file_tool: bool = False) -> ShellEndpoint:
+        """A revision substitutes for withheld bytes or proves a split output, never both."""
+        return ShellEndpoint(
+            self.after_hash,
+            self.after_symlink,
+            self.after_skip,
+            self.after_revision if self.after_skip else (),
+            period_index=period_index,
+            output_revision=self.output_revision or (self.after_revision if self.after_hash else ()),
+            file_tool=file_tool,
+        )
 
     @property
     def endpoints_match(self) -> bool:
@@ -1223,6 +1289,10 @@ class FileMutation:
             d["before_skip"] = self.before_skip.value
         if self.after_skip is not None:
             d["after_skip"] = self.after_skip.value
+        if self.inherited:
+            d["inherited"] = True
+        if self.published_claim:
+            d["published_claim"] = self.published_claim
         if self.contested:
             d["contested"] = True
         if self.t_start is not None:
@@ -1264,6 +1334,8 @@ class FileMutation:
             after_skip=parse_skip_reason(d.get("after_skip")),
             provenance=parse_provenance(d.get("provenance"), source),
             contested=bool(d.get("contested", False)),
+            inherited=d.get("inherited") is True,
+            published_claim=claim if isinstance(claim := d.get("published_claim"), str) else None,
             t_start=d.get("t_start"),
             t_end=d.get("t_end"),
             settled=d.get("settled") is True,
@@ -1391,6 +1463,9 @@ class MutationLog:
 
     periods: list[MutationPeriod] = field(default_factory=list)
     snapshots: dict[str, FileSnapshot] = field(default_factory=dict)
+    # Publications accounted for by rollback, both the original writes
+    # and the restores themselves. Later forks inherit this boundary.
+    reverted_claims: set[str] = field(default_factory=set)
 
     def require_chat(self) -> None:
         """Reject Turn selectors against a Workflow ledger."""

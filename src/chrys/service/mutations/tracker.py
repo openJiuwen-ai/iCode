@@ -65,7 +65,16 @@ from chrys.service.mutations.projection import (
     is_reserved_mutation_path,
     project_mutation_endpoints,
 )
-from chrys.service.mutations.store import BlobSaveResult, PrivateLinkGroup, SnapshotStore, shared_names_digest
+from chrys.service.mutations.store import (
+    BlobSaveResult,
+    ConfirmedEntry,
+    EntryVersion,
+    PrivateLinkGroup,
+    SharedOutput,
+    SnapshotStore,
+    entry_version,
+    shared_names_digest,
+)
 from chrys.service.mutations.types import (
     ROLLBACK_EDITED_LATER,
     ROLLBACK_SOURCE_NOT_RESTORED,
@@ -79,6 +88,7 @@ from chrys.service.mutations.types import (
     MutationPeriod,
     MutationProvenance,
     MutationSource,
+    RestoreOutcome,
     RestoreResult,
     RollbackExclusionReason,
     RollbackFileWarning,
@@ -264,8 +274,11 @@ def _file_parent_continues(before: ParentChain, after: ParentChain) -> bool:
     return False
 
 
-def _rollback_aliases(periods: list[MutationPeriod]) -> dict[str, str]:
-    """Use the first spelling in this window. Only probe the filesystem on collisions."""
+def _rollback_aliases(periods: list[MutationPeriod], *, protect_missing: bool = False) -> dict[str, str]:
+    """Use the first spelling in this window. Only probe the filesystem on collisions.
+
+    Missing aliases may extend a guard on earlier snapshots, never select a backup.
+    """
     aliases: dict[str, str] = {}
     candidates: dict[str, list[str]] = {}
     for period in periods:
@@ -278,7 +291,7 @@ def _rollback_aliases(periods: list[MutationPeriod]) -> dict[str, str]:
                 if path in names:
                     continue
                 for name in names:
-                    if same_directory_entry(name, path):
+                    if same_directory_entry(name, path, protect_missing=protect_missing):
                         aliases[path] = name
                         break
                 else:
@@ -935,7 +948,7 @@ class MutationTracker:
         with self._state_lock:
             # Use the entire history so an old file-tool snapshot can match
             # a later shell write under another verified spelling.
-            aliases = _rollback_aliases(self._log.periods)
+            aliases = _rollback_aliases(self._log.periods, protect_missing=True)
             permanent = {
                 (aliases.get(s.path, s.path), s.period_index)
                 for key, s in self._log.snapshots.items()
@@ -1258,7 +1271,9 @@ class MutationTracker:
         mutation.after_parent = parent_id or parent_chain(mutation.path)
         mutation.after_hash = after.content_hash
         mutation.after_symlink = after.is_symlink
-        mutation.after_revision = after.revision
+        # A later file tool may have replaced a name split by an earlier
+        # write. Preserve its own proof without changing Shell input lineage.
+        mutation.after_revision = after.revision if settled or after.skip_reason else ()
         mutation.after_skip = after.skip_reason
         mutation.settled = settled
         mutation.provisional_snapshot = None
@@ -2021,6 +2036,11 @@ class MutationTracker:
                     and (m.proves_no_change or (m.before_skip is not None and m.after_skip is not None))
                     and m.restored_endpoint is None
                 ):
+                    # An atomic save can split a hard link without changing its
+                    # bytes. Refresh only that name's proof, keeping the original
+                    # content requirement and dependencies.
+                    if m.after_hash and m.after_revision and endpoints.get(path) == m.rollback_endpoint():
+                        endpoints[path] = replace(endpoints[path], output_revision=m.after_revision)
                     continue
                 last_after[path] = m.after_skip
                 if m.source in (MutationSource.SHELL, MutationSource.IMPLICIT) or (
@@ -2030,14 +2050,7 @@ class MutationTracker:
                     # A matching digest alone never authorizes undo of those rows.
                     if m.after_symlink is None and m.source in (MutationSource.SHELL, MutationSource.IMPLICIT):
                         legacy.add(path)
-                    endpoints[path] = m.restored_endpoint or ShellEndpoint(
-                        m.after_hash,
-                        m.after_symlink,
-                        m.after_skip,
-                        m.after_revision,
-                        period_index=turn.period_index,
-                        output_revision=m.output_revision,
-                    )
+                    endpoints[path] = m.restored_endpoint or m.rollback_endpoint(period_index=turn.period_index)
                 previous_origin = origins.get(path)
                 if not m.after_hash or m.before_hash != m.after_hash:
                     origins.pop(path, None)
@@ -2257,6 +2270,7 @@ class MutationTracker:
         # Reason precedence (display-only, one per path): strongest
         # attribution first — not-ours beats ours-but-conflicted beats
         # content-availability mechanics.
+        cancelled_edits: list[FileSnapshot] = []
         entries: list[tuple[str, FileSnapshot]] = []
         exclusions: list[tuple[str, RollbackExclusionReason]] = []
         sources = {source for names in dependencies.values() for source in names}
@@ -2300,7 +2314,7 @@ class MutationTracker:
             ):
                 # Settled file edits cancelled one another. A later user edit
                 # is outside this rollback, even when restoring all files.
-                continue
+                cancelled_edits.append(snap)
             else:
                 entries.append((path, snap))
         # Replacing one name cannot undo an in-place edit through an
@@ -2351,6 +2365,7 @@ class MutationTracker:
         )
         return RollbackPlan(
             matched_sources=matched_sources,
+            cancelled_edits=tuple(cancelled_edits),
             endpoints=endpoints,
             live_copies=live_copies,
             recovery_snapshots=() if window_has_missing_blob else tuple(exports.values()),
@@ -2415,6 +2430,7 @@ class MutationTracker:
         *,
         blob_contents: dict[str, bytes] | None = None,
         recovery_paths: list[str] | None = None,
+        confirmed_versions: Mapping[str, ConfirmedEntry] | None = None,
     ) -> list[RestoreResult]:
         """Apply an already selected file plan, preserving the execution history.
 
@@ -2430,7 +2446,13 @@ class MutationTracker:
                 raise ValueError(
                     "Rollback window contains missing or unreadable backups (possibly removed by idle cleanup); file rollback refused."
                 )
-            results = self._restore_plan(plan, only_paths, blob_contents=blob_contents, recovery_paths=recovery_paths)
+            results = self._restore_plan(
+                plan,
+                only_paths,
+                blob_contents=blob_contents,
+                recovery_paths=recovery_paths,
+                confirmed_versions=confirmed_versions,
+            )
             # Workflow retains the ledger. Bind the accepted disk version
             # to the latest occurrence without rewriting its recorded output.
             applied = {r.path for r in results if r.ok}
@@ -2595,7 +2617,7 @@ class MutationTracker:
             reserved = MutationPathClassifier().is_reserved
             aliases = {
                 key: value
-                for key, value in _rollback_aliases(self._log.periods).items()
+                for key, value in _rollback_aliases(self._log.periods, protect_missing=True).items()
                 if not reserved(key) and not reserved(value)
             }
             landings = {
@@ -2605,6 +2627,30 @@ class MutationTracker:
                 plan, only_paths, blob_contents=blob_contents, discard=True, recovery_paths=recovery_paths
             )
             entries = dict(plan.entries)
+            # A cancelled pair can release earlier snapshots and retire its
+            # claims just like a successful restore, but only while the file
+            # still matches the pre-image. Never write to make it match.
+            verified_edits: dict[str, FileSnapshot] = {}
+            for snap in plan.cancelled_edits:
+                if not restore_parent_unchanged(snap.path, snap.parent_id):
+                    continue
+                try:
+                    matches = self._store.versions_present([snap]) if snap.existed else entry_version(snap.path) == ()
+                    if matches:
+                        verified_edits[plan.path_for(snap.path)] = snap
+                except OSError:
+                    # Keep the earlier guard if the live version is unreadable.
+                    continue
+
+            if verified_edits:
+                # Count restored sources and verified no-ops together. An
+                # unchecked or failed member still blocks the entire move.
+                restored_paths = {row.path for row in results if row.ok}
+                settled = plan.complete_cancellations(restored_paths | verified_edits.keys())
+                for path, snap in verified_edits.items():
+                    if path in settled:
+                        entries[path] = snap
+                        results.append(RestoreResult(path, RestoreOutcome.NOOP))
 
             def redundant(path: str) -> bool:
                 # An omitted landing has no restore result. Releasing an
@@ -2621,7 +2667,9 @@ class MutationTracker:
                     return False
                 try:
                     current = self._store.probe(path)
-                    if ShellEndpoint(current.content_hash, current.is_symlink, current.skip_reason) != expected:
+                    # This landing is evidence of a copy, not a pending write.
+                    actual = ShellEndpoint(current.content_hash, current.is_symlink, current.skip_reason)
+                    if actual != expected:
                         return False
                     return any(
                         source in entries
@@ -2668,8 +2716,6 @@ class MutationTracker:
             # A direct caller receives no preview exclusions. Report denied
             # writes even when a changed parent already ruled out restoration.
             if direct and guard.current().active:
-                from chrys.service.mutations.types import RestoreOutcome
-
                 selected = None if only_paths is None else {plan.path_for(path) for path in only_paths}
                 for path, reason in plan.exclusions:
                     if reason is not RollbackExclusionReason.UNRESTORABLE or (
@@ -2682,6 +2728,18 @@ class MutationTracker:
                         except OSError as exc:
                             results.append(RestoreResult(path, RestoreOutcome.FAILED, str(exc)))
             if not any(row.recovery_error for row in results):
+                # A conversation-only rollback or an omitted path must never
+                # retire a publication. For a move both endpoints must be back.
+                restored_paths = {row.path for row in results if row.ok}
+                self._log.reverted_claims.update(
+                    row.published_claim
+                    for turn in self._log.turns
+                    if turn.turn_id in turn_ids
+                    for row in turn.mutations
+                    if row.published_claim
+                    and plan.path_for(row.path) in restored_paths
+                    and (not row.old_path or plan.path_for(row.old_path) in restored_paths)
+                )
                 self._remove_turn_ids(turn_ids)
             return results
 
@@ -2727,11 +2785,11 @@ class MutationTracker:
         blob_contents: dict[str, bytes] | None = None,
         discard: bool = False,
         recovery_paths: list[str] | None = None,
+        confirmed_versions: Mapping[str, ConfirmedEntry] | None = None,
         preview: bool = False,
         matched: set[str] | None = None,
     ) -> list[RestoreResult]:
         """Restore each snapshot best-effort or check eligibility without applying it."""
-        from chrys.service.mutations.types import RestoreOutcome
 
         plan = plan._without_reserved_entries()
         if preview:
@@ -2756,8 +2814,9 @@ class MutationTracker:
         results: dict[str, RestoreResult] = {}
         selected = set(entries)
         verify_only = selection.verify_only
-        # In-place writes affect every name of an inode. Require the full
-        # captured sibling set, one target version and one final observation.
+        # In-place writes affect every name of an inode. Only shell
+        # observations can establish a complete group. File tools replace
+        # individual entries, even when their pre-images share an inode.
         # Otherwise replace just the selected entry, leaving its peers intact.
         links: dict[tuple[int, int], list[str]] = {}
         for path, snapshot in entries.items():
@@ -2767,22 +2826,39 @@ class MutationTracker:
         private_links: dict[str, PrivateLinkGroup] = {}
 
         def write_version(path: str) -> tuple[int, ...] | None:
-            """Only confirmed absence has an empty version. Unknown versions never authorize writes."""
             try:
-                info = os.lstat(path)
-            except FileNotFoundError:
-                return ()
+                return entry_version(path)
             except OSError:
                 return None
-            return (
-                info.st_dev,
-                info.st_ino,
-                info.st_mode,
-                info.st_nlink,
-                info.st_size,
-                info.st_mtime_ns,
-                info.st_ctime_ns,
-            )
+
+        # Chat captures versions when preparing the direct restore or preview.
+        # Workflows bind them to the confirmation token. Check both identically,
+        # including Shell restores that use their own final write callback.
+        pinned = (
+            {path: entry.version for path, entry in confirmed_versions.items()}
+            if confirmed_versions is not None
+            else plan.write_versions
+        )
+        # Only a second selected write can encounter a link removed by
+        # this batch. Never stream withheld bytes for a single selected name.
+        groups: dict[EntryVersion, list[str]] = {}
+        for path in entries:
+            if path in verify_only or path in selection.blocked:
+                continue
+            version = pinned.get(path)
+            # entry_version uses lstat: replacing one name also drops the
+            # link count of a hard-linked symlink, without touching its target.
+            if (
+                isinstance(version, EntryVersion)
+                and version.inode
+                and version.links > 1
+                and (stat.S_ISREG(version.mode) or stat.S_ISLNK(version.mode))
+            ):
+                groups.setdefault(version, []).append(path)
+        shared: dict[str, SharedOutput] = {}
+        for version, paths in groups.items():
+            if len(paths) > 1:
+                shared.update(dict.fromkeys(paths, SharedOutput(version)))
 
         # A split is safe only when each name is independently accounted for.
         # Keep its identity stable through the normal content and pre-write checks.
@@ -2828,6 +2904,7 @@ class MutationTracker:
                 and path not in verify_only
                 and path not in plan.move_sources
                 and path in plan.endpoints
+                and not plan.endpoints[path].file_tool
                 for path in names
             ):
                 for path in names:
@@ -2944,6 +3021,7 @@ class MutationTracker:
                 if path in invalid_links:
                     return RestoreResult(path, RestoreOutcome.FAILED, ROLLBACK_EDITED_LATER.fallback)
                 before_write = None
+                output = shared.get(path)
                 if path in verify_only and path not in plan.endpoints:
                     if snapshot.existed and self._store.versions_present([snapshot]):
                         return RestoreResult(path, RestoreOutcome.NOOP)
@@ -2968,13 +3046,22 @@ class MutationTracker:
                         return RestoreResult(path, RestoreOutcome.FAILED, ROLLBACK_SOURCE_NOT_RESTORED.fallback)
                     if not inputs_ok:
                         return RestoreResult(path, RestoreOutcome.FAILED, ROLLBACK_SOURCE_NOT_RESTORED.fallback)
-                    unchanged = (
-                        actual == expected
-                        if expected.skip is None
-                        else (
-                            current.skip_reason == expected.skip and self._store.same_revision(path, expected.revision)
-                        )
-                    )
+                    if path in pinned and version != pinned[path] and not (output and output.matches_version(version)):
+                        return RestoreResult(path, RestoreOutcome.FAILED, ROLLBACK_EDITED_LATER.fallback)
+                    if isinstance(version, EntryVersion) and stat.S_ISDIR(version.mode):
+                        return RestoreResult.directory_conflict(snapshot)
+                    # A version sampled at rollback time only detects later races.
+                    # Two failed reads never establish that the output is ours.
+                    if expected.skip is None:
+                        unchanged = actual == expected
+                    elif expected.skip is SnapshotSkipReason.UNREADABLE or current.skip_reason != expected.skip:
+                        unchanged = False
+                    elif expected.revision or not expected.file_tool:
+                        unchanged = self._store.same_revision(path, expected.revision)
+                    elif output and not check_only:
+                        unchanged = output.matches(path, version)
+                    else:
+                        unchanged = bool(version) and version == pinned.get(path)
                     # A missing recorded output is also a later edit. Only
                     # an observed deletion permits recreating an absent file.
                     if not unchanged or (
@@ -3017,8 +3104,26 @@ class MutationTracker:
                     entries[path] = snapshot
                 content = (blob_contents or {}).get(snapshot.content_hash) if snapshot.content_hash else None
                 if link_group:
-                    return link_group.apply(self._store, snapshot, content, before_write)
-                return self._store.restore(snapshot, content=content, before_write=before_write)
+                    result = link_group.apply(self._store, snapshot, content, before_write)
+                elif before_write is None and confirmed_versions is not None:
+                    accepted = confirmed_versions[path]
+                    if output:
+                        current_version = write_version(path)
+                        if not current_version or not output.matches_version(current_version):
+                            return RestoreResult(path, RestoreOutcome.FAILED, ROLLBACK_EDITED_LATER.fallback)
+                        if accepted.probe.skip_reason:
+                            matches = output.matches(path, current_version)
+                        else:
+                            matches = current_version == accepted.version or self._store.probe(path) == accepted.probe
+                        if not matches:
+                            return RestoreResult(path, RestoreOutcome.FAILED, ROLLBACK_EDITED_LATER.fallback)
+                        accepted = replace(accepted, version=current_version)
+                    result = self._store.restore(snapshot, content=content, confirmed=accepted)
+                else:
+                    result = self._store.restore(snapshot, content=content, before_write=before_write)
+                if output and result.changed:
+                    output.removed += 1
+                return result
             except Exception as exc:
                 logger.exception("Rollback: unexpected error restoring %s", path)
                 return RestoreResult(path, RestoreOutcome.FAILED, str(exc))
@@ -3287,6 +3392,7 @@ class MutationTracker:
             self._committed_shell_captures.clear()
             self._unclaimed_shell_hashes.clear()
             self._log.periods.clear()
+            self._log.reverted_claims.clear()
             self._directory_rows.clear()
             self._log.snapshots.clear()
             self._snapshotted.clear()
@@ -3348,18 +3454,31 @@ class MutationTracker:
                     period.to_dict() for period in self._log.periods
                 ],
                 "snapshots": {k: s.to_dict() for k, s in self._log.snapshots.items()},
+                **({"reverted_claims": sorted(self._log.reverted_claims)} if self._log.reverted_claims else {}),
             }
 
     @classmethod
-    def deserialize(cls, data: dict[str, Any], store: SnapshotStore) -> MutationTracker:
+    def deserialize(
+        cls, data: dict[str, Any], store: SnapshotStore, *, inherited_turns: frozenset[int] = frozenset()
+    ) -> MutationTracker:
         """Restore a MutationTracker from serialized session data."""
         tracker = cls(store)
         if "runs" in data and "turns" in data:
             raise ValueError("A mutation ledger cannot mix Chat turns and Workflow runs")
+        if isinstance(claims := data.get("reverted_claims"), list):
+            tracker._log.reverted_claims.update(c for c in claims if isinstance(c, str))
         for t_data in data.get("turns", []):
             if "run_id" in t_data:
                 raise ValueError("Workflow runs require their own mutation ledger")
-            tracker._log.periods.append(TurnMutations.from_dict(t_data))
+            turn = TurnMutations.from_dict(t_data)
+            # Old forks identify inherited turns but not individual edits.
+            # Require a content check even if a local retry extended the
+            # turn. Never infer ownership of any peer publication from it.
+            if turn.turn_id in inherited_turns and not any(row.inherited for row in turn.mutations):
+                for row in turn.mutations:
+                    if not row.published_claim:
+                        row.inherited = True
+            tracker._log.periods.append(turn)
         for item in data.get("runs", []):
             period = RunMutations.from_dict(item)
             if any(

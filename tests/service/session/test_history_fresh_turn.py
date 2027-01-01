@@ -435,9 +435,14 @@ def test_no_work_retires_the_entire_turn_including_its_guidance(thought: bool, g
     if guidance:
         contents.append(_guidance())
     manager = _history(contents)
+    before = list(manager.messages)
+    preview = manager.fresh_turn_replay_prefix()
+    assert manager.messages == before
+    assert manager.state["turn_counter"] == 2
 
     result = manager.prepare_fresh_turn()
 
+    assert preview == manager.messages
     assert result.retired_previous_turn is True
     assert result.removed_item_ids == (("opener", "guidance") if guidance else ("opener",))
 
@@ -451,9 +456,12 @@ def test_no_work_retires_the_entire_turn_including_its_guidance(thought: bool, g
 def test_retained_work_keeps_its_marker_and_drops_only_unanswered_guidance(work: Message) -> None:
     manager = _history([_opener("retained opener"), work, _guidance()])
     marker = manager.messages[-1]
+    preview = manager.fresh_turn_replay_prefix()
+    assert manager.has_trailing_error_markers()
 
     result = manager.prepare_fresh_turn()
 
+    assert preview == manager.messages[:-1]
     assert result.retired_previous_turn is False
     assert result.removed_item_ids == ("guidance",)
 

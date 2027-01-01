@@ -53,6 +53,7 @@ Common actions:
   - `/new`, `/clear`, and forking keep the session in its workspace.
   - Using `/chdir` to leave the primary folder asks for confirmation; moving the session makes it Unspecified, or you can open a new Unspecified session in the target folder instead.
   - Resuming a workspace session whose primary folder is missing prompts for a replacement folder and opens the session as Unspecified. Starting with `--workspace` when the primary folder is missing reports an error and exits.
+  - If the session uses a plugin agent, enable it in the replacement folder before resuming.
 
 ### Manage workspaces from the command line
 

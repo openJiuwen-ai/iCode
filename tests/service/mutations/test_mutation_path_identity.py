@@ -373,6 +373,19 @@ def test_rollback_after_case_variant_directory_is_removed(tmp_path: Path) -> Non
     assert first.read_bytes() == b"original"
 
 
+@pytest.mark.parametrize("ignores_case", [False, True])
+def test_deleted_directory_can_protect_an_alias_without_sharing_a_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ignores_case: bool
+) -> None:
+    from chrys.service.mutations import path_identity
+
+    monkeypatch.setattr(path_identity, "directory_ignores_case", lambda path: ignores_case and path == str(tmp_path))
+    monkeypatch.setattr(path_identity, "directory_normalizes_unicode", lambda _: True)
+    first, second = (str(tmp_path / "removed" / name) for name in ("Straße", "Strasse"))
+    assert not path_identity.same_directory_entry(first, second)
+    assert path_identity.same_directory_entry(first, second, protect_missing=True) is ignores_case
+
+
 @pytest.mark.parametrize("normalizes", [False, True])
 def test_missing_names_do_not_assume_multicharacter_case_expansion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, normalizes: bool
@@ -383,6 +396,11 @@ def test_missing_names_do_not_assume_multicharacter_case_expansion(
     monkeypatch.setattr(path_identity, "directory_normalizes_unicode", lambda _: normalizes)
     assert not path_identity.same_directory_entry(str(tmp_path / "ßs"), str(tmp_path / "sß"))
     assert not path_identity.same_directory_entry(str(tmp_path / "ß"), str(tmp_path / "ss"))
+    for a, b in [("Straße", "Strasse"), ("oﬃce", "office"), ("Café", "Cafe\u0301")]:
+        assert (
+            path_identity.same_directory_entry(str(tmp_path / a), str(tmp_path / b), protect_missing=True) is normalizes
+        )
+    assert path_identity.same_directory_entry(str(tmp_path / "README"), str(tmp_path / "readme"), protect_missing=True)
     assert path_identity.same_directory_entry(str(tmp_path / "ẞΣ"), str(tmp_path / "ßς")) is normalizes
 
 

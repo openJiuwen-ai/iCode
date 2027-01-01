@@ -15,7 +15,7 @@ from textual.widgets import Checkbox, Label
 from chrys.app.tui.app import ChrysApp
 from chrys.app.tui.screens.agents.panels.skills import SkillDirCard
 from chrys.app.tui.screens.main.screen import MainScreen
-from chrys.app.tui.widgets.chrome.input_bar import ChatDraft, InputBar, _ChatTextArea
+from chrys.app.tui.widgets.chrome.input_bar import ChatDraft, InputBar, RetainedDraft, _ChatTextArea
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 from chrys.app.tui.widgets.directory_path import DirectoryPathCard
 from chrys.foundation.events.types import AgentRuntimeDetails, RuntimeSkillDetails
@@ -56,7 +56,7 @@ class _Sent:
         self.texts: list[str] = []
         self.drafts: list[ChatDraft | None] = []
 
-    def __call__(self, text: str, draft: ChatDraft | None = None) -> None:
+    def __call__(self, text: str, draft: ChatDraft | None = None, *, retained: RetainedDraft | None = None) -> None:
         self.texts.append(text)
         self.drafts.append(draft)
 

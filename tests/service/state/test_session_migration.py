@@ -791,6 +791,7 @@ def test_legacy_copy_does_not_require_a_filesystem_that_stores_owner_only_modes(
 
 
 def test_migration_accepts_parent_aliases_for_legacy_files_and_directories(tmp_path: Path) -> None:
+    import chrys.service.state._fork_spills as fork_spills
     import chrys.service.tools.session_artifacts as session_artifacts
 
     real = tmp_path / "real"
@@ -802,15 +803,24 @@ def test_migration_accepts_parent_aliases_for_legacy_files_and_directories(tmp_p
     (session / "doc_converter").mkdir()
     # Written as an older release did, not as an owner-only publish.
     (session / "doc_converter" / "image-copied.png").write_bytes(b"copied-image")
+    (session / "tool_results").mkdir()
+    (session / "tool_results" / "shell_12345678.txt").write_bytes(b"legacy output")
     (src / "legacylegacy.json").write_bytes(b"legacy")
     dst = alias / "dst"
-    # Run the Windows re-publish of document images on every host.
-    with patch.object(session_artifacts, "get_platform", return_value=SimpleNamespace(is_windows=True)):
+    # Exercise both Windows owner-only copy paths on every host.
+    windows = SimpleNamespace(is_windows=True)
+    with (
+        patch.object(session_artifacts, "get_platform", return_value=windows),
+        patch.object(fork_spills, "get_platform", return_value=windows),
+    ):
         report = run_session_migration(plan_session_migration(src, dst))
     assert report.failed == ()
     assert set(report.copied) == {"aaaaaaaaaaaa", "legacylegacy"}
     assert (dst / "legacylegacy.json").read_bytes() == b"legacy"
-    with secure_open_owner_only_binary(real / "dst" / "aaaaaaaaaaaa" / "doc_converter" / "image-copied.png") as copied:
+    migrated = real / "dst" / "aaaaaaaaaaaa"
+    with secure_open_owner_only_binary(migrated / "tool_results" / "shell_12345678.txt") as copied:
+        assert copied.read() == b"legacy output"
+    with secure_open_owner_only_binary(migrated / "doc_converter" / "image-copied.png") as copied:
         assert copied.read() == b"copied-image"
 
 

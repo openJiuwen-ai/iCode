@@ -11,6 +11,7 @@ from chrys.app.tui.widgets.chat.replay import (
     ReplayAgentMessage,
     ReplayContextFold,
     ReplayInterrupted,
+    ReplayProfileSwitch,
     ReplayStructuredCompletion,
     ReplayToolCall,
     ReplayTurnMarker,
@@ -25,13 +26,14 @@ from chrys.foundation.tool_result_metadata import (
     TOOL_INTERRUPTED_METADATA_KEY,
 )
 from chrys.foundation.trajectory_timing import TRAJECTORY_TIMING_KEY
-from chrys.kernel import ChatResponse, Content, Message
+from chrys.kernel import EXCLUDED_KEY, GROUP_ANNOTATION_KEY, SUMMARY_OF_GROUP_IDS_KEY, ChatResponse, Content, Message
 from chrys.service.context.providers.history import TURN_STARTED_AT_KEY
 from chrys.service.session.message_metadata import (
     MESSAGE_CREATED_AT_KEY,
     TOOL_CALL_KIND_METADATA_KEY,
     TOOL_RESULT_METADATA_KEY,
 )
+from chrys.service.state.store import SessionReplay
 from tests.support.transcript_invariants import assert_transcript_invariants
 
 
@@ -84,6 +86,39 @@ def _assistant(contents: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
 
 def _tool(contents: list[dict[str, Any]]) -> dict[str, Any]:
     return {"role": "tool", "contents": contents}
+
+
+def test_bare_retry_switch_follows_the_previous_agents_tool_call() -> None:
+    result = _tool([_fr("call")])
+    result["additional_properties"] = {HistoryMarkerKind.PROFILE_SWITCH_TO_KEY: "Explore"}
+    plan = HistoryReplayPlanner().build_plan(
+        [_assistant([_text("Checking"), _fc("call")]), result, _assistant([_text("Done")])]
+    )
+    before, tools, switch, after = plan.entries
+    assert isinstance(before, ReplayAgentMessage) and before.contents == [_text("Checking")]
+    assert isinstance(tools, ReplayAgentMessage) and isinstance(tools.contents[0], ReplayToolCall)
+    assert switch == ReplayProfileSwitch("Explore")
+    assert isinstance(after, ReplayAgentMessage) and after.contents == [_text("Done")]
+
+
+def test_compacted_retry_switch_survives_without_relabelling_earlier_narration() -> None:
+    switch_key = HistoryMarkerKind.PROFILE_SWITCH_TO_KEY
+    result = _tool([_fr("read")])
+    result["additional_properties"] = {EXCLUDED_KEY: True, switch_key: "Explore"}
+    answer = _assistant([_text("Done")], **{MESSAGE_CREATED_AT_KEY: "2026-08-19T01:02:04+00:00"})
+    messages = [
+        _assistant([_text("Checking")]),
+        _assistant([_fc("read")], **{EXCLUDED_KEY: True}),
+        result,
+        _assistant([_text("Summary")], **{GROUP_ANNOTATION_KEY: {SUMMARY_OF_GROUP_IDS_KEY: ["read"]}}),
+        answer,
+    ]
+    replay = SessionReplay.from_saved_state({"messages": messages}, None, include_state=False)
+    before, switch, after = HistoryReplayPlanner().build_plan(replay.transcript.messages).entries
+    assert isinstance(before, ReplayAgentMessage) and before.contents == [_text("Checking")]
+    assert switch == ReplayProfileSwitch("Explore")
+    assert isinstance(after, ReplayAgentMessage) and after.contents == [_text("Done")]
+    assert switch_key not in answer["additional_properties"]
 
 
 def _planned_tools(

@@ -17,7 +17,7 @@ from chrys.app.tui.screens.main.model_indicator import ModelIndicatorState
 from chrys.app.tui.screens.main.screen import MainScreen
 from chrys.app.tui.screens.models.picker import ModelsScreen
 from chrys.app.tui.widgets.chat.messages import ConversationStatusAction
-from chrys.app.tui.widgets.chrome.input_bar import ChatDraft, InputBar, _ChatTextArea
+from chrys.app.tui.widgets.chrome.input_bar import ChatDraft, InputBar, RetainedDraft, _ChatTextArea
 from chrys.app.tui.widgets.chrome.status_bar import StatusBar
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionList
 from chrys.foundation.config.settings import Settings
@@ -625,6 +625,16 @@ async def test_blocked_selector_clicks_explain_why_with_literal_names(monkeypatc
         assert app.screen is screen
 
 
+def _record_submissions(screen: MainScreen, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    submitted: list[str] = []
+
+    def record(text: str, draft: ChatDraft | None = None, *, retained: RetainedDraft | None = None) -> None:
+        submitted.append(text)
+
+    monkeypatch.setattr(screen._input_flow, "submit_user_text", record)
+    return submitted
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("registry", [_registry(), _registry(_blank_seeded_profile())])
 async def test_submit_without_configured_model_blocks_and_restores_draft(
@@ -636,8 +646,7 @@ async def test_submit_without_configured_model_blocks_and_restores_draft(
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         screen = app.main_screen
-        submitted: list[str] = []
-        monkeypatch.setattr(screen._input_flow, "submit_user_text", lambda text, _draft=None: submitted.append(text))
+        submitted = _record_submissions(screen, monkeypatch)
 
         screen.post_message(InputBar.UserSubmitted("hello world"))
         await pilot.pause()
@@ -687,8 +696,7 @@ async def test_submit_with_selectable_model_proceeds_without_dialog(
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         screen = app.main_screen
-        submitted: list[str] = []
-        monkeypatch.setattr(screen._input_flow, "submit_user_text", lambda text, _draft=None: submitted.append(text))
+        submitted = _record_submissions(screen, monkeypatch)
 
         screen.post_message(InputBar.UserSubmitted("hello"))
         await pilot.pause()
@@ -724,8 +732,7 @@ async def test_submit_with_confirmed_unconfigured_fallback_still_blocks(
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         screen = app.main_screen
-        submitted: list[str] = []
-        monkeypatch.setattr(screen._input_flow, "submit_user_text", lambda text, _draft=None: submitted.append(text))
+        submitted = _record_submissions(screen, monkeypatch)
         screen._state.runtime.details = _unconfigured_runtime_details(model_id)
         screen._state.runtime.details_confirmed = True
 
@@ -746,8 +753,7 @@ async def test_confirmed_blank_details_defer_to_selectable_registry(
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         screen = app.main_screen
-        submitted: list[str] = []
-        monkeypatch.setattr(screen._input_flow, "submit_user_text", lambda text, _draft=None: submitted.append(text))
+        submitted = _record_submissions(screen, monkeypatch)
         screen._state.runtime.details = _unconfigured_runtime_details("")
         screen._state.runtime.details_confirmed = True
 
@@ -767,8 +773,7 @@ async def test_guard_confirm_opens_picker_when_profiles_are_selectable(
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         screen = app.main_screen
-        submitted: list[str] = []
-        monkeypatch.setattr(screen._input_flow, "submit_user_text", lambda text, _draft=None: submitted.append(text))
+        submitted = _record_submissions(screen, monkeypatch)
         screen._state.runtime.details = _unconfigured_runtime_details(UNCONFIGURED_MODEL_ID)
         screen._state.runtime.details_confirmed = True
 
@@ -830,8 +835,7 @@ async def test_submit_with_confirmed_runtime_model_bypasses_guard(
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         screen = app.main_screen
-        submitted: list[str] = []
-        monkeypatch.setattr(screen._input_flow, "submit_user_text", lambda text, _draft=None: submitted.append(text))
+        submitted = _record_submissions(screen, monkeypatch)
         screen._state.runtime.details = _runtime_details("Runtime Model")
         screen._state.runtime.details_confirmed = True
 
@@ -851,14 +855,13 @@ async def test_slash_command_dispatch_bypasses_model_guard(
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         screen = app.main_screen
-        submitted: list[str] = []
+        submitted = _record_submissions(screen, monkeypatch)
         dispatched: list[str] = []
 
         def record_dispatch(text: str, *, draft: ChatDraft | None = None) -> bool:
             dispatched.append(text)
             return True
 
-        monkeypatch.setattr(screen._input_flow, "submit_user_text", lambda text, _draft=None: submitted.append(text))
         monkeypatch.setattr(screen._suggestions, "dispatch_slash_command", record_dispatch)
 
         screen.post_message(InputBar.UserSubmitted("/help"))
@@ -879,8 +882,7 @@ async def test_runtime_skill_selection_blocks_when_model_unconfigured(
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         screen = app.main_screen
-        submitted: list[str] = []
-        monkeypatch.setattr(screen._input_flow, "submit_user_text", lambda text, _draft=None: submitted.append(text))
+        submitted = _record_submissions(screen, monkeypatch)
 
         screen._suggestions.on_suggestion_selected("commands", "review", execute=True, kind="skill")
         await pilot.pause()
@@ -899,8 +901,7 @@ async def test_runtime_skill_selection_submits_with_confirmed_model(
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         screen = app.main_screen
-        submitted: list[str] = []
-        monkeypatch.setattr(screen._input_flow, "submit_user_text", lambda text, _draft=None: submitted.append(text))
+        submitted = _record_submissions(screen, monkeypatch)
         screen._state.runtime.details = _runtime_details("Runtime Model")
         screen._state.runtime.details_confirmed = True
 
@@ -943,8 +944,7 @@ async def test_blocked_submit_hand_back_never_overwrites_a_draft_typed_in_the_ga
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         screen = app.main_screen
-        submitted: list[str] = []
-        monkeypatch.setattr(screen._input_flow, "submit_user_text", lambda text, _draft=None: submitted.append(text))
+        submitted = _record_submissions(screen, monkeypatch)
         input_bar = screen.query_one(InputBar)
 
         screen.post_message(InputBar.UserSubmitted(text="the blocked message"))

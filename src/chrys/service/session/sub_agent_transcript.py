@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.turns import current_turn_start, sub_agent_notice
 from chrys.foundation.platform.files import read_owner_verified_bounded
 from chrys.foundation.tool_kinds import TOOL_CALL_KIND_METADATA_KEY, TOOL_KINDS
 from chrys.foundation.tool_result_metadata import (
@@ -63,6 +64,7 @@ from chrys.service.session.sub_agent_logs import (
     audit_time,
     is_safe_sub_agent_log_basename,
     make_sub_agent_log_file_name,
+    mark_sub_agent_report_unsent,
     read_async_sub_agent_log,
     sessions_dir,
 )
@@ -142,6 +144,40 @@ def report_statuses(text: str) -> dict[tuple[str, str], str]:
         for row in rows
         if isinstance(row, dict) and row.get("status") in ASYNC_TERMINAL_STATUSES
     }
+
+
+def recovered_unsent_reports(parent_session_dir: Path, messages: list[Message]) -> dict[str, str]:
+    """Recover terminal audits newer than an interrupted parent's last checkpoint.
+
+    The writer closes the recovery turn with a synthetic turn marker. Only
+    receipts in that turn can contribute, and a replayed report wins.
+    """
+    end = len(messages)
+    if messages and messages[-1].additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.TURN:
+        end -= 1
+    pending: set[tuple[str, str]] = set()
+    delivered: set[tuple[str, str]] = set()
+    for message in messages[current_turn_start(messages[:end]) : end]:
+        if sub_agent_notice(message) == "report":
+            delivered.update(report_statuses(message.text))
+        elif message.role == "tool":
+            for content in message.contents:
+                receipt = content.additional_properties.get(TOOL_RESULT_METADATA_KEY)
+                if isinstance(receipt, dict) and receipt.get("sub_agent_async") is True:
+                    alias, run_id = receipt.get("sub_agent_alias"), receipt.get("sub_agent_invocation_id")
+                    if isinstance(alias, str) and isinstance(run_id, str):
+                        pending.add((alias, run_id))
+
+    unsent = {}
+    for alias, run_id in pending - delivered:
+        audit = read_async_sub_agent_log(parent_session_dir, alias, run_id)
+        if audit and (status := audit["meta"]["status"]) in ASYNC_TERMINAL_STATUSES:
+            # ACP and TUI history read the per-run audit, while retry
+            # receives the parent's compact map of outcomes.
+            if not audit["meta"].get("report_unsent"):
+                mark_sub_agent_report_unsent(parent_session_dir, alias, run_id)
+            unsent[run_id] = status
+    return unsent
 
 
 def delegation_replay(

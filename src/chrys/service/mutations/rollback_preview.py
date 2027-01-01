@@ -29,11 +29,13 @@ def plan_for_target(tracker: MutationTracker, target_turn: int) -> RollbackPlan 
 def peer_check(
     tracker: MutationTracker,
     coordinator: MutationCoordinator | None,
-) -> Callable[[RollbackPlan, str], RollbackPlan] | None:
-    if coordinator is None:
-        return None
-
+    session_id: str | None = None,
+) -> Callable[[RollbackPlan, str], RollbackPlan]:
     def augment(plan: RollbackPlan, cwd: str) -> RollbackPlan:
+        if coordinator is None:
+            from chrys.service.mutations.coordination import guard_inherited_files
+
+            return guard_inherited_files(tracker, plan, session_id)
         return coordinator.augment_rollback_plan(tracker, plan, scope_paths=[cwd], fallback_root=cwd)
 
     return augment
@@ -71,14 +73,23 @@ class RollbackPreview:
             raise ValueError("The rollback preview belongs to a different session.")
 
 
-def _probe(tracker: MutationTracker, path: str, saved: FileSnapshot) -> tuple[ShellEndpoint, bool]:
-    from chrys.service.mutations.types import ShellEndpoint
+def _probe(
+    tracker: MutationTracker, path: str, saved: FileSnapshot, expected: ShellEndpoint | None = None
+) -> tuple[ShellEndpoint, bool]:
+    from chrys.service.mutations.store import entry_version
+    from chrys.service.mutations.types import ShellEndpoint, SnapshotSkipReason
 
+    # Bind the directory entry before reading the contents. A failed stat
+    # cannot authorize a write, even if a subsequent read succeeds.
+    try:
+        revision = entry_version(path)
+    except OSError:
+        return ShellEndpoint(None, False, SnapshotSkipReason.UNREADABLE), False
+    if expected is not None:
+        # A direct Shell restore already knows the required contents.
+        return replace(expected, revision=revision), False
     live = tracker.store.probe(path)
-    # Large and binary outputs have no digest. The restore path can
-    # still verify their filesystem revision before replacing them.
-    revision = tracker.store.revision(path) if live.skip_reason is not None else ()
-    endpoint = ShellEndpoint(live.content_hash, live.is_symlink, live.skip_reason, revision)
+    endpoint = ShellEndpoint(live.content_hash, live.is_symlink, live.skip_reason, revision, file_tool=True)
     return endpoint, endpoint.matches(saved) and (not saved.is_symlink or tracker.store.link_kind_matches(saved))
 
 
@@ -92,6 +103,7 @@ class FileEvidence:
     exclusions: tuple[tuple[str, str], ...] = ()
     warnings: tuple[str, ...] = ()
     blocked: bool = False
+    cancelled: frozenset[str] = frozenset()
 
     @classmethod
     def capture(cls, tracker: MutationTracker, plan: RollbackPlan | None) -> tuple[FileEvidence, RollbackPlan | None]:
@@ -123,8 +135,21 @@ class FileEvidence:
             exclusions=tuple((path, reason.value) for path, reason in plan.exclusions),
             warnings=tuple(warning.code for warning in plan.warnings),
             blocked=plan.blocked_by_missing_backup,
+            cancelled=frozenset(plan.path_for(snap.path) for snap in plan.cancelled_edits),
         )
         return evidence, plan
+
+    @classmethod
+    def for_direct_writes(
+        cls, tracker: MutationTracker, plan: RollbackPlan, only_paths: set[str] | None
+    ) -> FileEvidence:
+        """Bind versions without applying picker filters or hiding individual restore failures."""
+        return cls(
+            entries=tuple(
+                (path, saved.content_hash, saved.is_symlink, _probe(tracker, path, saved, plan.endpoints.get(path))[0])
+                for path, saved in plan.selected_entries(only_paths)
+            )
+        )
 
     def matched_omissions(self, tracker: MutationTracker, plan: RollbackPlan) -> set[str]:
         """Only suppress hidden no-ops that still match after the restore."""
@@ -134,7 +159,19 @@ class FileEvidence:
 
     def guard_writes(self, plan: RollbackPlan) -> RollbackPlan:
         """Extend the existing final write checks to file-tool edits as well as shell edits."""
+        from chrys.service.mutations.types import SnapshotSkipReason
+
         endpoints = dict(plan.endpoints)
+        versions = {}
         for path, _, _, live in self.entries:
-            endpoints.setdefault(path, live)
-        return replace(plan, endpoints=endpoints)
+            # A failed stat has no version. A directory still has an identity,
+            # so the store can report why a file cannot be restored over it.
+            versions[path] = None if not live.revision and live.skip is SnapshotSkipReason.UNREADABLE else live.revision
+            # Preserve the original Shell or inherited content requirement.
+            # A confirmed inode belongs to one name, never to the whole group.
+            if path not in endpoints:
+                endpoints[path] = replace(live, revision=())
+        # The full execution plan still lists shell edits hidden by the picker.
+        # Verify only those it identified as cancelled, never unchecked paths.
+        cancelled = plan.cancelled_edits + tuple(snap for path, snap in plan.entries if path in self.cancelled)
+        return replace(plan, endpoints=endpoints, write_versions=versions, cancelled_edits=cancelled)

@@ -266,7 +266,7 @@ class _RawEntry:
     message: dict[str, Any]
 
 
-MergedEntry = _MergedAssistantEntry | _RawEntry
+MergedEntry = _MergedAssistantEntry | _RawEntry | ReplayProfileSwitch
 
 
 class HistoryReplayPlanner:
@@ -399,6 +399,10 @@ class HistoryReplayPlanner:
 
             contents = _message_contents(msg)
             extra = _message_extra(msg)
+            # A bare retry records the switch on the preceding tool result.
+            # If compaction hid it, the transcript carries it on the next reply.
+            if target := extra.get(HistoryMarkerKind.PROFILE_SWITCH_TO_KEY):
+                merged.append(ReplayProfileSwitch(str(target)))
             if HistoryMarkerKind.KEY in extra:
                 # Key presence, matching the grammar's boundary rule: a
                 # falsy kind is still chrome, never tool activity.
@@ -712,6 +716,9 @@ class HistoryReplayPlanner:
         retry_action_marker_index = _trailing_retry_marker_index(merged)
 
         for msg_index, entry in enumerate(merged):
+            if isinstance(entry, ReplayProfileSwitch):
+                entries.append(entry)
+                continue
             if isinstance(entry, _MergedAssistantEntry):
                 entries.append(
                     ReplayAgentMessage(

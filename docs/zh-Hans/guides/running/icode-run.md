@@ -133,6 +133,8 @@ icode run "hello" -a QA --json
 
 字段说明：`session_id` 为会话 ID，`result` 为最终回复，`duration` 为耗时（秒）。
 
+即使命令成功，主模型也可能没收到全部子任务报告。文本模式下，iCode 会显示警告。使用 `--json` 时，如果出现 `unsent_subagent_reports` 字段，请先核对遗漏的结果。
+
 失败输出示例（`stderr`，如任务文件不存在）：
 
 ```shell

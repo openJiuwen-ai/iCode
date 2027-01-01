@@ -9,7 +9,6 @@ import contextlib
 import copy
 import logging
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Any, Final
 
@@ -37,6 +36,7 @@ from chrys.orchestration.engine.build.construction import BuildAgentFn, StagedBu
 from chrys.orchestration.engine.build.loaded import AgentManifest, CompletedBuild, ReplacedBuild
 from chrys.orchestration.engine.hook_reporting import wire_hook_reporting
 from chrys.orchestration.engine.state.machine import Trigger
+from chrys.orchestration.engine.state.profile_switch import profile_changed, record_profile_switch
 from chrys.orchestration.engine.trajectory import TrajectoryRecorder
 from chrys.orchestration.engine.transitions import transition_is_active, transition_workspace_update
 from chrys.orchestration.engine.workspaces import (
@@ -764,6 +764,7 @@ class AgentLoader:
         ones, because they are what the installed executor runs with.
         """
         old_profile_name = self._session.agent_profile.name if self._session.agent_profile else ""
+        old_profile_id = self._session.agent_profile.id if self._session.agent_profile else ""
         old_display_name = self._session.agent_profile.display_name if self._session.agent_profile else ""
         old_model_profile = self._current.manifest.active_profile
         old_model_base_url = self._current.manifest.runtime_details.model.base_url
@@ -856,28 +857,21 @@ class AgentLoader:
                 if self._current.loaded is not None
                 else None
             )
-            is_consecutive = old_pending_switch is not None
-
-            if preserved_state is not None and new_profile.name != old_profile_name:
-                switches = preserved_state.setdefault("agent_profile_switches", [])
-                new_label = new_profile.display_name or new_profile.name
-                if is_consecutive and switches:
-                    switches[-1]["to"] = new_profile.name
-                    switches[-1]["to_display"] = new_label
-                    switches[-1]["timestamp"] = datetime.now(UTC).isoformat()
-                    if switches[-1]["from"] == new_profile.name:
-                        switches.pop()
-                else:
-                    switches.append(
-                        {
-                            "from": old_profile_name,
-                            "to": new_profile.name,
-                            "from_display": old_display_name or old_profile_name,
-                            "to_display": new_label,
-                            "at_message_index": len(preserved_state.get("messages", [])),
-                            "timestamp": datetime.now(UTC).isoformat(),
-                        },
-                    )
+            origin = (old_pending_switch.from_profile, old_pending_switch.from_label) if old_pending_switch else None
+            if profile_changed(old_profile_name, old_profile_id, new_profile):
+                # A switch before the first prompt still needs a boundary if
+                # that prompt fails and the session is saved for retry.
+                preserved_state = preserved_state or {}
+                profiles = self._permits.staged_profiles()
+                origin = record_profile_switch(
+                    preserved_state,
+                    previous=old_profile_name,
+                    previous_id=old_profile_id,
+                    registry=profiles.agents if profiles is not None else self._agent_registry,
+                    previous_label=old_display_name,
+                    target=new_profile,
+                    pending=origin,
+                )
 
             if resources is not None:
                 staged_hook_manager = self._reloaded_hook_manager(resources.hooks)
@@ -909,6 +903,12 @@ class AgentLoader:
                 preserved_history=preserved_state,
             )
             staged_hook_manager = completed.staged.hook_manager
+            # Display names can coincide. Carry the original profile across rebuilds
+            # and let the candidate render its own current tool list.
+            if origin:
+                completed.loaded.reminder_middleware.sources.profile_switch.set_profile_switch(
+                    *origin, new_profile.display_name or new_profile.name
+                )
             if old_ask_user_evidence is not None:
                 # Populate the candidate's already-wired registry in place before install
                 # so the new ApprovalMiddleware and AskUserMiddleware keep the same instance.
@@ -973,16 +973,6 @@ class AgentLoader:
                         session_id=self._session.session_id,
                     )
                 )
-            if new_profile.name != old_profile_name and self._current.loaded is loaded:
-                new_label = new_profile.display_name or new_profile.name
-                set_profile_switch = loaded.reminder_middleware.sources.profile_switch.set_profile_switch
-                if is_consecutive and old_pending_switch is not None:
-                    if old_pending_switch["from"] != new_label:
-                        set_profile_switch(old_pending_switch["from"], new_label)
-                else:
-                    old_label = old_display_name or old_profile_name
-                    set_profile_switch(old_label, new_label)
-
             if preserved_state is not None:
                 last_usage = preserved_state.get("last_usage")
                 if isinstance(last_usage, dict):

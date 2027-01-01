@@ -509,6 +509,67 @@ class TestConflictRules:
         assert row.provenance is MutationProvenance.PROVEN
         assert row.contested is True
 
+    @pytest.mark.parametrize("case", ["same", "legacy_row", "legacy_claim", "publisher", "interval", "bytes", "repeat"])
+    def test_fork_only_discounts_the_original_publication(self, tmp_path, case):
+        root = make_tree(tmp_path)
+        target = root / "note.txt"
+
+        def write():
+            return make_mutation(
+                target,
+                provenance=MutationProvenance.PROVEN,
+                source=MutationSource.WRITE_FILE,
+                timestamp=10.0,
+                t_start=10.0,
+                t_end=11.0,
+            )
+
+        parent = make_coordinator(tmp_path, "parent")
+        row = write()
+        assert parent.publish_claims([row]) == 1
+        parent.close()
+        data = row.to_dict()
+        registry = tmp_path / ATTRIBUTION_DIR_NAME
+        claim = read_own_file(registry, root, "parent")["claims"][0]
+        if case == "legacy_row":
+            del data["published_claim"]
+        elif case == "legacy_claim":
+            del claim["claim_id"]
+        elif case == "interval":
+            claim["t1"] = 12.0
+        elif case == "bytes":
+            claim["after_hash"] = "different"
+        write_peer_file(
+            registry, root, "unrelated" if case == "publisher" else "parent", claims=[MutationClaim.from_dict(claim)]
+        )
+        if case == "repeat":
+            # A new write can have identical bytes, times and provider tool ID.
+            resumed = make_coordinator(tmp_path, "parent")
+            assert resumed.publish_claims([write()]) == 1
+            resumed.close()
+        child = make_coordinator(tmp_path, "child")
+        tracker = make_tracker(tmp_path, [FileMutation.from_dict(data)])
+        assert child.reclassify(tracker, force=True) is (case != "same")
+        assert sole_mutation(tracker).contested is (case != "same")
+
+    def test_fork_does_not_reclassify_overlapping_observations_of_its_own_move(self, tmp_path):
+        root = make_tree(tmp_path)
+        move = make_mutation(
+            root / "new",
+            old_path=root / "old",
+            op=MutationOp.MOVE,
+            provenance=MutationProvenance.PROVEN,
+            t_start=2.0,
+            t_end=3.0,
+        )
+        parent = make_coordinator(tmp_path, "parent")
+        assert parent.publish_claims([move]) == 1
+        parent.close()
+        observations = [make_mutation(path, t_start=1.0, t_end=4.0) for path in (move.path, move.old_path)]
+        tracker = make_tracker(tmp_path, [move, *observations])
+        child = make_coordinator(tmp_path, "child")
+        assert not child.reclassify(MutationTracker.deserialize(tracker.serialize(), tracker.store), force=True)
+
     def test_disjoint_intervals_do_not_match(self, tmp_path):
         root = make_tree(tmp_path)
         m = make_mutation(root / "f.py", after_hash="xyz", t_start=10.0, t_end=20.0)
@@ -781,7 +842,7 @@ class TestRollbackAugmentation:
         else:
             assert plan.paths == {str(first)}
 
-    @pytest.mark.parametrize("names", [("straße", "strasse"), ("Café", "Cafe\u0301")])
+    @pytest.mark.parametrize("names", [("README.md", "readme.md"), ("straße", "strasse"), ("Café", "Cafe\u0301")])
     def test_distinct_entries_with_colliding_spellings_do_not_claim_each_other(self, tmp_path, names):
         root = make_tree(tmp_path)
         target, other = (root / name for name in names)
@@ -799,6 +860,79 @@ class TestRollbackAugmentation:
         coordinator = make_coordinator(tmp_path)
         assert not coordinator.reclassify(tracker, force=True)
         assert coordinator.augment_rollback_plan(tracker, self._plan_for(target)).paths == {str(target)}
+
+        # After both deletions there is no inode to disambiguate the spellings.
+        target.unlink()
+        other.unlink()
+        assert not coordinator.reclassify(tracker, force=True)
+        assert coordinator.augment_rollback_plan(tracker, self._plan_for(target)).paths == {str(target)}
+
+    def test_only_the_same_entry_inherits_a_file_guard(self, tmp_path):
+        root = make_tree(tmp_path)
+        first, second = root / "README.md", root / "readme.md"
+        first.write_bytes(b"parent")
+        second.write_bytes(b"child")
+        inherited = make_mutation(first, source=MutationSource.WRITE_FILE, t_start=1.0, t_end=2.0)
+        inherited.published_claim = "parent:edit"
+        local = make_mutation(second, source=MutationSource.WRITE_FILE, t_start=3.0, t_end=4.0)
+        tracker = make_tracker(tmp_path, [inherited, local])
+        plan = make_coordinator(tmp_path).augment_rollback_plan(tracker, self._plan_for(second))
+        assert (str(second) in plan.endpoints) == first.samefile(second)
+
+    def test_legacy_peer_replaced_file_with_symlink(self, tmp_path):
+        from tests.support.symlinks import symlink_or_skip
+
+        root = make_tree(tmp_path)
+        target = root / "note.txt"
+        tracker = make_tracker(tmp_path, [make_mutation(target, t_start=10.0, t_end=20.0)])
+        other = root / "new" / target.name
+        other.parent.mkdir()
+        other.write_bytes(b"peer")
+        symlink_or_skip(target, other)
+        claim = peer_claim(target, t0=30.0, t1=40.0)
+        assert claim.key == canonical_key(str(other))
+        write_peer_file(tmp_path / ATTRIBUTION_DIR_NAME, root, "sess-peer", claims=[claim])
+        plan = make_coordinator(tmp_path).augment_rollback_plan(tracker, self._plan_for(target))
+        assert plan.exclusions == [(str(target), RollbackExclusionReason.PEER_MODIFIED_SINCE)]
+
+    @pytest.mark.parametrize("git", ["dir", None])
+    @pytest.mark.parametrize(("name", "peer_name"), [("Strasse", "Straße"), ("office", "oﬃce"), ("Σ", "ς")])
+    @pytest.mark.parametrize("action", ["write", "overlap", "window"])
+    def test_legacy_directory_identity(self, tmp_path, git, name, peer_name, action):
+        root = make_tree(tmp_path, name=name, git=git)
+        alternate = root.with_name(peer_name)
+        if not alternate.exists():
+            alternate.mkdir()
+        equivalent = alternate.samefile(root)
+        target, other = root / "note", alternate / "note"
+        target.write_bytes(b"local")
+        claims, windows = [], []
+        if action == "window":
+            windows.append(ObservationWindow(id="w", scope=[str(alternate)], start=12.0))
+        elif action == "overlap":
+            target.unlink()
+            claims.append(peer_claim(other, t0=12.0, t1=13.0, after_hash=None, after_exists=False))
+        else:
+            other.write_bytes(b"peer")
+            claims.append(peer_claim(other, t0=30.0, t1=40.0, after_hash="peer"))
+        # Legacy publishers used just the hash of their own spelling.
+        write_peer_file(
+            tmp_path / ATTRIBUTION_DIR_NAME, alternate, "peer", claims=claims, windows=windows, pid=os.getpid()
+        )
+        coord = make_coordinator(tmp_path)
+        mutation = make_mutation(
+            target, provenance=MutationProvenance.PROVEN, source=MutationSource.WRITE_FILE, t_start=10.0, t_end=20.0
+        )
+        tracker = make_tracker(tmp_path, [mutation])
+        coord.reclassify(tracker, force=True, fallback_root=str(root))
+        assert sole_mutation(tracker).contested is (equivalent and action == "overlap")
+        plan = coord.augment_rollback_plan(tracker, self._plan_for(target), fallback_root=str(root))
+        assert plan.exclusions == (
+            [(str(target), RollbackExclusionReason.PEER_MODIFIED_SINCE)] if equivalent and action == "write" else []
+        )
+        assert [w.code for w in plan.warnings] == (
+            [PEER_ACTIVE_WINDOW_WARNING] if equivalent and action == "window" else []
+        )
 
     def test_peer_claim_from_legacy_decomposed_registry(self, tmp_path):
         import hashlib

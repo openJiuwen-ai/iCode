@@ -9,7 +9,7 @@ import json
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
-from acp import schema
+from acp import RequestError, schema
 from rich.text import Text
 from textual import events, on
 from textual.app import App, ComposeResult
@@ -28,9 +28,12 @@ from chrys.app.tui.widgets.chrome.sandbox_indicator import sandbox_label
 from chrys.app.tui.widgets.text_area import EnhancedTextArea
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar, sanitize_terminal_block
+from chrys.foundation.models.history_markers import EXECUTION_FAILED_MESSAGE
 from chrys.foundation.tool_result_metadata import TOOL_FAILED_METADATA_KEY
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from chrys.foundation.models.ask_user import AskUserAnswer, AskUserQuestion
 
 _CONNECTING = msg("tui.remote.connecting", fallback="Connecting to remote agent…")
@@ -38,6 +41,7 @@ _DISCONNECTED = msg(
     "tui.remote.disconnected", fallback="Disconnected. Messages will not be resent. Press Ctrl+Q to exit."
 )
 _HINT = msg("tui.remote.hint", fallback="Message or /help · Ctrl+C to cancel · Ctrl+Q to exit")
+_REPLAY_UNKNOWN = msg("tui.remote.replay_unknown", fallback="The outcome of the last saved turn is unknown.")
 _REMOTE = msg("tui.remote.title", fallback="Remote")
 _BUSY = msg("tui.remote.busy", fallback="Running")
 _UNKNOWN = msg("tui.remote.unknown", fallback="Unknown command. Use /help or type // to send a leading slash.")
@@ -170,7 +174,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             async with self.remote.connect(self.command) as disconnected:
                 if self.remote.modes:
                     self._mode = self.remote.modes.current_mode_id
-                await self.chat.add_agent_message("")
+                await self._finish_replay()
                 self._disconnect = disconnected
                 self._refresh_status()
                 self.entry.disabled = False
@@ -182,6 +186,32 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             await self._error(exc)
         if self.remote.stderr_tail:
             await self.chat.add_error_notice(sanitize_terminal_block(self.remote.stderr_tail))
+
+    async def _finish_replay(self) -> None:
+        """The host filters chrome out of replay chunks. Restore only their own trailing status."""
+        if self.remote.turn_started:
+            return
+        tail = self.remote.replay_tail
+        if tail is not None and self._replay_turn_id and self._replay_turn_id == tail.get("turnId"):
+            detail = tail.get("reason")
+            reason = sanitize_terminal_block(detail) if isinstance(detail, str) else ""
+            if tail.get("status") == "failed":
+                await self.chat.add_error(
+                    reason or render_str(widget_localizer(self), EXECUTION_FAILED_MESSAGE.bind()), action_label=None
+                )
+                return
+            if tail.get("status") == "interrupted":
+                by_user = tail.get("source") == "user"
+                await self.chat.add_interrupted(
+                    None if by_user else reason or None, source="user" if by_user else "", show_action=False
+                )
+                return
+            if tail.get("status") == "unmarked":
+                await self.chat.add_agent_message("")
+                return
+        await self.chat.add_agent_message("")
+        if self.chat.toc_items or self.chat.mounted_agent_messages():
+            await self.chat.add_system(render_str(widget_localizer(self), _REPLAY_UNKNOWN.bind()))
 
     def _disconnected(self) -> None:
         self._disconnect = None
@@ -269,7 +299,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                 if self._not_started():
                     return
                 self._phase = "running"
-                await self._finish_turn(await self.remote.prompt(prompt), text)
+                await self._finish_turn(self.remote.prompt(prompt), text)
             return
 
         command, arg = _split_argument(stripped)
@@ -307,11 +337,20 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             await self.chat.add_system(sanitize_terminal_block("\n".join(filter(None, lines))))
         elif command == "/retry":
             self._retry_note = arg
-            await self._finish_turn(await self.remote.retry(arg or None), text)
+            await self._finish_turn(self.remote.retry(arg or None), text)
         else:
             await self.chat.add_system(render_str(widget_localizer(self), _UNKNOWN.bind()))
 
-    async def _finish_turn(self, reason: str | None, draft: str) -> None:
+    async def _finish_turn(self, request: Awaitable[str | None], draft: str) -> None:
+        try:
+            reason = await request
+        except RequestError as exc:
+            if not await self.remote.rejected_before_start(exc):
+                raise
+            self._phase = "not_started"
+            # The rejection belongs to the draft, not to the previous retryable turn.
+            await self.chat.add_system(sanitize_terminal_block(str(exc)))
+            return
         try:
             await self.remote.drain()
         finally:
@@ -351,11 +390,20 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             self._mode = update.current_mode_id
             self._refresh_status()
         elif isinstance(update, schema.UserMessageChunk | schema.AgentMessageChunk | schema.AgentThoughtChunk):
-            if not isinstance(update.content, schema.TextContentBlock):
+            meta = (update.field_meta or {}).get("chrys")
+            if not isinstance(meta, dict):
+                meta = {}
+            if isinstance(update.content, schema.TextContentBlock):
+                text = sanitize_terminal_block(update.content.text)
+            elif isinstance(update, schema.UserMessageChunk) and isinstance(update.content, schema.ImageContentBlock):
+                # Replay sends text first. Only an image-only opener needs a placeholder
+                # to own its history item, retry target and terminal status.
+                if not meta.get("turnId") or meta["turnId"] == self._replay_turn_id:
+                    return
+                text = f"[{sanitize_legacy_scalar(update.content.mime_type)}]"
+            else:
                 return
-            text = sanitize_terminal_block(update.content.text)
             if isinstance(update, schema.UserMessageChunk):
-                meta = (update.field_meta or {}).get("chrys", {})
                 turn_id = meta.get("turnId")
                 injection = turn_id is not None and turn_id == self._replay_turn_id
                 if not injection:
@@ -366,7 +414,6 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                 await self.chat.add_thinking_delta(update.message_id or "thought", "reasoning", text)
             else:
                 # An extension warning can also reach standard clients as a refusal chunk.
-                meta = (update.field_meta or {}).get("chrys", {})
                 if isinstance(meta, dict) and meta.get("refusedInput") in ("retry_note", "prompt"):
                     if meta.get("code") not in self._turn_warnings:
                         await self.chat.add_system(text)
@@ -428,7 +475,9 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                 )
         elif method == "chrys/user_messages_dropped":
             await self.chat.apply_fresh_turn_cleanup(
-                retired_previous_turn=params["retiredTurnId"] is not None, removed_item_ids=tuple(params["itemIds"])
+                retired_previous_turn=params["retiredTurnId"] is not None,
+                removed_item_ids=tuple(params["itemIds"]),
+                require_item_match=True,
             )
         elif method == "chrys/messages_retracted":
             await self.chat.withdraw_answer(tuple(params["messageIds"]))

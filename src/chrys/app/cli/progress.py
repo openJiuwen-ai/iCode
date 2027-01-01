@@ -404,6 +404,13 @@ class InvocationActivity:
                 if event.status != "completed":
                     self._flush_answer(origin, lead)
             case InvocationMessage():
+                if (unsent := event.unsent_subagent_reports) is not None:
+                    reason = f" ({_scalar(unsent.finish_reason)})" if unsent.finish_reason else ""
+                    self._writer.warning(
+                        f"The parent model did not receive reports from these subagents before finishing{reason} "
+                        f"— {unsent.completed} completed, {unsent.failed} failed, {unsent.cancelled} cancelled.",
+                        lead=lead,
+                    )
                 # The final answer goes to stdout; text it does not hold was commentary no tool card followed.
                 answer = self._answers.pop((origin.invocation_id, origin.attempt), None)
                 for parts in answer.segments.values() if answer is not None else ():

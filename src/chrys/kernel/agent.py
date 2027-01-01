@@ -790,6 +790,7 @@ class _AgentCore:
             chat_response = await stream_response.get_final_response()
             response.usage_details = chat_response.usage_details
             response.latest_usage_details = chat_response.latest_usage_details
+            response._chrys_unsent_reports = chat_response._chrys_unsent_reports
             # The tool loop is the sole reconstruction authority: reuse the
             # tool loop's assembled Message objects instead of the local
             # ``from_updates`` re-merge, which would rebuild multi-fragment

@@ -54,6 +54,7 @@ from tests.service.context._auto_memory_helpers import (
     _isolate_git_home,
     _patch_module_os,
     _prepare,
+    _replay_workspace_probes,
     _workspace_scope,
     _write_bytes,
     _write_index,
@@ -285,6 +286,7 @@ def test_read_memory_index_directly_rejects_invalid_bytes_and_symlinks(tmp_path:
 
 async def test_prepare_does_not_create_missing_memory_dirs_and_keeps_healthy_layer(
     git_repo_factory,
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     settings = Settings(memory_enabled=True)
@@ -293,6 +295,7 @@ async def test_prepare_does_not_create_missing_memory_dirs_and_keeps_healthy_lay
     assert not auto_memory_root().exists()
 
     repo = git_repo_factory(tmp_path / "repo")
+    _replay_workspace_probes(monkeypatch, repo)
     _write_index(auto_memory_global_dir(), "Healthy global line\n")
     corrupt_project = _write_bytes(
         auto_memory_index_path(auto_memory_project_dir(_workspace_scope(repo))),
@@ -582,6 +585,7 @@ async def test_prepare_uses_global_and_project_layers_with_builtin_line_limit(
 ) -> None:
     _isolate_git_home(monkeypatch, tmp_path)
     repo = git_repo_factory(tmp_path / "repo")
+    _replay_workspace_probes(monkeypatch, repo)
     assert MAX_INDEX_LINES == 120
     global_lines = [f"g{index}" for index in range(MAX_INDEX_LINES + 1)]
     project_lines = [f"p{index}" for index in range(MAX_INDEX_LINES + 1)]

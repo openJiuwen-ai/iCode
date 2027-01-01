@@ -2394,7 +2394,7 @@ class BackendEventHandler:
         if direct is not None and restore is None:
             self.notify(message, title=_WARNING_TITLE.bind(), severity="error")
             return
-        show_path_action = converted != draft
+        show_path_action = restore is not None and converted != draft
         from chrys.app.tui.screens.dialogs.vision_unsupported import (
             USE_IMAGE_PATHS_RESULT,
             VISION_UNSUPPORTED_TITLE,

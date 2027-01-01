@@ -15,6 +15,7 @@ from chrys.foundation.events.bus import EventBus
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.workspace import WorkingDir, Workspace
 from chrys.foundation.tool_execution_stamp import EXECUTION_STAMP_KEY, build_execution_stamp
+from chrys.foundation.util.lock import FileLock
 from chrys.kernel import Content, Message
 from chrys.service.profiles.agents.schema import AgentProfile
 from chrys.service.profiles.models.schema import ModelProfile
@@ -339,6 +340,28 @@ async def test_save_extracts_profile_history(persistence: SessionPersistence) ->
     )
     loaded = await persistence.load_session("sess-1")
     assert loaded is not None
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_recovery_resave_keeps_cancelled_switch_cleared(
+    persistence: SessionPersistence, store: JsonFileStateStore, cancelled: bool
+) -> None:
+    """An absent history can be legacy metadata. An empty one explicitly cancels the sole switch."""
+    previous = ["Code", "Explore"]
+    await store.save_session("sess-1", {"messages": [Message("user", ["first"])]}, agent_profile_history=previous)
+    state: dict[str, Any] = {"messages": [Message("user", ["new"])]}
+    if cancelled:
+        state["agent_profile_switches"] = []
+    profile = "Code" if cancelled else "Explore"
+    kwargs = {"agent_profile_name": profile, "agent_display_name": profile, "agent_profile_id": "", "workspace": None}
+    await persistence.save_recovery_session_strict("sess-1", state, **kwargs)
+    with FileLock(store.active_lock_path("sess-1"), timeout=0):
+        checkpoint = await persistence.load_chat_for_restore("sess-1", prefer_recovery=True, ignore_recovery=False)
+        assert checkpoint is not None and checkpoint.recovered_from_sidecar
+        assert checkpoint.meta is not None and checkpoint.meta.agent_profile_history == ([] if cancelled else previous)
+        assert await persistence.save_session("sess-1", checkpoint.state, **kwargs)
+    meta = await persistence.load_session_meta("sess-1")
+    assert meta is not None and meta.agent_profile_history == ([] if cancelled else previous)
 
 
 async def test_save_with_workspace(persistence: SessionPersistence, tmp_path) -> None:

@@ -383,8 +383,10 @@ async def test_loaded_skill_in_switching_shortcut_waits_for_cancel(
         injected = session.seen.of(ev.UserMessage)[-1]
         assert injected.text == body
         assert injected.started_turn is False and injected.injection_id
+        assert bar.locked and bar.value == body and main._state.pending_injection.matches(injected.injection_id)
         answer.release()
         await turn_finished(session)
+        assert not bar.locked and not bar.value
         assert session.model.last_user_text().count(body) == 1
         assert any(
             result.injection_id == injected.injection_id and result.consumed is True

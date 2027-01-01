@@ -28,7 +28,7 @@ from chrys.service.agent_middleware.system_reminder import (
 )
 from chrys.service.context.compaction.spill import CATALOG_RELATIVE_PATH, SpillQuota
 from chrys.service.mutations.workspace_changes import WorkspaceChangeTracker
-from tests.support.reminder_calls import establish_request
+from tests.support.reminder_calls import enrich_call, establish_request
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -466,7 +466,7 @@ async def test_tool_loop_uses_stable_turn_reminders_after_profile_switch(
         runtime=_direct_runtime(tmp_path),
         tool_names=["echo", "compress_context", "load_skill", "read_skill_resource", "run_skill_script"],
     )
-    middleware.sources.profile_switch.set_profile_switch("Code Agent", "Explore Agent")
+    middleware.sources.profile_switch.set_profile_switch("Code", "Code Agent", "Explore Agent")
     middleware.prepare_turn(usage={})
 
     first_reminders: list[str] | None = None
@@ -495,10 +495,31 @@ async def test_tool_loop_uses_stable_turn_reminders_after_profile_switch(
     assert runtime_calls == 1
 
 
+@pytest.mark.parametrize("tools", [["read"], []])
+async def test_retry_updates_recorded_switch_tools_once(tmp_path: Path, tools: list[str]) -> None:
+    opener = _user("review")
+    original = SystemReminderMiddleware(runtime=_direct_runtime(tmp_path), tool_names=["read", "search"])
+    original.sources.profile_switch.set_profile_switch("Code", "Code", "QA")
+    original.prepare_turn()
+    (first,) = await enrich_call(original, [opener])
+    assert "available tools are: read, search." in first.text
+
+    # The switch was delivered before the turn failed. Reopen with a new tool set.
+    for _ in range(2):
+        retry = SystemReminderMiddleware(runtime=_direct_runtime(tmp_path), tool_names=tools)
+        retry.prepare_turn(preserve_turn_reminders=True)
+        (request,) = await enrich_call(retry, [opener])
+        assert request.text.count("[Agent profile switched") == 1
+        assert request.text.count("[Agent tools updated]") == 1
+        current = request.text.split("[Agent tools updated]")[-1]
+        assert "search" not in current
+        assert ("available tools are: read." if tools else "no available tools.") in current
+
+
 async def test_consecutive_switch_llm_sees_merged_reminder(tmp_path: Path):
     """Consecutive switches (A→B→C) should show A→C in the LLM's reminder, not intermediate steps."""
     middleware = SystemReminderMiddleware(runtime=_direct_runtime(tmp_path))
-    middleware.sources.profile_switch.set_profile_switch("Code Agent", "Explore Agent")
+    middleware.sources.profile_switch.set_profile_switch("Code", "Code Agent", "Explore Agent")
     middleware.sources.profile_switch.update_profile_switch_to("Docs Agent")
     middleware.prepare_turn(usage={})
 
@@ -517,7 +538,7 @@ async def test_switch_chat_switch_back_llm_sees_both_reminders(tmp_path: Path):
     """A→B (chat) B→A: LLM should see BOTH switch reminders on the respective turns."""
     middleware = SystemReminderMiddleware(runtime=_direct_runtime(tmp_path))
 
-    middleware.sources.profile_switch.set_profile_switch("Code Agent", "Explore Agent")
+    middleware.sources.profile_switch.set_profile_switch("Code", "Code Agent", "Explore Agent")
     middleware.prepare_turn(usage={})
     user_contents_q2 = await _direct_llm_user_contents(middleware, "q2")
     reminder_q2 = [text for text in user_contents_q2 if "switched" in text.lower()]
@@ -525,7 +546,7 @@ async def test_switch_chat_switch_back_llm_sees_both_reminders(tmp_path: Path):
     assert "Code Agent" in reminder_q2[0]
     assert "Explore Agent" in reminder_q2[0]
 
-    middleware.sources.profile_switch.set_profile_switch("Explore Agent", "Code Agent")
+    middleware.sources.profile_switch.set_profile_switch("Explore", "Explore Agent", "Code Agent")
     middleware.prepare_turn(usage={})
     user_contents_q3 = await _direct_llm_user_contents(middleware, "q3")
     reminder_q3 = [text for text in user_contents_q3 if "switched" in text.lower()]
@@ -696,7 +717,7 @@ class TestStableTurnReminders:
 
     def test_profile_switch_reminder_is_stable_for_turn(self) -> None:
         mw = SystemReminderMiddleware(runtime=MagicMock())
-        mw.sources.profile_switch.set_profile_switch("Code Agent", "Explore Agent")
+        mw.sources.profile_switch.set_profile_switch("Code", "Code Agent", "Explore Agent")
 
         with patch.object(mw.sources.runtime_env, "snapshot", return_value="runtime"):
             mw.prepare_turn()
@@ -715,7 +736,7 @@ class TestStableTurnReminders:
             runtime=MagicMock(),
             tool_names=["search_files", "bash", "search_files"],
         )
-        mw.sources.profile_switch.set_profile_switch("Code Agent", "Explore Agent")
+        mw.sources.profile_switch.set_profile_switch("Code", "Code Agent", "Explore Agent")
 
         with patch.object(mw.sources.runtime_env, "snapshot", return_value="runtime"):
             mw.prepare_turn()
@@ -734,7 +755,7 @@ class TestStableTurnReminders:
 
     def test_prepare_turn_without_process_does_not_lose_profile_switch(self) -> None:
         mw = SystemReminderMiddleware(runtime=MagicMock())
-        mw.sources.profile_switch.set_profile_switch("Code Agent", "Explore Agent")
+        mw.sources.profile_switch.set_profile_switch("Code", "Code Agent", "Explore Agent")
 
         with patch.object(mw.sources.runtime_env, "snapshot", return_value="runtime"):
             mw.prepare_turn()
@@ -749,7 +770,7 @@ class TestStableTurnReminders:
 
     def test_unprepared_fallback_does_not_consume_profile_switch(self) -> None:
         mw = SystemReminderMiddleware(runtime=MagicMock())
-        mw.sources.profile_switch.set_profile_switch("Code Agent", "Explore Agent")
+        mw.sources.profile_switch.set_profile_switch("Code", "Code Agent", "Explore Agent")
 
         with patch.object(mw.sources.runtime_env, "snapshot", return_value="runtime"):
             reminders = mw._build_reminders()
@@ -759,7 +780,7 @@ class TestStableTurnReminders:
 
     async def test_process_marks_cached_switch_consumed(self) -> None:
         mw = SystemReminderMiddleware(runtime=MagicMock())
-        mw.sources.profile_switch.set_profile_switch("Code Agent", "Explore Agent")
+        mw.sources.profile_switch.set_profile_switch("Code", "Code Agent", "Explore Agent")
         with patch.object(mw.sources.runtime_env, "snapshot", return_value="runtime"):
             mw.prepare_turn()
 
@@ -774,7 +795,7 @@ class TestStableTurnReminders:
 
     async def test_process_does_not_clear_newer_pending_profile_switch(self) -> None:
         mw = SystemReminderMiddleware(runtime=MagicMock())
-        mw.sources.profile_switch.set_profile_switch("Code Agent", "Explore Agent")
+        mw.sources.profile_switch.set_profile_switch("Code", "Code Agent", "Explore Agent")
         with patch.object(mw.sources.runtime_env, "snapshot", return_value="runtime"):
             mw.prepare_turn()
         mw.sources.profile_switch.update_profile_switch_to("Plan Agent")
@@ -786,11 +807,13 @@ class TestStableTurnReminders:
         await mw.process(context, _call_next)
 
         assert mw.sources.profile_switch.consumed_switch_to == "Explore Agent"
-        assert mw.sources.profile_switch.snapshot_pending_switch() == {"from": "Code Agent", "to": "Plan Agent"}
+        pending = mw.sources.profile_switch.snapshot_pending_switch()
+        assert pending is not None
+        assert (pending.from_profile, pending.from_label, pending.to_label) == ("Code", "Code Agent", "Plan Agent")
 
     async def test_process_failure_does_not_consume_profile_switch(self) -> None:
         mw = SystemReminderMiddleware(runtime=MagicMock())
-        mw.sources.profile_switch.set_profile_switch("Code Agent", "Explore Agent")
+        mw.sources.profile_switch.set_profile_switch("Code", "Code Agent", "Explore Agent")
         with patch.object(mw.sources.runtime_env, "snapshot", return_value="runtime"):
             mw.prepare_turn()
 

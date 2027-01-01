@@ -779,7 +779,11 @@ class LastWordsState:
             argument = f"{entry.display_argument}" if entry.display_argument else "…"
             body = f"r{entry.round} {entry.sequence:03d} {entry.tool}({argument}) → {entry.outcome}, {size} chars"
         # One line, like the entry it belongs to: the manifest is bounded by lines.
-        excerpt = f"\n    excerpt: {' '.join(entry.excerpt.split())}" if entry.excerpt else ""
+        # Flatten the result, never the spaces inside its saved file name.
+        summary, marker, path = entry.excerpt.rpartition(" [full output: ")
+        if not marker or not path.endswith("]") or "\n" in path or "\r" in path:
+            summary, marker, path = entry.excerpt, "", ""
+        excerpt = f"\n    excerpt: {' '.join(summary.split())}{marker}{path}" if entry.excerpt else ""
         if entry.no_record_reason:
             return f"{body} — (no record: {entry.no_record_reason}){excerpt}"
         filename = Path(entry.relative_path).name

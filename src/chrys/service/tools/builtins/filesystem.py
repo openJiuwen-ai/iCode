@@ -46,6 +46,7 @@ from chrys.service.tools.approval_targets import (
     approved_create_only,
     approved_tmp_file,
     approved_write_path,
+    check_approved_overwrite,
     file_write_target,
 )
 from chrys.service.tools.kinds import KIND_FILESYSTEM_READ, KIND_FILESYSTEM_WRITE, tool
@@ -847,6 +848,7 @@ def _write_file_impl(
             if dry_run:
                 return ""
 
+            check_approved_overwrite(plan.source_bytes)
             # Ensure parent directory exists
             destination = approved_write_path(plan.resolved_path)
             parent = os.path.dirname(destination)

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
@@ -456,6 +457,90 @@ async def test_external_symlink_request_shows_entry_and_referent(tmp_path):
         assert "request approval again" in str(context.result)
         assert entry.is_symlink()
         assert referent.read_text(encoding="utf-8") == "original"
+    finally:
+        await middleware.close()
+        await bus.unsubscribe(ApprovalRequest, respond)
+
+
+@pytest.mark.parametrize("decision", ["reject", "approve", "changed_again"])
+async def test_whole_file_approval_refreshes_a_changed_source(setup, tmp_path, decision):
+    tools, binding, bus, policy = setup
+    context = file_context(tools, "write_file")
+    target = tmp_path / "notes.md"
+    context.arguments["path"] = target.name
+    target.write_text("first", encoding="utf-8")
+    requests = []
+    executed = []
+
+    async def respond(event):
+        requests.append(event)
+        if len(requests) == 1:
+            target.write_text("saved", encoding="utf-8")
+        elif decision == "changed_again":
+            target.write_text("third", encoding="utf-8")
+        await bus.publish(
+            ApprovalResponse(
+                request_id=event.request_id,
+                approved=len(requests) == 1 or decision != "reject",
+                reason="Keep my file" if len(requests) == 2 and decision == "reject" else "",
+                remember_choice="EXACT_SESSION" if len(requests) == 1 else "",
+            )
+        )
+
+    async def execute():
+        executed.append(True)
+        context.result = await context.function.invoke(context=context, skip_parsing=True)
+
+    middleware = ApprovalMiddleware(policy, bus, reuse=binding)
+    await bus.subscribe(ApprovalRequest, respond)
+    try:
+        await middleware.process(context, execute)
+        assert (
+            target.read_text(encoding="utf-8")
+            == {"reject": "saved", "approve": "changed", "changed_again": "third"}[decision]
+        )
+        assert len(requests) == 2 and requests[0].request_id != requests[1].request_id
+        assert requests[1].human_only and requests[1].reuse_offer is None
+        (record,) = middleware.drain_decisions()
+        assert record["request_id"] == requests[1].request_id
+        if decision == "reject":
+            assert record["status"] == "user_rejected" and record["reason"] == "Keep my file"
+            authorization = json.loads(record["authorization"])
+            assert authorization["decision"] == "rejected"
+            assert authorization["proposed_action"]["operation"] == "file.overwrite"
+        elif decision == "changed_again":
+            assert record["status"] == "approval_expired" and "authorization" not in record
+        else:
+            assert record["status"] == "user_approved"
+        assert not binding.service.rules()
+        assert len(executed) == (decision == "approve")
+    finally:
+        await middleware.close()
+        await bus.unsubscribe(ApprovalRequest, respond)
+
+
+@pytest.mark.parametrize("initial", [None, "first"])
+async def test_whole_file_approval_rechecks_content_inside_the_write_lock(setup, tmp_path, initial):
+    tools, binding, bus, policy = setup
+    context = file_context(tools, "write_file")
+    target = tmp_path / "notes.md"
+    context.arguments["path"] = target.name
+    if initial is not None:
+        target.write_text(initial, encoding="utf-8")
+
+    async def respond(event):
+        await bus.publish(ApprovalResponse(request_id=event.request_id, approved=True))
+
+    async def execute():
+        target.write_text("saved", encoding="utf-8")
+        context.result = await context.function.invoke(context=context, skip_parsing=True)
+
+    middleware = ApprovalMiddleware(policy, bus, reuse=binding)
+    await bus.subscribe(ApprovalRequest, respond)
+    try:
+        await middleware.process(context, execute)
+        assert target.read_text(encoding="utf-8") == "saved"
+        assert "changed after approval" in str(context.result)
     finally:
         await middleware.close()
         await bus.unsubscribe(ApprovalRequest, respond)

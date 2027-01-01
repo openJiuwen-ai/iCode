@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 from chrys.foundation.config.settings import resolve_sessions_dir
 from chrys.foundation.i18n import MessageRef, msg
+from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.session_surface import SessionSurface, parse_session_surface
 from chrys.foundation.models.side_questions import SideQuestionEntry
 from chrys.foundation.platform.files import _atomic_write_bytes, open_binary_read_with_retry
@@ -38,6 +39,7 @@ from chrys.foundation.util.session_ids import (
     session_id_key,
 )
 from chrys.kernel import EXCLUDED_KEY
+from chrys.service.session.message_metadata import is_compaction_tool_summary
 from chrys.service.session.side_questions import (
     BTW_FILE_NAME,
     SideQuestionSessionSeed,
@@ -417,11 +419,23 @@ def normalize_transcript_message(message: dict[str, Any]) -> dict[str, Any]:
 def _transcript(state: dict[str, Any], folds: list[FoldItem]) -> SessionTranscript:
     # Excluded messages in active context stay hidden. Each block independently
     # preserves the messages it held at compaction time.
-    messages = [
-        normalize_transcript_message(message)
-        for message in state.get("messages", [])
-        if not message_properties(message).get(EXCLUDED_KEY, False)
-    ]
+    messages = []
+    pending_switch = None
+    switch_key = HistoryMarkerKind.PROFILE_SWITCH_TO_KEY
+    for message in state.get("messages", []):
+        properties = message_properties(message)
+        if properties.get(EXCLUDED_KEY, False):
+            # A bare retry can switch agents after a tool result that compaction hides.
+            pending_switch = properties.get(switch_key) or pending_switch
+            continue
+        entry = normalize_transcript_message(message)
+        if properties.get(switch_key):
+            pending_switch = None
+        elif pending_switch and entry["role"] == "assistant" and not is_compaction_tool_summary(entry):
+            # Carry the label into replay only, leaving the saved message untouched.
+            entry["additional_properties"] = {**properties, switch_key: pending_switch}
+            pending_switch = None
+        messages.append(entry)
     return SessionTranscript(messages, turn_records(state), folds)
 
 

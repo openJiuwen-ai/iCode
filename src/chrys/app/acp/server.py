@@ -391,7 +391,11 @@ class _TurnExecution:
 
 def _turn_failed(turn: _TurnExecution, error: Error) -> RequestError:
     """The error a prompt or retry answers when its turn failed, with the turn's own figures."""
-    return turn_failed(error, {"usage": turn.turn_usage, "sessionUsage": turn.usage_payload, **turn.response_meta()})
+    # An explicit null distinguishes a host rejection from an opaque RPC failure.
+    return turn_failed(
+        error,
+        {"usage": turn.turn_usage, "sessionUsage": turn.usage_payload, "turnId": turn.turn_id, **turn.response_meta()},
+    )
 
 
 def _refusal_meta(turn: _TurnExecution, error: Error) -> dict[str, Any]:
@@ -694,22 +698,21 @@ class ChrysAcpServer:
             if self._manager.get(session.session_id) is not session:
                 raise AcpSessionError(f"ACP session is not active: {session.session_id}")
 
-        try:
+        async def finish_load() -> acp_schema.LoadSessionResponse:
+            check_active()
             if not result.reused_existing:
-                check_active()
                 await self._watch_session_titles(session)
                 check_active()
                 await self._watch_approval_mode(session)
                 check_active()
                 await self._watch_nested_wait_cancellations(session)
+            replay_meta: dict[str, Any] = {}
             if self._client is not None:
                 for warning in warnings:
                     check_active()
                     await self._send_warning(session.session_id, warning)
                 check_active()
-                # Each replay owns a distinct mapping. Keep current targets usable until it succeeds.
-                previous_answers = session.answer_message_ids.copy()
-                session.answer_message_ids = previous_answers
+                previous_answers = session.answer_message_ids
                 await self._send_session_restored(session.session_id)
                 check_active()
                 answer_message_ids = await replay_session_history(
@@ -718,11 +721,11 @@ class ChrysAcpServer:
                     session.session_id,
                     prefer_recovery=result.recovered_from_sidecar,
                     transcript=result.transcript,
+                    replay_meta=replay_meta,
                     tool_kind_resolver=session.host.engine.tool_kind_for_name,
                     check_active=check_active,
                 )
                 check_active()
-                # A newer replay, turn or rollback owns its own retry targets.
                 if session.answer_message_ids is previous_answers:
                     session.answer_message_ids = answer_message_ids
                 await self._send_runtime_update(session.session_id)
@@ -732,11 +735,18 @@ class ChrysAcpServer:
                 await self._send_workspace_commands(session.session_id)
             check_active()
             response = acp_schema.LoadSessionResponse(
+                field_meta=with_chrys_metadata(None, replay_meta) if replay_meta else None,
                 modes=self._session_mode_state(session.session_id),
                 models=self._session_model_state(session.session_id),
             )
             self._session_opened(session)
             return response
+
+        try:
+            # Enter before the first await on the published cold host: its
+            # accepted checkpoint must still be current when replay starts.
+            async with session.replaying_history():
+                return await finish_load()
         except BaseException as exc:
             if not result.reused_existing:
                 with contextlib.suppress(Exception):
@@ -1037,7 +1047,7 @@ class ChrysAcpServer:
                     except RetryUnavailable as exc:
                         execution_started = False
                         raise invalid_params(
-                            {"details": f"Session {session_id} has no turn that can be retried."}
+                            {"details": f"Session {session_id} has no turn that can be retried.", "turnId": None}
                         ) from exc
                     except _CancelledBeforeTurn:
                         outcome = Cancelled(reason="Cancelled before the turn started.")

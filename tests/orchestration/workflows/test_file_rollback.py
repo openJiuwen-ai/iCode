@@ -3,6 +3,7 @@
 """Workflow file rollback uses Run IDs and preserves execution history."""
 
 import asyncio
+import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -12,7 +13,7 @@ from uuid import uuid4
 import pytest
 
 from chrys.foundation.events.types import WorkflowRollbackRequest, WorkflowRollbackResult
-from chrys.foundation.platform import script_commands
+from chrys.foundation.platform import get_platform, script_commands
 from chrys.foundation.platform.output_capture import CapturedOutput
 from chrys.service.llm.mock import MockChatClient, MockResponse
 from chrys.service.mutations.coordination import MutationCoordinator
@@ -285,6 +286,143 @@ async def test_preview_saves_only_changed_attribution(
         assert saved is not None and saved.mutations is not None
         restored = MutationTracker.deserialize(saved.mutations, tracker.store)
         assert (restored.log.periods[0].mutations[0].provenance is MutationProvenance.FOREIGN) is reclassify
+    finally:
+        await host.shutdown()
+
+
+async def test_workflow_rollback_skips_replaced_directory_and_restores_unrelated_file(tmp_path: Path) -> None:
+    store = JsonFileStateStore(tmp_path / "sessions")
+    session_id = str(uuid4())
+    tracker = MutationTracker(SnapshotStore(store.session_dir(session_id)))
+    tracker.start_workflow_run("run")
+    parent = tmp_path / "folder"
+    parent.mkdir()
+    nested, sibling = parent / "nested", tmp_path / "sibling"
+    for path in (nested, sibling):
+        row = tracker.record(str(path), MutationOp.CREATE, MutationSource.WRITE_FILE, path.name)
+        assert row is not None
+        path.write_bytes(b"generated")
+        tracker.record_after(row, settled=True)
+    state = WorkflowSessionState.decode(workflow_state(tmp_path, run_count=1, latest_run_id="run"))
+    state.mutations = tracker.serialize()
+    await store.save_workflow_session(session_id, state)
+    parent.rename(tmp_path / "moved")
+    parent.write_bytes(b"editor")
+    host = make_host(tmp_path, project=tmp_path)
+    try:
+        async with capture_event_sequence(host.event_bus, WorkflowRollbackResult) as replies:
+            await host.engine.workflows.on_rollback(
+                WorkflowRollbackRequest(session_id=session_id, run_id="run", request_id="preview")
+            )
+            view = replies[-1]
+            assert not view.error and view.paths == (str(sibling),)
+            assert str(nested) in dict(view.exclusions)
+            await host.engine.workflows.on_rollback(
+                WorkflowRollbackRequest(session_id=session_id, run_id="run", request_id="confirm", token=view.token)
+            )
+            assert replies[-1].applied and replies[-1].changed == 1
+        assert parent.read_bytes() == b"editor" and not sibling.exists()
+        assert (tmp_path / "moved" / "nested").read_bytes() == b"generated"
+    finally:
+        await host.shutdown()
+
+
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize(
+    ("source", "edit"),
+    [
+        ("file", "different"),
+        ("file", "replace"),
+        ("linked", "different"),
+        ("linked", "in_place"),
+        ("linked", "none"),
+        ("shell", "different"),
+        ("shell", "replace"),
+        ("shell", "none"),
+        pytest.param("shell", "chmod", marks=pytest.mark.skipif(get_platform().is_windows, reason="POSIX permissions")),
+    ],
+)
+async def test_confirmed_workflow_preserves_save_during_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool, source: str, edit: str
+) -> None:
+    from chrys.service.mutations.pipeline import finalize_mutation_tracking, prepare_mutation_tracking
+
+    store = JsonFileStateStore(tmp_path / "sessions")
+    session_id = str(uuid4())
+    tracker = MutationTracker(SnapshotStore(store.session_dir(session_id)))
+    tracker.start_workflow_run("run")
+    # Leave just one remaining link for an in-place edit, which affects every name of its inode.
+    paths = [tmp_path / f"{name}.sh" for name in ("ab" if edit == "in_place" else "abc")]
+    for path in paths:
+        if existing:
+            path.write_bytes(b"before")
+        if source == "shell":
+            command = f"printf generated > {path.name}"
+            ctx = await prepare_mutation_tracking(tracker, "bash", {"command": command}, path.name, True, str(tmp_path))
+            path.write_bytes(b"generated")
+            await finalize_mutation_tracking(tracker, ctx, path.name)
+            continue
+        op = MutationOp.MODIFY if existing else MutationOp.CREATE
+        row = tracker.record(str(path), op, MutationSource.WRITE_FILE, path.name)
+        assert row is not None
+        path.write_bytes(b"generated")
+        tracker.record_after(row, settled=True)
+    if source == "linked":
+        # Deduplication before preview. Restoring one name changes the
+        # remaining links' metadata even without an intervening edit.
+        for path in paths[1:]:
+            path.unlink()
+            path.hardlink_to(paths[0])
+    state = WorkflowSessionState.decode(workflow_state(tmp_path, run_count=1, latest_run_id="run"))
+    state.mutations = tracker.serialize()
+    await store.save_workflow_session(session_id, state)
+
+    edited: list[Path] = []
+    restore = SnapshotStore.restore
+
+    def save_after_first_restore(*args, **kwargs):
+        result = restore(*args, **kwargs)
+        if result.changed and not edited and edit != "none":
+            target = next(path for path in paths if str(path) != result.path)
+            if edit == "chmod":
+                target.chmod(0o755)
+            elif edit == "in_place":
+                before = target.stat()
+                target.write_bytes(b"generated")
+                # Force a distinct mtime even on coarse clocks.
+                os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+            else:
+                save = tmp_path / "editor.tmp"
+                save.write_bytes(b"editor" if edit == "different" else b"generated")
+                save.replace(target)
+            edited.append(target)
+        return result
+
+    monkeypatch.setattr(SnapshotStore, "restore", create_autospec(restore, side_effect=save_after_first_restore))
+    host = make_host(tmp_path, project=tmp_path)
+    try:
+        async with capture_event_sequence(host.event_bus, WorkflowRollbackResult) as replies:
+            await host.engine.workflows.on_rollback(
+                WorkflowRollbackRequest(session_id=session_id, run_id="run", request_id="preview")
+            )
+            view = replies[-1]
+            assert set(view.paths) == set(map(str, paths)) and not view.error
+            await host.engine.workflows.on_rollback(
+                WorkflowRollbackRequest(session_id=session_id, run_id="run", request_id="confirm", token=view.token)
+            )
+            result = replies[-1]
+        assert result.applied and result.changed == len(paths) - len(edited)
+        if edit == "none":
+            assert not result.error
+        else:
+            (target,) = edited
+            assert str(target) in result.error
+            assert target.read_bytes() == (b"editor" if edit == "different" else b"generated")
+            if edit == "chmod":
+                assert target.stat().st_mode & 0o100
+        for path in paths:
+            if path not in edited:
+                assert (path.read_bytes() if path.exists() else None) == (b"before" if existing else None)
     finally:
         await host.shutdown()
 

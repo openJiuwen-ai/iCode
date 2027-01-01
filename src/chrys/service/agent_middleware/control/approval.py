@@ -18,6 +18,7 @@ from urllib.parse import quote
 from uuid import uuid4
 from weakref import WeakKeyDictionary
 
+from chrys.foundation import guard
 from chrys.foundation.errors.redaction import contains_credential
 from chrys.foundation.events.types import (
     ApprovalCancelled,
@@ -97,7 +98,7 @@ from chrys.service.approval.safety_classifier import (
     target_may_access_sensitive_data,
 )
 from chrys.service.sandbox import tool_calls
-from chrys.service.tools.approval_targets import ApprovedTargets, approved_targets
+from chrys.service.tools.approval_targets import ApprovedTargets, FileWriteTarget, OverwriteSource, approved_targets
 from chrys.service.tools.builtins.filesystem import (
     EditFilePlan,
     FilesystemTools,
@@ -429,6 +430,21 @@ def _temporary_file_review(tmp: SessionTmpFile, name: str, args: dict[str, Any])
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _OverwriteRefresh:
+    targets: ApprovedTargets
+    decision: dict[str, str]
+
+
+async def _overwrite_source(target: FileWriteTarget) -> OverwriteSource | None:
+    """Use the preview's file scope, without retaining the source bytes across an approval wait."""
+    scope = guard.current().approval_preview_context()
+    try:
+        return await run_abandonable("icode-overwrite-source", lambda: scope.run(OverwriteSource.capture, target))
+    except OSError:
+        return None
+
+
 class ApprovalMiddleware(FunctionMiddleware):
     """Gates tool execution with user approval inside the Chrys tool loop.
 
@@ -685,10 +701,15 @@ class ApprovalMiddleware(FunctionMiddleware):
         token = current_approval_evidence.set(evidence)
         guard_token = self._guard_validity.set(validity)
         mode_token = self._guard_mode.set(mode)
+
+        async def proceed() -> None:
+            refresh = await self._process_with_evidence(context, call_next, evidence, pass_binding, mode)
+            if refresh is not None:
+                # One fresh human decision, after the stale attempt and its subscriptions have closed.
+                await self._process_with_evidence(context, call_next, evidence, pass_binding, mode, refresh=refresh)
+
         try:
-            await self._guard_calls.run(
-                context, lambda: self._process_with_evidence(context, call_next, evidence, pass_binding, mode)
-            )
+            await self._guard_calls.run(context, proceed)
         finally:
             self._guard_mode.reset(mode_token)
             self._guard_validity.reset(guard_token)
@@ -825,7 +846,10 @@ class ApprovalMiddleware(FunctionMiddleware):
         evidence: ApprovalEvidence,
         pass_binding: PassExecutionBinding | None,
         mode: ApprovalMode,
-    ) -> None:
+        *,
+        refresh: _OverwriteRefresh | None = None,
+    ) -> _OverwriteRefresh | None:
+        """Return the original targets only when a changed overwrite needs a second preview."""
         publisher = self._publisher
         validity = pass_binding.validity if pass_binding is not None else ALWAYS_VALID
         validity.require_valid()
@@ -863,11 +887,11 @@ class ApprovalMiddleware(FunctionMiddleware):
                     "Error: Only the subagent prompt may be edited. Provide a nonblank task.",
                     source="approval_invalidated",
                 )
-                return
+                return None
             if delegation.target is None:
                 # Controls and unresolved targets cannot start an invocation.
                 await call_next()
-                return
+                return None
         fs_writer = FilesystemTools.writer_of(context.function) if tool_kind == KIND_FILESYSTEM_WRITE else None
         file_targets: ApprovedTargets | None = None
         external_write = False
@@ -888,13 +912,18 @@ class ApprovalMiddleware(FunctionMiddleware):
                     if tool_name == "delete_session_tmp"
                     else tool_error("write_target_unresolved", f"could not resolve the file write target — {exc}")
                 )
-                return
+                return None
             validity.require_valid()
             sensitive_filesystem_write |= any(
                 target_may_access_sensitive_data(target.path)
                 or (target.referent is not None and target_may_access_sensitive_data(target.referent))
                 for target in file_targets.files or ()
             )
+
+        if refresh is not None and (file_targets is None or file_targets.files != refresh.targets.files):
+            context.result = tool_error("write_target_changed", "the write path changed; request approval again.")
+            return None
+        human_only = external_write or refresh is not None
 
         if tool_kind == KIND_FILESYSTEM_READ and mode != ApprovalMode.BYPASS:
             reader = FilesystemTools.reader_of(context.function)
@@ -912,7 +941,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                 except (OSError, ValueError) as exc:
                     validity.require_valid()
                     context.result = tool_error("read_failed", str(exc))
-                    return
+                    return None
                 validity.require_valid()
                 sensitive_filesystem_read |= tmp_review is not None
 
@@ -930,7 +959,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                 self._decisions.append(decision)
                 with approved_targets(file_targets):
                     await call_next()
-                return
+                return None
 
         from chrys.foundation.tool_call_context import get_tool_context
 
@@ -1019,12 +1048,12 @@ class ApprovalMiddleware(FunctionMiddleware):
             and shell_review is None
             and not sensitive_filesystem_read
             and not sensitive_filesystem_write
-            and not external_write
+            and not human_only
         ):
             validity.require_valid()
             with approved_targets(file_targets) if file_targets is not None else contextlib.nullcontext():
                 await call_next()
-            return
+            return None
 
         if prepared_shell is not None:
             validity.require_valid()
@@ -1046,7 +1075,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                             tool_order=tool_order,
                         )
                     )
-            return
+            return None
 
         # Auto-approve safe read-only shell commands (e.g. ls, cat, grep)
         # without showing the approval dialog.
@@ -1067,13 +1096,13 @@ class ApprovalMiddleware(FunctionMiddleware):
                         )
                     )
                     await call_next()
-                    return
+                    return None
 
         # Auto-approve file writes inside workspace git repos.
         if (
             tool_kind == KIND_FILESYSTEM_WRITE
             and tmp_review is None
-            and not external_write
+            and not human_only
             and not sensitive_filesystem_write
             and self._workspace_roots
             and self._allow_git_writes()
@@ -1113,7 +1142,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                 self._decisions.append(decision)
                 with approved_targets(file_targets):
                     await call_next()
-                return
+                return None
 
         # Auto-approve reads of session-owned compaction archives (spilled
         # tool records, superseded LAST_WORDS notes): the agent is reading
@@ -1143,7 +1172,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                     )
                 )
                 await call_next()
-                return
+                return None
 
         # BYPASS — silently auto-approve without ever publishing a request.
         if mode == ApprovalMode.BYPASS:
@@ -1159,7 +1188,7 @@ class ApprovalMiddleware(FunctionMiddleware):
             )
             with approved_targets(file_targets) if file_targets is not None else contextlib.nullcontext():
                 await call_next()
-            return
+            return None
 
         binding = (
             self._reuse
@@ -1169,7 +1198,11 @@ class ApprovalMiddleware(FunctionMiddleware):
         reuse: PreparedReuse | None = None
         if binding is not None:
             validity.require_valid()
-            reusable = shell_review is None and not (sensitive_filesystem_read or sensitive_filesystem_write)
+            reusable = (
+                not human_only
+                and shell_review is None
+                and not (sensitive_filesystem_read or sensitive_filesystem_write)
+            )
             reuse = await asyncio.to_thread(binding.prepare, context, reusable=reusable, targets=file_targets)
             validity.require_valid()
             if reuse.grant_ids or reuse.baseline_ids:
@@ -1191,11 +1224,25 @@ class ApprovalMiddleware(FunctionMiddleware):
                 self._decisions.append(decision)
                 with approved_targets(reuse.targets):
                     await call_next()
-                return
+                return None
 
         # The error of a write that cannot succeed tells what is in the file, so it goes back unasked
         # only where the agent may read that file without asking.
         targets = reuse.targets if reuse is not None else file_targets
+        if (
+            fs_writer is not None
+            and tool_name == "write_file"
+            and parsed_args.get("overwrite")
+            and tmp_review is None
+            and targets is not None
+            and targets.files
+        ):
+            source = await _overwrite_source(targets.files[0])
+            validity.require_valid()
+            if source is None:
+                context.result = tool_error("write_failed", "could not verify the contents for overwrite approval.")
+                return None
+            targets = replace(targets, overwrite_source=source)
         request_args = parsed_args
         file_referent = None
         if file_targets is not None and file_targets.session_tmp is not None:
@@ -1208,7 +1255,7 @@ class ApprovalMiddleware(FunctionMiddleware):
         writer = None
         if (
             tmp_review is None
-            and not external_write
+            and not human_only
             and not sensitive_filesystem_write
             and self._tool_kinds.get("read_file") == KIND_FILESYSTEM_READ
             and not self._policy.should_require_approval("read_file", KIND_FILESYSTEM_READ)
@@ -1235,7 +1282,13 @@ class ApprovalMiddleware(FunctionMiddleware):
         # Keep this dict in _decisions and mutate it after the approval
         # response so list order stays tied to invocation order, not response
         # arrival order.
-        self._decisions.append(decision)
+        if refresh is None:
+            self._decisions.append(decision)
+        else:
+            # Two previews share one tool invocation and one history / learning record.
+            refresh.decision.clear()
+            refresh.decision.update(decision)
+            decision = refresh.decision
 
         attempt = ApprovalAttempt(validity=validity, decision_record=decision)
         if isinstance(context.metadata, dict):
@@ -1273,7 +1326,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                         mode is ApprovalMode.AUTO
                         and self._approval_judge is not None
                         and not dev_sub_agent_review
-                        and not external_write
+                        and not human_only
                     )
                     if judging:
                         # Frontends may synchronously block auto-fulfilment while handling
@@ -1297,7 +1350,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                             tool_kind=tool_kind,
                             args=request_args,
                             file_referent=file_referent,
-                            human_only=external_write,
+                            human_only=human_only,
                             # intent_summary stays empty: the middleware has no real intent
                             # to report, and a fabricated "Execute {tool_name}" placeholder
                             # would win over the informative title fallbacks downstream
@@ -1415,7 +1468,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                 context.result = failure or tool_error(
                     "not_previewed", "the changes could not be previewed, so nothing was written. Try again."
                 )
-                return
+                return None
             if not attempt.decided:
                 raise asyncio.CancelledError("approval attempt was not validly decided")
 
@@ -1428,6 +1481,23 @@ class ApprovalMiddleware(FunctionMiddleware):
             attempt.set_resolution_details(reason=reason, arguments_modified=bool(modified_args))
             if modified_args:
                 decision["arguments_modified"] = "true"
+            if (
+                response.outcome == "user"
+                and response.previewed_overwrite is not None
+                and targets is not None
+                and targets.overwrite_source is not None
+            ):
+                # A save can land between requesting approval and building the local diff.
+                # Pin both the confirmation check and the locked write to what the user saw.
+                source = response.previewed_overwrite
+                targets = replace(targets, overwrite_source=source)
+                if authorization is not None and (action := authorization["proposed_action"]) is not None:
+                    operation = "file.create" if source.digest is None else "file.overwrite"
+                    if action["operation"] != operation:
+                        action = {**action, "operation": operation}
+                        action.pop("baseline_scope", None)
+                        authorization["proposed_action"] = action
+                        decision["baseline_action"] = json.dumps(action)
             if authorization is not None:
                 authorization.update(
                     decision_source=response.outcome,
@@ -1446,6 +1516,21 @@ class ApprovalMiddleware(FunctionMiddleware):
                 decision["authorization"] = json.dumps(authorization)
 
             if approved:
+                if targets is not None and targets.files and targets.overwrite_source is not None:
+                    current = await _overwrite_source(targets.files[0])
+                    validity.require_valid()
+                    if current != targets.overwrite_source:
+                        attempt.finalize_blocked("write_target_changed")
+                        # Keep the stale approval in the trace only. It cannot authorize this content.
+                        decision["status"] = "approval_expired"
+                        decision.pop("authorization", None)
+                        decision.pop("baseline_action", None)
+                        if current is not None and refresh is None and not modified_args and response.outcome == "user":
+                            return _OverwriteRefresh(targets, decision)
+                        context.result = tool_error(
+                            "write_target_changed", "file content changed; request approval again."
+                        )
+                        return None
                 if modified_args:
                     context.arguments = {**parsed_args, **modified_args}
                     if delegation is not None and not delegation.matches(context.arguments):
@@ -1456,7 +1541,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                             "Error: Only the subagent prompt may be edited. Provide a nonblank task.",
                             source="approval_invalidated",
                         )
-                        return
+                        return None
                     if fs_writer is not None and context.arguments.get("path") == request_args.get("path"):
                         context.arguments["path"] = parsed_args.get("path")
                     approved_edit_snapshot = json.dumps(context.arguments, sort_keys=True, default=str)
@@ -1502,7 +1587,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                         context.metadata[_REJECTION_SOURCE_KEY] = "approval_invalidated"
                         context.metadata[_REJECTION_MESSAGE_KEY] = "Tool arguments changed after approval."
                         context.result = "Error: Tool arguments changed after approval; submit a new approval request."
-                        return
+                        return None
                     context.metadata[_APPROVAL_MODIFIED_ARGS_KEY] = final_args
                     if call_id and isinstance(final_args, dict):
                         if publisher is None:
@@ -1532,14 +1617,14 @@ class ApprovalMiddleware(FunctionMiddleware):
                         # already set ``context.result`` and ``_APPROVAL_REJECTED_KEY``;
                         # finalize the trace as approved-but-blocked and skip ``call_next``.
                         attempt.finalize_blocked("post_approval_hook_blocked")
-                        return
+                        return None
                     if fs_writer is not None:
                         if final_args.get("path") != parsed_args.get("path"):
                             context.result = tool_error(
                                 "write_target_changed", "the write path changed; request approval again."
                             )
                             attempt.finalize_blocked("write_target_changed")
-                            return
+                            return None
                     elif binding is not None:
                         # An edit is approved once, for where the edited shell call acts now.
                         targets = await asyncio.to_thread(binding.targets, context)
@@ -1574,7 +1659,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                         )
                         is not None
                     ):
-                        return
+                        return None
                 else:
                     validity.require_valid()
                 with approved_targets(targets):
@@ -1591,7 +1676,7 @@ class ApprovalMiddleware(FunctionMiddleware):
                     context.metadata[_REJECTION_SOURCE_KEY] = "approval_unanswered"
                     context.metadata[_REJECTION_MESSAGE_KEY] = message
                     context.result = f"Error: {message}"
-                    return
+                    return None
                 message = "Tool execution was rejected by user."
                 if reason:
                     message = f"{message} User reason: {reason}"

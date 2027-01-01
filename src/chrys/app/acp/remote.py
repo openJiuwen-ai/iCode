@@ -234,7 +234,9 @@ class RemoteSession:
         self._agent: ClientSideConnection
         self.extensions: SessionExtensions
         self.modes: schema.SessionModeState | None = None
+        self.replay_tail: dict[str, Any] | None = None
         self._run_id: str | None = None
+        self.turn_started = False
         self._state = _ConnectionState()
         self._queue = _RemoteInbox(self._state)
         self.stderr_tail = ""
@@ -296,12 +298,15 @@ class RemoteSession:
                         field_meta={"chrys": {"modeResult": True, "humanOnlyPermission": True}}
                     ),
                 )
+            tail = None
             if self.session_id:
                 if not hello.agent_capabilities or not hello.agent_capabilities.load_session:
                     raise NotImplementedError("The peer does not support session/load.")
                 self._queue.replaying = True
                 loaded = await agent.load_session(session_id=self.session_id, cwd=self.cwd, mcp_servers=[])
                 self.modes = loaded.modes if loaded else None
+                meta = (loaded.field_meta or {}).get("chrys") if loaded else None
+                tail = meta.get("lastTurn") if isinstance(meta, dict) else None
             else:
                 created = await agent.new_session(cwd=self.cwd, mcp_servers=[])
                 self.session_id = created.session_id
@@ -309,6 +314,12 @@ class RemoteSession:
             try:
                 await self.drain()
                 self._queue.replaying = False
+                if (
+                    not self.turn_started
+                    and isinstance(tail, dict)
+                    and same_session_id(tail.get("sessionId"), self.session_id)
+                ):
+                    self.replay_tail = tail
                 self.extensions = SessionExtensions(agent, hello, self.session_id)
                 yield self._state.disconnected
                 if self._state.disconnected.is_set():
@@ -328,23 +339,45 @@ class RemoteSession:
         """Return the stop reason, or None when the host never opened a turn."""
         # ACP reserves single-block workspace commands. Multiple blocks are literal
         # input, and the host discards the empty block before calling the model.
+        self.turn_started = False
         result = await self._agent.prompt(
             session_id=self.session_id,
             prompt=[text_block(text), text_block("")] if parse_workspace_command(text) else [text_block(text)],
         )
-        return self._turn_result(result.stop_reason, result.field_meta)
+        return await self._turn_result(result.stop_reason, result.field_meta)
 
     async def retry(self, text: str | None = None) -> str | None:
+        self.turn_started = False
         result = await self.extensions.retry(text)
-        return self._turn_result(result["stopReason"], result.get("_meta"))
+        return await self._turn_result(result["stopReason"], result.get("_meta"))
 
-    def _turn_result(self, reason: str, metadata: dict[str, Any] | None) -> str | None:
-        # Plain ACP peers can omit turn identity even after execution started.
-        if reason in ("cancelled", "refusal") and self.extensions.turn_started:
-            meta = (metadata or {}).get("chrys")
-            if isinstance(meta, dict) and not meta.get("turnId"):
-                return None
+    async def rejected_before_start(self, error: RequestError) -> bool:
+        return await self._before_start(error.data, rpc_error=True)
+
+    async def _turn_result(self, reason: str, metadata: dict[str, Any] | None) -> str | None:
+        if reason in ("cancelled", "refusal") and await self._before_start((metadata or {}).get("chrys")):
+            return None
         return reason
+
+    async def _before_start(self, meta: object, *, rpc_error: bool = False) -> bool:
+        """A plain ACP peer can omit turn identity even after execution started."""
+        if not self.extensions.turn_started or not isinstance(meta, dict):
+            return False
+        if meta.get("turnId") is not None or meta.get("turnNumber") is not None:
+            return False
+        if "turnId" not in meta:
+            # Older iCode hosts omit a null id. A structured refusal or cancellation
+            # carries session usage. For RPC errors only trust known admission codes.
+            if rpc_error:
+                if meta.get("code") != "working_dir_missing":
+                    return False
+            elif not isinstance(meta.get("sessionUsage"), dict):
+                return False
+        # Read earlier turn notifications first. The connection owner reports any
+        # display failure, but it cannot undo an already confirmed rejection.
+        with suppress(ConnectionError):
+            await self.drain()
+        return not self.turn_started
 
     async def run_workflow(self, workflow_id: str, text: str) -> dict[str, Any]:
         try:
@@ -362,6 +395,12 @@ class RemoteSession:
     async def session_update(self, session_id: str, update: object, **kwargs: Any) -> None:
         # The dedicated process can only create one session. Its startup updates can precede new.
         if not self.session_id or same_session_id(self.session_id, session_id):
+            if not self._queue.replaying and isinstance(
+                update, schema.AgentMessageChunk | schema.AgentThoughtChunk | schema.ToolCallStart
+            ):
+                meta = (update.field_meta or {}).get("chrys")
+                if not isinstance(meta, dict) or meta.get("refusedInput") not in ("prompt", "retry_note"):
+                    self.turn_started = True
             with self._state.rendering():
                 await self.view.update_session(update)
 
@@ -373,6 +412,9 @@ class RemoteSession:
             if method == "chrys/session_restored":
                 # Load accepts UUID aliases, but active sessions use the stored ID.
                 self.session_id = session_id
+        if method == "chrys/turn_started":
+            self.turn_started = True
+            self.replay_tail = None
         if method == "chrys/workflow_event" and params.get("kind") == "accepted":
             self._run_id = params["runId"]
         with self._state.rendering():

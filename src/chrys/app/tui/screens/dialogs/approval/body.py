@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from textual.widget import Widget
 
     from chrys.foundation.i18n import MessageRef
+    from chrys.service.tools.approval_targets import OverwriteSource
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ class ApprovalBody:
     no_preview: str = ""
     """Why there is nothing to show: the kind of error the call would end in right now."""
     modified_args: Callable[[], dict[str, Any] | None] | None = None
+    previewed_overwrite: OverwriteSource | None = field(default=None, repr=False)
 
 
 type ApprovalBodyResult = ApprovalBody | None

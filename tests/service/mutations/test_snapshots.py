@@ -954,12 +954,22 @@ async def test_restrictive_hardlink_restore(
         return probe(path)
 
     selection = {str(x)} if case == "partial" else None
+    confirmed = None
+    if case == "full":
+        from chrys.service.mutations.rollback_preview import FileEvidence
+        from chrys.service.mutations.store import ConfirmedEntry, entry_version
+
+        if workflow:
+            confirmed = {p: ConfirmedEntry(entry_version(p), tracker.store.probe(p)) for p, _ in plan.entries}
+        else:
+            evidence, _ = FileEvidence.capture(tracker, plan)
+            plan = evidence.guard_writes(plan)
     with x.open("rb") as old, monkeypatch.context() as patch:
         if case == "probe_edit":
             patch.setattr(tracker.store, "probe", edit_during_probe)
         patch.setattr(mutation_store, "replace_with_retry", install)
         results = (
-            tracker.restore_files(plan, selection)
+            tracker.restore_files(plan, selection, confirmed_versions=confirmed)
             if workflow
             else tracker.rollback_turns({1}, plan=plan, only_paths=selection)
         )
@@ -1070,6 +1080,367 @@ async def test_rollback_split_hardlinks(tmp_path: Path, commands: tuple[str, ...
     assert not a.samefile(b)
 
 
+@pytest.mark.parametrize("preview", [False, True], ids=["direct", "preview"])
+@pytest.mark.parametrize(
+    "outputs",
+    [(b"same", b"same"), (b"shell",), (b"second",), (b"first", b"second"), (b"shell", b"second"), (b"first", b"shell")],
+)
+def test_mixed_shell_and_file_tool_hardlinks(tmp_path: Path, preview: bool, outputs: tuple[bytes, ...]) -> None:
+    from chrys.service.mutations.rollback_preview import FileEvidence
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(b"original")
+    b.hardlink_to(a)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    tracker.pre_snapshot([str(a), str(b)])
+    a.write_bytes(b"shell")
+    for path in (a, b):
+        tracker.record(str(path), MutationOp.MODIFY, MutationSource.SHELL, "shell")
+    turns = {1}
+    for turn, data in enumerate(outputs, start=2):
+        tracker.start_turn(turn)
+        turns.add(turn)
+        path = a if turn == 2 else b
+        row = tracker.record(str(path), MutationOp.MODIFY, MutationSource.WRITE_FILE, path.name)
+        assert row is not None
+        staged = tmp_path / "staged"
+        staged.write_bytes(data)
+        staged.replace(path)
+        tracker.record_after(row, settled=True)
+    assert not a.samefile(b)
+
+    tracker = MutationTracker.deserialize(json.loads(json.dumps(tracker.serialize())), tracker.store)
+    plan = tracker.get_rollback_plan_for_turns(turns)
+    if preview:
+        evidence, visible = FileEvidence.capture(tracker, tracker.preview_rollback(plan, hide_matched=True))
+        assert visible and visible.paths == {str(a), str(b)}
+    else:
+        evidence = FileEvidence.for_direct_writes(tracker, plan, None)
+    results = tracker.rollback_turns(turns, plan=evidence.guard_writes(plan))
+    assert len(results) == 2 and all(row.changed for row in results)
+    assert a.read_bytes() == b.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["create", "modify"])
+@pytest.mark.parametrize("state", ["absent", "unreadable"])
+def test_direct_rollback_requires_observed_shell_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing: bool, state: str
+) -> None:
+    from chrys.service.mutations.rollback_preview import FileEvidence
+    from chrys.service.mutations.types import ROLLBACK_EDITED_LATER, MutationOp, MutationSource
+
+    path = tmp_path / "note.txt"
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    if existing:
+        path.write_bytes(b"original")
+        tracker.pre_snapshot([str(path)])
+    path.write_bytes(b"shell")
+    op = MutationOp.MODIFY if existing else MutationOp.CREATE
+    tracker.record(str(path), op, MutationSource.SHELL, "shell")
+    plan = tracker.get_rollback_plan()
+    if state == "absent":
+        path.unlink()
+        evidence = FileEvidence.for_direct_writes(tracker, plan, None)
+        path.write_bytes(b"shell")
+    else:
+
+        def deny_read(path: str) -> None:
+            raise PermissionError(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr("chrys.service.mutations.store.entry_version", deny_read)
+            evidence = FileEvidence.for_direct_writes(tracker, plan, None)
+    (result,) = tracker.rollback_turns({1}, plan=evidence.guard_writes(plan))
+    assert not result.ok and result.reason == ROLLBACK_EDITED_LATER.fallback
+    assert path.read_bytes() == b"shell"
+
+
+@pytest.mark.parametrize("change", ["replace", "chmod"])
+@pytest.mark.parametrize("preview", [False, True], ids=["direct", "preview"])
+@pytest.mark.parametrize("operation", ["create", "modify", "fork_shell", "fork_file"])
+def test_rollback_preserves_same_content_edits(tmp_path: Path, change: str, preview: bool, operation: str) -> None:
+    from chrys.service.mutations.coordination import guard_inherited_files
+    from chrys.service.mutations.rollback_preview import FileEvidence
+    from chrys.service.mutations.types import ROLLBACK_EDITED_LATER, MutationOp, MutationSource
+
+    if change == "chmod" and get_platform().is_windows:
+        pytest.skip("requires POSIX executable permissions")
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    path = tmp_path / "run.sh"
+    if operation == "fork_shell":
+        # Shell creates are discovered after execution.
+        path.write_bytes(b"script")
+        row = tracker.record(str(path), MutationOp.CREATE, MutationSource.SHELL, "shell")
+    else:
+        if operation == "modify":
+            path.write_bytes(b"original")
+        op = MutationOp.MODIFY if path.exists() else MutationOp.CREATE
+        row = tracker.record(str(path), op, MutationSource.WRITE_FILE, "write")
+        assert row is not None
+        path.write_bytes(b"script")
+        tracker.record_after(row, settled=True)
+    assert row is not None
+    row.inherited = operation.startswith("fork_")
+    plan = tracker.get_rollback_plan()
+    if preview:
+        plan = guard_inherited_files(tracker, plan, "child")
+        evidence, _ = FileEvidence.capture(tracker, plan)
+    else:
+        evidence = FileEvidence.for_direct_writes(tracker, plan, None)
+        plan = guard_inherited_files(tracker, plan, "child")
+
+    if change == "replace":
+        staged = tmp_path / "save.tmp"
+        staged.write_bytes(path.read_bytes())
+        staged.replace(path)
+    else:
+        path.chmod(0o755)
+    (result,) = tracker.rollback_turns({1}, plan=evidence.guard_writes(plan))
+    assert not result.ok and result.reason == ROLLBACK_EDITED_LATER.fallback
+    assert path.read_bytes() == b"script"
+    if change == "chmod":
+        assert path.stat().st_mode & 0o777 == 0o755
+
+
+@pytest.mark.parametrize("original", ["absent", "text", "symlink"])
+@pytest.mark.parametrize("action", ["direct", "preview", "readable", "directory"])
+def test_rollback_after_shell_replaced_file_with_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original: str, action: str
+) -> None:
+    from chrys.service.mutations.rollback_preview import FileEvidence
+    from chrys.service.mutations.types import MutationOp, MutationSource, SnapshotSkipReason
+    from tests.support.symlinks import symlink_or_skip
+
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    path = tmp_path / "note"
+    if original == "symlink":
+        symlink_or_skip(path, tmp_path / "target")
+    else:
+        path.write_bytes(b"before")
+    if original == "absent":
+        tracker.record(str(path), MutationOp.CREATE, MutationSource.SHELL, "create")
+    tracker.pre_snapshot([str(path)])
+    path.unlink()
+    path.mkdir()
+    tracker.record(str(path), MutationOp.MODIFY, MutationSource.SHELL, "mkdir")
+    if action != "directory":
+        path.rmdir()
+        path.write_bytes(b"user")
+    original_open = Path.open
+    if action in ("direct", "preview"):
+        # Simulate a write-only file even when the test runner can bypass mode bits.
+        def open_file(self, mode="r", *args, **kwargs):
+            if self == path and "r" in mode:
+                raise PermissionError(path)
+            return original_open(self, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", open_file)
+
+    plan = tracker.get_rollback_plan()
+    assert plan.endpoints[str(path)].skip is SnapshotSkipReason.UNREADABLE
+    if action == "directory" and original == "symlink":
+        assert path.is_dir() and not plan.paths
+        return
+    assert plan.paths == {str(path)}
+    if action == "preview":
+        assert not tracker.preview_rollback(plan, hide_matched=True).paths
+    else:
+        evidence = FileEvidence.for_direct_writes(tracker, plan, None)
+        (result,) = tracker.rollback_turns({1}, plan=evidence.guard_writes(plan))
+        assert not result.ok
+        if action == "directory":
+            assert path.is_dir() and "directory" in result.reason
+            return
+    assert not path.is_symlink()
+    with original_open(path, "rb") as stream:
+        assert stream.read() == b"user"
+
+
+def _restore_batch(tracker: MutationTracker, mode: str) -> list[RestoreResult]:
+    from chrys.service.mutations.rollback_preview import FileEvidence
+    from chrys.service.mutations.store import ConfirmedEntry, entry_version
+
+    if mode == "workflow":
+        plan = tracker.get_rollback_plan_for_periods({WorkflowRunScope("run")})
+        confirmed = {p: ConfirmedEntry(entry_version(p), tracker.store.probe(p)) for p, _ in plan.entries}
+        return tracker.restore_files(plan, confirmed_versions=confirmed)
+    plan = tracker.get_rollback_plan()
+    if mode == "direct":
+        evidence = FileEvidence.for_direct_writes(tracker, plan, None)
+    else:
+        evidence, _ = FileEvidence.capture(tracker, plan)
+    return tracker.rollback_turns({1}, plan=evidence.guard_writes(plan))
+
+
+@pytest.mark.skipif(os.link not in os.supports_follow_symlinks, reason="requires hard links to symlinks")
+@pytest.mark.parametrize("mode", ["direct", "preview", "workflow"])
+@pytest.mark.parametrize("dangling", [False, True])
+@pytest.mark.parametrize("replace_one", [False, True])
+def test_rollback_hardlinked_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, dangling: bool, replace_one: bool
+) -> None:
+    from chrys.service.mutations.types import MutationOp, MutationSource
+    from tests.support.symlinks import symlink_or_skip
+
+    store = SnapshotStore(tmp_path / "session")
+    tracker = MutationTracker(store)
+    if mode == "workflow":
+        tracker.start_workflow_run("run")
+    else:
+        tracker.start_turn(1)
+    target = tmp_path / "target"
+    if not dangling:
+        target.write_bytes(b"untouched")
+    paths = [tmp_path / name for name in ("a", "b", "c")]
+    for path in paths:
+        path.write_bytes(path.name.encode())
+        row = tracker.record(str(path), MutationOp.MODIFY, MutationSource.WRITE_FILE, path.name)
+        assert row is not None
+        path.write_bytes(b"output")
+        tracker.record_after(row, settled=True)
+        path.unlink()
+        if path == paths[0]:
+            symlink_or_skip(path, target)
+        else:
+            os.link(paths[0], path, follow_symlinks=False)
+    assert all(p.is_symlink() and p.lstat().st_nlink == 3 for p in paths)
+
+    restore = store.restore
+    replaced = None
+
+    def replace_after_first(snapshot, **kwargs):
+        nonlocal replaced
+        result = restore(snapshot, **kwargs)
+        if replace_one and result.changed and replaced is None:
+            replaced = next(p for p in paths if p.is_symlink())
+            replaced.unlink()
+            symlink_or_skip(replaced, target)
+        return result
+
+    monkeypatch.setattr(store, "restore", replace_after_first)
+    results = _restore_batch(tracker, mode)
+    assert len(results) == 3
+    assert {Path(r.path) for r in results if not r.ok} == ({replaced} if replace_one else set())
+    for path in paths:
+        if path == replaced:
+            assert path.is_symlink() and path.readlink() == target
+        else:
+            assert not path.is_symlink() and path.read_bytes() == path.name.encode()
+    assert not target.exists() if dangling else target.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize("mode", ["direct", "preview", "workflow"])
+@pytest.mark.parametrize("kind", ["binary", "large", "text"])
+@pytest.mark.parametrize("edit", ["none", "replace", "in_place"])
+def test_rollback_deduplicated_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, kind: str, edit: str
+) -> None:
+    from chrys.service.mutations.store import SnapshotPolicy
+    from chrys.service.mutations.types import MutationOp, MutationSource, SnapshotSkipReason
+
+    store = SnapshotStore(tmp_path / "session", policy=SnapshotPolicy(max_file_bytes=128))
+    tracker = MutationTracker(store)
+    if mode == "workflow":
+        tracker.start_workflow_run("run")
+    else:
+        tracker.start_turn(1)
+    paths = [tmp_path / name for name in ("a", "b", "c")]
+    generated = {"binary": b"\x89PNG\r\n\x1a\n" + bytes(80), "large": b"x" * 129, "text": b"text"}[kind]
+    skip = {"binary": SnapshotSkipReason.BINARY, "large": SnapshotSkipReason.TOO_LARGE}.get(kind)
+    for path in paths:
+        existing = path != paths[1]
+        if existing:
+            path.write_bytes(path.name.encode())
+        op = MutationOp.MODIFY if existing else MutationOp.CREATE
+        row = tracker.record(str(path), op, MutationSource.WRITE_FILE, path.name)
+        assert row is not None
+        path.write_bytes(generated)
+        tracker.record_after(row, settled=True)
+        assert row.after_skip == skip
+    for path in paths[1:]:
+        path.unlink()
+        path.hardlink_to(paths[0])
+
+    # A save through either remaining name after the first split changes
+    # both. Keep the original size, type and mtime to require a byte check.
+    saved = generated[:-1] + b"!"
+    restore = store.restore
+    edited: list[Path] = []
+
+    def save_after_first(snapshot, *, content=None, before_write=None, confirmed=None):
+        result = restore(snapshot, content=content, before_write=before_write, confirmed=confirmed)
+        if result.changed and edit != "none" and not edited:
+            remaining = [path for path in paths if path != Path(snapshot.path)]
+            target = remaining[0]
+            if edit == "replace":
+                staged = tmp_path / "editor"
+                staged.write_bytes(saved)
+                staged.replace(target)
+                edited.append(target)
+            else:
+                before = target.stat()
+                target.write_bytes(saved)
+                os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+                edited.extend(remaining)
+        return result
+
+    monkeypatch.setattr(store, "restore", save_after_first)
+    results = _restore_batch(tracker, mode)
+    assert len(edited) == {"none": 0, "replace": 1, "in_place": 2}[edit]
+    assert len(results) == 3 and sum(r.changed for r in results) == 3 - len(edited)
+    for path in paths:
+        if path in edited:
+            assert path.read_bytes() == saved
+        elif path == paths[1]:
+            assert not path.exists()
+        else:
+            assert path.read_bytes() == path.name.encode()
+
+
+@pytest.mark.parametrize("mode", ["direct", "preview", "fork", "editor"])
+def test_parallel_file_tools_restore_each_replaced_hardlink(tmp_path: Path, mode: str) -> None:
+    from chrys.service.mutations.coordination import guard_inherited_files
+    from chrys.service.mutations.rollback_preview import FileEvidence
+    from chrys.service.mutations.types import MutationOp, MutationSource
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.write_bytes(b"original")
+    b.hardlink_to(a)
+    tracker = MutationTracker(SnapshotStore(tmp_path / "session"))
+    tracker.start_turn(1)
+    # Both tools take their pre-images before either publishes its private file.
+    writes = [tracker.record(str(p), MutationOp.MODIFY, MutationSource.WRITE_FILE, p.name) for p in (a, b)]
+    for row, path, data in zip(writes, (a, b), (b"alpha", b"beta"), strict=True):
+        assert row is not None
+        staged = tmp_path / "staged"
+        staged.write_bytes(data)
+        staged.replace(path)
+        tracker.record_after(row, settled=True)
+        row.inherited = mode == "fork"
+    plan = tracker.get_rollback_plan()
+    (_, first), (_, second) = plan.entries
+    assert first.shared_id is not None and first.shared_id == second.shared_id
+    if mode == "direct":
+        evidence = FileEvidence.for_direct_writes(tracker, plan, None)
+    else:
+        plan = guard_inherited_files(tracker, plan, "child")
+        evidence, preview = FileEvidence.capture(tracker, tracker.preview_rollback(plan, hide_matched=True))
+        assert preview and preview.paths == {str(a), str(b)}
+    if mode == "editor":
+        b.write_bytes(b"editor")
+
+    rows = tracker.rollback_turns({1}, plan=evidence.guard_writes(plan))
+    assert {r.path: r.ok for r in rows} == {str(a): True, str(b): mode != "editor"}
+    assert a.read_bytes() == b"original"
+    assert b.read_bytes() == (b"editor" if mode == "editor" else b"original")
+    assert not a.samefile(b)
+
+
 @pytest.mark.skipif(get_platform().is_windows, reason="POSIX shell and permissions")
 async def test_same_bytes_do_not_authorize_an_external_hardlink_split(tmp_path: Path) -> None:
     root = tmp_path / "work"
@@ -1135,17 +1506,17 @@ async def test_copy_unreadable_version(
     blocked = str(source if denied == "source" else target)
     checks = 0
 
-    def lstat(path: str) -> os.stat_result:
+    original_version = tracker_module.entry_version
+
+    def version(path: str) -> tuple[int, ...]:
         nonlocal checks
         if path == blocked:
             checks += 1
             if not late or checks > 1:
                 raise PermissionError("injected permission change")
-        return os.lstat(path)
+        return original_version(path)
 
-    shadow = ModuleType("os")
-    shadow.__dict__.update(vars(os), lstat=lstat)
-    monkeypatch.setattr(tracker_module, "os", shadow)
+    monkeypatch.setattr(tracker_module, "entry_version", version)
     (result,) = tracker.rollback_turns({1}, plan=plan)
     assert checks == (2 if late else 1)
     assert result.outcome is RestoreOutcome.FAILED

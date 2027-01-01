@@ -33,6 +33,7 @@ from chrys.kernel.context_delivery import STATE_KEY, ContextDelivery
 from chrys.kernel.observation import current_observer, deliver_accepted
 from chrys.service.extension_context import DynamicContext
 from chrys.service.extension_runtime import current_extension_scope
+from chrys.service.session.runtime_metadata import UNSENT_SUBAGENT_STATUSES_KEY
 from chrys.service.tools.background import TaskScope, current_scope
 
 from .attempts import AgentRunKwargs, AttemptRunner, AttemptTaskHandle
@@ -395,6 +396,9 @@ class KernelConversation:
         self.invalidate_continuation()
         if request.intent is RunIntent.FRESH:
             self.session.clear_response_continuation()
+            self.history_state.pop(UNSENT_SUBAGENT_STATUSES_KEY, None)
+        # The same failed turn can resume on a rebuilt agent or a reopened session.
+        self.session.unsent_subagent_statuses = self.history_state.setdefault(UNSENT_SUBAGENT_STATUSES_KEY, {})
         invocation_id = request.origin.invocation_id
         ordinal = self._ordinals.get(invocation_id, 0) + 1
         self._ordinals[invocation_id] = ordinal

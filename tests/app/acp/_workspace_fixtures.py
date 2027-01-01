@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from functools import partial
 from pathlib import Path
 from unittest.mock import create_autospec
@@ -52,3 +54,55 @@ def connected_acp(workspace_acp):
     client = _FakeClient()
     server.on_connect(client)
     return server, client
+
+
+@pytest.fixture
+async def acp_wire(workspace_acp, monkeypatch):
+    async with _acp_connection(workspace_acp, monkeypatch) as connection:
+        yield connection
+
+
+@asynccontextmanager
+async def _acp_connection(workspace_acp, monkeypatch):
+    """Run the production ACP transport over a local stream pair."""
+    import asyncio
+    import socket
+
+    from chrys.app.cli import acp as acp_cli
+    from tests.support.async_tasks import running_task
+
+    agent_socket, client_socket = socket.socketpair()
+    agent_input, agent_output = await asyncio.open_connection(sock=agent_socket)
+    client_input, client_output = await asyncio.open_connection(sock=client_socket)
+
+    async def streams(**kwargs):
+        return agent_input, agent_output
+
+    monkeypatch.setattr(acp_cli, "stdio_streams", streams)
+    server = ChrysAcpServer(workspace_acp, initial_vision=False)
+    next_id = 0
+
+    async def request(method, **params):
+        nonlocal next_id
+        next_id += 1
+        frame = {"jsonrpc": "2.0", "id": next_id, "method": method, "params": params}
+        client_output.write(json.dumps(frame).encode() + b"\n")
+        await client_output.drain()
+        notices = []
+        async with asyncio.timeout(10):
+            while line := await client_input.readline():
+                message = json.loads(line)
+                if message.get("id") == next_id:
+                    return message, notices
+                notices.append(message)
+        pytest.fail(f"ACP stream closed before answering {method}")
+
+    try:
+        async with running_task(acp_cli._serve_agent(server)):
+            initialized, _ = await request("initialize", protocolVersion=1)
+            assert "result" in initialized
+            yield server, request
+    finally:
+        for writer in (client_output, agent_output):
+            writer.close()
+        await asyncio.gather(client_output.wait_closed(), agent_output.wait_closed())

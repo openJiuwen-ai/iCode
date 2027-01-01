@@ -113,7 +113,7 @@ from chrys.service.workflows.store import WorkflowStorageFailed
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from chrys.foundation.models.invocations import ContentStatus
+    from chrys.foundation.models.invocations import ContentStatus, UnsentSubagentReports
     from chrys.kernel import ChatResponse, Content
     from chrys.orchestration.workflows.agent_archive import AgentNodeArchive
     from chrys.orchestration.workflows.loop_session import LoopActivationCheckpoint, LoopNodeSession, StagedLoopCommit
@@ -141,6 +141,7 @@ class AgentAttemptResult:
     kind: AttemptKind
     text: str = ""
     failure: FailureReport | None = None
+    unsent_subagent_reports: UnsentSubagentReports | None = None
 
 
 class WorkflowAgentShell:
@@ -885,10 +886,12 @@ class WorkflowAgentShell:
         if isinstance(outcome, Ok):
             self._ticket = None
             self._invalidate_service_session_if_prefix_rewritten()
+            unsent = None
             if isinstance(outcome.backend_payload, AgentResponse):
                 # The node's value is the final segment, as a subagent's result is; what the agent wrote
                 # between tool calls is already in the transcript.
                 segment = FinalSegment.of(outcome.backend_payload)
+                unsent = outcome.backend_payload.unsent_subagent_reports
                 value, transcript = segment.result, segment.transcript
             else:
                 # An ACP result is left alone, since the profile's result mode already chose its extent.
@@ -900,11 +903,12 @@ class WorkflowAgentShell:
                     origin=self.origin,
                     agent_name=self._display_name,
                     text=transcript,
+                    unsent_subagent_reports=unsent,
                     is_final=True,
                     session_id=self._session_id,
                 )
             )
-            return AgentAttemptResult("completed", text=value)
+            return AgentAttemptResult("completed", text=value, unsent_subagent_reports=unsent)
         if isinstance(outcome, Failed):
             self._ticket = outcome.continuation
             self._resume = isinstance(self._parts, KernelNodeParts)
@@ -1156,13 +1160,19 @@ class WorkflowAgentShell:
 
     def _on_side_call_usage(self, usage_details: Mapping[str, Any], *, source_kind: str = "last_words") -> None:
         """Charge side-call spend (last-words summary or context recall) without replacing context window."""
+        # Providers such as Anthropic report only the components. Use the
+        # same total for the live event and the node's archived usage.
+        total = int(usage_details.get("total_token_count") or 0)
+        if not total:
+            total = int(usage_details.get("input_token_count") or 0) + int(usage_details.get("output_token_count") or 0)
+            usage_details = dict(usage_details, total_token_count=total)
         self._resources.usage_publisher.accumulate_side_call_usage(
             usage_details,
             agent_profile=self._binding.agent.name,
             usage_source_id=f"{self._invocation_id}:{source_kind}",
             max_context_tokens=self._binding.model.max_context_tokens if self._binding.model is not None else None,
         )
-        self._usage_total += int(usage_details.get("total_token_count") or 0)
+        self._usage_total += total
         if isinstance(self._parts, KernelNodeParts):
             self._parts.events.record_usage(self._stats.total_tokens, self._usage_total)
 

@@ -170,6 +170,8 @@ def _write_result(result: HeadlessRunResult, *, as_json: bool, duration: float) 
             "result": result.text,
             "duration": round(duration, 3),
         }
+        if result.unsent_subagent_reports is not None:
+            payload["unsent_subagent_reports"] = dataclasses.asdict(result.unsent_subagent_reports)
         headless.write_json(payload)
         return
     # Redirected output is data for another program and stays byte-for-byte.

@@ -285,6 +285,9 @@ class ApprovalDialog(
         self._caller_name = caller_name
         self._judging = judging
         self._approval_body = approval_body
+        self._preview_blocks_approval = bool(
+            approval_body and any(isinstance(widget, ApprovalDiffPreview) for widget in approval_body.widgets)
+        )
         body_detail = approval_body.detail if approval_body is not None else None
         # Bridged (ACP) requests publish tool_kind="" and carry the chrys
         # kind in presentation_kind — fall back so e.g. a remote
@@ -392,6 +395,7 @@ class ApprovalDialog(
                     yield _ApprovalButton(
                         Text(render_str(localizer, _APPROVE.bind())),
                         id="approval-yes",
+                        disabled=self._preview_blocks_approval,
                         variant="success",
                         flat=True,
                     )
@@ -553,8 +557,16 @@ class ApprovalDialog(
     def _notify_ready(self) -> None:
         if not self.is_mounted or self._dismissed or self.app.screen is not self:
             return
-        if any(not preview.is_ready for preview in self.query(ApprovalDiffPreview)):
+        previews = self.query(ApprovalDiffPreview)
+        if any(not preview.is_ready for preview in previews):
             return
+        # Called after paint. Preparing an error message also signals Ready,
+        # but it must never enable approval of an unseen change.
+        if self._preview_blocks_approval and not any(preview.preparation_failed for preview in previews):
+            self._preview_blocks_approval = False
+            self._refresh_approve_disabled(self.query_one("#approval-reason", _ApprovalReasonTextArea).text)
+            if self.focused is None:
+                self.query_one("#approval-yes", Button).focus()
         callbacks, self._ready_callbacks = self._ready_callbacks, []
         for callback in callbacks:
             callback()
@@ -669,7 +681,7 @@ class ApprovalDialog(
 
     def _refresh_approve_disabled(self, raw_reason: str) -> None:
         approve = self.query_one("#approval-yes", Button)
-        should_disable = bool(raw_reason)
+        should_disable = self._preview_blocks_approval or bool(raw_reason)
         approve_had_focus = approve.has_focus
         approve.disabled = should_disable
         if should_disable and approve_had_focus:

@@ -31,7 +31,7 @@ import uuid
 from dataclasses import dataclass, replace
 from enum import Enum, auto
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, NamedTuple
 
 from chrys.foundation import guard
 from chrys.foundation.platform import get_platform
@@ -42,6 +42,7 @@ from chrys.foundation.platform.files import (
     publish_file_no_replace,
     replace_with_retry,
     secure_open_owner_only_binary,
+    secure_open_regular_binary,
     validate_link_free_parent,
 )
 from chrys.foundation.text.encoding import EncodingDetector
@@ -51,7 +52,13 @@ from chrys.service.mutations.path_identity import (
     restore_parent_unchanged,
     with_recreated,
 )
-from chrys.service.mutations.types import FileSnapshot, RestoreOutcome, RestoreResult, SnapshotSkipReason
+from chrys.service.mutations.types import (
+    ROLLBACK_EDITED_LATER,
+    FileSnapshot,
+    RestoreOutcome,
+    RestoreResult,
+    SnapshotSkipReason,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -208,6 +215,80 @@ def _revision(entry: os.stat_result) -> tuple[int, ...]:
     return entry.st_mode, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns
 
 
+class EntryVersion(NamedTuple):
+    """In-memory file identity and metadata, including the current link count."""
+
+    device: int
+    inode: int
+    mode: int
+    links: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+
+
+def entry_version(path: str) -> EntryVersion | tuple[()]:
+    """Bind a pending write to its directory entry. Only confirmed absence has an empty version."""
+    try:
+        entry = os.lstat(path)
+    except FileNotFoundError:
+        return ()
+    return EntryVersion(
+        entry.st_dev,
+        entry.st_ino,
+        entry.st_mode,
+        entry.st_nlink,
+        entry.st_size,
+        entry.st_mtime_ns,
+        entry.st_ctime_ns,
+    )
+
+
+@dataclass
+class SharedOutput:
+    """Track successful splits of one inode during this rollback."""
+
+    version: EntryVersion
+    removed: int = 0
+    digest: bytes | None = None
+
+    def matches_version(self, current: tuple[int, ...]) -> bool:
+        # Allow a reduced link count only after we split this inode. An
+        # editor can also replace a different name during the same batch.
+        if not isinstance(current, EntryVersion):
+            return False
+        expected = self.version
+        if self.removed:
+            if current.links > expected.links - self.removed:
+                return False
+            expected = expected._replace(links=current.links, ctime_ns=current.ctime_ns)
+        return current == expected
+
+    def matches(self, path: str, current: tuple[int, ...]) -> bool:
+        # For withheld outputs no snapshot digest is available. A same-size
+        # edit can preserve mtime, so compare the bytes within this batch.
+        if not isinstance(current, EntryVersion) or not self.matches_version(current):
+            return False
+        try:
+            with secure_open_regular_binary(Path(path)) as stream:
+                digest = hashlib.sha256()
+                remaining = current.size
+                while remaining:
+                    block = stream.read(min(remaining, 256 * 1024))
+                    if not block:
+                        return False
+                    digest.update(block)
+                    remaining -= len(block)
+            if entry_version(path) != current:
+                return False
+        except OSError:
+            return False
+        if self.digest is None:
+            self.digest = digest.digest()
+            return True
+        return self.digest == digest.digest()
+
+
 class SwapCleanup(Enum):
     COPIES_REMAIN = auto()
     METADATA_ONLY = auto()
@@ -222,6 +303,14 @@ class FileProbe:
     content_hash: str | None = None
     skip_reason: SnapshotSkipReason | None = None
     is_symlink: bool = False
+
+
+@dataclass(frozen=True)
+class ConfirmedEntry:
+    """The directory entry and bytes accepted for a workflow file restore."""
+
+    version: tuple[int, ...]
+    probe: FileProbe
 
 
 def restored_regular_mode(snapshot: FileSnapshot, current: os.stat_result | None) -> int:
@@ -790,14 +879,19 @@ class SnapshotStore:
         return SwapCleanup.REMOVED
 
     def restore(
-        self, snapshot: FileSnapshot, *, content: bytes | None = None, before_write: Callable[[], None] | None = None
+        self,
+        snapshot: FileSnapshot,
+        *,
+        content: bytes | None = None,
+        before_write: Callable[[], None] | None = None,
+        confirmed: ConfirmedEntry | None = None,
     ) -> RestoreResult:
         """Restore a file to its snapshotted pre-turn state.
 
         The caller owns selection and conflict policy. For guarded Shell
         changes it supplies a final version check, run after preparation
-        and before each destructive filesystem operation. Direct callers
-        without a check retain unconditional snapshot restoration.
+        and before each destructive filesystem operation. A confirmed
+        file-tool version adds a check to the ordinary entry safeguards.
 
         Behaviour by snapshot shape:
 
@@ -869,15 +963,16 @@ class SnapshotStore:
                 if not os.path.samestat(in_place, latest) or latest.st_nlink != 1 or latest.st_mode != in_place.st_mode:
                     raise OSError("Rollback path is no longer restorable")
 
+            if confirmed is not None and entry_version(snapshot.path) != confirmed.version:
+                raise OSError(ROLLBACK_EDITED_LATER.fallback)
+
         # -- Delete branch: target state is "file does not exist".
         if not snapshot.existed:
             if before_write is None and not target.is_symlink():
                 if not target.exists():
                     return RestoreResult(snapshot.path, RestoreOutcome.NOOP)
                 if target.is_dir():
-                    return RestoreResult(
-                        snapshot.path, RestoreOutcome.FAILED, "refusing to remove directory at path (expected file)"
-                    )
+                    return RestoreResult.directory_conflict(snapshot)
             try:
                 check_write()
                 target.unlink()
@@ -912,9 +1007,7 @@ class SnapshotStore:
                 except OSError:
                     pass
             elif target.is_dir():
-                reason = "refusing to overwrite directory at path (expected symlink)"
-                logger.warning("Rollback: %s for %s", reason, snapshot.path)
-                return RestoreResult(path=snapshot.path, outcome=RestoreOutcome.FAILED, reason=reason)
+                return RestoreResult.directory_conflict(snapshot)
             if recorded_kind is None:
                 # Kind unprovable at record time: infer from whatever the
                 # target text resolves to now (POSIX ignores it anyway).
@@ -941,8 +1034,7 @@ class SnapshotStore:
             except FileNotFoundError:
                 current = None
             if current is not None and stat.S_ISDIR(current.st_mode):
-                reason = "refusing to overwrite directory at path (expected file)"
-                return RestoreResult(path=snapshot.path, outcome=RestoreOutcome.FAILED, reason=reason)
+                return RestoreResult.directory_conflict(snapshot)
             if current is not None and stat.S_ISLNK(current.st_mode):
                 # Stage beside a link so a failed final check leaves it intact.
                 _replace_private(
@@ -1042,7 +1134,7 @@ class SnapshotStore:
             logger.debug("Blob content withheld for %s (%s, %d bytes)", norm, skip.value, len(data))
             return BlobSaveResult(content_hash=None, skip_reason=skip, revision=_revision(entry))
         h = self._save_content(data, note_created)
-        return BlobSaveResult(content_hash=h)
+        return BlobSaveResult(content_hash=h, revision=_revision(entry))
 
     def save_data_as_blob(
         self,

@@ -167,7 +167,7 @@ def normalized_spelling(root: str) -> str:
     return root
 
 
-def _same_missing_entry(left: str, right: str) -> bool:
+def _same_missing_entry(left: str, right: str, *, protect_missing: bool) -> bool:
     """Compare the entire missing suffix, including deleted directories."""
     parent = _existing_ancestor(os.path.dirname(left))
     other_parent = _existing_ancestor(os.path.dirname(right))
@@ -175,17 +175,23 @@ def _same_missing_entry(left: str, right: str) -> bool:
         return False
     a = left[len(parent) :].lstrip(os.sep)
     b = right[len(other_parent) :].lstrip(os.sep)
-    return same_missing_name(parent, a, b)
+    return same_missing_name(parent, a, b, protect_missing=protect_missing)
 
 
-def same_missing_name(parent: str, a: str, b: str) -> bool:
+def same_missing_name(parent: str, a: str, b: str, *, protect_missing: bool = False) -> bool:
     """Compare absent names using their existing ancestor's filesystem rules."""
     normalizes = not (a.isascii() and b.isascii()) and directory_normalizes_unicode(parent)
     if normalizes:
         a, b = unicodedata.normalize("NFD", a), unicodedata.normalize("NFD", b)
     if a == b:
         return True
-    if len(a) != len(b) or not directory_ignores_case(parent):
+    if not directory_ignores_case(parent):
+        return False
+    # APFS can fold one character into several (ß / ss). NTFS can
+    # distinguish these names as well as composed and decomposed forms.
+    if protect_missing and normalizes and spelling_key(a) == spelling_key(b):
+        return True
+    if len(a) != len(b):
         return False
 
     def simple_fold(char: str) -> str:
@@ -199,8 +205,11 @@ def same_missing_name(parent: str, a: str, b: str) -> bool:
     return all(x == y or simple_fold(x) == simple_fold(y) for x, y in zip(a, b, strict=True))
 
 
-def same_directory_entry(left: str, right: str) -> bool:
-    """Verify a spelling collision without following the final symlink or merging hard links."""
+def same_directory_entry(left: str, right: str, *, protect_missing: bool = False) -> bool:
+    """Verify a spelling collision without following the final symlink or merging hard links.
+
+    Use protect_missing only to withhold a restore, never to select its source.
+    """
     parent, name = os.path.split(left)
     other_parent, other_name = os.path.split(right)
     if spelling_key(name) != spelling_key(other_name):
@@ -213,7 +222,7 @@ def same_directory_entry(left: str, right: str) -> bool:
             try:
                 os.lstat(right)
             except FileNotFoundError:
-                return _same_missing_entry(left, right)
+                return _same_missing_entry(left, right, protect_missing=protect_missing)
             return False
         if parent != other_parent and not os.path.samefile(parent, other_parent):
             return False

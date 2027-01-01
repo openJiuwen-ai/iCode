@@ -13,6 +13,8 @@ When the agent is idle, run one of these commands depending on whether you want 
 
 Leaving a session—via these commands or by switching sessions—stops its background shell commands. See [Commands that keep running in the background](../configuration/tools.md#commands-that-keep-running-in-the-background).
 
+To try a different approach from the same point in the conversation, enter `/fork`. Both sessions share the same project files, so edits in either session affect both.
+
 ## Change the session title
 
 Update the current session title in any of these ways:
@@ -41,15 +43,16 @@ Manually stopped tasks show no mark, and starting a new task clears any previous
 
 When a task is stopped or fails, any partial reply stays visible. Click **Continue** or **Retry** on the status card to pick up after the last completed tool call. To add a note, type it in the input field and click **Continue**/**Retry** there (or press **Enter** for a plain-text note).
 
-When you revert several turns, iCode groups different spellings of the same file when it can verify they refer to one directory entry. The preview shows the last edit and reverting restores the version from before the first selected turn.
+## Undo turns and file changes
 
-If you discard only the conversation and then revert files from an earlier turn, iCode reminds the agent which changes remain on disk at the next request. The reminder survives a session restart. If you revert several turns including the one that received the reminder, iCode reminds the agent again about files that still differ.
+Enter `/rollback` and select the first turn to undo. Once you confirm, iCode removes that turn and all later turns.
 
-If you approve an edit and reject the next edit to the same file, you can discard the rejected turn and still undo the approved edit. iCode protects changes you made to the file in the meantime.
+**Files available for restore are selected by default. Restoring them can overwrite your later edits.** Review the diff and uncheck any files you want to keep.
 
-A Shell command or skill script that is cancelled or denied before it runs cannot change which file version a later edit restores when the turn is reverted, even if you edit the file outside iCode during approval.
+- **Keep your files as they are.** Clear the checkbox at the bottom, if shown, then click **Discard chat only**. You won’t be able to restore files from those turns later.
+- **Restore files too.** Click **Discard & restore** to return the checked files to their state before the selected turn.
 
-If you press Stop after a shell command or skill script has already finished running, iCode still finishes recording the file changes it detected from that command before ending the turn, so you can still discard turns and restore files.
+If a file changes after you preview it, reopen `/rollback` to review the latest changes. [Learn how to find backups](../../reference/tui-slash-commands.md#before-restoring-files).
 
 ## Add guidance while the agent runs
 
@@ -59,7 +62,7 @@ While the agent is running, type a message and press **Enter** (or click **Send*
 - **Send Now** (or pressing **Enter** again): Interrupts the current generation or running tool and continues with your message.
 - **Ctrl+B**: Interrupts the current task at any time, even with a queued message.
 
-The input clears once the message reaches the model, after which it cannot be retracted.
+You can queue skill commands too. If the task ends before a queued message is sent, the draft stays in the input field so you can edit or resend it. Once the model receives the message, you can no longer take it back.
 
 If you retry while a stopped turn is finishing, the retry waits for cleanup. Stop again to withdraw the queued retry. A file operation already writing to disk can finish before cancellation is confirmed. If an edit reports that the file changed, read the latest version before retrying.
 
@@ -121,6 +124,8 @@ The session JSON viewer opens files up to 16 MiB. Larger sessions can still be s
 
 The agent can save verification scripts and intermediate results in the `tmp/` folder inside your session directory. These files are still available when you resume the session. Project rollback leaves them unchanged and `/fork` skips them. **Before deleting the session, copy any files you want to keep to your project or another folder.**
 
+When you use `/fork`, iCode copies saved tool output into the new session. Before deleting the original session, check that you can open the outputs you need in the fork.
+
 ## Migrate session storage
 
 Changing **Session storage root** takes effect after a restart and does not move existing sessions automatically. Finish any active task and close other iCode instances before migrating:
@@ -140,11 +145,13 @@ Changing **Session storage root** takes effect after a restart and does not move
 4. After resolving any issues, close the dialog and click **Migrate sessions** again until all desired sessions are copied.
 5. Restart iCode and press **F1** to confirm your sessions appear and open properly.
 
-Migration leaves the original data intact. Once verified, you can quit iCode and archive or delete the old `sessions` directory to free space.
+Migration leaves the original folder in place. Keep it there if you still use links in older sessions to open full tool output.
 
 ## Check token usage and speed
 
 While the agent streams a reply, the status bar displays an estimated output speed (for example, `92 tok/s`).
+
+Usage totals include tokens spent looking up earlier messages.
 
 Run `/usage` to view totals across all sessions (switch tabs by clicking or pressing **Tab**; press **Esc** to close; reopen `/usage` to refresh):
 
