@@ -21,6 +21,7 @@ from chrys.service.mutations.diff_entries import (
     entry_has_visible_change,
     filter_diff_load_result,
     read_diff_content,
+    resolve_diff_entry,
 )
 from chrys.service.mutations.diff_entries import (
     merge_mutation_source as _merge_source,
@@ -130,24 +131,13 @@ class DiffSnapshots:
 
     _directory: Path | None
 
+    async def load(self, entry: DiffFileEntry) -> DiffFileEntry:
+        return await asyncio.to_thread(self.resolve, entry)
+
     def resolve(self, entry: DiffFileEntry) -> DiffFileEntry:
         from chrys.service.mutations.store import SnapshotStore
 
-        if entry.content_omitted or entry.is_binary or not (entry.before_hash or entry.after_hash):
-            return entry
-        if self._directory is None:
-            return replace(entry, content_omitted=CONTENT_OMITTED_BACKUP_REMOVED)
-        content = read_diff_content(SnapshotStore(self._directory), entry.before_hash, entry.after_hash)
-        if not content.available:
-            return replace(entry, content_omitted=CONTENT_OMITTED_BACKUP_REMOVED)
-        return replace(
-            entry,
-            before_text=content.before_text if entry.before_hash else entry.before_text,
-            after_text=content.after_text if entry.after_hash else entry.after_text,
-            before_available=content.before_available,
-            is_binary=content.is_binary,
-            encoding=content.encoding,
-        )
+        return resolve_diff_entry(entry, SnapshotStore(self._directory) if self._directory else None)
 
 
 class SessionDiff:
@@ -172,9 +162,9 @@ class SessionDiff:
         )
 
     async def load_current(
-        self, request: DiffRequest, *, persisted: DiffLoadResult | None = None, include_content: bool = True
+        self, request: DiffRequest, *, persisted: DiffLoadResult | None = None, include_content: bool = False
     ) -> CurrentDiffLoad:
-        """Recheck a racing final save, never waiting for a replacement turn."""
+        """Load the change list, resolving snapshots only when requested."""
         if persisted is None:
             await self.refresh()
         engine, task = self._engine, request._task
@@ -212,6 +202,7 @@ class SessionDiff:
             saved,
             request._scope,
             request.session_id,
+            include_content=include_content,
         )
         return CurrentDiffLoad(persisted, merged)
 
@@ -242,22 +233,25 @@ class SessionDiff:
                 logger.debug("Pre-diff attribution refresh failed", exc_info=True)
 
     async def entries(
-        self, *, path: str | None = None, turn: int | None = None, max_bytes: int | None = None
+        self,
+        *,
+        path: str | None = None,
+        turn: int | None = None,
+        max_bytes: int | None = None,
+        include_content: bool = True,
     ) -> list[DiffFileEntry]:
         """Capture the session here. Read the locked summary and its snapshots off the event loop."""
         await self.refresh()
         if self._engine is None or (tracker := self._engine.mutation_tracker) is None:
             return []
-        cwd = self._engine.workspace_primary_cwd if path is not None else ""
-        return await asyncio.to_thread(_read_entries, tracker, turn, path, cwd, max_bytes)
+        cwd = self._engine.workspace_primary_cwd if path is not None or not include_content else ""
+        return await asyncio.to_thread(_read_entries, tracker, turn, path, cwd, max_bytes, include_content)
 
     def load(self, session_id: str, cwd: str, *, include_content: bool = True) -> DiffLoadResult:
         """Load persisted entries; async callers run this method in a thread."""
 
         if session_id and self._store:
-            if include_content:
-                return load_diff_entries_by_period(self._store, session_id, cwd)
-            return load_diff_entries_by_period(self._store, session_id, cwd, include_content=False)
+            return load_diff_entries_by_period(self._store, session_id, cwd, include_content=include_content)
         return DiffLoadResult.empty()
 
     def merge_live(
@@ -269,6 +263,8 @@ class SessionDiff:
         persistence_finalized: bool,
         live_scope: MutationScope | None = None,
         session_id: str = "",
+        *,
+        include_content: bool = True,
     ) -> DiffLoadResult:
         """Merge a request-time live snapshot without duplicating a finalized turn."""
         from chrys.service.mutations.store import SnapshotStore
@@ -276,64 +272,43 @@ class SessionDiff:
 
         diff_data = filter_diff_load_result(diff_data)
 
-        periods_data = dict(diff_data.per_period_entries)
-        scopes = dict(diff_data.scopes)
-        live_turn_id: int | None = None
-        all_entries = list(diff_data.all_entries)
         live_files = build_live_diff_entries(live_mutations, cwd)
         if not live_files:
             return diff_data
-        needs_store = any(entry.content_omitted == CONTENT_OMITTED_BACKUP_REMOVED for entry in all_entries) or any(
-            entry.content_omitted == CONTENT_OMITTED_BACKUP_REMOVED for entry in live_files
-        )
-        state_store = self._store
-        blob_store = (
-            SnapshotStore(state_store.session_dir(session_id))
-            if needs_store and session_id and isinstance(state_store, StateStore)
-            else None
-        )
 
-        if live_tracker_turn_count is not None:
-            if diff_data.total_periods > live_tracker_turn_count:
-                # Persistence has advanced beyond the captured live turn, so
-                # finalization definitely won the race and its rows are newer.
+        live_turn_id = live_tracker_turn_count
+        if live_turn_id is None:
+            if _latest_persisted_turn_matches_live(diff_data.per_period_entries, live_files):
                 return diff_data
-
-            live_turn_id = live_tracker_turn_count
-            if diff_data.total_periods == live_tracker_turn_count:
-                if persistence_finalized:
-                    # Finalization does not increment the tracker count. Disk
-                    # rows become authoritative only after the exact captured
-                    # run task has completed its save and after-turn hooks.
-                    return diff_data
-                # Persistence may still contain a coordination checkpoint.
-                # Overlay the request-time snapshot while retaining
-                # persisted-only paths from that turn.
-                periods_data[live_turn_id] = _overlay_live_turn_entries(periods_data.get(live_turn_id, []), live_files)
-            else:
-                # The tracker count proves persistence ends at an earlier
-                # turn. Always add the captured turn, even if it happens to be
-                # content-identical to the preceding turn (a valid redo).
-                periods_data[live_turn_id] = live_files
-            all_entries = merge_live_entries_into_all(
-                all_entries,
-                live_files,
-                live_mutations=live_mutations,
-                store=blob_store,
-                entries_filtered=True,
-            )
-        elif not _latest_persisted_turn_matches_live(periods_data, live_files):
             live_turn_id = diff_data.total_periods + 1
+        elif diff_data.total_periods > live_turn_id or (
+            diff_data.total_periods == live_turn_id and persistence_finalized
+        ):
+            # Finalization does not increment the count. At equality only a confirmed save wins.
+            return diff_data
+
+        periods_data = dict(diff_data.per_period_entries)
+        if live_turn_id == diff_data.total_periods:
+            # A coordination checkpoint may include persisted-only paths.
+            periods_data[live_turn_id] = _overlay_live_turn_entries(periods_data.get(live_turn_id, []), live_files)
+        else:
+            # A new turn can repeat the preceding change verbatim.
             periods_data[live_turn_id] = live_files
-            all_entries = merge_live_entries_into_all(
-                all_entries,
-                live_files,
-                live_mutations=live_mutations,
-                store=blob_store,
-                entries_filtered=True,
-            )
-        if live_turn_id is not None and live_scope is not None:
+        scopes = dict(diff_data.scopes)
+        if live_scope is not None:
             scopes[live_turn_id] = live_scope
+
+        blob_store = None
+        if include_content and session_id and isinstance(self._store, StateStore):
+            blob_store = SnapshotStore(self._store.session_dir(session_id))
+        all_entries = merge_live_entries_into_all(
+            diff_data.all_entries,
+            live_files,
+            live_mutations=live_mutations,
+            store=blob_store,
+            entries_filtered=True,
+            include_content=include_content,
+        )
         return DiffLoadResult(
             all_entries=all_entries,
             per_period_entries=periods_data,
@@ -380,11 +355,8 @@ def _diff_entry_state_key(entry: DiffFileEntry) -> tuple[object, ...]:
         entry.path,
         entry.operation,
         entry.old_path,
-        entry.before_text,
-        entry.after_text,
+        entry.endpoint_key,
         entry.bytes_changed,
-        entry.before_hash,
-        entry.after_hash,
         entry.content_omitted,
     )
 
@@ -399,7 +371,7 @@ def visible_summary(
 
 
 def _read_entries(
-    tracker: MutationTracker, turn: int | None, path: str | None, cwd: str, max_bytes: int | None
+    tracker: MutationTracker, turn: int | None, path: str | None, cwd: str, max_bytes: int | None, include_content: bool
 ) -> list[DiffFileEntry]:
     summary = tracker.get_turn_file_summary(turn) if turn is not None else tracker.get_session_file_summary()
     store = tracker.store
@@ -414,14 +386,16 @@ def _read_entries(
                 path = entry_display_path(path)
         rows = [(path, summary[path])] if path in summary else []
     visible = visible_summary(rows, MutationPathClassifier())
-    if max_bytes is not None:
+    if include_content and max_bytes is not None:
         # Reject the whole request before decoding any blob. The transport checks the final encoded frame.
         for _, diff in visible:
             max_bytes -= sum(store.blob_size(key) for key in (diff.before, diff.after) if key)
             if max_bytes < 0:
                 raise ValueError("Diff exceeds the output limit. Request one path at a time.")
     return [
-        _entry(store, path, diff, cwd, net_operation(diff), None, "", 0.0, include_content=True, standalone=True)
+        _entry(
+            store, path, diff, cwd, net_operation(diff), None, "", 0.0, include_content=include_content, standalone=True
+        )
         for path, diff in visible
     ]
 
@@ -456,7 +430,7 @@ def _entry(
     content = (
         read_diff_content(store, diff.before, diff.after)
         if include_content
-        else DiffContent(available=False, before_available=False)
+        else DiffContent(available=False, before_available=False, after_available=False)
     )
     if include_content and not content.available and not content_omitted and op is not MutationOp.MOVE:
         content_omitted = CONTENT_OMITTED_BACKUP_REMOVED
@@ -484,6 +458,7 @@ def _entry(
         source=source,
         content_omitted=content_omitted,
         before_available=content.before_available,
+        after_available=content.after_available,
         contested=diff.contested,
         inferred=diff.inferred,
         last_changed_at=changed_at,

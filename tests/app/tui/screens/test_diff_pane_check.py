@@ -32,6 +32,7 @@ from chrys.app.tui.screens.diff.screen import (
     DiffPeriodPane,
     DiffScreen,
     _checkbox_text,
+    _should_show_all_tab,
     _text_eol_label,
 )
 from chrys.app.tui.widgets import ChrysLoadingIndicator
@@ -958,3 +959,139 @@ async def test_narrow_diff_footer_leaves_a_cell_before_back() -> None:
         line = pilot.app.screen._compositor.render_strips()[-1].text
         back = line.index("esc Back")
         assert line[back - 1] == " ", line
+
+
+async def test_lazy_diff_shows_tree_first_and_loads_only_selected_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.service.mutations.diff import DiffSnapshots
+    from tests.app.tui.util.test_diff_content import snapshot_entry
+
+    directory = tmp_path / "session"
+    store = SnapshotStore(directory)
+    rows = [snapshot_entry(store, tmp_path / f"{name}.py", name, name + "!") for name in "abc"]
+    reads = []
+    read = SnapshotStore.read_blob
+
+    def count(self, digest):
+        reads.append(digest)
+        return read(self, digest)
+
+    monkeypatch.setattr(SnapshotStore, "read_blob", count)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def load(entry):
+        if entry is rows[0]:
+            started.set()
+            await release.wait()
+        return await DiffSnapshots(directory).load(entry)
+
+    class Viewer(App):
+        def on_mount(self):
+            self.push_screen(DiffScreen({}, all_entries=rows, load_entry=load))
+
+    async with Viewer().run_test() as pilot:
+        screen = pilot.app.screen
+        await wait_for(lambda: screen.is_mounted and screen._content_ready and started.is_set(), pilot=pilot)
+        pane = screen.query_one(DiffPeriodPane)
+        assert pane.query_one(".workspace-tree", Tree).display and not reads
+        await pane._show_file(rows[1])
+        release.set()
+        await wait_for(lambda: pane._active_path == rows[1].path, pilot=pilot)
+        assert reads == [rows[1].before_hash, rows[1].after_hash]
+        assert pane._diff_cache[rows[1].path].code_after == "b!"
+        store.remove_blobs({rows[2].before_hash})
+        await pane._show_file(rows[2])
+        await wait_for(lambda: pane._active_path == rows[2].path, pilot=pilot)
+        assert pane.query_one(".diff-message", Static).display
+        assert "no backup" in pane.query_one(".workspace-tree", Tree).root.children[2].label.plain
+        await pane._show_file(rows[1])
+        assert pane._active_path == rows[1].path and len(reads) == 4
+
+
+@pytest.mark.parametrize("action", ["select", "return", "escape"])
+async def test_lazy_diff_can_interrupt_view_preparation(monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+    from textual.events import Key
+
+    from chrys.app.tui.widgets.diff_view import DiffView
+
+    rows = [_entry(f"/repo/{name}", name) for name in "ab"]
+    started, release = asyncio.Event(), asyncio.Event()
+    original_prepare = DiffView.prepare
+    preparations = []
+
+    async def prepare(view: DiffView) -> None:
+        preparations.append(view.path_before)
+        if view.path_before == rows[0].path:
+            started.set()
+            await release.wait()
+        await original_prepare(view)
+
+    async def load(entry):
+        return entry
+
+    monkeypatch.setattr(DiffView, "prepare", prepare)
+
+    async with App().run_test() as pilot:
+        screen = DiffScreen({}, all_entries=rows, load_entry=load)
+        pilot.app.push_screen(screen)
+        try:
+            await wait_for(lambda: screen.is_mounted and screen._content_ready and started.is_set())
+            pane = screen.query_one(DiffPeriodPane)
+            assert pane.query_one(".diff-message", Static).display
+            if action == "escape":
+                pilot.app.post_message(Key("escape", None))
+                await wait_for(lambda: not screen.is_attached, description="diff screen closed")
+                return
+            tree = pane.query_one(".workspace-tree", Tree)
+            tree.select_node(tree.root.children[1])
+            await wait_for(lambda: pane.is_mounted and pane._active_path == rows[1].path)
+            assert rows[0].path not in pane._diff_cache
+            if action == "return":
+                tree.select_node(tree.root.children[0])
+                await wait_for(lambda: pane.is_mounted and pane._pending is rows[0])
+            release.set()
+            await wait_for(lambda: pane.is_mounted and not pane._preparing)
+            selected = rows[0] if action == "return" else rows[1]
+            assert pane._active_path == selected.path
+            assert preparations == [rows[0].path, rows[1].path]
+        finally:
+            release.set()
+
+
+async def test_lazy_diff_switch_back_during_mount_shows_only_selected_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chrys.app.tui.widgets.diff_view import DiffView
+
+    first, second = (_entry(f"/repo/{name}", name) for name in "ab")
+
+    async def load(entry):
+        return entry
+
+    async with App().run_test() as pilot:
+        screen = DiffScreen({}, all_entries=[first, second], load_entry=load)
+        await pilot.app.push_screen(screen)
+        await wait_for(lambda: screen.is_mounted and screen._content_ready, pilot=pilot)
+        pane = screen.query_one(DiffPeriodPane)
+        await wait_for(lambda: pane._active_path == first.path, pilot=pilot)
+        tree = pane.query_one(".workspace-tree", Tree)
+        box = pane.query_one(".diff-content", VerticalGroup)
+        mount = box.mount
+
+        def switch_back(*args, **kwargs):
+            mounted = mount(*args, **kwargs)
+            tree.select_node(tree.root.children[0])
+            return mounted
+
+        monkeypatch.setattr(box, "mount", switch_back)
+        tree.select_node(tree.root.children[1])
+        await wait_for(lambda: second.path in pane._diff_cache and pane._active_path == first.path, pilot=pilot)
+        assert [view.path_after for view in pane.query(DiffView) if view.display] == [first.path]
+
+
+def test_lazy_all_tab_compares_snapshot_endpoints_with_live_text() -> None:
+    from dataclasses import replace
+
+    turn = _entry("/w/file", "file", before_hash="a", after_hash="b")
+    net = replace(turn, before_text="")
+    assert not _should_show_all_tab([net], {1: [turn]})
+    assert _should_show_all_tab([replace(net, before_hash="other")], {1: [turn]})

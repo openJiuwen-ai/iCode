@@ -95,7 +95,7 @@ async def test_tool_refresh_merges_cached_disk_and_hidden_requests_keep_the_rere
     h.visible = True
     h.controller.screen_resumed()
     await h.drain()
-    assert h.loader.load_current.call_args.kwargs == {"persisted": None, "include_content": False}
+    assert h.loader.load_current.call_args.kwargs == {"persisted": None}
 
 
 @pytest.mark.parametrize("reread_again", [False, True])
@@ -105,7 +105,7 @@ async def test_inflight_read_shows_progress_and_only_repeats_a_new_reread(reread
     first = data("first.py")
     calls = 0
 
-    async def load(*, request=None, persisted=None, include_content=True):
+    async def load(*, persisted=None):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -140,7 +140,7 @@ async def test_continuous_tool_results_publish_each_completed_computation_withou
     final_began, release = asyncio.Event(), asyncio.Event()
     calls = 0
 
-    async def load(*, request=None, persisted=None, include_content=True):
+    async def load(*, persisted=None):
         nonlocal calls
         calls += 1
         current = calls
@@ -174,7 +174,7 @@ async def test_session_or_cwd_change_clears_immediately_and_discards_inflight_re
     await h.drain()
     began, release = asyncio.Event(), asyncio.Event()
 
-    async def load(*, request=None, persisted=None, include_content=True):
+    async def load(*, persisted=None):
         began.set()
         await release.wait()
         return CurrentDiffLoad(h.disk, data("new.py"))
@@ -226,7 +226,7 @@ async def test_newer_request_runs_after_the_previous_computation_raises() -> Non
     began, release = asyncio.Event(), asyncio.Event()
     calls = 0
 
-    async def load(*, request=None, persisted=None, include_content=True):
+    async def load(*, persisted=None):
         nonlocal calls
         calls += 1
         if calls == 1:

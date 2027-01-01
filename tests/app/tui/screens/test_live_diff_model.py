@@ -330,6 +330,12 @@ def test_merge_can_recover_an_unloaded_start_endpoint(tmp_path: Path) -> None:
     assert merged.before_available
     assert merged.content_omitted == ""
 
+    from chrys.service.mutations.diff import DiffSnapshots
+
+    [summary] = merge_live_entries_into_all([old], live_entries, live_mutations={old.path: live}, include_content=False)
+    assert summary.before_text == "" and summary.after_text == "final"
+    assert DiffSnapshots(tmp_path).resolve(summary) == merged
+
 
 def test_merge_live_mutation_preserves_create_and_delete_across_text_binary_transitions() -> None:
     created_text = _live("", "0", "create", bytes_changed=True, after_hash="hash-text")

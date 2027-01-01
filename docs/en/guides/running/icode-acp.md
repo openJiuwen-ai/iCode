@@ -35,6 +35,7 @@ to send a literal slash.
 - `/model` switches models for this chat without changing the default. Choose again if the remote host restarts.
 - `/approval` lists modes. `/approval manual` changes this session only.
 - `/retry` resumes the last interrupted or failed chat turn. You can add a text note without image references.
+- `/diff` lists the files changed in this chat. Select a file to load its recorded changes. If the host only supports single files, use `/diff PATH`.
 - `/diff src/main.py` shows one file’s recorded changes in this chat. Use `/diff --turn 2 src/main.py` for a single turn. Enter paths with spaces without quotes. Relative paths refer to the host’s primary workspace folder. For older hosts, use the recorded absolute path. The read-only viewer omits files excluded by the host’s snapshot settings. Press Esc to return.
 - `/workflows` lists workflows. `/workflow ID [input]` runs a built-in or a
   workflow already confirmed on the host.

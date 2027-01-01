@@ -6227,16 +6227,19 @@
       ]
     },
     "chrys.service.mutations.diff": {
+      "DiffSnapshots.load": [
+        ["thread_pool", "await asyncio.to_thread(self.resolve, entry)", "unresolved"]
+      ],
       "SessionDiff.entries": [
         ["wrapper", "await self.refresh()", "unresolved", "chrys.service.mutations.diff.SessionDiff.refresh"],
-        ["thread_pool", "await asyncio.to_thread(_read_entries, tracker, turn, path, cwd, max_bytes)", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(_read_entries, tracker, turn, path, cwd, max_bytes, include_content)", "unresolved"]
       ],
       "SessionDiff.load_current": [
         ["wrapper", "await self.refresh()", "unresolved", "chrys.service.mutations.diff.SessionDiff.refresh"],
         ["awaitable", "await read()", "unresolved"],
         ["wrapper", "await _lifecycle_task_completed_successfully(task)", "unresolved", "chrys.service.mutations.diff._lifecycle_task_completed_successfully"],
         ["awaitable", "await read()", "unresolved"],
-        ["thread_pool", "await asyncio.to_thread(self.merge_live, persisted, request.cwd, request._live, request._period, saved, request._scope, request.session_id)", "unresolved"]
+        ["thread_pool", "await asyncio.to_thread(self.merge_live, persisted, request.cwd, request._live, request._period, saved, request._scope, request.session_id, include_content=include_content)", "unresolved"]
       ],
       "SessionDiff.load_current.read": [
         ["thread_pool", "await asyncio.to_thread(self.load, request.session_id, request.cwd, include_content=include_content)", "unresolved"]

@@ -122,6 +122,7 @@ class _DiffView:
         session_id: str,
         all_entries: list[object],
         load_data: Callable[[], Awaitable[DiffLoadResult]] | None = None,
+        load_entry: Callable[[DiffFileEntry], Awaitable[DiffFileEntry]] | None = None,
         focus: DiffFocus | None = None,
         draft: DiffDraft | None = None,
         comments: list[DiffComment] | None = None,
@@ -283,6 +284,29 @@ def test_invalid_file_diff_does_not_request_the_whole_session(argument) -> None:
     assert prepare_file_diff(argument, read) is None
 
 
+async def test_full_diff_skips_refresh_when_session_changed_before_mount(monkeypatch) -> None:
+    from chrys.sdk import SessionDiff
+
+    async def refresh(self):
+        pytest.fail("An old viewer must not refresh the new session")
+
+    monkeypatch.setattr(SessionDiff, "refresh", refresh)
+    view = _DiffView()
+    generation = 1
+    controller = DiffController(
+        services=MainScreenServices(bus=EventBus()),
+        live_diff=LiveDiffTracker(),
+        view=view,
+        workspace_cwd=lambda: "/repo",
+        run_generation=lambda: 0,
+        session_generation=lambda: generation,
+    )
+    controller.show_diff()
+    generation += 1
+    assert view.load_data is not None
+    assert await view.load_data() == DiffLoadResult.empty()
+
+
 async def test_single_file_diff_ignores_a_result_from_a_previous_session(monkeypatch) -> None:
     from chrys.sdk import SessionDiff
 
@@ -316,14 +340,15 @@ def test_show_diff_pushes_first_and_loads_persisted_entries_off_event_loop(monke
     load_thread_ids: list[int] = []
     result = DiffLoadResult(all_entries=[_entry()], per_period_entries={1: [_entry()]}, total_periods=1)
 
-    def fake_load(_state_store: object, _session_id: str, _cwd: str) -> DiffLoadResult:
+    def fake_load(_state_store: object, _session_id: str, _cwd: str, include_content: bool = True) -> DiffLoadResult:
+        assert not include_content
         load_thread_ids.append(threading.get_ident())
         return result
 
     monkeypatch.setattr(diff_package, "load_diff_entries_by_period", fake_load)
     view = _DiffView()
     controller = DiffController(
-        services=MainScreenServices(bus=EventBus(), state_store=object()),
+        services=MainScreenServices(bus=EventBus(), state_store=SimpleNamespace(session_dir=Path)),
         live_diff=LiveDiffTracker(),
         view=view,
         workspace_cwd=lambda: "/repo",
@@ -351,7 +376,7 @@ def test_deferred_diff_keeps_request_time_live_turn_when_agent_finishes(monkeypa
     load_started = threading.Event()
     release_load = threading.Event()
 
-    def fake_load(_state_store: object, _session_id: str, _cwd: str) -> DiffLoadResult:
+    def fake_load(_state_store: object, _session_id: str, _cwd: str, include_content: bool = True) -> DiffLoadResult:
         load_started.set()
         assert release_load.wait(timeout=2)
         return DiffLoadResult(all_entries=[], per_period_entries={}, total_periods=1)
@@ -375,7 +400,11 @@ def test_deferred_diff_keeps_request_time_live_turn_when_agent_finishes(monkeypa
     )
     view = _DiffView()
     controller = DiffController(
-        services=MainScreenServices(bus=EventBus(), state_store=object(), engine_provider=lambda: engine),
+        services=MainScreenServices(
+            bus=EventBus(),
+            state_store=SimpleNamespace(session_dir=Path),
+            engine_provider=lambda: engine,
+        ),
         live_diff=live_diff,
         view=view,
         workspace_cwd=lambda: "/repo",
@@ -407,7 +436,7 @@ def test_deferred_diff_does_not_duplicate_live_turn_already_persisted(monkeypatc
         per_period_entries={2: [persisted_entry]},
         total_periods=2,
     )
-    monkeypatch.setattr(diff_package, "load_diff_entries_by_period", lambda *_args: persisted)
+    monkeypatch.setattr(diff_package, "load_diff_entries_by_period", lambda *_args, **_kwargs: persisted)
     live_diff = LiveDiffTracker(
         owner=LiveDiffOwner(session_id="session-1", session_generation=1, run_generation=1),
         file_mutations={
@@ -426,7 +455,11 @@ def test_deferred_diff_does_not_duplicate_live_turn_already_persisted(monkeypatc
     )
     view = _DiffView()
     controller = DiffController(
-        services=MainScreenServices(bus=EventBus(), state_store=object(), engine_provider=lambda: engine),
+        services=MainScreenServices(
+            bus=EventBus(),
+            state_store=SimpleNamespace(session_dir=Path),
+            engine_provider=lambda: engine,
+        ),
         live_diff=live_diff,
         view=view,
         workspace_cwd=lambda: "/repo",
@@ -458,7 +491,7 @@ async def test_equal_turn_count_waits_for_captured_lifecycle_then_reloads_final_
     ]
     load_calls = 0
 
-    def fake_load(_state_store: object, _session_id: str, _cwd: str) -> DiffLoadResult:
+    def fake_load(_state_store: object, _session_id: str, _cwd: str, include_content: bool = True) -> DiffLoadResult:
         nonlocal load_calls
         load_calls += 1
         if load_calls == 1:
@@ -497,7 +530,11 @@ async def test_equal_turn_count_waits_for_captured_lifecycle_then_reloads_final_
     )
     view = _DiffView()
     controller = DiffController(
-        services=MainScreenServices(bus=EventBus(), state_store=object(), engine_provider=lambda: engine),
+        services=MainScreenServices(
+            bus=EventBus(),
+            state_store=SimpleNamespace(session_dir=Path),
+            engine_provider=lambda: engine,
+        ),
         live_diff=live_diff,
         view=view,
         workspace_cwd=lambda: "/repo",
@@ -540,7 +577,7 @@ def test_live_mutations_are_not_overlaid_across_session_or_rollback_boundaries(
 
     new_entry = _entry(path="/repo/new.py", rel_path="new.py", after_text="new\n")
     persisted = DiffLoadResult(all_entries=[new_entry], per_period_entries={1: [new_entry]}, total_periods=1)
-    monkeypatch.setattr(diff_package, "load_diff_entries_by_period", lambda *_args: persisted)
+    monkeypatch.setattr(diff_package, "load_diff_entries_by_period", lambda *_args, **_kwargs: persisted)
     live_diff = LiveDiffTracker(
         owner=LiveDiffOwner(
             session_id=owner_session_id,
@@ -558,7 +595,7 @@ def test_live_mutations_are_not_overlaid_across_session_or_rollback_boundaries(
     )
     view = _DiffView()
     controller = DiffController(
-        services=MainScreenServices(bus=EventBus(), state_store=object()),
+        services=MainScreenServices(bus=EventBus(), state_store=SimpleNamespace(session_dir=Path)),
         live_diff=live_diff,
         view=view,
         workspace_cwd=lambda: "/repo",
@@ -586,7 +623,7 @@ async def test_completed_lifecycle_without_successful_save_keeps_live_snapshot(m
     )
     load_calls = 0
 
-    def fake_load(*_args: object) -> DiffLoadResult:
+    def fake_load(*_args: object, include_content: bool = True) -> DiffLoadResult:
         nonlocal load_calls
         load_calls += 1
         return persisted
@@ -614,7 +651,11 @@ async def test_completed_lifecycle_without_successful_save_keeps_live_snapshot(m
     )
     view = _DiffView()
     controller = DiffController(
-        services=MainScreenServices(bus=EventBus(), state_store=object(), engine_provider=lambda: engine),
+        services=MainScreenServices(
+            bus=EventBus(),
+            state_store=SimpleNamespace(session_dir=Path),
+            engine_provider=lambda: engine,
+        ),
         live_diff=live_diff,
         view=view,
         workspace_cwd=lambda: "/repo",
@@ -647,7 +688,7 @@ async def test_successful_save_remains_authoritative_when_after_hook_fails(monke
     ]
     load_calls = 0
 
-    def fake_load(*_args: object) -> DiffLoadResult:
+    def fake_load(*_args: object, include_content: bool = True) -> DiffLoadResult:
         nonlocal load_calls
         result = persisted[min(load_calls, 1)]
         load_calls += 1
@@ -678,7 +719,11 @@ async def test_successful_save_remains_authoritative_when_after_hook_fails(monke
     )
     view = _DiffView()
     controller = DiffController(
-        services=MainScreenServices(bus=EventBus(), state_store=object(), engine_provider=lambda: engine),
+        services=MainScreenServices(
+            bus=EventBus(),
+            state_store=SimpleNamespace(session_dir=Path),
+            engine_provider=lambda: engine,
+        ),
         live_diff=live_diff,
         view=view,
         workspace_cwd=lambda: "/repo",
@@ -1018,7 +1063,7 @@ def test_action_show_diff_opens_when_only_all_entries_survive(monkeypatch) -> No
         encoding="utf-8",
     )
 
-    def fake_load_diff_entries_by_period(_state_store, _session_id, cwd):
+    def fake_load_diff_entries_by_period(_state_store, _session_id, cwd, include_content: bool = True):
         seen_cwds.append(cwd)
         return DiffLoadResult(all_entries=[entry], per_period_entries={}, total_periods=1)
 
@@ -1031,7 +1076,7 @@ def test_action_show_diff_opens_when_only_all_entries_survive(monkeypatch) -> No
         notify=lambda *args, **kwargs: notifications.append((args, kwargs)),
     )
 
-    _show_diff_for_test_screen(screen, state_store=object(), file_mutations={})
+    _show_diff_for_test_screen(screen, state_store=SimpleNamespace(session_dir=Path), file_mutations={})
 
     assert notifications == []
     assert len(pushed) == 1
@@ -1100,7 +1145,7 @@ def test_action_show_diff_drops_all_entry_when_live_change_restores_original_byt
         after_hash="hash-B",
     )
 
-    def fake_load_diff_entries_by_period(_state_store, _session_id, _cwd):
+    def fake_load_diff_entries_by_period(_state_store, _session_id, _cwd, include_content: bool = True):
         return DiffLoadResult(all_entries=[persisted], per_period_entries={1: [persisted]}, total_periods=1)
 
     monkeypatch.setattr(diff_pkg, "load_diff_entries_by_period", fake_load_diff_entries_by_period)
@@ -1121,7 +1166,7 @@ def test_action_show_diff_drops_all_entry_when_live_change_restores_original_byt
         ),
     }
 
-    _show_diff_for_test_screen(screen, state_store=object(), file_mutations=file_mutations)
+    _show_diff_for_test_screen(screen, state_store=SimpleNamespace(session_dir=Path), file_mutations=file_mutations)
 
     assert len(pushed) == 1
     assert isinstance(pushed[0], DiffScreen)
@@ -1213,6 +1258,7 @@ async def test_already_saved_turn_reads_once_and_cached_refresh_stays_in_memory(
     try:
         assert (await controller.load_current()).merged == disk
         assert read.call_count == 1
+        assert read.call_args.kwargs["include_content"] is False
     finally:
         finish_hook.set()
         await lifecycle

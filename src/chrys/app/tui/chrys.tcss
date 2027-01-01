@@ -135,24 +135,6 @@ Button.-style-flat.-error {
     }
 }
 
-#app-header {
-    dock: top;
-    width: 100%;
-    height: 1;
-    background: $panel;
-    color: $foreground;
-    layers: base overlay;
-}
-
-#header-title {
-    layer: base;
-    width: 100%;
-    height: 1;
-    content-align: center middle;
-    text-wrap: nowrap;
-    text-overflow: ellipsis;
-}
-
 #mode-badge {
     layer: overlay;
     dock: left;

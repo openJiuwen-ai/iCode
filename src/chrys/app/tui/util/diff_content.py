@@ -21,13 +21,7 @@ type _CountKey = tuple[DiffSnapshots, str | None, str | None, str, str]
 
 
 def _count_key(entry: DiffFileEntry, snapshots: DiffSnapshots) -> _CountKey:
-    return (
-        snapshots,
-        entry.before_hash,
-        entry.after_hash,
-        entry.before_text if entry.before_hash is None else "",
-        entry.after_text if entry.after_hash is None else "",
-    )
+    return (snapshots, *entry.endpoint_key)
 
 
 def _over_line_limit(text: str) -> bool:

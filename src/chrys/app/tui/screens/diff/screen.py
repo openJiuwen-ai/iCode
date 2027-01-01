@@ -67,7 +67,7 @@ from chrys.app.tui.widgets.diff_view.rows import line_identity
 from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent
 from chrys.app.tui.widgets.text_area import MESSAGE_EDITOR_PASTE_MAX_TOKENS
 from chrys.foundation.i18n import DisplayPath, MessageDef, MessageRef, msg
-from chrys.foundation.i18n.formatting import format_message
+from chrys.foundation.i18n.formatting import format_message, sanitize_legacy_scalar
 from chrys.foundation.models.mutation_scope import MutationScope, WorkflowRunScope
 from chrys.service.mutations.diff_entries import (
     CONTENT_OMITTED_BACKUP_REMOVED,
@@ -79,6 +79,7 @@ from chrys.service.mutations.types import MutationOp, SnapshotSkipReason
 if TYPE_CHECKING:
     from textual.app import ComposeResult
     from textual.widgets._tree import TreeNode
+    from textual.worker import Worker
 
     from chrys.app.tui.widgets.diff_view import DiffView
     from chrys.foundation.text.draft_references import DraftReference
@@ -226,7 +227,7 @@ def _entry_content_subtitle(
         legend.append(marker, style)
         legend.append(f": {render_message(_BADGE_LEGENDS[marker].bind())}")
         parts.append(legend)
-    if entry.content_omitted != CONTENT_OMITTED_BACKUP_REMOVED:
+    if not entry.content_omitted or entry.is_binary:
         if not entry.is_binary:
             parts.append(Text(_text_eol_label(_entry_eol_text(entry), render_message)))
         if entry.encoding:
@@ -326,16 +327,19 @@ class CheckableTree(Tree):
 # ---------------------------------------------------------------------------
 
 
-def _entry_all_tab_key(entry: DiffFileEntry) -> tuple[str, str, MutationOp, str | None, str, str, str]:
-    """Projected entry identity for deciding whether the All tab is redundant."""
-    return (
-        entry.path,
-        entry.rel_path,
-        entry.operation,
-        entry.old_path,
-        entry.before_text,
-        entry.after_text,
-        entry.source,
+def _same_change(a: DiffFileEntry, b: DiffFileEntry) -> bool:
+    """The same endpoints can appear as metadata in All and as live text in a turn."""
+    if (a.path, a.rel_path, a.operation, a.old_path, a.source, a.content_omitted) != (
+        b.path,
+        b.rel_path,
+        b.operation,
+        b.old_path,
+        b.source,
+        b.content_omitted,
+    ):
+        return False
+    return a.endpoint_key == b.endpoint_key or (
+        bool(a.before_text or a.after_text) and (a.before_text, a.after_text) == (b.before_text, b.after_text)
     )
 
 
@@ -345,11 +349,9 @@ def _should_show_all_tab(all_entries: list[DiffFileEntry], periods_data: dict[in
         return False
     if len(periods_data) != 1:
         return True
-    all_keys = [_entry_all_tab_key(entry) for entry in filter_and_dedupe_entries(all_entries)]
-    only_turn_keys = [
-        _entry_all_tab_key(entry) for entry in filter_and_dedupe_entries(next(iter(periods_data.values())))
-    ]
-    return all_keys != only_turn_keys
+    net = filter_and_dedupe_entries(all_entries)
+    turn = filter_and_dedupe_entries(next(iter(periods_data.values())))
+    return len(net) != len(turn) or any(not _same_change(a, b) for a, b in zip(net, turn, strict=True))
 
 
 class DiffPeriodPane(Widget):
@@ -389,6 +391,11 @@ class DiffPeriodPane(Widget):
         self._entries = filter_and_dedupe_entries(entries)
         self._diff_cache: dict[str, DiffView] = {}  # path → DiffView widget
         self._active_path: str | None = None
+        self.load_entry: Callable[[DiffFileEntry], Awaitable[DiffFileEntry]] | None = None
+        self._loaded: dict[str, DiffFileEntry] = {}
+        self._pending: DiffFileEntry | None = None
+        self._reading: Worker[None] | None = None
+        self._preparing: set[str] = set()
         self._blocked_previews: set[str] = set()
         self._hide_previews = False
         self._view_overrides: dict[str, bool] = {}  # path → user-set split mode
@@ -574,7 +581,7 @@ class DiffPeriodPane(Widget):
         absolute path in the external tree (which has no folder nodes)."""
         if is_within_cwd(entry.rel_path):
             return PurePath(entry.rel_path).name
-        return entry.path
+        return sanitize_legacy_scalar(entry.path)
 
     def _leaf_body(self, entry: DiffFileEntry) -> Text:
         """Everything left of the badge column — checkbox, op, name, notes.
@@ -586,6 +593,7 @@ class DiffPeriodPane(Widget):
         checkbox so the checkbox column stays leftmost.  The name is
         never truncated — rows wider than the pane scroll horizontally.
         """
+        entry = self._loaded.get(entry.path, entry)
         operation, note = entry_label_parts(entry, self._render_message)
         parts: list[Text | str] = []
         if self._checkable:
@@ -861,6 +869,64 @@ class DiffPeriodPane(Widget):
         if entry.path == self._active_path:
             return
 
+        if self.load_entry is None:
+            await self._display_entry(entry)
+            return
+        if self._pending is entry:
+            return
+        if self._reading is not None:
+            self._reading.cancel()
+            self._reading = None
+        self._pending = None
+        if entry.path in self._loaded:
+            await self._display_entry(self._loaded[entry.path])
+            return
+
+        self._pending = entry
+        self._active_path = None
+        self._hide_all_diffs()
+        message = self.query_one(".diff-message", Static)
+        message.update(Text("…"))
+        message.display = True
+        box = self.query_one(".diff-content", VerticalGroup)
+        box.border_title = Text(sanitize_legacy_scalar(entry.path))
+        box.border_subtitle = ""
+        if entry.path not in self._preparing:
+            self._reading = self.run_worker(self._read_entry(entry, self.load_entry), group="diff-file")
+
+    async def _read_entry(
+        self, entry: DiffFileEntry, load: Callable[[DiffFileEntry], Awaitable[DiffFileEntry]]
+    ) -> None:
+        try:
+            resolved = await load(entry)
+            if not composed_live(self) or self._pending is not entry:
+                return
+            # Cancelling a worker cannot stop a running highlight thread. Reuse it
+            # if the user comes back to this file before preparation finishes.
+            self._reading = None
+            self._preparing.add(entry.path)
+            try:
+                await self._display_entry(resolved)
+            finally:
+                self._preparing.remove(entry.path)
+        except Exception as exc:
+            self._file_error(entry, exc)
+            return
+        if not composed_live(self) or self._pending is not entry:
+            return
+        self._pending = None
+        self._loaded[entry.path] = resolved
+        if resolved.content_omitted != entry.content_omitted:
+            self._refresh_badge_alignment()
+
+    def _file_error(self, entry: DiffFileEntry, error: Exception) -> None:
+        if composed_live(self) and self._pending is entry:
+            self._pending = None
+            message = self.query_one(".diff-message", Static)
+            message.update(Text(self._render_message(_LOAD_ERROR.bind(error=str(error)))))
+            message.display = True
+
+    async def _display_entry(self, entry: DiffFileEntry) -> None:
         message = self.query_one(".diff-message", Static)
         content_box = self.query_one(".diff-content", VerticalGroup)
 
@@ -926,28 +992,10 @@ class DiffPeriodPane(Widget):
             self._active_path = entry.path
             return
 
-        # Hide message, show diff
-        message.display = False
+        from chrys.app.tui.widgets.diff_view import DiffView
 
-        # Hide current active diff
-        if self._active_path and self._active_path in self._diff_cache:
-            from chrys.app.tui.widgets.diff_view import DiffView
-
-            old_dv = self._diff_cache[self._active_path]
-            if isinstance(old_dv, DiffView):
-                old_dv.display = False
-
-        # Check cache or create new DiffView
-        dv = None
-        if entry.path in self._diff_cache:
-            from chrys.app.tui.widgets.diff_view import DiffView
-
-            dv = self._diff_cache[entry.path]
-            if isinstance(dv, DiffView):
-                dv.display = True
-        else:
-            from chrys.app.tui.widgets.diff_view import DiffView
-
+        dv = self._diff_cache.get(entry.path)
+        if dv is None:
             dv = DiffView(
                 entry.path,
                 entry.path,
@@ -958,8 +1006,9 @@ class DiffPeriodPane(Widget):
             )
             if self.comment_configurer is not None:
                 dv.comments_enabled = True  # So that preparing splits the lines comments look up as well.
+            selection = self._pending
             await dv.prepare()
-            if not composed_live(self):
+            if not composed_live(self) or self._pending is not selection:
                 return
             if self.comment_configurer is not None:
                 self.comment_configurer(dv)
@@ -968,11 +1017,19 @@ class DiffPeriodPane(Widget):
                 additions, removals = dv.counts
                 split = additions > 0 and removals > 0
             dv.split = split
-            await content_box.mount(dv, before=message)
+            # The user can switch files during mount. Register the view once,
+            # but only reveal it if the selection survives the await.
+            dv.display = False
+            mounted = content_box.mount(dv, before=message)
             self._diff_cache[entry.path] = dv
-            if not composed_live(self):
+            await mounted
+            if not composed_live(self) or self._pending is not selection:
                 return
 
+        if self._active_path and self._active_path in self._diff_cache:
+            self._diff_cache[self._active_path].display = False
+        message.display = False
+        dv.display = True
         self._update_content_border(content_box, entry, dv=dv)
         self._active_path = entry.path
 
@@ -994,7 +1051,7 @@ class DiffPeriodPane(Widget):
         elif isinstance(dv, DiffView):
             adds, rems = dv.counts
             title = f"{title} (+{adds}, -{rems})"
-        content_box.border_title = Text(title)
+        content_box.border_title = Text(sanitize_legacy_scalar(title))
         content_box.border_subtitle = _entry_content_subtitle(entry, self._render_message)
 
     def _hide_all_diffs(self) -> None:
@@ -1116,6 +1173,7 @@ class DiffScreen(RightClickScreenCopyMixin, Screen):
         session_id: str = "",
         all_entries: list[DiffFileEntry] | None = None,
         load_data: Callable[[], Awaitable[DiffLoadResult]] | None = None,
+        load_entry: Callable[[DiffFileEntry], Awaitable[DiffFileEntry]] | None = None,
         locale_controller: LocaleController | None = None,
         scopes: dict[int, MutationScope] | None = None,
         focus: DiffFocus | None = None,
@@ -1131,6 +1189,7 @@ class DiffScreen(RightClickScreenCopyMixin, Screen):
         self._session_id = session_id
         self._all_entries = all_entries or []
         self._load_data = load_data
+        self._load_entry = load_entry
         self._locale_controller = locale_controller
         self._change_list_visible = True
         self._content_loading = True
@@ -1231,8 +1290,7 @@ class DiffScreen(RightClickScreenCopyMixin, Screen):
             if not composed_live(self):
                 return
 
-            # Keep the loading state visible until both the change tree and
-            # first DiffView have completed their expensive preparation.
+            # Lazy panes reveal the tree while the selected file is still loading.
             await self._ensure_active_turn_pane_initialized()
             if not composed_live(self):
                 return
@@ -1306,10 +1364,14 @@ class DiffScreen(RightClickScreenCopyMixin, Screen):
         if event.tabbed_content is not self.query_one(TabbedContent):
             return
         pane = event.pane.query_one(DiffPeriodPane)
-        pane.set_change_list_visible(self._change_list_visible)
-        await pane.ensure_initialized()
+        await self._initialize_pane(pane)
         if composed_live(self):
             self._refresh_comments()
+
+    async def _initialize_pane(self, pane: DiffPeriodPane) -> None:
+        pane.load_entry = self._load_entry
+        pane.set_change_list_visible(self._change_list_visible)
+        await pane.ensure_initialized()
 
     async def _ensure_active_turn_pane_initialized(self) -> None:
         """Initialize the active turn pane without touching inactive tabs."""
@@ -1319,8 +1381,7 @@ class DiffScreen(RightClickScreenCopyMixin, Screen):
             return
         active_pane = tc.query_one(f"#{active}", TabPane)
         turn_pane = active_pane.query_one(DiffPeriodPane)
-        turn_pane.set_change_list_visible(self._change_list_visible)
-        await turn_pane.ensure_initialized()
+        await self._initialize_pane(turn_pane)
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """Hide and disable content actions until the prepared view is visible."""

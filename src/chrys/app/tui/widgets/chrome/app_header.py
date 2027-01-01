@@ -86,6 +86,26 @@ class AppHeader(Widget):
     class ModeClicked(Message):
         """Switch between chat and workflow presentation."""
 
+    DEFAULT_CSS = """
+    AppHeader {
+        dock: top;
+        width: 100%;
+        height: 1;
+        background: $panel;
+        color: $foreground;
+        layers: base overlay;
+    }
+
+    AppHeader > #header-title {
+        layer: base;
+        width: 100%;
+        height: 1;
+        content-align: center middle;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    """
+
     ALLOW_SELECT = False
 
     subtitle_parts: reactive[tuple[str, ...]] = reactive(())

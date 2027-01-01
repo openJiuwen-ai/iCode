@@ -307,7 +307,7 @@ async def test_one_unreadable_count_does_not_block_other_rows_and_is_retried_on_
 async def test_hundred_thousand_line_snapshot_does_not_hold_up_a_new_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from chrys.service.mutations import diff as diff_content
+    from chrys.service.mutations import diff_entries as diff_content
     from chrys.service.mutations.store import SnapshotStore
     from tests.app.tui.util.test_diff_content import snapshot_entry
 
@@ -367,7 +367,7 @@ async def test_count_completion_only_repaints_a_populated_main_screen(
     loaded = data("held.py")
     loaded.all_entries[0] = replace(loaded.all_entries[0], before_text="held")
 
-    async def load(self, *, request=None, persisted=None, include_content=True):
+    async def load(self, *, persisted=None):
         return CurrentDiffLoad(loaded, loaded)
 
     loader = create_autospec(DiffController.load_current, side_effect=load)
@@ -454,7 +454,7 @@ def exit_probe() -> None:
             loaded.all_entries[0], before_text="\n".join(lines), after_text="\n".join(swapped)
         )
 
-    async def load(self, *, request=None, persisted=None, include_content=True):
+    async def load(self, *, persisted=None):
         return CurrentDiffLoad(loaded, loaded)
 
     DiffController.load_current = load

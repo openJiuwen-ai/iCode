@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import pytest
 from textual.widgets import Tree
 
 from chrys.app.tui.screens.diff.screen import (
@@ -202,9 +203,10 @@ def test_unlaid_out_tree_falls_back_to_widest_body_column() -> None:
     assert pane._badge_pad[short.path] > pane._badge_pad[long.path] == 1
 
 
-def test_missing_backup_subtitle_does_not_invent_encoding_or_line_endings() -> None:
-    entry = _entry(source="edit_file")
-    entry.content_omitted = "backup_removed"
+@pytest.mark.parametrize("reason", ["backup_removed", "too_large", "binary"])
+def test_omitted_content_subtitle_does_not_invent_encoding_or_line_endings(reason: str) -> None:
+    entry = _entry(source="edit_file", content_omitted=reason)
+    entry.before_text = entry.after_text = ""
     assert _entry_content_subtitle(entry).plain == ""
     entry.contested = True
     assert _entry_content_subtitle(entry).plain == "!: modified internally and externally"

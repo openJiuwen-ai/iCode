@@ -52,11 +52,10 @@ class DiffController:
         self._run_generation = run_generation
         self._session_generation = session_generation
 
-    def show_file_diff(self, argument: str) -> bool:
-        load = prepare_file_diff(argument, self._services.diffs.entries)
-        if load is None:
-            return False
-        session_id = self._view.current_chat_session_id()
+    def _session_loader(
+        self, session_id: str, load: Callable[[], Awaitable[DiffLoadResult]]
+    ) -> Callable[[], Awaitable[DiffLoadResult]]:
+        """Skip a stale screen before refreshing the engine and discard late results."""
         generation = self._session_generation()
 
         def current() -> bool:
@@ -70,8 +69,20 @@ class DiffController:
             result = await load()
             return result if current() else DiffLoadResult.empty()
 
+        return load_data
+
+    def show_file_diff(self, argument: str) -> bool:
+        load = prepare_file_diff(argument, self._services.diffs.entries)
+        if load is None:
+            return False
+        session_id = self._view.current_chat_session_id()
         self._view.open_diff_screen(
-            {}, cwd=self._workspace_cwd(), subtitle_parts=(), session_id=session_id, all_entries=[], load_data=load_data
+            {},
+            cwd=self._workspace_cwd(),
+            subtitle_parts=(),
+            session_id=session_id,
+            all_entries=[],
+            load_data=self._session_loader(session_id, load),
         )
         return True
 
@@ -79,15 +90,9 @@ class DiffController:
         """Push the loading shell before reading persisted or live changes."""
         diffs = self._services.diffs
         request = self._capture_request(diffs)
-        generation = self._session_generation()
 
-        async def load_data() -> DiffLoadResult:
-            from chrys.service.mutations.diff_entries import DiffLoadResult
-
-            result = await diffs.load_current(request)
-            if generation != self._session_generation() or request.session_id != self._view.current_chat_session_id():
-                return DiffLoadResult.empty()
-            return result.merged
+        async def load() -> DiffLoadResult:
+            return (await diffs.load_current(request)).merged
 
         platform_label = get_platform().display_label
         self._view.open_diff_screen(
@@ -96,7 +101,8 @@ class DiffController:
             subtitle_parts=(platform_label,) if platform_label else (),
             session_id=request.session_id,
             all_entries=[],
-            load_data=load_data,
+            load_data=self._session_loader(request.session_id, load),
+            load_entry=diffs.snapshots(request.session_id).load,
             focus=focus,
             draft=self._view.diff_draft(),
             comments=self._comments,
@@ -116,13 +122,9 @@ class DiffController:
         live = self._live_diff if self._live_diff.is_owned_by(owner) else None
         return diffs.capture(session_id, self._workspace_cwd(), live)
 
-    async def load_current(
-        self, *, persisted: DiffLoadResult | None = None, include_content: bool = True
-    ) -> CurrentDiffLoad:
+    async def load_current(self, *, persisted: DiffLoadResult | None = None) -> CurrentDiffLoad:
         diffs = self._services.diffs
-        return await diffs.load_current(
-            self._capture_request(diffs), persisted=persisted, include_content=include_content
-        )
+        return await diffs.load_current(self._capture_request(diffs), persisted=persisted)
 
     def show_workflow_diff(self, session_id: str, cwd: str) -> None:
         self._view.open_diff_screen(
@@ -249,9 +251,7 @@ class DiffPreviewController:
                 seq, owner = self._seq, self._owner()
                 reread, reread_seq = self._reread_needed, self._reread_seq
                 try:
-                    result = await self._diff.load_current(
-                        persisted=None if reread else self._cached, include_content=False
-                    )
+                    result = await self._diff.load_current(persisted=None if reread else self._cached)
                     entries = await asyncio.to_thread(sorted_preview_entries, result.merged)
                 except Exception:
                     logger.debug("Unable to refresh sidebar file changes", exc_info=True)

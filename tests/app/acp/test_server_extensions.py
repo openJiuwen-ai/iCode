@@ -944,6 +944,10 @@ async def test_session_diff_limits_reads_before_decoding_and_never_on_the_loop(m
     with pytest.raises(RequestError):
         await server.ext_method("session/diff", {"sessionId": "s1"})
     assert not reads
+    summary = await server.ext_method("session/diff", {"sessionId": "s1", "includeContent": False})
+    assert [row["relPath"] for row in summary["entries"]] == ["large", "small"]
+    assert all("beforeText" not in row and "afterText" not in row for row in summary["entries"])
+    assert not reads
     await server.ext_method("session/diff", {"sessionId": "s1", "path": "/workspace/small"})
     assert reads == ["small"]
 

@@ -513,6 +513,7 @@ class ChrysAcpServer:
                     None,
                     {
                         "apiVersion": ACP_EXTENSION_API_VERSION,
+                        "diffMetadata": True,
                         **({"modeResult": True} if self._mode_result else {}),
                         "methods": list(ACP_EXTENSION_METHODS),
                         "notifications": list(ACP_EXTENSION_NOTIFICATIONS),
@@ -1336,13 +1337,14 @@ class ChrysAcpServer:
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             path = _optional_string_param(params, "path")
             turn = _optional_int_param(params, "turn")
+            include_content = _bool_param(params, "includeContent", default=True)
             session = self._manager.get(session_id)
             engine = session.host.engine
             if engine.mutation_tracker is None:
                 return {"sessionId": session_id, "entries": []}
             try:
                 entries = await SessionDiff(None, engine).entries(
-                    path=path, turn=turn, max_bytes=DEFAULT_STDIO_BUFFER_LIMIT_BYTES
+                    path=path, turn=turn, max_bytes=DEFAULT_STDIO_BUFFER_LIMIT_BYTES, include_content=include_content
                 )
             except ValueError as exc:
                 raise _request_error(exc) from exc
@@ -1351,7 +1353,10 @@ class ChrysAcpServer:
             return {
                 "sessionId": session_id,
                 "turn": turn,
-                "entries": [_diff_entry_payload(row, single_file=path is not None) for row in entries],
+                "entries": [
+                    _diff_entry_payload(row, single_file=path is not None, include_content=include_content)
+                    for row in entries
+                ],
             }
         if method == "session/rollback" or method == "session/preview_rollback" or method == "session/commit_rollback":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
@@ -3181,22 +3186,22 @@ def _mutation_payload(
     }
 
 
-def _diff_entry_payload(entry: DiffFileEntry, *, single_file: bool) -> dict[str, Any]:
+def _diff_entry_payload(entry: DiffFileEntry, *, single_file: bool, include_content: bool = True) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "path": entry.path,
         "operation": entry.operation.value,
         "beforeHash": entry.before_hash,
         "afterHash": entry.after_hash,
-        "beforeText": entry.before_text,
-        "afterText": entry.after_text,
-        "isBinary": entry.is_binary,
         "bytesChanged": entry.bytes_changed,
         "contested": entry.contested,
         "inferred": entry.inferred,
     }
-    if single_file:
+    if single_file or not include_content:
         payload["relPath"] = entry.rel_path
-        payload["encoding"] = entry.encoding
+    if include_content:
+        payload.update(beforeText=entry.before_text, afterText=entry.after_text, isBinary=entry.is_binary)
+        if single_file:
+            payload["encoding"] = entry.encoding
     if entry.content_omitted:
         payload["contentUnavailable"] = True
     return payload

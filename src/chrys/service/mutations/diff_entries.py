@@ -30,6 +30,7 @@ class DiffContent:
     encoding: str = "utf-8"
     available: bool = True
     before_available: bool = True
+    after_available: bool = True
 
 
 def read_diff_content(store: SnapshotStore, before_hash: str | None, after_hash: str | None) -> DiffContent:
@@ -59,6 +60,7 @@ def decode_diff_content(
         encoding=encoding,
         available=available,
         before_available=before_available and not binary,
+        after_available=after_available and not binary,
     )
 
 
@@ -97,11 +99,49 @@ class DiffFileEntry:
     # Large files are unavailable only to the preview, not the full diff.
     line_count_result: tuple[int, int] | Literal["pending", "unavailable", "large"] = "unavailable"
     before_skip: SnapshotSkipReason | None = None
+    after_available: bool = field(default=False, compare=False)
+
+    @property
+    def endpoint_key(self) -> tuple[str | None, str | None, str, str]:
+        """Compare list rows with loaded rows, including live text that has no snapshot."""
+        return (
+            self.before_hash,
+            self.after_hash,
+            "" if self.before_hash else self.before_text,
+            "" if self.after_hash else self.after_text,
+        )
 
     @property
     def line_counts(self) -> tuple[int, int] | None:
         """Expose counts only when the preview has a known result."""
         return self.line_count_result if isinstance(self.line_count_result, tuple) else None
+
+
+def resolve_diff_entry(entry: DiffFileEntry, store: SnapshotStore | None) -> DiffFileEntry:
+    """Read the two recorded endpoints. Live text survives removal of its backup."""
+    if entry.content_omitted or entry.is_binary or not (entry.before_hash or entry.after_hash):
+        return entry
+    content = (
+        read_diff_content(store, entry.before_hash, entry.after_hash)
+        if store is not None
+        else DiffContent(available=False, before_available=False, after_available=False)
+    )
+    if not content.available and not (
+        (entry.before_available or content.before_available or not entry.before_hash)
+        and (entry.after_available or content.after_available or not entry.after_hash)
+    ):
+        if entry.operation is MutationOp.MOVE:
+            return entry
+        return replace(entry, content_omitted=CONTENT_OMITTED_BACKUP_REMOVED, before_text="", after_text="")
+    return replace(
+        entry,
+        before_text=content.before_text if entry.before_hash and content.before_available else entry.before_text,
+        after_text=content.after_text if entry.after_hash and content.after_available else entry.after_text,
+        before_available=not content.is_binary,
+        after_available=not content.is_binary,
+        is_binary=content.is_binary,
+        encoding=content.encoding,
+    )
 
 
 @dataclass
