@@ -99,7 +99,7 @@ _CHECK_TOGGLE_META = {_CHECK_TOGGLE_META_KEY: True}
 _TOGGLE_SPLIT_VIEW_BINDING = msg("tui.binding.toggle_split_view", fallback="Toggle Split View")
 _TOGGLE_CHANGE_LIST_BINDING = msg("tui.binding.toggle_change_list", fallback="Toggle Change List")
 _DIFF_VIEWER_TITLE = msg("tui.diff.title", fallback="Diff Viewer")
-_NO_FILE_CHANGES = msg("tui.diff.no_file_changes", fallback="No file changes to show")
+_NO_FILE_CHANGES = msg("tui.diff.no_file_changes", fallback="No recorded diff to show")
 _NO_EOL = msg("tui.diff.eol.none", fallback="No EOL")
 _MIXED_EOL = msg("tui.diff.eol.mixed", fallback="Mixed")
 _BADGE_MODIFIED_INTERNALLY_AND_EXTERNALLY = msg(
@@ -125,7 +125,7 @@ _ONLY_LINE_ENDINGS_CHANGED = msg(
 )
 _ONLY_BYTE_REPRESENTATION_CHANGED = msg(
     "tui.diff.only_byte_representation_changed",
-    fallback="Only file encoding or byte-level representation changed. No line content changes to display.",
+    fallback="File type, encoding or byte representation changed. No line content changes to display.",
 )
 _DIFF_VIEWER_SESSION_TITLE = msg(
     "tui.diff.session_title",
@@ -220,8 +220,6 @@ def _entry_content_subtitle(
     Format: ``!: legend - ?: legend - ~: legend - LF - UTF-8``, with
     only the badges the entry actually carries.
     """
-    encoding = entry.encoding.upper()
-    tail = encoding if entry.is_binary else f"{_text_eol_label(_entry_eol_text(entry), render_message)} - {encoding}"
     parts: list[Text] = []
     for marker, style in sorted(entry_source_suffix(entry), key=lambda ms: _BADGE_LEGEND_ORDER.index(ms[0])):
         legend = Text()
@@ -229,7 +227,10 @@ def _entry_content_subtitle(
         legend.append(f": {render_message(_BADGE_LEGENDS[marker].bind())}")
         parts.append(legend)
     if entry.content_omitted != CONTENT_OMITTED_BACKUP_REMOVED:
-        parts.append(Text(tail))
+        if not entry.is_binary:
+            parts.append(Text(_text_eol_label(_entry_eol_text(entry), render_message)))
+        if entry.encoding:
+            parts.append(Text(entry.encoding.upper()))
     return Text(" - ").join(parts)
 
 

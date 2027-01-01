@@ -807,7 +807,7 @@ async def test_metadata_only_entry_shows_centered_explanation() -> None:
         message = pilot.app.query_one(".diff-message", Static)
         assert message.display is True
         assert message.render().plain == (
-            "Only file encoding or byte-level representation changed. No line content changes to display."
+            "File type, encoding or byte representation changed. No line content changes to display."
         )
 
         content_box = pilot.app.query_one(".diff-content", VerticalGroup)

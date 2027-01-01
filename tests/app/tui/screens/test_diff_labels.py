@@ -210,6 +210,13 @@ def test_missing_backup_subtitle_does_not_invent_encoding_or_line_endings() -> N
     assert _entry_content_subtitle(entry).plain == "!: modified internally and externally"
 
 
+def test_subtitle_without_peer_encoding_shows_only_the_line_ending() -> None:
+    entry = _entry(source="edit_file")
+    entry.encoding = ""
+    entry.after_text = "updated\n"
+    assert _entry_content_subtitle(entry).plain == "LF"
+
+
 def test_binary_subtitle_keeps_known_encoding() -> None:
     entry = _entry(source="edit_file")
     entry.content_omitted = "binary"

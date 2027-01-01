@@ -7672,18 +7672,18 @@ msgstr "错误：无法加载文件变更查看器 — {error}"
 msgid "tui.diff.no_backup"
 msgstr " （无备份）"
 
-#. English: No file changes to show
-#. chrys-meta={"fingerprint":"cf688685314f983a1dbd71b8f1a0bb83056bbc1599681b5cf0a32dac57a0171a","multiline":false,"placeholders":[]}
+#. English: No recorded diff to show
+#. chrys-meta={"fingerprint":"5597a3bc80e2cb4f5d6f43027f70c952cd5adc401f85137cb452ba4e69c143a3","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/screen.py
 msgid "tui.diff.no_file_changes"
-msgstr "没有可显示的文件更改"
+msgstr "没有可显示的差异记录"
 
-#. English: Only file encoding or byte-level representation changed. No line
-#. content changes to display.
-#. chrys-meta={"fingerprint":"9c07e098e44fa3862789d2fa0cccd47a52cd37dc32e33102202689929df032e9","multiline":false,"placeholders":[]}
+#. English: File type, encoding or byte representation changed. No line content
+#. changes to display.
+#. chrys-meta={"fingerprint":"8d09d37a0d5907b3c4b860df79fe530e4b8b71a44458a3d2fe328edf7ac03942","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/screens/diff/screen.py
 msgid "tui.diff.only_byte_representation_changed"
-msgstr "仅文件编码或字节级表示发生变化。没有可显示的行内容变化。"
+msgstr "文件类型、编码或字节表示发生了变化，文本行内容相同。"
 
 #. English: Only line endings changed. No line content changes to display.
 #. chrys-meta={"fingerprint":"9d6c746db686414b415cd48b61770f5b15a074328fa30ba34840a0d6be64d8b2","multiline":false,"placeholders":[]}
@@ -9660,15 +9660,16 @@ msgstr ""
 
 #. English: Display a diff view of all file changes made in the current
 #. session.  Shows added, modified, and deleted files with line-by-line
-#. changes. Useful for reviewing what the agent has done before committing.
-#. chrys-meta={"fingerprint":"521814a3dc5d176ff2410b173e4c175a94c6a6dad2db9915bc058e55d18c6019","multiline":true,"placeholders":[]}
+#. changes. In chat, supply a path to view one file read-only. Use --turn N
+#. before the path to show only turn N.
+#. chrys-meta={"fingerprint":"dc29de60e8c9ee37b838bd8c119891e299900bad3776fb06493e5d8b1c209436","multiline":true,"placeholders":[]}
 #: src/chrys/app/tui/screens/main/commands.py
 msgid "tui.man.diff.body"
 msgstr ""
 "显示当前会话中所有文件更改的差异视图。\n"
 "\n"
 "逐行显示新增、修改和删除的文件。\n"
-"适合在提交前检查智能体完成的更改。"
+"在聊天中指定路径可只读查看单个文件。在路径前加上 --turn N 可只看第 N 轮的变更。"
 
 #. English: Show all commands
 #. chrys-meta={"fingerprint":"068a8c340542418df7b7da85912b5ecdc181dac6e59c82f7647ff52ffcbbf0c7","multiline":false,"placeholders":[]}

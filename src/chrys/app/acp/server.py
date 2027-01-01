@@ -1348,7 +1348,11 @@ class ChrysAcpServer:
                 raise _request_error(exc) from exc
             if self._manager.get(session_id) is not session:
                 raise AcpSessionError("The session changed while loading the diff.")
-            return {"sessionId": session_id, "turn": turn, "entries": [_diff_entry_payload(row) for row in entries]}
+            return {
+                "sessionId": session_id,
+                "turn": turn,
+                "entries": [_diff_entry_payload(row, single_file=path is not None) for row in entries],
+            }
         if method == "session/rollback" or method == "session/preview_rollback" or method == "session/commit_rollback":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             target_turn = _int_param(params, "targetTurn")
@@ -3177,7 +3181,7 @@ def _mutation_payload(
     }
 
 
-def _diff_entry_payload(entry: DiffFileEntry) -> dict[str, Any]:
+def _diff_entry_payload(entry: DiffFileEntry, *, single_file: bool) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "path": entry.path,
         "operation": entry.operation.value,
@@ -3190,6 +3194,9 @@ def _diff_entry_payload(entry: DiffFileEntry) -> dict[str, Any]:
         "contested": entry.contested,
         "inferred": entry.inferred,
     }
+    if single_file:
+        payload["relPath"] = entry.rel_path
+        payload["encoding"] = entry.encoding
     if entry.content_omitted:
         payload["contentUnavailable"] = True
     return payload

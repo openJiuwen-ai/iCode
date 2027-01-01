@@ -160,6 +160,30 @@ async def test_terminal_approves_asks_cancels_and_retries(tmp_path: Path, monkey
             assert not list(app.chat.query(InterruptedMessage))
             messages = json.dumps(server.main_requests[-1]["messages"])
             assert "write and ask" in messages and "needs confirmation" not in messages
+            # Query the host's recorded file even after it has changed on disk.
+            from chrys.app.tui.screens.diff import DiffScreen
+            from chrys.app.tui.widgets.diff_view import DiffView
+
+            target.write_text("later workspace edit", encoding="utf-8")
+            requests = len(server.main_requests)
+            app.entry.text = "/diff --turn 2"
+            await pilot.press("enter")
+            await wait_for(
+                lambda: not app._busy and any("/diff" in str(m.content) for m in app.chat.query(SystemMessage))
+            )
+            assert app.entry.has_focus
+            app.entry.text = "/diff result.txt"
+            await pilot.press("enter")
+            await wait_for(
+                lambda: isinstance(app.screen, DiffScreen) and app.screen.is_mounted and app.screen._content_ready,
+                pilot=pilot,
+            )
+            diff = app.screen.query_one(DiffView)
+            assert diff.code_after == "nested permission bridge"
+            assert not diff.comments_enabled
+            await pilot.press("escape")
+            assert app.entry.has_focus
+            assert len(server.main_requests) == requests
             # Escaping a slash sends literal text, even if ACP recognizes a workspace command.
             requests = len(server.main_requests)
             app.entry.text = "//workspace new demo"
@@ -281,6 +305,7 @@ read()
         await pilot.press("enter")
         await wait_for(lambda: any("/help" in str(m.content) for m in app.chat.query(SystemMessage)))
         assert all("/retry" not in str(m.content) for m in app.chat.query(SystemMessage))
+        assert all("/diff" not in str(m.content) for m in app.chat.query(SystemMessage))
         await pilot.press("a", "l", "l", "x", "backspace", ":", "shift+enter")
         app.entry.insert("\t@echo ok")
         source = "all:\n\t@echo ok"

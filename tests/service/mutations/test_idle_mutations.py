@@ -345,10 +345,13 @@ def test_rollback_and_diff_degrade_safely_after_idle_mutation_cleanup(tmp_path: 
 
     session_entries = _build_session_entries(tracker, str(work))
     mod_entry = next(e for e in session_entries if Path(e.path).resolve() == mod_file.resolve())
-    acp_entry = _diff_entry_payload(mod_entry)
-    assert acp_entry.get("contentUnavailable") is True
-    assert acp_entry["beforeText"] == ""
-    assert acp_entry["afterText"] == ""
+    for single_file in (False, True):
+        acp_entry = _diff_entry_payload(mod_entry, single_file=single_file)
+        assert acp_entry.get("contentUnavailable") is True
+        assert acp_entry["beforeText"] == ""
+        assert acp_entry["afterText"] == ""
+        assert ("relPath" in acp_entry) is single_file
+        assert ("encoding" in acp_entry) is single_file
 
     assert mod_entry.content_omitted == "backup_removed"
     assert _entry_is_metadata_only_change(mod_entry) is False

@@ -7,7 +7,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.guard import GuardStatus
+from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
 from chrys.sdk import ApprovalModeResult, RollbackPreview, WorkflowSummary
+from chrys.service.mutations.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, DiffFileEntry
+from chrys.service.mutations.types import MutationOp
 from chrys.service.workflows.discovery import SkippedSource
 
 if TYPE_CHECKING:
@@ -76,6 +79,29 @@ class SessionExtensions:
 
     async def diff(self, *, path: str | None = None, turn: int | None = None) -> dict[str, Any]:
         return await self._call("session/diff", path=path, turn=turn)
+
+    async def diff_entries(self, *, path: str, turn: int | None = None) -> list[DiffFileEntry]:
+        """Decode one recorded file for the same viewer used by the local session."""
+        result = await self.diff(path=path, turn=turn)
+        return [
+            DiffFileEntry(
+                path=sanitize_legacy_scalar(row["path"]),
+                rel_path=sanitize_legacy_scalar(row.get("relPath", row["path"])),
+                operation=MutationOp(row["operation"]),
+                old_path=None,
+                before_text=row["beforeText"],
+                after_text=row["afterText"],
+                is_binary=row["isBinary"],
+                encoding=sanitize_legacy_scalar(row.get("encoding", "")),
+                bytes_changed=row["bytesChanged"],
+                before_hash=row["beforeHash"],
+                after_hash=row["afterHash"],
+                contested=row.get("contested", False),
+                inferred=row.get("inferred", False),
+                content_omitted=CONTENT_OMITTED_BACKUP_REMOVED if row.get("contentUnavailable") else "",
+            )
+            for row in result["entries"]
+        ]
 
     async def history(self, cwd: str) -> dict[str, Any]:
         return await self._call("session/history", cwd=cwd)

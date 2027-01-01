@@ -14,6 +14,7 @@ from textual.content import Content
 
 from chrys.app.tui.screens.dialogs.approval.mode import MODE_AUTO_DESCRIPTION, MODE_BYPASS_DESCRIPTION
 from chrys.app.tui.screens.main.buddy_command import BuddyCommandController
+from chrys.app.tui.util.file_diff import FILE_DIFF_USAGE
 from chrys.app.tui.widgets.chrome.commands import (
     ManPageHeading,
     ManPageProseBlock,
@@ -404,7 +405,7 @@ _MAN_DIFF_BODY = msg(
     fallback=(
         "Display a diff view of all file changes made in the current session.\n\n"
         "Shows added, modified, and deleted files with line-by-line changes.\n"
-        "Useful for reviewing what the agent has done before committing."
+        "In chat, supply a path to view one file read-only. Use --turn N before the path to show only turn N."
     ),
     multiline=True,
 )
@@ -570,7 +571,7 @@ class SlashCommandActionPort(Protocol):
     def reread_workspace_choices(self, action: str) -> None: ...
     def copy_agent_responses(self, arg: str) -> None: ...
     def toggle_fold(self) -> None: ...
-    def show_diff(self) -> None: ...
+    def show_diff(self, arg: str = "") -> None: ...
     def show_rollback(self, arg: str = "") -> None: ...
     def current_approval_mode(self) -> str: ...
     def set_approval_mode(self, arg: str) -> None: ...
@@ -619,7 +620,7 @@ class SlashCommandActions:
     change_directory: Callable[[str], object]
     copy_conversation: Callable[[str], None]
     fold_tools: Callable[[], None]
-    open_diff: Callable[[], None]
+    open_diff: Callable[[str], None]
     open_rollback: Callable[[str], None]
     get_approval_mode: Callable[[], str]
     change_approval_mode: Callable[[str], object]
@@ -724,8 +725,8 @@ class SlashCommandActions:
     def toggle_fold(self) -> None:
         self.fold_tools()
 
-    def show_diff(self) -> None:
-        self.open_diff()
+    def show_diff(self, arg: str = "") -> None:
+        self.open_diff(arg)
 
     def show_rollback(self, arg: str = "") -> None:
         self.open_rollback(arg)
@@ -1159,7 +1160,8 @@ class MainSlashCommandRegistry:
             SlashCommandDef(
                 "diff",
                 _DESCRIPTION_DIFF.bind(),
-                action=lambda _: actions.show_diff(),
+                action=actions.show_diff,
+                synopsis=f"    /diff\n    {FILE_DIFF_USAGE}",
                 allow_while_running=True,
                 man_page=_MAN_DIFF_BODY.bind(),
             ),
