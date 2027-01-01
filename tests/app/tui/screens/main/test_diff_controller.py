@@ -256,13 +256,25 @@ async def test_chat_opens_read_only_turn_diff_with_a_relative_path(tmp_path: Pat
         assert app.screen is app._main_screen
         composer.text = "/diff --turn 2 file with spaces.txt"
         await pilot.press("enter")
-        await wait_for(lambda: isinstance(app.screen, DiffScreen) and app.screen._content_ready, pilot=pilot)
+        await wait_for(
+            lambda: isinstance(app.screen, DiffScreen) and app.screen.is_mounted and app.screen._content_ready,
+            pilot=pilot,
+        )
         view = app.screen.query_one(DiffView)
         assert (view.code_before, view.code_after) == ("before", "after")
         assert not view.comments_enabled
 
 
-@pytest.mark.parametrize("argument", ["", "--turn 1", "--turn 0 note", "--turn wrong note"])
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "",
+        "--turn 1",
+        "--turn 0 note",
+        "--turn wrong note",
+        pytest.param("--turn " + "9" * 5000 + " note", id="oversized"),
+    ],
+)
 def test_invalid_file_diff_does_not_request_the_whole_session(argument) -> None:
     from chrys.app.tui.util.file_diff import prepare_file_diff
 

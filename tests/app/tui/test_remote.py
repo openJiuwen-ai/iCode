@@ -174,7 +174,10 @@ async def test_terminal_approves_asks_cancels_and_retries(tmp_path: Path, monkey
             assert app.entry.has_focus
             app.entry.text = "/diff result.txt"
             await pilot.press("enter")
-            await wait_for(lambda: isinstance(app.screen, DiffScreen) and app.screen._content_ready, pilot=pilot)
+            await wait_for(
+                lambda: isinstance(app.screen, DiffScreen) and app.screen.is_mounted and app.screen._content_ready,
+                pilot=pilot,
+            )
             diff = app.screen.query_one(DiffView)
             assert diff.code_after == "nested permission bridge"
             assert not diff.comments_enabled

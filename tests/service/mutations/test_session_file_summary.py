@@ -51,6 +51,27 @@ class TestSessionFileSummary:
         tracker.settle_failed_publication(second)
         assert tracker.get_session_file_summary() == earlier
 
+    def test_checkpoint_distinguishes_pending_writes_from_deletion(self, tmp_path: Path) -> None:
+        tracker = self._mk(tmp_path)
+        tracker.start_turn(1)
+        path = tmp_path / "code.py"
+        path.write_text("original")
+        deleted = tmp_path / "deleted.py"
+        tracker.record_calibrated(str(deleted), MutationOp.DELETE, b"removed")
+
+        for version in ("first", "second"):
+            before = tracker.get_session_file_summary()
+            write = tracker.record(str(path), MutationOp.MODIFY, MutationSource.WRITE_FILE, version)
+            restored = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+            assert restored.get_session_file_summary() == restored.get_turn_file_summary(1) == before
+            path.write_text(version)
+            tracker.record_after(write, settled=True)
+
+        restored = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+        summary = restored.get_session_file_summary()
+        assert summary[self._key(path)].after == SnapshotStore.content_hash(b"second")
+        assert not summary[self._key(deleted)].after_exists
+
     def test_failed_snapshot_does_not_leave_a_published_write_pending(self, tmp_path: Path, monkeypatch) -> None:
         path = tmp_path / "code.py"
         path.write_text("original")

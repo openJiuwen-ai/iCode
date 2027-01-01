@@ -27,7 +27,11 @@ def prepare_file_diff(argument: str, read: FileDiffReader) -> Callable[[], Await
     if parts[0] == "--turn":
         if len(parts) != 3 or not parts[1].isdecimal():
             return None
-        turn, path = int(parts[1]), parts[2]
+        try:
+            turn = int(parts[1])
+        except ValueError:
+            return None
+        path = parts[2]
         if turn < 1:
             return None
 
