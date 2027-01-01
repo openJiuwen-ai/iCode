@@ -11,6 +11,7 @@ from chrys.app.tui.util.formatting import format_compact_count
 from chrys.foundation.events.types import RuntimeModelDetails
 from chrys.foundation.i18n import Localizer, MessageRef, msg
 from chrys.foundation.i18n.formatting import sanitize_legacy_scalar
+from chrys.sdk import is_model_selection_locked
 from chrys.service.profiles.models.resolver import is_private_model
 
 _SELECT_MODEL = msg("tui.model_indicator.label.select", fallback="Select Model")
@@ -60,27 +61,6 @@ class ModelIndicatorState:
     visible: bool
 
 
-# The two sources that leave the choice with the user; every other value
-# means some other layer already decided which model this session speaks to.
-_USER_OWNED_SOURCES = frozenset({"active", "default"})
-
-
-def is_model_selection_locked(details: RuntimeModelDetails, *, runtime_confirmed: bool) -> bool:
-    """Return whether runtime policy, not the user, owns the model choice.
-
-    Mirrors the ``"locked"`` mode of :func:`compute_model_indicator_state`
-    over the same ``selection_source`` values so the status-bar tag and the
-    inline ``$`` picker cannot hand out different answers.
-
-    Unconfirmed runtime details deliberately do NOT lock: the indicator hides
-    itself until the backend answers, while the picker falls back to the
-    activated profile id and stays usable through that window.
-    """
-    if not runtime_confirmed:
-        return False
-    return details.selection_source not in _USER_OWNED_SOURCES
-
-
 def model_lock_notice(details: RuntimeModelDetails, agent_label: str) -> MessageRef:
     """Explain a locked model tag, naming where the user can lift the lock.
 
@@ -121,7 +101,7 @@ def compute_model_indicator_state(
         return _action_state_if_agent_ready(True, agent_label, localizer)
 
     tooltip = _details_tooltip(details, localizer)
-    if source == "active":
+    if not is_model_selection_locked(details):
         return ModelIndicatorState(
             label=details.name,
             tooltip=tooltip,

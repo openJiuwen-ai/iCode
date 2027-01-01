@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Literal
@@ -15,7 +15,7 @@ from chrys.app.tui.screens.main.model_indicator import model_lock_notice
 from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState, PendingAgentEdit
 from chrys.foundation.config.errors import ConfigError, config_error_display
 from chrys.foundation.i18n import msg
-from chrys.sdk import AgentProfileSwitch, ApprovalMode, ApprovalModes, SessionSettings, SettingsReload
+from chrys.sdk import AgentProfileSwitch, ApprovalMode, ApprovalModes, SessionSettings, SettingsReceipt, SettingsReload
 from chrys.service.profiles.models.resolver import canonical_model_id
 
 _BUSY_TITLE = msg("tui.config.title.busy", fallback="Busy")
@@ -65,7 +65,6 @@ if TYPE_CHECKING:
     from chrys.app.tui.notifications import NotificationService
     from chrys.app.tui.screens.main.ports import ProfileDescriptionProvider, RuntimeConfigView, StartWorker
     from chrys.app.tui.screens.main.settings_coordinator import SettingsCoordinator
-    from chrys.sdk import InputReceipt, SettingsReceipt
     from chrys.service.profiles.agents.schema import AgentProfile
 
 
@@ -80,7 +79,6 @@ class RuntimeConfigCallbacks:
     debug: Callable[[str, str], None]
     notification_service: Callable[[], NotificationService]
     settings_coordinator: Callable[[], SettingsCoordinator]
-    pick_model: Callable[[str], Awaitable[InputReceipt | None]]
     user_picked: Callable[[], None]
     """The user chose an agent or model; a prompt shortcut's pending switch gives way to it.
 
@@ -168,10 +166,14 @@ class RuntimeConfigController:
             case "configure":
                 self.open_model_config()
             case "select":
+                if self._state.input_claimed:
+                    self.on_selector_busy("model")
+                    return
                 if self._services.model_registry is None:
                     return
                 from chrys.app.tui.screens.models.picker import ModelPickerAction, ModelsScreen
 
+                owner = self._services.session_action_owner(self._state)
                 current_profile_id = (
                     self._state.runtime.details.model.profile_id if self._state.runtime.details_confirmed else ""
                 )
@@ -182,7 +184,7 @@ class RuntimeConfigController:
                         self.open_model_config()
                         return
                     self._view.focus_input()
-                    if isinstance(result, str):
+                    if isinstance(result, str) and owner == self._services.session_action_owner(self._state):
                         await self.on_model_picked(result)
 
                 self._view.push_screen(
@@ -199,45 +201,53 @@ class RuntimeConfigController:
         )
 
     async def on_model_picked(self, profile_id: str) -> None:
-        """Pick managed models for this session only. Native picks also update the default."""
-        if self._services.execution_busy() or self._state.transition_busy:
+        """Share one submit claim between the status bar, inline picker and shortcut sends."""
+        submit = self._state.submit
+        if (
+            self._state.input_claimed
+            or self._state.run.agent_running
+            or self._services.execution_busy()
+            or self._state.transition_busy
+        ):
             return
-        from chrys.service.profiles.models.env_bridge import activate_model_profile
-
-        if ":model/" in profile_id:
-            switch = await self._callbacks.pick_model(profile_id)
-            if switch is None:
-                return
-            if switch.model_left_out:
-                self._explain_model_lock()
-            elif switch.status == "switched":
-                self._callbacks.user_picked()
-            return
+        owner = self._services.session_action_owner(self._state)
+        edit = self._state.runtime.pending_agent_edit
+        submit.begin("")
         try:
-            await asyncio.to_thread(activate_model_profile, profile_id)
+            submit.publish_from_current_task()
+            receipt = await self._services.pick_model(profile_id)
         except Exception as exc:
             self._view.notify(
-                config_error_display(exc),
-                title=_MODEL_SETTINGS_TITLE.bind(),
-                severity="error",
-                timeout=5,
+                config_error_display(exc), title=_MODEL_SETTINGS_TITLE.bind(), severity="error", timeout=5
             )
             return
-        await self.reload_settings(SettingsReload(model_chosen=True))
+        finally:
+            submit.clear()
+        if receipt is None or owner != self._services.session_action_owner(self._state):
+            return
+        if isinstance(receipt, SettingsReceipt):
+            self._confirm_reload(edit, receipt)
+        elif receipt.model_left_out:
+            self._explain_model_lock()
+            return
+        elif receipt.status != "switched":
+            return
         self._callbacks.user_picked()
 
     async def reload_settings(self, command: SettingsReload) -> SettingsReceipt:
-        """Only a full rescan or a confirmed target can settle an outstanding agent edit."""
-        runtime = self._state.runtime
-        edit = runtime.pending_agent_edit
+        edit = self._state.runtime.pending_agent_edit
         receipt = await SessionSettings(self._services.bus).apply(command)
+        self._confirm_reload(edit, receipt, manual=command.manual)
+        return receipt
+
+    def _confirm_reload(self, edit: PendingAgentEdit | None, receipt: SettingsReceipt, *, manual: bool = False) -> None:
+        """Only a full rescan or a confirmed target can settle an outstanding agent edit."""
         if not receipt.applied or edit is None:
-            return receipt
+            return
         target = edit.target
         refreshed = target is not None and receipt.refreshed_agent == (target.name, target.id)
-        if command.manual or (edit.action != "scan" and refreshed):
-            runtime.confirm_agent_edit(edit)
-        return receipt
+        if manual or (edit.action != "scan" and refreshed):
+            self._state.runtime.confirm_agent_edit(edit)
 
     def start_agent_profile_switch(self, profile_name: str) -> object:
         """Run :meth:`switch_agent_profile` in a screen worker."""

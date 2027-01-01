@@ -12,10 +12,10 @@ from chrys.app.tui.screens.main.model_indicator import (
     ModelIndicatorState,
     compute_model_indicator_state,
     fmt_context_size,
-    is_model_selection_locked,
 )
 from chrys.foundation.events.types import RuntimeModelDetails
 from chrys.foundation.i18n import Localizer
+from chrys.sdk import is_model_selection_locked
 
 _EN = Localizer("en")
 
