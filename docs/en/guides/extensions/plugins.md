@@ -194,6 +194,26 @@ icode plugin configure acme/check-kit --scope workdir --set strict=true
 - Check `"vision" in ctx.model_capabilities` before sending an image. Use `ToolOutput(text="...", images=(ImageData(data, "image/png"),))` for PNG, JPEG or WebP. Review hooks receive text and an image count. Returning an empty string from Python `after_tool` withholds text and images together. A [script hook](../../reference/hooks.md#result-file) uses `withhold_result: true` for this. Check whether an action took effect before retrying.
 - For large Shell and Skill outputs, iCode saves a separate file only if the review keeps the original result. The `before_model` observer sees the committed tool text. An image-only result has empty text even when the model receives a placeholder.
 
+### Use Browser Use with Code
+
+Browser Use runs short JavaScript inside a pure-Rust `boa_engine` helper isolated by a Windows L2 AppContainer + JobObject sandbox, talking to an isolated local Chrome instance over CDP. On the first delivery platform (Windows 11 x64), build the helper binary and bind it when configuring the plugin. Non-Windows platforms fail closed until equivalent OS kernel sandboxes are implemented and verified.
+
+```sh
+cargo build --release --manifest-path plugins/browser-use/native/browser-js/Cargo.toml
+icode plugin validate ./plugins/browser-use/bundle
+icode plugin pack ./plugins/browser-use/bundle --out ./browser-use.icode-plugin.zip
+icode plugin inspect ./browser-use.icode-plugin.zip
+icode plugin install ./browser-use.icode-plugin.zip --scope workdir --select skill/browser
+icode plugin configure icode/browser-use --scope workdir --consumer Code \
+  --bind-input helper=./plugins/browser-use/native/browser-js/target/release/browser-js-helper.exe \
+  --attach extensions=extension/browser
+icode plugin show icode/browser-use --scope workdir
+```
+
+Reload iCode in this directory. The bundle exports four tools (`browser_open`, `browser_query`, `browser_run`, `browser_close`) and the cache-only `browser_state` context, plus `skill/browser`. `browser_open` and `browser_run` require approval. Set `ICODE_BROWSER_ALLOWED_ORIGINS` (and explicitly `ICODE_BROWSER_WRITE_ORIGINS` for writes) before launching iCode; private and loopback destinations are restricted by default, and navigation checks do not isolate page subresource traffic.
+
+The driver binds each single action to its native activator, edited field ownership/name, and required form/link receiving context, releases at most once, and quarantines the isolated browser on post-press conflicts or dialog interruptions. In v0.3, `press()` allows only `Tab`/`Shift+Tab`/`Escape` (use `fill()` for text editing and `click()` for buttons), and SVG `<a>` links, `<input type="image">`, and `<option>` clicks are unsupported (`selectValue()` directly selects options on non-disabled `<select>` elements without emulating HTML `inert`/modal occlusion, and in-page UI invoker attributes like `commandfor`/`popovertarget` are verified via page state rather than driver fingerprinting). It does not emulate cross-step form transactions or judge business intent; verify application receipts via `browser_query`, never auto-replay `unknown` outcomes, and call `browser_close` when finished.
+
 ### Keep a browser open when switching agents
 
 For a factory that runs once per build, use `exports.runtime: build` with `@extension.runtime`. To keep a resource such as a browser tab across agent switches, use `exports.runtime: session` and `@extension.runtime(scope="session")` together. iCode infers the `session_runtime` feature. Review every participating agent in the preview before confirming. They can use the same live resource.
