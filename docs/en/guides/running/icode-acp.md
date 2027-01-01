@@ -32,7 +32,7 @@ Type `/help` for supported commands. Leading spaces are ignored when checking
 commands. Unknown commands stay local. Use `//` at the start of a message
 to send a literal slash.
 
-- `/model` lists the models offered by the remote host. Choosing one overrides the agent's model for this session only and leaves the saved default unchanged. If you resume the chat after restarting the iCode host, select the override again.
+- `/model` switches models for this chat without changing the default. Choose again if the remote host restarts.
 - `/approval` lists modes. `/approval manual` changes this session only.
 - `/retry` resumes the last interrupted or failed chat turn. You can add a text note without image references.
 - `/diff src/main.py` shows one file’s recorded changes in this chat. Use `/diff --turn 2 src/main.py` for a single turn. Enter paths with spaces without quotes. Relative paths refer to the host’s primary workspace folder. For older hosts, use the recorded absolute path. The read-only viewer omits files excluded by the host’s snapshot settings. Press Esc to return.
