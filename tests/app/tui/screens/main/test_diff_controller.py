@@ -1642,3 +1642,16 @@ def test_mutation_summary_classifies_each_path_once(tmp_path: Path, monkeypatch:
     summary = tracker.get_session_file_summary()
     assert ordinary in summary
     assert calls == [ordinary]
+
+
+def test_session_diff_live_period_matches_captured_turn() -> None:
+    from chrys.sdk import SessionDiff
+
+    assert SessionDiff(None).live_period() == (None, None)
+    engine = SimpleNamespace(mutation_tracker=_tracker_with_two_turns(), turn_lifecycle_task=None)
+    diffs = SessionDiff(None, engine)
+    assert diffs.live_period() == (2, engine.mutation_tracker.current_period.scope)
+    live = LiveDiffTracker()
+    live.accumulate_live_mutation("/repo/file", "before", "after")
+    request = diffs.capture("session", "/repo", live)
+    assert (request._period, request._scope) == diffs.live_period()

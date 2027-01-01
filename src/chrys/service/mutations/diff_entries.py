@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field, replace
 from io import BytesIO
+from pathlib import PurePath
 from typing import Literal
 
 from chrys.foundation.models.mutation_scope import MutationScope
@@ -24,6 +25,8 @@ CONTENT_OMITTED_BACKUP_REMOVED = RollbackExclusionReason.BACKUP_REMOVED.value
 
 @dataclass(frozen=True)
 class DiffContent:
+    """Snapshot availability tracks readable bytes, including binary data."""
+
     before_text: str = ""
     after_text: str = ""
     is_binary: bool = False
@@ -59,8 +62,8 @@ def decode_diff_content(
         is_binary=binary,
         encoding=encoding,
         available=available,
-        before_available=before_available and not binary,
-        after_available=after_available and not binary,
+        before_available=before_available,
+        after_available=after_available,
     )
 
 
@@ -100,6 +103,14 @@ class DiffFileEntry:
     line_count_result: tuple[int, int] | Literal["pending", "unavailable", "large"] = "unavailable"
     before_skip: SnapshotSkipReason | None = None
     after_available: bool = field(default=False, compare=False)
+    # Remote hosts supply their own path components. An empty tuple means outside the workspace.
+    host_parts: tuple[str, ...] | None = None
+
+    @property
+    def workspace_parts(self) -> tuple[str, ...]:
+        if self.host_parts is not None:
+            return self.host_parts
+        return PurePath(self.rel_path).parts if is_within_cwd(self.rel_path) else ()
 
     @property
     def endpoint_key(self) -> tuple[str | None, str | None, str, str]:
@@ -133,13 +144,16 @@ def resolve_diff_entry(entry: DiffFileEntry, store: SnapshotStore | None) -> Dif
         if entry.operation is MutationOp.MOVE:
             return entry
         return replace(entry, content_omitted=CONTENT_OMITTED_BACKUP_REMOVED, before_text="", after_text="")
+    if content.is_binary:
+        return replace(
+            entry, is_binary=True, before_text="", after_text="", before_available=False, after_available=False
+        )
     return replace(
         entry,
         before_text=content.before_text if entry.before_hash and content.before_available else entry.before_text,
         after_text=content.after_text if entry.after_hash and content.after_available else entry.after_text,
-        before_available=not content.is_binary,
-        after_available=not content.is_binary,
-        is_binary=content.is_binary,
+        before_available=True,
+        after_available=True,
         encoding=content.encoding,
     )
 
@@ -274,7 +288,8 @@ def filter_and_dedupe_entries(entries: list[DiffFileEntry]) -> list[DiffFileEntr
     latest_by_key: dict[str, DiffFileEntry] = {}
     key_order: list[str] = []
     for entry in entries:
-        key = entry_display_key(entry)
+        # Only the host can normalize remote paths. Display labels can collide.
+        key = entry.path if entry.host_parts is not None else entry_display_key(entry)
         if key not in latest_by_key:
             key_order.append(key)
             latest_by_key[key] = entry

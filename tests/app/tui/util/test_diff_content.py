@@ -330,3 +330,28 @@ def test_preview_counts_recover_after_missing_blobs_are_recreated(tmp_path: Path
     store.save_data_as_blob(b"old\n")
     store.save_data_as_blob(b"new\n")
     assert counted_entries(cache, [entry], (tmp_path / "session"))[0].line_count_result == (1, 1)
+
+
+async def test_requesting_full_content_after_a_metadata_read(tmp_path: Path) -> None:
+    from chrys.sdk import SessionDiff
+
+    state = JsonFileStateStore(tmp_path / "sessions")
+    directory = state.session_dir("chat")
+    tracker = MutationTracker(SnapshotStore(directory))
+    target = tmp_path / "file.txt"
+    target.write_text("original", encoding="utf-8")
+    tracker.start_turn(1)
+    mutation = tracker.record(str(target), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    target.write_text("saved", encoding="utf-8")
+    tracker.record_after(mutation)
+    (directory / "session.json").write_text(
+        json.dumps({"state": {"chrys_mutations": tracker.serialize()}}), encoding="utf-8"
+    )
+    diffs = SessionDiff(state)
+    request = diffs.capture("chat", str(tmp_path), None)
+    summary = await diffs.load_current(request)
+    assert summary.persisted.all_entries[0].after_text == ""
+    target.write_text("untracked", encoding="utf-8")
+    full = await diffs.load_current(request, persisted=summary.persisted, include_content=True)
+    for row in (full.merged.all_entries[0], full.merged.per_period_entries[1][0]):
+        assert (row.before_text, row.after_text) == ("original", "saved")

@@ -369,3 +369,23 @@ def test_merge_live_mutation_preserves_create_and_delete_across_text_binary_tran
     assert merge_live_mutation(empty_create, empty_delete) is None
     assert len(build_live_diff_entries({"/repo/empty-new": empty_create}, "/repo")) == 1
     assert len(build_live_diff_entries({"/repo/empty-old": empty_delete}, "/repo")) == 1
+
+
+def test_binary_start_with_live_end_is_not_a_missing_backup(tmp_path: Path) -> None:
+    from chrys.service.mutations.diff import DiffSnapshots
+    from chrys.service.mutations.store import SnapshotPolicy
+
+    store = SnapshotStore(tmp_path, policy=SnapshotPolicy(skip_binary=False))
+    start = store.save_data_as_blob(b"\x89PNG\r\n\x1a\n").content_hash
+    end = store.save_data_as_blob(b"final").content_hash
+    assert start and end
+    old = _entry("/repo/x", "", "", before_hash=start)
+    live = {old.path: _live("middle", "final", "modify", after_hash=end)}
+    [summary] = merge_live_entries_into_all(
+        [old], build_live_diff_entries(live, "/repo"), live_mutations=live, include_content=False
+    )
+    store.remove_blobs({end})
+    resolved = DiffSnapshots(tmp_path).resolve(summary)
+    assert not resolved.content_omitted
+    assert resolved.is_binary
+    assert resolved.before_text == resolved.after_text == ""

@@ -147,28 +147,30 @@ class SessionDiff:
         self._store = store
         self._engine = engine
 
+    def live_period(self) -> tuple[int | None, MutationScope | None]:
+        """Return the live turn count and scope, if a tracker is attached."""
+        tracker = self._engine.mutation_tracker if self._engine is not None else None
+        if tracker is None:
+            return None, None
+        period = tracker.current_period
+        return len(tracker.get_all_turns()), period.scope if period is not None else None
+
     def capture(self, session_id: str, cwd: str, live: LiveDiffTracker | None) -> DiffRequest:
         mutations = live.snapshot_file_mutations() if live else {}
-        engine = self._engine
-        tracker = engine.mutation_tracker if mutations and engine else None
-        period = tracker.current_period if tracker else None
-        return DiffRequest(
-            session_id,
-            cwd,
-            mutations,
-            len(tracker.get_all_turns()) if tracker else None,
-            period.scope if period else None,
-            engine.turn_lifecycle_task if mutations and engine else None,
-        )
+        count, scope = self.live_period() if mutations else (None, None)
+        task = self._engine.turn_lifecycle_task if mutations and self._engine else None
+        return DiffRequest(session_id, cwd, mutations, count, scope, task)
 
     async def load_current(
         self, request: DiffRequest, *, persisted: DiffLoadResult | None = None, include_content: bool = False
     ) -> CurrentDiffLoad:
         """Load the change list, resolving snapshots only when requested.
 
-        Reuse ``persisted`` for live tool updates within the same session. Invalidate
-        it on SessionSaved, restore or rollback so the next call reads the new baseline.
+        Reuse ``persisted`` for metadata updates until SessionSaved, restore or
+        rollback. Full reads always fetch both the current list and its content.
         """
+        if include_content:
+            persisted = None
         if persisted is None:
             await self.refresh()
         engine, task = self._engine, request._task
@@ -461,8 +463,8 @@ def _entry(
         before_skip=diff.before_skip,
         source=source,
         content_omitted=content_omitted,
-        before_available=content.before_available,
-        after_available=content.after_available,
+        before_available=content.before_available and not content.is_binary,
+        after_available=content.after_available and not content.is_binary,
         contested=diff.contested,
         inferred=diff.inferred,
         last_changed_at=changed_at,

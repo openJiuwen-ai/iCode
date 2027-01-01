@@ -1095,3 +1095,66 @@ def test_lazy_all_tab_compares_snapshot_endpoints_with_live_text() -> None:
     net = replace(turn, before_text="")
     assert not _should_show_all_tab([net], {1: [turn]})
     assert _should_show_all_tab([replace(net, before_hash="other")], {1: [turn]})
+
+
+@pytest.mark.parametrize(
+    ("root", "names", "folders"),
+    [
+        ("/w/", ["a\tb.py", "a\nb.py"], []),
+        ("/w/", ["src\\a.py", "src/a.py"], ["src"]),
+        ("C:\\w\\", ["src\\a.py", "src\\b.py"], ["src"]),
+    ],
+)
+async def test_remote_tree_keeps_host_paths_and_badges_separate(root, names, folders) -> None:
+    from unittest.mock import AsyncMock
+
+    from acp import PROTOCOL_VERSION, schema
+
+    from chrys.app.acp.client import SessionExtensions
+
+    meta = {"apiVersion": 2, "methods": ["session/diff"], "diffMetadata": True}
+    hello = schema.InitializeResponse(
+        protocolVersion=PROTOCOL_VERSION, agentCapabilities=schema.AgentCapabilities(field_meta={"chrys": meta})
+    )
+    agent = AsyncMock()
+    session = SessionExtensions(agent, hello, "chat")
+    rows = [
+        {
+            "path": root + name,
+            "relPath": name,
+            "operation": "modify",
+            "beforeHash": "a",
+            "afterHash": "b",
+            "bytesChanged": True,
+            "contested": i == 0,
+            "inferred": i == 1,
+        }
+        for i, name in enumerate(names)
+    ]
+
+    async def read(method, params):
+        if "path" not in params:
+            return {"entries": rows}
+        row = next(row for row in rows if row["path"] == params["path"])
+        return {"entries": [dict(row, beforeText="old", afterText="new", isBinary=False)]}
+
+    agent.ext_method.side_effect = read
+    async with App().run_test() as pilot:
+        screen = DiffScreen({}, load_data=session.diff_summary, load_entry=session.diff_detail)
+        await pilot.app.push_screen(screen)
+        await wait_for(lambda: screen.is_mounted and screen._content_ready, pilot=pilot)
+        pane = screen.query_one(DiffPeriodPane)
+        tree = pane.query_one(".workspace-tree", Tree)
+        dirs = [node for node in tree.root.children if node.children]
+        assert [node.data.name for node in dirs] == folders
+        leaves = [node for parent in [tree.root, *dirs] for node in parent.children if not node.children]
+        by_path = {leaf.data.path: leaf for leaf in leaves}
+        assert len(by_path) == 2
+        assert len({DiffPeriodPane._leaf_display(leaf.data) for leaf in leaves}) == 2
+        for row in rows:
+            leaf = by_path[row["path"]]
+            assert "\t" not in leaf.label.plain and "\n" not in leaf.label.plain
+            assert (leaf.data.contested, leaf.data.inferred) == (row["contested"], row["inferred"])
+            tree.select_node(leaf)
+            await wait_for(lambda path=row["path"]: pane.is_mounted and pane._active_path == path, pilot=pilot)
+        assert {call.args[1]["path"] for call in agent.ext_method.await_args_list[1:]} == set(by_path)

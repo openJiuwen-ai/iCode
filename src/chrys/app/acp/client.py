@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.guard import GuardStatus
@@ -168,9 +169,14 @@ class SessionExtensions:
 
 
 def _diff_entry(row: dict[str, Any], *, metadata: bool = False) -> DiffFileEntry:
+    path = row["path"]
+    relative = row.get("relPath", path)
+    # The recorded absolute path identifies the host's separators even on a different OS.
+    host_path = PurePosixPath(relative) if path.startswith("/") else PureWindowsPath(relative)
     return DiffFileEntry(
-        path=row["path"],  # The host needs the exact path when the user selects this row.
-        rel_path=sanitize_legacy_scalar(row.get("relPath", row["path"])),
+        path=path,
+        rel_path=sanitize_legacy_scalar(relative),
+        host_parts=() if host_path.anchor or host_path.parts[:1] == ("..",) else host_path.parts,
         operation=MutationOp(row["operation"]),
         old_path=None,
         before_text="" if metadata else row["beforeText"],

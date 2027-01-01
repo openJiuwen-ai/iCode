@@ -27,7 +27,7 @@ import functools
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path, PurePath
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 from weakref import ref
 
@@ -54,7 +54,6 @@ from chrys.app.tui.util.diff_labels import (
     entry_label_parts,
     entry_source_suffix,
     filter_and_dedupe_entries,
-    is_within_cwd,
 )
 from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.removal import remove_children_shielded, remove_shielded
@@ -327,6 +326,11 @@ class CheckableTree(Tree):
 # ---------------------------------------------------------------------------
 
 
+def _path_label(path: str) -> str:
+    """Keep distinct filenames readable when they contain terminal controls."""
+    return path if sanitize_legacy_scalar(path) == path else repr(path)[1:-1]
+
+
 def _same_change(a: DiffFileEntry, b: DiffFileEntry) -> bool:
     """The same endpoints can appear as metadata in All and as live text in a turn."""
     if (a.path, a.rel_path, a.operation, a.old_path, a.source, a.content_omitted) != (
@@ -399,8 +403,10 @@ class DiffPeriodPane(Widget):
         self._blocked_previews: set[str] = set()
         self._hide_previews = False
         self._view_overrides: dict[str, bool] = {}  # path → user-set split mode
-        self._cwd_entries = [e for e in self._entries if is_within_cwd(e.rel_path)]
-        self._ext_entries = [e for e in self._entries if not is_within_cwd(e.rel_path)]
+        self._cwd_entries: list[DiffFileEntry] = []
+        self._ext_entries: list[DiffFileEntry] = []
+        for entry in self._entries:
+            (self._cwd_entries if entry.workspace_parts else self._ext_entries).append(entry)
         # Checkable mode: leaves render with a [x]/[ ] prefix and folders
         # with [x]/[~]/[ ].  ``_unchecked`` stores leaf paths the user has
         # deselected; default empty = all checked.  Toggled in place via
@@ -534,20 +540,17 @@ class DiffPeriodPane(Widget):
         dir_nodes: dict[str, TreeNode] = {}  # type: ignore[type-arg]
 
         ordered = sorted(self._cwd_entries, key=lambda e: e.rel_path)
-        self._assign_badge_pads([(e, (len(PurePath(e.rel_path).parts) - 1) * tree.guide_depth) for e in ordered], tree)
+        self._assign_badge_pads([(e, (len(e.workspace_parts) - 1) * tree.guide_depth) for e in ordered], tree)
         for entry in ordered:
-            # ``PurePath`` is platform-aware: parses ``os.sep`` correctly on
-            # both Windows and POSIX, no manual separator munging needed.
-            parts = PurePath(entry.rel_path).parts
-            if not parts:
-                continue
+            parts = entry.workspace_parts
 
             # Create/find parent directory nodes
             current = tree.root
             for i, part in enumerate(parts[:-1]):
                 key = "/".join(parts[: i + 1])
                 if key not in dir_nodes:
-                    node = current.add(Text(part), expand=True, data=_FolderNodeData(name=part))
+                    label = _path_label(part)
+                    node = current.add(Text(label), expand=True, data=_FolderNodeData(name=label))
                     dir_nodes[key] = node
                 current = dir_nodes[key]
 
@@ -579,9 +582,8 @@ class DiffPeriodPane(Widget):
     def _leaf_display(entry: DiffFileEntry) -> str:
         """Display name for a leaf: basename in the workspace tree, full
         absolute path in the external tree (which has no folder nodes)."""
-        if is_within_cwd(entry.rel_path):
-            return PurePath(entry.rel_path).name
-        return sanitize_legacy_scalar(entry.path)
+        parts = entry.workspace_parts
+        return _path_label(parts[-1] if parts else entry.path)
 
     def _leaf_body(self, entry: DiffFileEntry) -> Text:
         """Everything left of the badge column — checkbox, op, name, notes.
@@ -653,7 +655,7 @@ class DiffPeriodPane(Widget):
         except NoMatches:
             return
         self._assign_badge_pads(
-            [(e, (len(PurePath(e.rel_path).parts) - 1) * ws_tree.guide_depth) for e in self._cwd_entries],
+            [(e, (len(e.workspace_parts) - 1) * ws_tree.guide_depth) for e in self._cwd_entries],
             ws_tree,
         )
         if self._ext_entries:
@@ -889,7 +891,7 @@ class DiffPeriodPane(Widget):
         message.update(Text("…"))
         message.display = True
         box = self.query_one(".diff-content", VerticalGroup)
-        box.border_title = Text(sanitize_legacy_scalar(entry.path))
+        box.border_title = Text(_path_label(entry.path))
         box.border_subtitle = ""
         if entry.path not in self._preparing:
             self._reading = self.run_worker(self._read_entry(entry, self.load_entry), group="diff-file")
@@ -1051,7 +1053,7 @@ class DiffPeriodPane(Widget):
         elif isinstance(dv, DiffView):
             adds, rems = dv.counts
             title = f"{title} (+{adds}, -{rems})"
-        content_box.border_title = Text(sanitize_legacy_scalar(title))
+        content_box.border_title = Text(_path_label(title))
         content_box.border_subtitle = _entry_content_subtitle(entry, self._render_message)
 
     def _hide_all_diffs(self) -> None:
