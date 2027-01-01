@@ -225,6 +225,93 @@ def test_workflow_diff_opens_without_a_comment_draft() -> None:
     assert view.comments is None
 
 
+async def test_chat_opens_read_only_turn_diff_with_a_relative_path(tmp_path: Path) -> None:
+    from textual.widgets import TextArea
+
+    from chrys.app.tui.screens.diff import DiffScreen
+    from chrys.app.tui.widgets.diff_view import DiffView
+    from tests.support.toasts import shown_toasts
+    from tests.support.tui_app_harness import SessionGenerationEngine, make_chrys_app
+    from tests.support.waiting import wait_for
+
+    engine = SessionGenerationEngine()
+    engine.workspace_primary_cwd = str(tmp_path)
+    tracker = engine.mutation_tracker = MutationTracker(SnapshotStore(tmp_path / "snapshots"))
+    tracker.start_turn(2)
+    path = tmp_path / "file with spaces.txt"
+    path.write_text("before")
+    edit = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+    assert edit is not None
+    path.write_text("after")
+    tracker.record_after(edit)
+    path.unlink()
+
+    app = make_chrys_app(tmp_path / "sessions", engine=engine)
+    async with app.run_test() as pilot:
+        composer = app.screen.query_one("#chat-input", TextArea)
+        composer.focus()
+        composer.text = "/diff --turn 2"
+        await pilot.press("enter")
+        await wait_for(lambda: any("/diff" in str(n.message) for n in shown_toasts(app)), pilot=pilot)
+        assert app.screen is app._main_screen
+        composer.text = "/diff --turn 2 file with spaces.txt"
+        await pilot.press("enter")
+        await wait_for(
+            lambda: isinstance(app.screen, DiffScreen) and app.screen.is_mounted and app.screen._content_ready,
+            pilot=pilot,
+        )
+        view = app.screen.query_one(DiffView)
+        assert (view.code_before, view.code_after) == ("before", "after")
+        assert not view.comments_enabled
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "",
+        "--turn 1",
+        "--turn 0 note",
+        "--turn wrong note",
+        pytest.param("--turn " + "9" * 5000 + " note", id="oversized"),
+    ],
+)
+def test_invalid_file_diff_does_not_request_the_whole_session(argument) -> None:
+    from chrys.app.tui.util.file_diff import prepare_file_diff
+
+    async def read(**kwargs):
+        pytest.fail("Invalid syntax must not trigger a diff read")
+
+    assert prepare_file_diff(argument, read) is None
+
+
+async def test_single_file_diff_ignores_a_result_from_a_previous_session(monkeypatch) -> None:
+    from chrys.sdk import SessionDiff
+
+    view = _DiffView()
+    generation = 1
+
+    async def entries(self, *, path, turn):
+        nonlocal generation
+        assert (path, turn) == ("file with spaces.txt", 2)
+        generation += 1
+        return [_entry()]
+
+    monkeypatch.setattr(SessionDiff, "entries", entries)
+    controller = DiffController(
+        services=MainScreenServices(bus=EventBus()),
+        live_diff=LiveDiffTracker(),
+        view=view,
+        workspace_cwd=lambda: "/repo",
+        is_agent_running=lambda: False,
+        run_generation=lambda: 0,
+        session_generation=lambda: generation,
+    )
+    controller.show_file_diff("--turn 2 file with spaces.txt")
+    assert view.opened and view.load_data is not None and view.draft is None
+    assert await view.load_data() == DiffLoadResult.empty()
+    assert generation == 2
+
+
 def test_show_diff_pushes_first_and_loads_persisted_entries_off_event_loop(monkeypatch) -> None:
     import chrys.service.mutations.diff as diff_package
 

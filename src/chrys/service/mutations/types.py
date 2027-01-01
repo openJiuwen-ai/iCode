@@ -1202,6 +1202,8 @@ class FileMutation:
     # A failed atomic publication may release only the rollback baseline
     # this attempt introduced. This ownership ends before serialization.
     provisional_snapshot: FileSnapshot | None = field(default=None, repr=False, compare=False)
+    # A checkpoint can capture a write before publication. Its missing hash is not a deletion.
+    awaiting_after: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.provenance is None:
@@ -1299,6 +1301,8 @@ class FileMutation:
             d["t_start"] = self.t_start
         if self.t_end is not None:
             d["t_end"] = self.t_end
+        if self.awaiting_after:
+            d["awaiting_after"] = True
         if self.settled:
             d["settled"] = True
         return d
@@ -1338,6 +1342,7 @@ class FileMutation:
             published_claim=claim if isinstance(claim := d.get("published_claim"), str) else None,
             t_start=d.get("t_start"),
             t_end=d.get("t_end"),
+            awaiting_after=d.get("awaiting_after") is True,
             settled=d.get("settled") is True,
         )
 

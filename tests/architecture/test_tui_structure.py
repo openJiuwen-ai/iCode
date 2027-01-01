@@ -840,6 +840,9 @@ def test_main_chat_uses_the_session_boundary() -> None:
     diff = (MAIN_SCREEN / "diff_controller.py").read_text(encoding="utf-8")
     assert ".mutation_tracker" not in diff and "SnapshotStore" not in diff
     assert "SnapshotStore" not in (MAIN_SCREEN / "event_handlers.py").read_text(encoding="utf-8")
+    file_diff = (TUI / "util" / "file_diff.py").read_text(encoding="utf-8")
+    for dependency in ("AgentEngine", "EventBus", "SnapshotStore", "StateStore", "asyncio.Task", "chrys.app.acp"):
+        assert dependency not in file_diff
     inputs = (MAIN_SCREEN / "input_flow.py").read_text(encoding="utf-8")
     for field in ("submit.blocked", "event.started_turn", "event.prepared_contents", "event.accepted"):
         assert field not in inputs

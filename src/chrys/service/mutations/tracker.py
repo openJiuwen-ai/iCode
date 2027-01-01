@@ -1140,6 +1140,7 @@ class MutationTracker:
                 old_path=old_norm,
                 before_symlink=before_symlink,
                 provisional_snapshot=snap if file_tool and not already_snapshotted else None,
+                awaiting_after=file_tool,
                 before_hash=before_hash,
                 before_skip=before_skip,
                 provenance=provenance,
@@ -1185,6 +1186,7 @@ class MutationTracker:
                 mutation.before_hash = None
                 mutation.before_skip = None
                 mutation.before_symlink = False
+            mutation.awaiting_after = False
             mutation.after_hash = mutation.before_hash
             mutation.after_symlink = mutation.before_symlink
             mutation.after_skip = mutation.before_skip
@@ -1256,7 +1258,15 @@ class MutationTracker:
         the same file within this turn get an accurate ``before_hash``.
         """
         with self._state_lock:
-            self._apply_after_blob(mutation, self._store.save_blob(mutation.path), settled=settled)
+            try:
+                after = self._store.save_blob(mutation.path)
+            except OSError:
+                # Publication succeeded, but the backup failed. A later retry can fill it in.
+                if mutation.awaiting_after:
+                    mutation.awaiting_after = False
+                    mutation.after_skip = SnapshotSkipReason.UNREADABLE
+                raise
+            self._apply_after_blob(mutation, after, settled=settled)
 
     def _apply_after_blob(
         self,
@@ -1269,6 +1279,7 @@ class MutationTracker:
         # The output belongs to the directory observed with this operation.
         # Keep it separate from the immutable pre-operation byte snapshot.
         mutation.after_parent = parent_id or parent_chain(mutation.path)
+        mutation.awaiting_after = False
         mutation.after_hash = after.content_hash
         mutation.after_symlink = after.is_symlink
         # A later file tool may have replaced a name split by an earlier
@@ -1694,10 +1705,8 @@ class MutationTracker:
         - ``before``: file state at the start of the *first* turn that
           touched the file (i.e. its pre-session state).  ``None`` means
           the file did not exist before the session.
-        - ``after``: file state after the *last* mutation to that file
-          across the entire session.  ``None`` means the file was deleted
-          (or ``record_after()`` was never called, e.g. for shell
-          mutations).
+        - ``after``: file state after the last observed endpoint. A file
+          tool still publishing its change leaves the previous endpoint visible.
 
         MOVE mutations (``m.old_path`` set) contribute an implicit
         DELETE on the old path — consistent with ``get_changed_files``
@@ -1747,6 +1756,8 @@ class MutationTracker:
 
             for turn in sorted(periods, key=lambda period: period.period_index):
                 for m in turn.mutations:
+                    if m.awaiting_after:
+                        continue
                     if badges.observe(m):
                         continue  # foreign row — never folds into endpoints
                     projected = project_mutation_endpoints(

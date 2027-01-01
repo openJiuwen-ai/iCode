@@ -7,9 +7,11 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING
 
+import pytest
+
 from chrys.service.mutations.store import SnapshotStore
 from chrys.service.mutations.tracker import MutationTracker
-from chrys.service.mutations.types import MutationOp, MutationSource
+from chrys.service.mutations.types import MutationOp, MutationSource, SnapshotSkipReason
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -33,6 +35,61 @@ class TestSessionFileSummary:
 
     def _key(self, path: Path) -> str:
         return os.path.normpath(os.path.abspath(str(path)))
+
+    def test_pending_write_keeps_the_last_completed_change(self, tmp_path: Path) -> None:
+        path = tmp_path / "code.py"
+        path.write_text("original")
+        tracker = self._mk(tmp_path)
+        tracker.start_turn(1)
+        first = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, "first")
+        assert not tracker.get_session_file_summary()
+        path.write_text("edited")
+        tracker.record_after(first, settled=True)
+        earlier = tracker.get_session_file_summary()
+        second = tracker.record(str(path), MutationOp.MODIFY, MutationSource.WRITE_FILE, "second")
+        assert tracker.get_session_file_summary() == tracker.get_turn_file_summary(1) == earlier
+        tracker.settle_failed_publication(second)
+        assert tracker.get_session_file_summary() == earlier
+
+    def test_checkpoint_distinguishes_pending_writes_from_deletion(self, tmp_path: Path) -> None:
+        tracker = self._mk(tmp_path)
+        tracker.start_turn(1)
+        path = tmp_path / "code.py"
+        path.write_text("original")
+        deleted = tmp_path / "deleted.py"
+        tracker.record_calibrated(str(deleted), MutationOp.DELETE, b"removed")
+
+        for version in ("first", "second"):
+            before = tracker.get_session_file_summary()
+            write = tracker.record(str(path), MutationOp.MODIFY, MutationSource.WRITE_FILE, version)
+            restored = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+            assert restored.get_session_file_summary() == restored.get_turn_file_summary(1) == before
+            path.write_text(version)
+            tracker.record_after(write, settled=True)
+
+        restored = MutationTracker.deserialize(tracker.serialize(), tracker.store)
+        summary = restored.get_session_file_summary()
+        assert summary[self._key(path)].after == SnapshotStore.content_hash(b"second")
+        assert not summary[self._key(deleted)].after_exists
+
+    def test_failed_snapshot_does_not_leave_a_published_write_pending(self, tmp_path: Path, monkeypatch) -> None:
+        path = tmp_path / "code.py"
+        path.write_text("original")
+        tracker = self._mk(tmp_path)
+        tracker.start_turn(1)
+        change = tracker.record(str(path), MutationOp.MODIFY, MutationSource.EDIT_FILE, "edit")
+        path.write_text("edited")
+
+        def full_disk(*args):
+            raise OSError("No space left")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(tracker.store, "save_blob", full_disk)
+            with pytest.raises(OSError, match="No space"):
+                tracker.record_after(change)
+        assert tracker.get_session_file_summary()[self._key(path)].after_skip is SnapshotSkipReason.UNREADABLE
+        tracker.record_after(change, settled=True)
+        assert tracker.get_session_file_summary()[self._key(path)].after == SnapshotStore.content_hash(b"edited")
 
     def test_simple_modify_across_turns_keeps_pre_session_before(self, tmp_path: Path) -> None:
         """MODIFY v0→v1 (turn 1) then v1→v2 (turn 2): before=v0, after=v2."""

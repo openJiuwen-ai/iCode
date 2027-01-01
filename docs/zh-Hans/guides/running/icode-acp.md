@@ -26,6 +26,7 @@ icode remote -C /srv/project -- ssh -T -o BatchMode=yes dev icode acp
 
 - `/approval` 列出可用模式，`/approval manual` 只修改当前会话的审批模式。
 - `/retry` 继续上一轮中断或失败的对话。可以附加文字说明，请勿引用图片。
+- `/diff src/main.py` 只读查看当前聊天中该文件的变更记录。`/diff --turn 2 src/main.py` 只看第 2 轮。相对路径以远端工作区主目录为准，路径含空格时无需引号。远端快照设置排除的文件没有可显示的差异。旧版服务端请使用记录中的绝对路径。按 Esc 返回。
 - `/workflows` 列出工作流，`/workflow ID [输入]` 运行内置或已在远端确认的工作流。
 
 子智能体卡片显示已完成但未纳入答复时，表示主模型没有收到这份报告。

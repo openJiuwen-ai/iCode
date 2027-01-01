@@ -105,6 +105,7 @@ from chrys.app.tui.support.gc_freeze import (
 from chrys.app.tui.terminal.panel import ShellPanel
 from chrys.app.tui.terminal.widget import Terminal
 from chrys.app.tui.util.diff_entries import DiffFocus
+from chrys.app.tui.util.file_diff import FILE_DIFF_USAGE
 from chrys.app.tui.util.liveness import composed_live
 from chrys.app.tui.util.placement import pin_fixed_placement
 from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
@@ -3646,12 +3647,15 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         """
         self._rollback_controller.show_rollback(arg)
 
-    def action_show_diff(self) -> None:
-        """Open the full-screen diff viewer showing file changes per turn."""
+    def action_show_diff(self, arg: str = "") -> None:
+        """Open a read-only file or the full diff for the active surface."""
         if self._workflow.workflow_mode:
             self._diff_controller.show_workflow_diff(
                 self._workflow.session_id, self._workflow.workdir or self._workflow.cwd()
             )
+        elif arg:
+            if not self._diff_controller.show_file_diff(arg):
+                self._warn_slash_command(FILE_DIFF_USAGE)
         else:
             self._diff_controller.show_diff()
 
