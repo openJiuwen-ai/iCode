@@ -11,6 +11,8 @@ When the agent is idle, run one of these commands depending on whether you want 
 | Start a new session and keep the current one | `/new` | Saved; can be resumed from the session list |
 | Start a new session and discard the current one | `/clear` | Permanently deleted after confirmation |
 
+If the active session changes while a confirmed `/clear` waits to run, iCode stops the request even if you return to the same session. Check the current conversation before running `/clear` again.
+
 Leaving a session—via these commands or by switching sessions—stops its background shell commands. See [Commands that keep running in the background](../configuration/tools.md#commands-that-keep-running-in-the-background).
 
 To try a different approach from the same point in the conversation, enter `/fork`. Both sessions share the same project files, so edits in either session affect both.

@@ -205,7 +205,7 @@ _WORKSPACE_CHANGE_FAILED = msg(
 _WORKSPACE_CHANGE_CANCELLED = msg(
     "controls.workspace_change_cancelled", fallback="Changing the working directory or workspace was cancelled."
 )
-_WORKSPACE_SESSION_CHANGED = msg("controls.workspace_session_changed", fallback="The active session changed.")
+ACTIVE_SESSION_CHANGED = msg("controls.workspace_session_changed", fallback="The active session changed.")
 _SANDBOX_CONFLICT = msg(
     "controls.sandbox_conflict",
     fallback="Sandbox settings conflict. Check sandbox.backend, sandbox.enabled and sandbox.files.enabled before restarting.",
@@ -402,7 +402,7 @@ class RuntimeControls:
         manual = isinstance(event, SettingsReload) and event.manual
         if event.session_id == self._session.session_id or (event.session_id is None and not manual):
             return False
-        message = (RELOAD_SESSION_CHANGED if isinstance(event, SettingsReload) else _WORKSPACE_SESSION_CHANGED).bind()
+        message = (RELOAD_SESSION_CHANGED if isinstance(event, SettingsReload) else ACTIVE_SESSION_CHANGED).bind()
         await self._bus.publish(
             Error(
                 code="manual_settings_reload_denied" if manual else "runtime_mutation_session_changed",
@@ -1374,8 +1374,8 @@ class RuntimeControls:
         if event.session_id is not None and not self._session.owns_runtime_id(event.session_id):
             return Error(
                 code="workspace_change_failed",
-                message=format_message(_WORKSPACE_SESSION_CHANGED.bind()),
-                display_message=_WORKSPACE_SESSION_CHANGED.bind(),
+                message=format_message(ACTIVE_SESSION_CHANGED.bind()),
+                display_message=ACTIVE_SESSION_CHANGED.bind(),
                 session_id=event.session_id,
             )
         if event.primary_cwd:
@@ -1401,8 +1401,8 @@ class RuntimeControls:
             if event.session_id is not None and not self._session.owns_runtime_id(event.session_id):
                 return Error(
                     code="workspace_change_failed",
-                    message=format_message(_WORKSPACE_SESSION_CHANGED.bind()),
-                    display_message=_WORKSPACE_SESSION_CHANGED.bind(),
+                    message=format_message(ACTIVE_SESSION_CHANGED.bind()),
+                    display_message=ACTIVE_SESSION_CHANGED.bind(),
                     session_id=event.session_id,
                 )
             workspace = Workspace.from_cwd(event.primary_cwd)
@@ -1453,8 +1453,8 @@ class RuntimeControls:
                 if event.session_id is not None and not self._session.owns_runtime_id(event.session_id):
                     return Error(
                         code="workspace_change_failed",
-                        message=format_message(_WORKSPACE_SESSION_CHANGED.bind()),
-                        display_message=_WORKSPACE_SESSION_CHANGED.bind(),
+                        message=format_message(ACTIVE_SESSION_CHANGED.bind()),
+                        display_message=ACTIVE_SESSION_CHANGED.bind(),
                         session_id=event.session_id,
                     )
                 workspaces = self._lifecycle.workspaces
@@ -1467,7 +1467,7 @@ class RuntimeControls:
                     if installed is None or live_plan is None or registry is None:
                         return self._workspace_refusal()
                     if event.workspace_id != live_plan.workspace_id:
-                        raise RuntimeError(format_message(_WORKSPACE_SESSION_CHANGED.bind()))
+                        raise RuntimeError(format_message(ACTIVE_SESSION_CHANGED.bind()))
 
                     def validate_membership() -> str:
                         if (
@@ -1476,7 +1476,7 @@ class RuntimeControls:
                             or self._session.workspace_plan is not live_plan
                             or self._current.loaded is not installed
                         ):
-                            raise RuntimeError(format_message(_WORKSPACE_SESSION_CHANGED.bind()))
+                            raise RuntimeError(format_message(ACTIVE_SESSION_CHANGED.bind()))
                         session_id = self._session.membership_session_id
                         if session_id is None:
                             raise RuntimeError("Saving workspace membership requires a session ID.")
@@ -1594,7 +1594,7 @@ class RuntimeControls:
                                 or self._permits.capture_control_token() != token
                                 or self._session.workspace_plan is not live_plan
                             ):
-                                raise RuntimeError(format_message(_WORKSPACE_SESSION_CHANGED.bind()))
+                                raise RuntimeError(format_message(ACTIVE_SESSION_CHANGED.bind()))
                             session_id = self._session.membership_session_id
                             if session_id is None:
                                 raise RuntimeError("Saving workspace membership requires a session ID.")
@@ -1667,7 +1667,7 @@ class RuntimeControls:
 
                     def validate_membership() -> str:
                         if self._session.shutting_down:
-                            raise RuntimeError(format_message(_WORKSPACE_SESSION_CHANGED.bind()))
+                            raise RuntimeError(format_message(ACTIVE_SESSION_CHANGED.bind()))
                         self._settings_handle.check_prepared(settings)
                         session_id = self._session.membership_session_id
                         if session_id is None:

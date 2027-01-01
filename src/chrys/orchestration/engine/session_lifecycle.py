@@ -60,6 +60,7 @@ from chrys.foundation.util.once_close import finish_close
 from chrys.foundation.util.session_ids import session_short_id
 from chrys.orchestration.engine.state import lifecycle_permits
 from chrys.orchestration.engine.state.active_session import ActiveSession, session_pin_overrides
+from chrys.orchestration.engine.state.controls import ACTIVE_SESSION_CHANGED
 from chrys.orchestration.engine.state.machine import Trigger
 from chrys.orchestration.engine.state.profile_switch import pending_origin, profile_changed, record_profile_switch
 from chrys.orchestration.engine.transitions import (
@@ -2222,9 +2223,18 @@ class SessionLifecycle:
         """
         if event.session_id is None:
             raise ValueError("This session event requires a session ID.")
-        transition_owner = await self._permits.prepare_session_transition("clear")
-        if transition_owner is None:  # No owner filter was given, so this cannot happen.
-            raise RuntimeError("Session transition acquisition unexpectedly failed")
+        transition_owner = await self._permits.prepare_session_clear()
+        if transition_owner is None:
+            detail = ACTIVE_SESSION_CHANGED.bind()
+            transition_complete(
+                Error(
+                    code="session_clear_failed",
+                    message=format_message(detail),
+                    display_message=detail,
+                    session_id=event.session_id,
+                )
+            )
+            return
         failure_message: str | None = None
         failure_display: MessageRef | None = None
         failure_hint: MessageRef | None = None

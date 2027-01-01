@@ -2001,7 +2001,7 @@
         ["awaitable", "await self._permits.finish_committed_session_step(lambda: self._start_fresh_session(prepared, outgoing_id=outgoing_id, resume_at=resume_at))", "session-transition-work"]
       ],
       "SessionLifecycle.on_session_clear": [
-        ["awaitable", "await self._permits.prepare_session_transition('clear')", "unresolved"],
+        ["awaitable", "await self._permits.prepare_session_clear()", "unresolved"],
         ["wrapper", "await self._plan_implicit_new_session(event.session_id)", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._plan_implicit_new_session"],
         ["wrapper", "await self._prepare_fresh_session(profile, plan)", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._prepare_fresh_session"],
         ["wrapper", "await self._restore_resume()", "unresolved", "chrys.orchestration.engine.session_lifecycle.SessionLifecycle._restore_resume"],
@@ -2394,6 +2394,9 @@
       ],
       "LifecyclePermits.finish_owned_session_step.complete": [
         ["awaitable", "await operation()", "unresolved"]
+      ],
+      "LifecyclePermits.prepare_session_clear": [
+        ["wrapper", "await self.prepare_session_transition('clear', expected_owner=(self._session.session_id, self._session_generation))", "unresolved", "chrys.orchestration.engine.state.lifecycle_permits.LifecyclePermits.prepare_session_transition"]
       ],
       "LifecyclePermits.prepare_session_transition": [
         ["sync_primitive", "await self._rebuild_gate_lock.acquire()", "unresolved"],
