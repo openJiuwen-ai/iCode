@@ -257,6 +257,7 @@ def _picker_services(bus: EventBus, registry: ModelProfileRegistry, **kwargs: An
         session_id="current",
         model_registry=registry,
         execution_busy=lambda: False,
+        permits=SimpleNamespace(rebuild_busy=False),
         current=SimpleNamespace(loaded=None),
     )
     return MainScreenServices(bus=bus, model_registry=registry, engine_provider=lambda: engine, **kwargs)

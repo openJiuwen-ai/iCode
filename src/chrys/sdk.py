@@ -660,8 +660,8 @@ async def pick_chat_model(engine: AgentEngine, profile_id: str) -> SettingsRecei
     if profile is None:
         return None
     bus, session_id = engine.event_bus, engine.session_id
-    # Inline observers run inside the turn. Stream readers can outlive its final save.
-    if engine.execution_busy() or bus.in_stream_callback():
+    # An inline observer cannot wait on its publisher. Stream readers can outlive the final save.
+    if engine.permits.rebuild_busy or bus.in_stream_callback():
         return None
     if registry.managed.get(profile.id) is profile:
         return await TurnInputs(bus).submit(SessionOnlySwitch(model_profile=profile.id, session_id=session_id))

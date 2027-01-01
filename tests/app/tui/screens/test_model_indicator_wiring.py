@@ -240,6 +240,7 @@ def _bind_picker(screen: MainScreen) -> None:
         session_id="current",
         model_registry=services.model_registry,
         execution_busy=lambda: False,
+        permits=SimpleNamespace(rebuild_busy=False),
         current=SimpleNamespace(loaded=object()),
         runtime_details=screen._state.runtime.details,
     )
