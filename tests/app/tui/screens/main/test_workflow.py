@@ -186,6 +186,12 @@ async def test_start_latch_reply_correlation_covered_projection_and_transcripts(
             lambda: start.region.width > 0 and app.get_widget_at(start.region.x, start.region.y)[0] is start,
             pilot=pilot,
         )
+        # F2 can still own the foreground while waiting for the saved agent to reload.
+        claim = main._state.session.try_claim_transition()
+        assert claim is not None
+        with claim:
+            main._on_workflow_start()
+            assert app.screen is main
         await start_workflow(pilot, "  review me\n")
         await wait_for(lambda: len(requests) == 1, pilot=pilot)
         main._on_workflow_start()

@@ -381,6 +381,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
             if models and models.available_models:
                 commands.append("/model")
             if "session/diff" in ext.methods:
+                if ext.diff_metadata:
+                    commands.append("/diff")
                 commands.append(FILE_DIFF_USAGE)
             if "session/retry" in ext.methods:
                 commands.append("/retry [text]")
@@ -412,7 +414,8 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                     " · ".join(sanitize_legacy_scalar(m.id) for m in self.remote.modes.available_modes)
                 )
         elif command == "/diff" and "session/diff" in ext.methods:
-            load = prepare_file_diff(arg, ext.diff_entries)
+            summary = not arg and ext.diff_metadata
+            load = ext.diff_summary if summary else prepare_file_diff(arg, ext.diff_entries)
             if load is None:
                 await self.chat.add_system(FILE_DIFF_USAGE)
                 return
@@ -426,6 +429,7 @@ class RemoteApp(TuiVariableDefaultsMixin, App[int]):
                     session_id=self.remote.session_id,
                     subtitle_parts=(render_str(widget_localizer(self), _REMOTE.bind()),),
                     load_data=load,
+                    load_entry=ext.diff_detail if summary else None,
                     locale_controller=self.locale_controller,
                 )
             )

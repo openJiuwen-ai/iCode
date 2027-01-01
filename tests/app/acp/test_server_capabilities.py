@@ -91,6 +91,7 @@ async def test_initialize_declares_the_extension_surface() -> None:
 
     chrys = response.agent_capabilities.field_meta["chrys"]
     assert chrys["apiVersion"] == ACP_EXTENSION_API_VERSION
+    assert chrys["diffMetadata"] is True
     assert set(chrys["methods"]) == set(ACP_EXTENSION_METHODS)
     assert set(chrys["notifications"]) == set(ACP_EXTENSION_NOTIFICATIONS)
     # The request the server sends to the client is not a method it answers.
@@ -197,3 +198,44 @@ async def test_mode_receipts_require_explicit_negotiation_and_never_save_default
         assert receipt is None
         assert (await server.set_session_mode("auto", "two")).field_meta is None
     assert changes == ([("one", "manual")] if opt_in is True else [("one", "manual"), ("two", "auto")])
+
+
+@pytest.mark.parametrize("supported", [False, True])
+async def test_diff_summary_requires_support_and_rejects_a_changed_detail(supported: bool) -> None:
+    from unittest.mock import AsyncMock
+
+    from acp import PROTOCOL_VERSION, schema
+
+    from chrys.app.acp.client import SessionExtensions
+
+    meta = {"apiVersion": 2, "methods": ["session/diff"]}
+    if supported:
+        meta["diffMetadata"] = True
+    hello = schema.InitializeResponse(
+        protocolVersion=PROTOCOL_VERSION, agentCapabilities=schema.AgentCapabilities(field_meta={"chrys": meta})
+    )
+    agent = AsyncMock()
+    session = SessionExtensions(agent, hello, "one")
+    if not supported:
+        with pytest.raises(NotImplementedError):
+            await session.diff_summary()
+        agent.ext_method.assert_not_called()
+        return
+
+    row = {
+        "path": "/w/f\tname",
+        "relPath": "f",
+        "operation": "modify",
+        "beforeHash": "a",
+        "afterHash": "b",
+        "bytesChanged": True,
+    }
+    agent.ext_method.return_value = {"entries": [row]}
+    [entry] = (await session.diff_summary()).all_entries
+    agent.ext_method.assert_awaited_once_with("session/diff", {"sessionId": "one", "includeContent": False})
+    agent.ext_method.return_value = {
+        "entries": [dict(row, afterHash="c", beforeText="old", afterText="new", isBinary=False)]
+    }
+    with pytest.raises(ValueError, match="Reopen /diff"):
+        await session.diff_detail(entry)
+    assert agent.ext_method.await_args.args[1]["path"] == row["path"]

@@ -479,16 +479,34 @@ class RuntimeConfigController:
         if not result and runtime.pending_agent_edit is None:
             return
 
+        # Keep sends and manual picks behind the saved edit while the directory is locked.
+        claim = self._state.session.try_claim_transition()
+        if claim is None:
+            return
+        with claim:
+            await self._reload_agent_config(result)
+
+    async def _reload_agent_config(self, result: str) -> None:
+        runtime = self._state.runtime
         previous = runtime.pending_agent_switch
-        runtime.pending_agent_edit = PendingAgentEdit(previous)
+        edit = PendingAgentEdit(previous)
+        runtime.pending_agent_edit = edit
         registry = self._services.agent_registry
         if registry is not None:
             current = self.resolve_profile_name()
             preferred = previous or registry.get(current)
+            owner = self._services.session_action_owner(self._state)
+
+            def still_current() -> bool:
+                return runtime.pending_agent_edit is edit and self._services.session_action_owner(self._state) == owner
+
             try:
-                profile = registry.reload_main_after_edit(preferred)
+                profile = await registry.reload_main_after_edit(preferred)
             except (ConfigError, OSError) as exc:
-                self._view.notify(config_error_display(exc), title=_AGENT_TITLE.bind(), severity="error")
+                if still_current():
+                    self._view.notify(config_error_display(exc), title=_AGENT_TITLE.bind(), severity="error")
+                return
+            if not still_current():
                 return
             if profile is None:
                 self._view.notify(_NO_MAIN_AGENTS.bind(), title=_AGENT_TITLE.bind(), severity="warning", timeout=5)

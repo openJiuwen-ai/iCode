@@ -516,11 +516,11 @@ class AgentProfileRegistry:
         """Follow a saved identity across renames, selecting a fallback only if necessary."""
         return resolve_new_session_profile(self, preferred or "", DEFAULT_AGENT_PROFILE)
 
-    def reload_main_after_edit(self, preferred: AgentProfile | None) -> AgentProfile | None:
+    async def reload_main_after_edit(self, preferred: AgentProfile | None) -> AgentProfile | None:
         """Resolve the committed choice against one complete, current directory view."""
-        from chrys.service.profiles.agents.serializer import profile_directory_lock
+        from chrys.service.profiles.agents.serializer import async_profile_directory_lock
 
-        with profile_directory_lock(self.directory):
+        async with async_profile_directory_lock(self.directory):
             self.reload_user_profiles_locked()
             return self.main_after_edit(preferred)
 
