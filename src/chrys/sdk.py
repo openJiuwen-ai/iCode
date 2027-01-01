@@ -168,10 +168,12 @@ class SessionEvents:
 
     def __init__(self, bus: EventBus) -> None:
         self._bus = bus
+        self._generation = 0
         self._subscriptions: dict[tuple[type[Event], MethodType | int], Callable[[Event], Awaitable[None]]] = {}
 
     async def observe(self, *subscriptions: EventSubscription[Any]) -> None:
         """Await each handler inline so a result cannot overtake mounting its tool card."""
+        generation = self._generation
         for entry in subscriptions:
             # Re-reading a bound method creates a new object. Other callables can be
             # value-equal while belonging to different consumers.
@@ -181,8 +183,11 @@ class SessionEvents:
                 continue
 
             # Give each registration its own identity for EventBus.unsubscribe.
-            def deliver(event: Event, subscription: EventSubscription[Any] = entry) -> Awaitable[None]:
-                return subscription.handler(event)
+            async def deliver(event: Event, subscription: EventSubscription[Any] = entry) -> None:
+                # An in-progress publish can still hold this callback after close
+                # and even after the same handler has subscribed again.
+                if generation == self._generation:
+                    await subscription.handler(event)
 
             await self._bus.subscribe(entry.event_type, deliver)
             self._subscriptions[key] = deliver
@@ -206,7 +211,8 @@ class SessionEvents:
             await self._bus.publish(response)
 
     async def close(self) -> None:
-        """Detach only this consumer, leaving other views and the session running."""
+        """Skip pending callbacks for this consumer. Let a handler already running finish."""
+        self._generation += 1
         while self._subscriptions:
             (event_type, _), deliver = self._subscriptions.popitem()
             await self._bus.unsubscribe(event_type, deliver)

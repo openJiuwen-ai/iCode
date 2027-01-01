@@ -4347,6 +4347,9 @@
       "SessionEvents.observe": [
         ["awaitable", "await self._bus.subscribe(entry.event_type, deliver)", "unresolved"]
       ],
+      "SessionEvents.observe.deliver": [
+        ["awaitable", "await subscription.handler(event)", "unresolved"]
+      ],
       "SessionEvents.respond": [
         ["awaitable", "await self._bus.publish(response, isolate_handler_cancellation=True)", "unresolved"],
         ["awaitable", "await self._bus.publish(response)", "unresolved"]

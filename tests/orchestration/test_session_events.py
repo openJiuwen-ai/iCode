@@ -186,3 +186,41 @@ async def test_non_reply_command_keeps_handler_cancellation() -> None:
             await session.respond(SessionDelete(session_id="archive"))
     finally:
         await session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reopen", [False, True])
+async def test_close_skips_pending_delivery_even_if_the_same_handler_reconnects(reopen: bool) -> None:
+    bus = EventBus()
+    view, peer = SessionEvents(bus), SessionEvents(bus)
+    seen = []
+
+    async def render(event: SessionReady) -> None:
+        seen.append(("view", event.session_id))
+
+    async def report(event: SessionReady) -> None:
+        seen.append(("peer", event.session_id))
+
+    subscription = EventSubscription(SessionReady, render)
+
+    async def detach(event: SessionReady) -> None:
+        if event.session_id == "old":
+            # publish() has already copied the callbacks for this event.
+            await view.close()
+            if reopen:
+                await view.observe(subscription)
+
+    await bus.subscribe(SessionReady, detach)
+    await view.observe(subscription)
+    await peer.observe(EventSubscription(SessionReady, report))
+    try:
+        await bus.publish(SessionReady(session_id="old"), raise_handler_errors=True)
+        await bus.publish(SessionReady(session_id="new"), raise_handler_errors=True)
+    finally:
+        await view.close()
+        await peer.close()
+        await bus.unsubscribe(SessionReady, detach)
+    expected = [("peer", "old"), ("peer", "new")]
+    if reopen:
+        expected.append(("view", "new"))
+    assert seen == expected
