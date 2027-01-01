@@ -79,6 +79,11 @@ class ActiveTurnInjector:
         """Queue a message for the active turn. The coordinator owns cleanup until the queue takes over."""
         text, injection_id = event.text, event.injection_id
         preparation = tracker.preparation
+        if self._is_cancelled(injection_id):
+            await self.publish_abandoned(None, text, event.timestamp, injection_id=injection_id)
+            if preparation is not None:
+                await preparation.finished(outcome=PreparationOutcome.CANCELLED)
+            return False
         target = self.capture_target(route=route)
         if target is None:
             if isinstance(event, UserMessage) and await self._reject_injected_images(text):
@@ -310,6 +315,10 @@ class ActiveTurnInjector:
         injection_id: str | None = None,
     ) -> None:
         """Publish a same-session abandoned injection result, suppressing stale owners."""
+        if self._turn_state.withdrawn_from_prior_session(injection_id) or (
+            self._session.session_id is None and self._is_cancelled(injection_id)
+        ):
+            return
         if self._session.shutting_down or self._is_stale_session(target):
             return
         await self._bus.publish(

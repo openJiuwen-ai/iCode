@@ -119,6 +119,7 @@ class TurnRuntimeState:
     cancelled_injection_ids: set[str] = field(default_factory=set)
 
     inflight_injection_ids: dict[str, int] = field(default_factory=dict)
+    _prior_session_injections: set[str] = field(default_factory=set)
 
     baseline_learner: AutoBaselineLearner = field(default_factory=AutoBaselineLearner)
 
@@ -128,7 +129,7 @@ class TurnRuntimeState:
         """Observe the active run-task chain for a rebuild/session boundary."""
         return await self.lease.observe_run_task_chain(propagate_inner_cancel=False)
 
-    def begin_inflight_injection(self, injection_id: str | None) -> None:
+    def begin_inflight_injection(self, injection_id: str | None, *, closing: bool = False) -> None:
         """Track one in-flight admission of a frontend-identified injection.
 
         While an id is tracked, a user cancel for it is recorded as a mark
@@ -138,6 +139,10 @@ class TurnRuntimeState:
         if not injection_id:
             return
         self.inflight_injection_ids[injection_id] = self.inflight_injection_ids.get(injection_id, 0) + 1
+        # Restore can await file repairs after resetting the turn but before
+        # adopting its new identity. Drafts arriving then still belong to the old session.
+        if closing:
+            self._prior_session_injections.add(injection_id)
 
     def finish_inflight_injection(self, injection_id: str | None) -> None:
         """Stop tracking one in-flight admission for *injection_id*.
@@ -153,6 +158,7 @@ class TurnRuntimeState:
             self.inflight_injection_ids[injection_id] = count - 1
             return
         self.inflight_injection_ids.pop(injection_id, None)
+        self._prior_session_injections.discard(injection_id)
         self.cancelled_injection_ids.discard(injection_id)
 
     def is_injection_inflight(self, injection_id: str) -> bool:
@@ -173,6 +179,10 @@ class TurnRuntimeState:
     def is_injection_cancelled(self, injection_id: str | None) -> bool:
         """Return whether *injection_id* carries an unconsumed cancel mark."""
         return injection_id is not None and injection_id in self.cancelled_injection_ids
+
+    def withdrawn_from_prior_session(self, injection_id: str | None) -> bool:
+        """Only the submitter should receive a withdrawal receipt after a session reset."""
+        return injection_id in self._prior_session_injections and self.is_injection_cancelled(injection_id)
 
     def discard_injection_cancellation(self, injection_id: str | None) -> bool:
         """Consume the cancel mark for *injection_id*; returns whether it was set."""
@@ -210,7 +220,8 @@ class TurnRuntimeState:
         self.pass_started_at = None
         self.history_start_index = 0
         self.extension_edit = None
-        self.cancelled_injection_ids.clear()
-        self.inflight_injection_ids.clear()
+        # Submits waiting for the admission gate can outlive this session. Only
+        # finish_inflight_injection may retire their IDs and withdrawal marks.
+        self._prior_session_injections.update(self.inflight_injection_ids)
         self.input_operations.invalidate_all("session_ended")
         return old_scope

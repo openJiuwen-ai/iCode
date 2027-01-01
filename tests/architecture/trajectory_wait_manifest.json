@@ -1212,6 +1212,8 @@
         ["wrapper", "await self.publish_abandoned(target, text, created_at, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.publish_abandoned"]
       ],
       "ActiveTurnInjector.inject": [
+        ["wrapper", "await self.publish_abandoned(None, text, event.timestamp, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.publish_abandoned"],
+        ["awaitable", "await preparation.finished(outcome=PreparationOutcome.CANCELLED)", "unresolved"],
         ["wrapper", "await self._reject_injected_images(text)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector._reject_injected_images"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.IMAGE_REJECTED)", "unresolved"],
         ["wrapper", "await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)", "unresolved", "chrys.orchestration.engine.run.active_injection.ActiveTurnInjector.publish_abandoned"],
@@ -1304,10 +1306,11 @@
     },
     "chrys.orchestration.engine.run.coordinator": {
       "TurnCoordinator._abandon_cancelled_injection_submit": [
-        ["awaitable", "await self._bus.publish(UserInjectResult(text=event.text, consumed=False, created_at=event.timestamp, injection_id=event.injection_id, session_id=self._session.session_id), isolate_handler_cancellation=True)", "unresolved"]
+        ["awaitable", "await self._injector.publish_abandoned(None, event.text, event.timestamp, injection_id=event.injection_id)", "unresolved"]
       ],
       "TurnCoordinator._admit_user_message": [
         ["wrapper", "await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._wait_for_pre_admission_gate"],
+        ["wrapper", "await self._finish_waiting_withdrawal(event, preparation)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._finish_waiting_withdrawal"],
         ["wrapper", "await self._wait_for_pre_admission_gate(self._turn_state.lease.wait_for_prompt_admission_open, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._wait_for_pre_admission_gate"],
         ["awaitable", "await self._bus.publish(Error(code='not_ready', message='Engine not started', display_message=_COORDINATOR_ENGINE_NOT_STARTED.bind(), session_id=self._session.session_id, refused_input='prompt'))", "unresolved"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.NOT_READY)", "unresolved"],
@@ -1316,6 +1319,7 @@
         ["wrapper", "await self._refuse_shortcut_injection(event, preparation)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._refuse_shortcut_injection"],
         ["awaitable", "await self._injector.inject(event, route='executor_fallback', tracker=preparation_tracker)", "unresolved"],
         ["wrapper", "await self._wait_for_pre_admission_gate(self._wait_for_existing_run_task, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._wait_for_pre_admission_gate"],
+        ["wrapper", "await self._finish_waiting_withdrawal(event, preparation)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._finish_waiting_withdrawal"],
         ["wrapper", "await self._wait_for_pre_admission_gate(self._turn_state.lease.wait_for_prompt_admission_open, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._wait_for_pre_admission_gate"],
         ["wrapper", "await self._wait_for_pre_admission_gate(self._turn_state.lease.wait_for_active_admissions_idle, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._wait_for_pre_admission_gate"],
         ["wrapper", "await refuse_while_working_dir_missing(self._bus, self._session)", "unresolved", "chrys.orchestration.engine.run.working_dir.refuse_while_working_dir_missing"],
@@ -1360,6 +1364,10 @@
       "TurnCoordinator._evaluate_user_prompt_submit": [
         ["awaitable", "await self._gate.evaluate(operation, injected=injected, target_operation_id=target_operation_id, trajectory_context=trajectory_context)", "unresolved"]
       ],
+      "TurnCoordinator._finish_waiting_withdrawal": [
+        ["wrapper", "await self._abandon_cancelled_injection_submit(event)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._abandon_cancelled_injection_submit"],
+        ["awaitable", "await preparation.finished(outcome=PreparationOutcome.CANCELLED)", "unresolved"]
+      ],
       "TurnCoordinator._publish_prompt_admission_conflict": [
         ["awaitable", "await self._bus.publish(Error(code='prompt_admission_conflict', message='Prompt could not be admitted because another turn started.', display_message=_COORDINATOR_PROMPT_ADMISSION_CONFLICT.bind(), session_id=self._session.session_id))", "unresolved"]
       ],
@@ -1377,7 +1385,7 @@
         ["awaitable", "await preparation.started()", "unresolved"]
       ],
       "TurnCoordinator._wait_for_existing_run_task": [
-        ["future", "await task", "unresolved"]
+        ["wrapper", "await await_task_quiescence(self._turn_state.lease.run_task)", "unresolved", "chrys.foundation.util.async_tasks.await_task_quiescence"]
       ],
       "TurnCoordinator._wait_for_pre_admission_gate": [
         ["wrapper", "await input_admission_wait(wait_for_gate, preparation, entry)", "unresolved", "chrys.service.trajectory.preparation.input_admission_wait"],
@@ -1400,7 +1408,8 @@
       ],
       "TurnCoordinator.on_user_inject": [
         ["wrapper", "await self._start_pre_admission_preparation(preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._start_pre_admission_preparation"],
-        ["wrapper", "await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)", "unresolved", "chrys.orchestration.engine.run.coordinator.TurnCoordinator._wait_for_pre_admission_gate"],
+        ["wrapper", "await input_admission_wait(self._permits.wait_for_agent_load_idle, preparation, preparation_tracker.current)", "unresolved", "chrys.service.trajectory.preparation.input_admission_wait"],
+        ["awaitable", "await preparation.finished(outcome=PreparationOutcome.OWNER_CHANGED)", "unresolved"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.NOT_READY)", "unresolved"],
         ["awaitable", "await self._injector.inject(event, route='fsm_active', tracker=preparation_tracker)", "unresolved"],
         ["awaitable", "await preparation.finished(outcome=PreparationOutcome.PREPARATION_FAILED)", "unresolved"]

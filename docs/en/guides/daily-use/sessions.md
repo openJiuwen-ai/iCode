@@ -60,7 +60,7 @@ If a file changes after you preview it, reopen `/rollback` to review the latest 
 
 While the agent is running, type a message and press **Enter** (or click **Send**) to queue it for the next model request. Once queued, the input becomes read-only with **Send Now** and **Cancel** beside it:
 
-- **Cancel** or **Esc**: Unqueues the message and restores editing while the current task continues.
+- **Cancel** or **Esc**: Unqueues the message and restores editing while the current task continues. A confirmed withdrawal still takes effect if the session changes while the message waits to be sent.
 - **Send Now** (or pressing **Enter** again): Interrupts the current generation or running tool and continues with your message.
 - **Ctrl+B**: Interrupts the current task at any time, even with a queued message.
 

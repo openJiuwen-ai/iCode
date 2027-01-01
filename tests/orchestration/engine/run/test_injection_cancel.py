@@ -36,6 +36,7 @@ from chrys.foundation.events.types import (
     UserMessage,
     Warning,
 )
+from chrys.foundation.models.execution_validity import ALWAYS_VALID
 from chrys.orchestration.engine.run.active_injection import ActiveTurnInjector
 from chrys.orchestration.engine.state.machine import EngineState, Trigger
 from chrys.orchestration.engine.trajectory import TrajectoryRecorder
@@ -54,7 +55,8 @@ from tests.service.trajectory._fakes import FakeSink, make_context
 from tests.support.components import make_current, make_turn_state
 from tests.support.loaded_agents import SkillRefreshLoader, install_loaded_agent, make_manifest
 from tests.support.turn_services import make_turn_coordinator
-from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
+from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
+from tests.support.workspace_engine import workspace_case as workspace_case
 
 
 class _PromptHookManager:
@@ -223,7 +225,7 @@ class _Host:
         )
         self._current = self.current
         self.permits = _HostPermits()
-        self.session = SimpleNamespace(reserved_slash_names=frozenset())
+        self.session = SimpleNamespace(reserved_slash_names=frozenset(), execution_validity=ALWAYS_VALID)
         self.permits.agent_loading = False
         self._bus = EventBus()
         self.session.session_id = "s1"
@@ -821,3 +823,413 @@ async def test_cancelled_injection_discards_staged_skill_failure(
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         await _cancel_active_run(host)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("withdraw", ["before_reset", "after_reset", "during_recheck", "keep"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_pending_withdrawal_survives_session_reset(workspace_case, tmp_path, withdraw):
+    from chrys.foundation.events.types import SessionNew
+    from chrys.orchestration.engine.run.runtime_skills import RuntimeSkillRefresher
+    from chrys.sdk import SessionTransitions
+    from chrys.service.llm.mock import MockChatClient, MockResponse
+    from tests.support.event_capture import capture_event_sequence
+    from tests.support.waiting import await_run_task_chain
+
+    client = MockChatClient(responses=[MockResponse(text="done")])
+    engine = await workspace_case(tmp_path, client=client)
+    old = engine.session_id
+    state = engine.turns.turn_state
+    inputs = TurnInputs(engine.event_bus)
+    closing = workspace_case.gate(engine.lifecycle, "close_session")
+    pending = workspace_case.gate(state.lease, "wait_for_prompt_admission_open")
+    recheck = (
+        workspace_case.gate(RuntimeSkillRefresher, "verify_managed_pins") if withdraw == "during_recheck" else None
+    )
+    message = UserMessage(text="pending draft", injection_id="pending-1")
+    async with capture_event_sequence(engine.event_bus, UserInjectResult) as results, asyncio.TaskGroup() as tasks:
+        switch = tasks.create_task(SessionTransitions(engine.event_bus).apply(SessionNew()))
+        try:
+            await wait_for(lambda: closing.entered.is_set() or switch.done(), timeout=ENGINE_TURN_TIMEOUT)
+            if switch.done():
+                await switch
+            assert closing.entered.is_set()
+            submit = tasks.create_task(inputs.submit(message))
+            await wait_for(lambda: pending.entered.is_set() or submit.done(), timeout=ENGINE_TURN_TIMEOUT)
+            if submit.done():
+                await submit
+            assert pending.entered.is_set() and not submit.done()
+            if withdraw == "before_reset":
+                assert await inputs.withdraw("pending-1")
+            closing.open()
+            switched = await switch
+            assert switched.committed and switched.error is None and engine.session_id != old
+            if recheck is not None:
+                pending.open()
+                await wait_for(lambda: recheck.entered.is_set() or submit.done(), timeout=ENGINE_TURN_TIMEOUT)
+                if submit.done():
+                    await submit
+                assert recheck.entered.is_set()
+            if withdraw in {"after_reset", "during_recheck"}:
+                assert await inputs.withdraw("pending-1")
+        finally:
+            if recheck is not None:
+                recheck.open()
+            closing.open()
+            pending.open()
+        receipt = await submit
+        await await_run_task_chain(engine, turn_state=state)
+    assert receipt.status == ("started" if withdraw == "keep" else "cancelled")
+    assert client.call_count == int(withdraw == "keep")
+    assert not results
+    assert not state.inflight_injection_ids and not state.cancelled_injection_ids
+    assert not state._prior_session_injections
+    assert not await inputs.withdraw("pending-1")
+    saved = await workspace_case.store.load_session(engine.session_id)
+    messages = saved["messages"] if saved is not None else []
+    assert [m.text for m in messages if m.role == "user"] == (["pending draft"] if withdraw == "keep" else [])
+
+
+@pytest.mark.asyncio
+async def test_withdrawn_direct_injection_does_not_broadcast_to_the_next_session(workspace_case, tmp_path):
+    from chrys.foundation.events.types import SessionNew
+    from chrys.sdk import SessionTransitions
+    from tests.support.event_capture import capture_event_sequence
+
+    engine = await workspace_case(tmp_path)
+    pending = workspace_case.gate(engine.permits, "wait_for_agent_load_idle")
+    event = UserInject(text="withdrawn", injection_id="direct")
+    async with capture_event_sequence(engine.event_bus, UserInjectResult) as results, asyncio.TaskGroup() as tasks:
+        submit = tasks.create_task(engine.event_bus.publish(event, raise_handler_errors=True))
+        try:
+            await wait_for(lambda: pending.entered.is_set() or submit.done(), timeout=ENGINE_TURN_TIMEOUT)
+            if submit.done():
+                await submit
+            assert pending.entered.is_set()
+            assert await TurnInputs(engine.event_bus).withdraw("direct")
+            switched = await SessionTransitions(engine.event_bus).apply(SessionNew())
+            assert switched.committed and switched.error is None
+        finally:
+            pending.open()
+    assert not event.queued and not results
+    assert not engine.turns.turn_state.inflight_injection_ids
+    assert not engine.turns.turn_state.cancelled_injection_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_at", ["load", "cleanup"])
+@pytest.mark.parametrize("blocked_by", ["workflow_active", "working_dir_missing"])
+@pytest.mark.parametrize("withdrawn", [True, False])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_new_session_reports_input_errors_only_for_live_submits(
+    workspace_case, tmp_path, wait_at, blocked_by, withdrawn
+):
+    from chrys.foundation.events.types import Error, SessionNew
+    from chrys.sdk import SessionTransitions
+    from chrys.service.llm.mock import MockChatClient, MockResponse
+    from tests.support.event_capture import capture_event_sequence
+
+    work = tmp_path / "work"
+    work.mkdir()
+    client = MockChatClient(responses=[MockResponse(text="done")])
+    engine = await workspace_case(work, client=client)
+    old = engine.session_id
+    inputs = TurnInputs(engine.event_bus)
+    state = engine.turns.turn_state
+    cleanup = asyncio.Event()
+    pending = (
+        workspace_case.gate(engine.turns, "_wait_for_existing_run_task")
+        if wait_at == "cleanup"
+        else workspace_case.gate(engine.permits, "wait_for_agent_load_idle")
+    )
+    workflow = moved = None
+    async with (
+        capture_event_sequence(engine.event_bus, Error, UserInjectResult) as events,
+        asyncio.TaskGroup() as tasks,
+    ):
+        if wait_at == "cleanup":
+            # The executor is idle but the preceding run still owns its finalization task.
+            state.lease.run_task = tasks.create_task(cleanup.wait())
+        submit = tasks.create_task(inputs.submit(UserMessage(text="draft", injection_id="old-1")))
+        try:
+            await wait_for(lambda: pending.entered.is_set() or submit.done(), timeout=ENGINE_TURN_TIMEOUT)
+            if submit.done():
+                await submit
+            assert pending.entered.is_set() and not submit.done()
+            if withdrawn:
+                assert await inputs.withdraw("old-1")
+            cleanup.set()
+            switched = await SessionTransitions(engine.event_bus).apply(SessionNew())
+            assert switched.committed and switched.error is None and engine.session_id != old
+            if blocked_by == "workflow_active":
+                workflow = state.lease.begin_workflow("run", "request")
+            else:
+                moved = work.rename(tmp_path / "moved")
+            pending.open()
+            receipt = await submit
+        finally:
+            cleanup.set()
+            pending.open()
+            if workflow is not None:
+                state.lease.end_workflow(workflow)
+            if moved is not None:
+                moved.rename(work)
+    assert receipt.status == ("cancelled" if withdrawn else "refused")
+    assert client.call_count == 0
+    assert not state.is_injection_inflight("old-1") and not state.is_injection_cancelled("old-1")
+    if withdrawn:
+        assert not events
+    else:
+        (error,) = events
+        assert isinstance(error, Error) and error.code == blocked_by and error.session_id == engine.session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_waiter", [True, False])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_cancellation_does_not_cross_the_previous_turn_cleanup_wait(
+    workspace_case, tmp_path, monkeypatch, cancel_waiter
+):
+    from chrys.orchestration.engine.run.finalizer import TurnFinalizer
+    from tests.support.workspace_engine import before_await
+
+    engine = await workspace_case(tmp_path)
+    inputs = TurnInputs(engine.event_bus)
+    saving = workspace_case.gate(TurnFinalizer, "_save_and_drain_hooks")
+    entered = asyncio.Event()
+
+    async def entering_cleanup():
+        entered.set()
+
+    before_await(monkeypatch, engine.turns, "_wait_for_existing_run_task", entering_cleanup)
+    assert (await inputs.submit(UserMessage(text="previous"))).status == "started"
+    cleanup = engine.turns.run_task
+    async with asyncio.TaskGroup() as tasks:
+        try:
+            await wait_for(lambda: saving.entered.is_set() or cleanup.done(), timeout=ENGINE_TURN_TIMEOUT)
+            if cleanup.done():
+                await cleanup
+            assert saving.entered.is_set() and not cleanup.done()
+            submit = tasks.create_task(inputs.submit(UserMessage(text="draft", injection_id="pending")))
+            await wait_for(lambda: entered.is_set() or submit.done(), timeout=ENGINE_TURN_TIMEOUT)
+            if submit.done():
+                await submit
+            assert entered.is_set() and not submit.done()
+            if cancel_waiter:
+                submit.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await submit
+                assert not cleanup.done()
+            else:
+                assert await inputs.withdraw("pending")
+                cleanup.cancel()
+                assert (await submit).status == "cancelled"
+        finally:
+            saving.open()
+    if cancel_waiter:
+        await cleanup
+        assert engine.turns.was_run_task_finally_saved(cleanup)
+        saved = await workspace_case.store.load_session(engine.session_id)
+        assert [m.text for m in saved["messages"] if m.role == "user"] == ["previous"]
+    assert not engine.turns.turn_state.is_injection_inflight("pending")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [True, False])
+@pytest.mark.parametrize("direct", [True, False])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_withdrawal_only_returns_a_draft_to_its_live_session(workspace_case, tmp_path, delete, direct):
+    from chrys.foundation.events.types import Error, SessionDelete
+    from tests.support.event_capture import capture_event_sequence
+    from tests.support.rollback_spec import ask
+
+    work = tmp_path / "work"
+    work.mkdir()
+    engine = await workspace_case(work)
+    await ask(engine, "saved")
+    sid = engine.session_id
+    inputs = TurnInputs(engine.event_bus)
+    pending = workspace_case.gate(engine.permits, "wait_for_agent_load_idle")
+    moved = None
+    async with (
+        capture_event_sequence(engine.event_bus, Error, UserInjectResult) as events,
+        asyncio.TaskGroup() as tasks,
+    ):
+        submit = tasks.create_task(
+            engine.event_bus.publish(UserInject(text="draft", injection_id="pending"), raise_handler_errors=True)
+            if direct
+            else inputs.submit(UserMessage(text="draft", injection_id="pending"))
+        )
+        try:
+            await wait_for(lambda: pending.entered.is_set() or submit.done(), timeout=ENGINE_TURN_TIMEOUT)
+            if submit.done():
+                await submit
+            assert pending.entered.is_set() and not submit.done()
+            assert await inputs.withdraw("pending")
+            if delete:
+                await engine.event_bus.publish(SessionDelete(session_id=sid), raise_handler_errors=True)
+                assert engine.session_id is None
+            else:
+                moved = work.rename(tmp_path / "moved")
+            pending.open()
+            receipt = await submit
+        finally:
+            pending.open()
+            if moved is not None:
+                moved.rename(work)
+    if not direct:
+        assert receipt.status == "cancelled"
+    if delete:
+        assert not events
+    else:
+        (returned,) = events
+        assert isinstance(returned, UserInjectResult) and not returned.consumed
+        assert (returned.session_id, returned.injection_id, returned.text) == (sid, "pending", "draft")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct", [True, False])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_draft_withdrawn_during_restore_repair_never_reaches_restored_session(workspace_case, tmp_path, direct):
+    from chrys.sdk import SessionTransitions
+    from tests.support.event_capture import capture_event_sequence
+    from tests.support.rollback_spec import PROFILE
+    from tests.support.workspace_engine import workspace_restore
+
+    selected = workspace_case.registry.create("Target", str(tmp_path))
+    await workspace_case.store.save_session(
+        "target", {"messages": []}, agent_profile=PROFILE.name, primary_cwd=str(tmp_path)
+    )
+    engine = await workspace_case(tmp_path)
+    old = engine.session_id
+    inputs = TurnInputs(engine.event_bus)
+    repair = workspace_case.gate(workspace_case.store, "repair_chat_restore")
+    async with capture_event_sequence(engine.event_bus, UserInjectResult) as results, asyncio.TaskGroup() as tasks:
+        restore = tasks.create_task(
+            SessionTransitions(engine.event_bus).apply(workspace_restore("target", selected.id))
+        )
+        try:
+            await wait_for(lambda: repair.entered.is_set() or restore.done(), timeout=ENGINE_TURN_TIMEOUT)
+            if restore.done():
+                await restore
+            assert repair.entered.is_set() and not restore.done()
+            # The turn was reset, but the next session has not yet adopted its identity.
+            assert engine.session_id == old and engine.session.shutting_down
+            submit = tasks.create_task(
+                engine.event_bus.publish(UserInject(text="draft", injection_id="pending"), raise_handler_errors=True)
+                if direct
+                else inputs.submit(UserMessage(text="draft", injection_id="pending")),
+                eager_start=True,
+            )
+            assert not submit.done() and await inputs.withdraw("pending")
+        finally:
+            repair.open()
+    assert restore.result().committed and restore.result().error is None and engine.session_id == "target"
+    if not direct:
+        assert submit.result().status == "cancelled"
+    assert not results
+    assert not engine.turns.turn_state.is_injection_inflight("pending")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["previous", "implicit_previous", "wrong", "short", "empty", "current", "implicit"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_direct_injection_only_reaches_its_original_session(workspace_case, tmp_path, target):
+    from chrys.foundation.events.types import SessionNew
+    from chrys.sdk import SessionTransitions
+    from chrys.service.llm.mock import MockResponse
+    from tests.support.event_capture import capture_event_sequence
+    from tests.support.waiting import await_run_task_chain
+    from tests.support.workspace_engine import HeldFirstCallClient
+
+    client = HeldFirstCallClient(
+        [
+            MockResponse(tool_calls=[("echo", "tool1", {"message": "hello"})]),
+            MockResponse(text="done"),
+        ]
+    )
+    engine = await workspace_case(tmp_path, client=client)
+    bus = engine.event_bus
+    original = engine.session_id
+    requested = {"implicit": None, "implicit_previous": None, "wrong": "other", "short": original[:12], "empty": ""}
+    event = UserInject(text="direct injection marker", session_id=requested.get(target, original))
+    pending = None
+    async with capture_event_sequence(bus, UserInjectResult) as results, asyncio.TaskGroup() as tasks:
+        try:
+            if target in ("previous", "implicit_previous"):
+                pending = workspace_case.gate(engine.permits, "wait_for_agent_load_idle")
+                submit = tasks.create_task(bus.publish(event, raise_handler_errors=True))
+                await wait_for(lambda: pending.entered.is_set() or submit.done(), timeout=ENGINE_TURN_TIMEOUT)
+                assert pending.entered.is_set() and not submit.done()
+                assert (await SessionTransitions(bus).apply(SessionNew())).committed
+                assert engine.session_id != original
+            assert (await TurnInputs(bus).submit(UserMessage(text="run"))).status == "started"
+            await wait_for(client.first_call_entered.is_set, timeout=ENGINE_TURN_TIMEOUT)
+            if pending is not None:
+                pending.open()
+                await submit
+            else:
+                await bus.publish(event, raise_handler_errors=True)
+        finally:
+            if pending is not None:
+                pending.open()
+            client.release_first_call.set()
+        await await_run_task_chain(engine, turn_state=engine.turns.turn_state)
+    accepted = target in ("current", "implicit")
+    assert event.queued is accepted
+    assert [(r.session_id, r.consumed) for r in results] == ([(original, True)] if accepted else [])
+    assert [any(event.text in (m.text or "") for m in messages) for messages, _ in client.call_history] == [
+        False,
+        accepted,
+    ]
+
+
+@pytest.mark.asyncio
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_direct_injection_during_same_id_restore_has_no_successor(workspace_case, tmp_path):
+    from chrys.foundation.events.types import SessionRestore
+    from chrys.sdk import SessionTransitions
+    from tests.support.event_capture import capture_event_sequence
+    from tests.support.rollback_spec import ask
+
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "saved")
+    sid = engine.session_id
+    gate = workspace_case.gate(engine.lifecycle, "close_session_in_place")
+    pending = workspace_case.gate(engine.permits, "wait_for_agent_load_idle")
+    event = UserInject(text="draft", session_id=sid, injection_id="pending")
+    async with capture_event_sequence(engine.event_bus, UserInjectResult) as results, asyncio.TaskGroup() as tasks:
+        restore = tasks.create_task(SessionTransitions(engine.event_bus).apply(SessionRestore(session_id=sid)))
+        try:
+            await wait_for(lambda: gate.entered.is_set() or restore.done(), timeout=ENGINE_TURN_TIMEOUT)
+            assert gate.entered.is_set() and not restore.done()
+            generation = engine.session_generation
+            submit = tasks.create_task(engine.event_bus.publish(event, raise_handler_errors=True), eager_start=True)
+            await wait_for(lambda: pending.entered.is_set() or submit.done(), timeout=ENGINE_TURN_TIMEOUT)
+            assert pending.entered.is_set() and not submit.done()
+            gate.open()
+            await restore
+        finally:
+            gate.open()
+            pending.open()
+    assert restore.result().committed and restore.result().error is None
+    assert engine.session_id == sid and engine.session_generation == generation
+    assert not event.queued and not results
+    assert not engine.turns.turn_state.is_injection_inflight("pending")
+
+
+@pytest.mark.asyncio
+async def test_direct_injection_after_delete_has_no_owner(workspace_case, tmp_path):
+    from chrys.foundation.events.types import SessionDelete
+    from tests.support.event_capture import capture_event_sequence
+    from tests.support.rollback_spec import ask
+
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "saved")
+    await engine.event_bus.publish(SessionDelete(session_id=engine.session_id), raise_handler_errors=True)
+    assert engine.session_id is None
+    event = UserInject(text="draft", injection_id="pending")
+    async with capture_event_sequence(engine.event_bus, UserInjectResult) as results:
+        await engine.event_bus.publish(event, raise_handler_errors=True)
+    assert not event.queued and not results
+    assert not engine.turns.turn_state.is_injection_inflight("pending")

@@ -29,6 +29,7 @@ from chrys.foundation.events.types import (
     Warning,
 )
 from chrys.foundation.i18n import DisplayBlock, DisplayPath
+from chrys.foundation.models.execution_validity import ALWAYS_VALID
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.models.plugins import BindingRef, ComponentRef, ConsumerPath, ManagedComponentPin
 from chrys.foundation.models.workspace import Workspace
@@ -347,7 +348,7 @@ class _Host:
         )
         self._current = self.current
         self.permits = _HostPermits()
-        self.session = SimpleNamespace(reserved_slash_names=frozenset())
+        self.session = SimpleNamespace(reserved_slash_names=frozenset(), execution_validity=ALWAYS_VALID)
         self.permits.agent_loading = False
         self._bus = EventBus()
         self.session.session_id = "s1"
