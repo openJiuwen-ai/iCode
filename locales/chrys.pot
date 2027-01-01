@@ -12717,6 +12717,12 @@ msgstr ""
 msgid "tui.remote.disconnected"
 msgstr ""
 
+#. English: No saved chats in this workspace. Press Esc to exit.
+#. chrys-meta={"fingerprint":"2ac66f6f93b5956a89a2439f525f37e0043a0d8d0e829f346321de7630f4bb3d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.empty"
+msgstr ""
+
 #. English: Message or /help · Ctrl+C to cancel · Ctrl+Q to exit
 #. chrys-meta={"fingerprint":"2311002706cc0a59ce992d33638509a8619ade9e623caf2d085c60f597745e3b","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/remote.py
@@ -12727,6 +12733,12 @@ msgstr ""
 #. chrys-meta={"fingerprint":"f14a631dde2ecc50391afa8b1f194c329065a7b913990c992acbc7af2e14e197","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/remote.py
 msgid "tui.remote.replay_unknown"
+msgstr ""
+
+#. English: Resume a remote chat
+#. chrys-meta={"fingerprint":"de62d408089c9c570d164ffec453826903232dfcd1cc93ae15be63b86f972a50","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.resume"
 msgstr ""
 
 #. English: Remote

@@ -12940,6 +12940,12 @@ msgstr "正在连接远程智能体…"
 msgid "tui.remote.disconnected"
 msgstr "连接已断开。消息不会重发。按 Ctrl+Q 退出。"
 
+#. English: No saved chats in this workspace. Press Esc to exit.
+#. chrys-meta={"fingerprint":"2ac66f6f93b5956a89a2439f525f37e0043a0d8d0e829f346321de7630f4bb3d","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.empty"
+msgstr "此工作区没有已保存的聊天。按 Esc 退出。"
+
 #. English: Message or /help · Ctrl+C to cancel · Ctrl+Q to exit
 #. chrys-meta={"fingerprint":"2311002706cc0a59ce992d33638509a8619ade9e623caf2d085c60f597745e3b","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/remote.py
@@ -12951,6 +12957,12 @@ msgstr "输入消息或 /help · Ctrl+C 取消 · Ctrl+Q 退出"
 #: src/chrys/app/tui/remote.py
 msgid "tui.remote.replay_unknown"
 msgstr "无法确认上次保存的对话轮次是否正常结束。"
+
+#. English: Resume a remote chat
+#. chrys-meta={"fingerprint":"de62d408089c9c570d164ffec453826903232dfcd1cc93ae15be63b86f972a50","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/remote.py
+msgid "tui.remote.resume"
+msgstr "恢复远程聊天"
 
 #. English: Remote
 #. chrys-meta={"fingerprint":"1b171394061a7b54933fd33705362132c426e5cef072d5c13365ba6d8abfb03a","multiline":false,"placeholders":[]}

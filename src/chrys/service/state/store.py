@@ -332,7 +332,9 @@ class StateStore(Protocol):
     ) -> SessionMeta | None: ...
 
     async def resolve_startup_session(self, selector: str, *, require_inactive: bool = False) -> SessionMeta | None: ...
-    async def list_sessions(self, *, kind: Literal["chat", "workflow"] | None = None) -> list[SessionMeta]: ...
+    async def list_sessions(
+        self, *, kind: Literal["chat", "workflow"] | None = None, include_folder_sizes: bool = True
+    ) -> list[SessionMeta]: ...
     async def load_latest_session_id(self, *, chat_only: bool = False) -> str | None: ...
     async def open_session_listing(
         self, *, kind: Literal["chat", "workflow"], repair: bool = True
@@ -2725,11 +2727,13 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         self._settle_listing_caches()
         return sessions
 
-    def _list_sessions_sync(self, *, kind: Literal["chat", "workflow"] | None = None) -> list[SessionMeta]:
+    def _list_sessions_sync(
+        self, *, kind: Literal["chat", "workflow"] | None = None, include_folder_sizes: bool = True
+    ) -> list[SessionMeta]:
         """Sync implementation of session listing (runs in a thread)."""
         folders = self._folder_metas()
         sessions = [
-            replace(meta, size_bytes=_dir_size(session_dir))
+            replace(meta, size_bytes=_dir_size(session_dir)) if include_folder_sizes else meta
             for session_dir, meta in folders
             if kind is None or meta.kind == kind
         ]
@@ -2738,9 +2742,11 @@ class JsonFileStateStore(SessionForkMixin, SessionMetaMixin):
         self._settle_listing_caches()
         return [self._with_workflow_status(meta) for meta in sessions]
 
-    async def list_sessions(self, *, kind: Literal["chat", "workflow"] | None = None) -> list[SessionMeta]:
-        """List all saved sessions with metadata."""
-        return await asyncio.to_thread(self._list_sessions_sync, kind=kind)
+    async def list_sessions(
+        self, *, kind: Literal["chat", "workflow"] | None = None, include_folder_sizes: bool = True
+    ) -> list[SessionMeta]:
+        """Skip recursive folder walks when the caller only needs listing metadata."""
+        return await asyncio.to_thread(self._list_sessions_sync, kind=kind, include_folder_sizes=include_folder_sizes)
 
     # ------------------------------------------------------------------ #
     # Latest-session lookup via the MRU index

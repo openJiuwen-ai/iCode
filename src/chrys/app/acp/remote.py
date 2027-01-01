@@ -8,7 +8,7 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager, contextmanager, suppress
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from acp import PROTOCOL_VERSION, Client, RequestError, default_environment, schema, text_block
 from acp.client.connection import ClientSideConnection
@@ -32,11 +32,21 @@ if TYPE_CHECKING:
     from chrys.foundation.models.ask_user import AskUserAnswer, AskUserQuestion
 
 
+type SessionChoice = schema.SessionInfo | Literal["previous", "next"]
+
+
+class SelectionCancelled(Exception):
+    """The user left the picker before opening a session."""
+
+
 class RemoteView(Protocol):
     """Rendering and user decisions only. The host owns execution and policy."""
 
     async def update_session(self, update: object) -> None: ...
     async def notice(self, method: str, params: dict[str, Any]) -> None: ...
+    async def pick_session(
+        self, sessions: list[schema.SessionInfo], *, previous: bool, more: bool
+    ) -> SessionChoice | None: ...
     async def approve(self, call: schema.ToolCallUpdate, options: list[schema.PermissionOption]) -> str | None: ...
     async def ask(
         self, request_id: str, questions: tuple[AskUserQuestion, ...], caller: str
@@ -227,10 +237,11 @@ class _RemoteInbox(InMemoryMessageQueue):
 class RemoteSession:
     """Bind a single new or restored session. No reconnect or replay of writes."""
 
-    def __init__(self, view: RemoteView, cwd: str, session_id: str | None = None) -> None:
+    def __init__(self, view: RemoteView, cwd: str, session_id: str | None = None, *, resume: bool = False) -> None:
         self.view = view
         self.cwd = cwd
         self.session_id = session_id or ""
+        self.resume = resume
         self._agent: ClientSideConnection
         self.extensions: SessionExtensions
         self.modes: schema.SessionModeState | None = None
@@ -286,6 +297,42 @@ class RemoteSession:
                     self._queue.sizes.clear()
                     self._queue.pending_bytes = 0
 
+    async def _choose_session(self) -> str:
+        # Cursors belong to the host. Keep only the route back, not copies of past pages.
+        cursors: list[str | None] = [None]
+        while True:
+            page = await self._agent.list_sessions(cwd=self.cwd, cursor=cursors[-1])
+            choice = await self.view.pick_session(
+                page.sessions, previous=len(cursors) > 1, more=page.next_cursor is not None
+            )
+            if choice is None:
+                raise SelectionCancelled
+            if choice == "previous":
+                cursors.pop()
+            elif choice == "next":
+                cursors.append(page.next_cursor)
+            else:
+                if not choice.session_id:
+                    raise ValueError("The selected session has no ID.")
+                return choice.session_id
+
+    async def _resume_session_id(self) -> str:
+        # Between pages there is no in-flight RPC for EOF to interrupt.
+        picker = asyncio.create_task(self._choose_session())
+        disconnected = asyncio.create_task(self._state.disconnected.wait())
+        try:
+            await asyncio.wait((picker, disconnected), return_when=asyncio.FIRST_COMPLETED)
+            if self._state.disconnected.is_set():
+                # A session/list error may arrive in the same read as EOF.
+                if picker.done() and isinstance(error := picker.exception(), RequestError):
+                    raise error
+                raise ConnectionError("Disconnected while choosing a remote session.")
+            return picker.result()
+        finally:
+            picker.cancel()
+            disconnected.cancel()
+            await asyncio.gather(picker, disconnected, return_exceptions=True)
+
     @asynccontextmanager
     async def connect(self, command: list[str]) -> AsyncGenerator[asyncio.Event]:
         async with self._stdio(command) as agent:
@@ -299,9 +346,14 @@ class RemoteSession:
                     ),
                 )
             tail = None
-            if self.session_id:
+            if self.session_id or self.resume:
                 if not hello.agent_capabilities or not hello.agent_capabilities.load_session:
                     raise NotImplementedError("The peer does not support session/load.")
+                if not self.session_id:
+                    capabilities = hello.agent_capabilities.session_capabilities
+                    if capabilities is None or capabilities.list is None:
+                        raise NotImplementedError("The peer does not support session/list.")
+                    self.session_id = await self._resume_session_id()
                 self._queue.replaying = True
                 loaded = await agent.load_session(session_id=self.session_id, cwd=self.cwd, mcp_servers=[])
                 self.modes = loaded.modes if loaded else None
