@@ -190,15 +190,13 @@ class LifecyclePermits:
             raise
         return owner
 
-    async def prepare_session_clear(self) -> str | None:
+    def session_clear_owner(self) -> tuple[str | None, int] | None:
         """Bind a destructive clear to an established owner before waiting for the gate."""
         # A committed restore has already advanced the generation, but can
         # still expose the old ID until it closes and reopens the session.
         if self._active_session_transition_committed:
             return None
-        return await self.prepare_session_transition(
-            "clear", expected_owner=(self._session.session_id, self._session_generation)
-        )
+        return self._session.session_id, self._session_generation
 
     async def prepare_session_transition_if_current(
         self,

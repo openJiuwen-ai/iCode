@@ -9,6 +9,7 @@ import logging
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeVar
 
 from chrys.foundation.events.types import Event
@@ -23,6 +24,20 @@ logger = logging.getLogger(__name__)
 # diagnostic warning so a badly-lagging consumer is observable in the wild —
 # delivery semantics never change (events are retained, never dropped).
 _STREAM_QUEUE_HIGH_WATER = 10_000
+
+
+@dataclass(frozen=True)
+class BindOnPublish[E: Event]:
+    """Snapshot a handler's owner before any subscriber can suspend.
+
+    The factory must be synchronous and side-effect free. The returned callback
+    runs in normal subscription order and belongs to this publication only.
+    """
+
+    bind: Callable[[], Callable[[E], Awaitable[None]]]
+
+    def __call__(self, event: E) -> Awaitable[None]:
+        return self.bind()(event)
 
 
 class EventBus:
@@ -59,7 +74,11 @@ class EventBus:
         """
         event_type = type(event)
         failures: list[Exception] = []
-        for handler in list(self._handlers.get(event_type, [])):
+        handlers = [
+            handler.bind() if isinstance(handler, BindOnPublish) else handler
+            for handler in self._handlers.get(event_type, ())
+        ]
+        for handler in handlers:
             try:
                 await handler(event)
             except (Exception, asyncio.CancelledError) as exc:

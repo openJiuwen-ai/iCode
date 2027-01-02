@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandle
+from chrys.foundation.events.bus import BindOnPublish
 from chrys.foundation.events.types import (
     AgentProfileSwitch,
     AgentRuntimeDetails,
@@ -587,7 +588,7 @@ class AgentEngine:
         await self._bus.subscribe(SessionNew, self._on_new_session)
         await self._bus.subscribe(SessionRestore, self.on_session_restore)
         await self._bus.subscribe(SessionDelete, self._on_session_delete)
-        await self._bus.subscribe(SessionClear, self._on_session_clear)
+        await self._bus.subscribe(SessionClear, BindOnPublish(self._bind_session_clear))
         await self._bus.subscribe(SessionFork, self._on_session_fork)
         await self._bus.subscribe(WorkspaceChange, self._on_workspace_change)
         await self._bus.subscribe(SettingsReload, self._on_settings_reload)
@@ -1094,9 +1095,14 @@ class AgentEngine:
         finally:
             self._deleting_active = False
 
-    async def _on_session_clear(self, event: SessionClear) -> None:
-        """Handle clear: delete the active session and start fresh as one fenced transition."""
-        await self._transition(event, "clear the session", lambda: self._lifecycle.on_session_clear(event))
+    def _bind_session_clear(self) -> Callable[[SessionClear], Awaitable[None]]:
+        """Pin the destructive request before a prior observer can delay delivery."""
+        owner = self._permits.session_clear_owner()
+
+        async def clear(event: SessionClear) -> None:
+            await self._transition(event, "clear the session", lambda: self._lifecycle.on_session_clear(event, owner))
+
+        return clear
 
     async def _on_session_fork(self, event: SessionFork) -> None:
         await self._session_operation("fork the session", lambda: self._lifecycle.on_session_fork(event))

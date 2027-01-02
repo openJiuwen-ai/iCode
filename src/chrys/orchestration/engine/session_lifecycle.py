@@ -2212,7 +2212,7 @@ class SessionLifecycle:
             await self._publish_restart_warnings(prepared.settings.warnings)
             transition_complete()
 
-    async def on_session_clear(self, event: SessionClear) -> None:
+    async def on_session_clear(self, event: SessionClear, expected_owner: tuple[str | None, int] | None) -> None:
         """Delete the ACTIVE session and start a fresh one as one fenced transition.
 
         Prompt admission is closed before the deletion starts and stays closed
@@ -2224,7 +2224,11 @@ class SessionLifecycle:
         """
         if event.session_id is None:
             raise ValueError("This session event requires a session ID.")
-        transition_owner = await self._permits.prepare_session_clear()
+        transition_owner = (
+            await self._permits.prepare_session_transition("clear", expected_owner=expected_owner)
+            if expected_owner is not None and expected_owner == self._permits.session_clear_owner()
+            else None
+        )
         if transition_owner is None:
             detail = ACTIVE_SESSION_CHANGED.bind()
             transition_complete(
