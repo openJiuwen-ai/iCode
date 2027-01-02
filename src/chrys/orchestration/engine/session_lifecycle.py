@@ -770,6 +770,7 @@ class SessionLifecycle:
 
                 await commit_workspace.save_async(validate_startup)
                 await self._loader.normalize_candidate_profiles(profiles)
+                profiles.check_versions()
                 profiles.install()
 
             # Build the hook manager once per engine instance when a hook config
