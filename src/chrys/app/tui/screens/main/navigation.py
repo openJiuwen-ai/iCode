@@ -154,16 +154,16 @@ class MainNavigationController:
         self._view.open_sessions_screen(
             self._services.state_store,
             current_session_id=self._view.current_session_id(),
-            on_result=self.handle_session_selected,
+            on_result=partial(self.handle_session_selected, generation=self._services.session_generation()),
         )
 
-    def handle_session_selected(self, session_id: SessionPick | None) -> None:
+    def handle_session_selected(self, session_id: SessionPick | None, *, generation: int) -> None:
         """Handle a selected session from the sessions modal."""
         from chrys.app.tui.screens.sessions import SessionsScreen
 
         if isinstance(session_id, str) and session_id.startswith(SessionsScreen.DELETE_AND_NEW_PREFIX):
             deleted_id = session_id[len(SessionsScreen.DELETE_AND_NEW_PREFIX) :]
-            self._start_worker(partial(self._delete_current_and_new, deleted_id))
+            self.on_clear_confirmed(True, deleted_id, generation)
         elif session_id is not None:
             self._start_worker(partial(self._restore_session, session_id))
 
@@ -336,12 +336,13 @@ class MainNavigationController:
                 severity="warning",
             )
             return
+        generation = self._services.session_generation()
         self._view.open_confirm_dialog(
             title=CLEAR_SESSION_TITLE.bind(),
             message=_CONFIRM_CLEAR_MESSAGE.bind(session_id=session_short_id(session_id)),
             confirm_label=_CONFIRM_CLEAR.bind(),
             confirm_variant="error",
-            on_result=lambda confirmed: self.on_clear_confirmed(confirmed, session_id),
+            on_result=lambda confirmed: self.on_clear_confirmed(confirmed, session_id, generation),
         )
 
     def _session_dir_exists(self, session_id: str) -> bool:
@@ -368,16 +369,23 @@ class MainNavigationController:
             or self._is_submit_pending()
         )
 
-    def on_clear_confirmed(self, confirmed: bool, session_id: str) -> None:
+    def on_clear_confirmed(self, confirmed: bool, session_id: str, generation: int) -> None:
         """Delete *session_id* and start a new session once the user confirmed."""
-        if not confirmed:
-            return
-        if self._is_clear_blocked():
-            return
-        # Only delete the session the dialog named; bail if the screen moved on.
-        if not session_id or self._view.current_session_id() != session_id:
-            return
-        self._start_worker(partial(self._delete_current_and_new, session_id))
+
+        def can_delete() -> bool:
+            return (
+                bool(session_id)
+                and self._view.current_session_id() == session_id
+                and self._services.session_generation() == generation
+                and not self._is_clear_blocked()
+            )
+
+        async def delete_confirmed() -> None:
+            if can_delete():
+                await self._delete_current_and_new(session_id)
+
+        if confirmed and can_delete():
+            self._start_worker(delete_confirmed)
 
     def scroll_to_turn(self, turn_id: str) -> None:
         """Route a TOC turn to the surface currently in the foreground."""

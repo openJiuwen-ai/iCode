@@ -9,7 +9,9 @@ import logging
 from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, TypeVar
+from dataclasses import dataclass
+from functools import partial
+from typing import TYPE_CHECKING, Never, TypeVar
 
 from chrys.foundation.events.types import Event
 
@@ -23,6 +25,33 @@ logger = logging.getLogger(__name__)
 # diagnostic warning so a badly-lagging consumer is observable in the wild —
 # delivery semantics never change (events are retained, never dropped).
 _STREAM_QUEUE_HIGH_WATER = 10_000
+
+
+def _raise_binding_failure(error: BaseException, _event: Event) -> Never:
+    raise error
+
+
+@dataclass(frozen=True)
+class BindOnPublish[E: Event]:
+    """Snapshot a handler's owner before any subscriber can suspend.
+
+    The factory must be synchronous and side-effect free. The returned callback
+    belongs to this publication only. Receipt observers opt into running after
+    regular handlers, in subscription order within each group.
+    """
+
+    bind: Callable[[], Callable[[E], Awaitable[None]]]
+    after_handlers: bool = False
+
+    def capture(self) -> Callable[[E], Awaitable[None]]:
+        """Report binding errors at the handler's normal position in the fan-out."""
+        try:
+            return self.bind()
+        except (Exception, asyncio.CancelledError) as exc:
+            return partial(_raise_binding_failure, exc)
+
+    def __call__(self, event: E) -> Awaitable[None]:
+        return self.bind()(event)
 
 
 class EventBus:
@@ -59,7 +88,16 @@ class EventBus:
         """
         event_type = type(event)
         failures: list[Exception] = []
-        for handler in list(self._handlers.get(event_type, [])):
+        handlers = []
+        receipts = []
+        for subscription in self._handlers.get(event_type, ()):
+            if isinstance(subscription, BindOnPublish):
+                target = receipts if subscription.after_handlers else handlers
+                target.append(subscription.capture())
+            else:
+                handlers.append(subscription)
+        handlers.extend(receipts)
+        for handler in handlers:
             try:
                 await handler(event)
             except (Exception, asyncio.CancelledError) as exc:

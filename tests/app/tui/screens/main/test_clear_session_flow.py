@@ -41,6 +41,9 @@ class _FakeNavigationView:
     def current_session_id(self) -> str:
         return self.session_id
 
+    def open_sessions_screen(self, _store, **kwargs: Any) -> None:
+        self.dialogs.append(kwargs)
+
     def open_confirm_dialog(self, **kwargs: Any) -> None:
         self.dialogs.append(kwargs)
 
@@ -90,8 +93,9 @@ class _Harness:
             self.workers.append(work)
             return work
 
+        self.engine = SimpleNamespace(session_generation=0, execution_busy=lambda: False)
         self.navigation = MainNavigationController(
-            services=MainScreenServices(bus=EventBus(), state_store=state_store),
+            services=MainScreenServices(bus=EventBus(), state_store=state_store, engine_provider=lambda: self.engine),
             view=self.view,  # type: ignore[arg-type]
             is_agent_loading=lambda: agent_loading,
             is_agent_running=lambda: agent_running,
@@ -116,6 +120,29 @@ class _Harness:
 
     def confirm(self, result: bool) -> None:
         self.view.dialogs[-1]["on_result"](result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_picker", [False, True])
+@pytest.mark.parametrize("reopen", ["before_confirm", "before_worker", "never"])
+async def test_clear_only_deletes_the_confirmed_generation(tmp_path, via_picker, reopen):
+    from chrys.app.tui.screens.sessions import SessionsScreen
+
+    harness = _Harness(state_store=JsonFileStateStore(tmp_path))
+    if via_picker:
+        harness.navigation.sessions()
+    else:
+        harness.navigation.clear_session()
+    if reopen == "before_confirm":
+        harness.engine.session_generation += 1
+    if via_picker:
+        harness.view.dialogs[-1]["on_result"](SessionsScreen.DELETE_AND_NEW_PREFIX + _SESSION_ID)
+    else:
+        harness.confirm(True)
+    if reopen == "before_worker":
+        harness.engine.session_generation += 1
+    await harness.run_workers()
+    assert harness.deleted == ([_SESSION_ID] if reopen == "never" else [])
 
 
 def test_clear_opens_confirmation_and_deletes_nothing_until_confirmed() -> None:

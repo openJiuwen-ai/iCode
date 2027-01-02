@@ -120,7 +120,8 @@ class _FakeBus:
     def __init__(self) -> None:
         self.published: list[object] = []
 
-    async def publish(self, event) -> None:
+    async def publish(self, event, *, isolate_handler_cancellation: bool = False) -> None:
+        assert isolate_handler_cancellation is True
         self.published.append(event)
 
 

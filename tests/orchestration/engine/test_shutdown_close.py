@@ -513,6 +513,7 @@ async def test_session_transition_sweep_settles_blocked_user_inject_before_traje
     recorder = _PreAdmissionCheckingRecorder(sink)
     monkeypatch.setattr("chrys.orchestration.engine.assembly.trajectory_recorder.TrajectoryRecorder", lambda: recorder)
     engine = assemble_agent_engine(EventBus(), settings=Settings())
+    engine.session.session_id = "active"
     install_loaded_agent(engine, bindings=_BareExecutor())
     engine.permits.begin_agent_load()
     gate_entered = asyncio.Event()
@@ -585,6 +586,7 @@ async def test_session_transition_settles_active_injection_and_blocking_hook_at_
 
     monkeypatch.setattr("chrys.orchestration.engine.assembly.trajectory_recorder.TrajectoryRecorder", lambda: recorder)
     engine = assemble_agent_engine(EventBus(), settings=Settings())
+    engine.session.session_id = "active"
     engine.session.hook_manager = manager
     install_loaded_agent(engine, **reminder_resources())
     run_release = asyncio.Event()
@@ -884,3 +886,21 @@ async def test_engine_shutdown_cancels_pending_baseline_learning(monkeypatch, tm
     finally:
         release.set()
         await learner.close()
+
+
+@pytest.mark.asyncio
+async def test_direct_injection_after_session_sweep_never_opens_a_new_preparation(monkeypatch: pytest.MonkeyPatch):
+    sink = FakeSink()
+    recorder = SimpleNamespace(context=lambda: make_context(sink), close=AsyncMock())
+    monkeypatch.setattr("chrys.orchestration.engine.assembly.trajectory_recorder.TrajectoryRecorder", lambda: recorder)
+    engine = assemble_agent_engine(EventBus(), settings=Settings())
+    engine.session.session_id = "closing"
+    engine.session.mark_closing()
+    event = UserInject(text="late draft", injection_id="late")
+    try:
+        await engine.turns.on_user_inject(event)
+        assert not event.queued
+        assert not sink.of_type(EventType.PREPARATION_STARTED)
+        assert not engine.turns.turn_state.is_injection_inflight("late")
+    finally:
+        await engine.shutdown()

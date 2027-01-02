@@ -369,6 +369,108 @@ async def test_first_start_does_not_write_membership_when_profile_scan_fails(
     assert not registry.snapshot().sessions
 
 
+@pytest.mark.parametrize(
+    "binding", ["unchanged", "empty", "replacement", "agents-empty", "agents-invalid", "agents-replacement"]
+)
+async def test_first_start_rechecks_profiles_after_normalization(workspace_case, tmp_path, monkeypatch, binding):
+    from dataclasses import replace
+
+    from chrys.foundation.config.errors import ConfigError
+    from chrys.foundation.events.bus import EventBus
+    from chrys.service.profiles.agents.serializer import save_profile as save_agent
+    from chrys.service.profiles.models.schema import ModelProfile
+    from chrys.service.profiles.models.serializer import save_profile
+    from chrys.service.profiles.reload import ProfileReload
+    from tests.support.workspace_engine import mock_workspace_runtime
+
+    primary, new_directory = make_workdirs(tmp_path, "team", "new-profiles")
+    workspace = workspace_case.registry.create("Team", str(primary))
+    loaded, agents, models = mock_workspace_runtime(monkeypatch)
+    engine = workspace_case.factory(
+        EventBus(),
+        loaded_settings=loaded,
+        agent_registry=agents,
+        model_registry=models,
+        state_store=workspace_case.store,
+        initial_workspace=Workspace(primary_cwd=str(tmp_path)),
+    )
+    rebind_agents = binding.startswith("agents-")
+    if rebind_agents:
+        save_agent(replace(PROFILE, name="OldDirectoryMarker", id="agent_1234567890abcdef12345678"))
+        if binding == "agents-invalid":
+            (new_directory / "broken.yaml").write_text("name: [", encoding="utf-8")
+        elif binding == "agents-replacement":
+            save_agent(
+                replace(PROFILE, name="NewDirectoryMarker", id="agent_2234567890abcdef12345678"),
+                target_dir=new_directory,
+            )
+    candidate = ModelProfile(id="marker", name="Marker", model_id="candidate")
+    save_profile(candidate)
+    assert models.get("marker") is None
+    if binding == "replacement":
+        (new_directory / "marker.yaml").write_text(
+            "id: marker\nname: Marker\nmodel_id: replacement\n", encoding="utf-8"
+        )
+
+    # Hold the worker after the real disk checks, while the loop can still rebind the shared registry.
+    normalize = ProfileReload.normalize
+    loop = asyncio.get_running_loop()
+    checked, release = asyncio.Event(), threading.Event()
+
+    def hold_normalized(view):
+        normalize(view)
+        assert view.models.get("marker") == candidate
+        if rebind_agents:
+            assert view.agents.get("OldDirectoryMarker") is not None
+        loop.call_soon_threadsafe(checked.set)
+        if not release.wait(ENGINE_TURN_TIMEOUT):
+            raise TimeoutError("test did not release profile normalization")
+
+    monkeypatch.setattr(ProfileReload, "normalize", hold_normalized)
+    async with (
+        capture_event_sequence(engine.event_bus, WorkspaceUpdated) as updates,
+        running_task(engine.start(PROFILE, workspace_id=workspace.id)) as startup,
+    ):
+        try:
+            await wait_for_started(checked, startup, description="workspace startup profile validation")
+            if rebind_agents:
+                agents.load_user_profiles(new_directory)
+            elif binding != "unchanged":
+                models.load_all(new_directory)
+            revisions = (agents.revision, models.revision)
+        finally:
+            release.set()
+        if binding == "unchanged":
+            await wait_for_completion(startup)
+            assert engine.current.loaded is not None and models.get("marker") == candidate
+        else:
+            with pytest.raises(registry_module.WorkspaceRegistryError) as failure:
+                await wait_for_completion(startup)
+            assert failure.value.code == "workspace_membership_saved_open_failed"
+            cause = failure.value.__cause__
+            assert isinstance(cause, ConfigError) and cause.display.definition.key == "profiles.reload_stale"
+            assert engine.current.loaded is None
+            assert (agents.revision, models.revision) == revisions
+            if rebind_agents:
+                assert agents.user_directory == new_directory
+                assert agents.get("OldDirectoryMarker") is None
+                assert (agents.get("NewDirectoryMarker") is not None) == (binding == "agents-replacement")
+            else:
+                assert models.user_directory == models.preferred_directory == new_directory
+            expected = (
+                ModelProfile(id="marker", name="Marker", model_id="replacement") if binding == "replacement" else None
+            )
+            assert models.get("marker") == expected
+            assert not updates
+    sid = engine.session_id
+    assert sid and workspace_case.registry.snapshot().workspace_id_for_session(sid) == workspace.id
+    if binding != "unchanged":
+        # Membership was saved, but shutdown discards this empty session.
+        await engine.shutdown()
+        assert not engine.session.guard.owns(sid)
+        assert workspace_case.registry.snapshot().workspace_id_for_session(sid) is None
+
+
 @pytest.mark.parametrize("failure", ["move_before_load", "move_during_load", "select_before_commit"])
 async def test_precommit_workspace_failure_reports_once(workspace_case, tmp_path, monkeypatch, failure):
     primary, destination = make_workdirs(tmp_path, "primary", "destination")

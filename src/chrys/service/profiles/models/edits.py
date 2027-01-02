@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -45,6 +45,14 @@ _AMBIGUOUS_DEFAULT = msg(
 
 
 @dataclass(frozen=True, slots=True)
+class ModelCloneSource:
+    """Source captured before handing a copy to the writer thread."""
+
+    profile: ModelProfile = field(repr=False)
+    files: frozenset[Path] | None  # None only for injected models.
+
+
+@dataclass(frozen=True, slots=True)
 class ModelDeletion:
     deleted: bool
     missing: bool
@@ -57,19 +65,22 @@ class ModelEditResult:
     default_id: str
     default_error: OSError | ValueError | None = None
     missing: bool = False
+    saved_source: ModelCloneSource | None = field(default=None, repr=False, compare=False)
 
 
 def _set_active(profile_id: str | None) -> None:
     set_model_pointer(profile_id, origin=SettingOrigin(layer=Source.PROCESS_RUNTIME))
 
 
-def _read_user_models() -> ModelProfileRegistry:
-    """Read the same canonical winner as a restart, without changing the live registry."""
-    scan = read_profile_dir(serializer.user_profiles_dir())
+def _read_models(
+    directory: Path | None, *, tracked_paths: frozenset[Path] = frozenset(), preferred_directory: Path | None = None
+) -> ModelProfileRegistry:
+    """Read current files with reload precedence, without retaining invalid documents."""
+    scan = read_profile_dir(directory, tracked_paths=tracked_paths)
     if scan.directory_error:
         raise scan.directory_error
     profiles = ModelProfileRegistry()
-    profiles.register_sources(scan.loaded)
+    profiles.register_sources(scan.loaded, directory=directory or preferred_directory)
     return profiles
 
 
@@ -98,6 +109,10 @@ class ModelProfileEdits:
         # An embedded registry can read a different directory. Its files are
         # not targets for user edits, even if a user profile has the same ID.
         sources = self._registry.source_paths(profile_id)
+        # Reading another ID can transfer the last path away from an open editor.
+        # Only an explicit reread or reload may establish its new source.
+        if saving and not sources and self._registry.is_file_backed(profile_id):
+            raise ConfigValueError(_EDIT_CHANGED.bind())
         target = serializer.profile_path(profile_id)
         if any(path.parent != target.parent for path in sources):
             raise ValueError(f"Model profile {profile_id!r} is outside the user models directory.")
@@ -116,11 +131,15 @@ class ModelProfileEdits:
         known = self._registry.get(profile_id)
         sources = self._registry.source_paths(profile_id)
         directory = serializer.user_profiles_dir()
-        if any(path.parent != directory for path in sources) or (
-            not sources and (known is not None or self._registry.user_directory != directory)
-        ):
-            return known  # Respect injected and embedded registries.
-        disk = _read_user_models()
+        if any(path.parent != directory for path in sources):
+            return known  # Respect embedded registries.
+        if not sources:
+            if self._registry.is_file_backed(profile_id):
+                if self._registry.user_directory != directory:
+                    return None  # Never substitute a user file for a lost embedded source.
+            elif known is not None or self._registry.user_directory != directory:
+                return known  # An injected profile can have no file yet.
+        disk = _read_models(directory)
         current = disk.get(profile_id)
         if current is None:
             # Keep the old identity so retrying the stale update cannot recreate it.
@@ -140,7 +159,7 @@ class ModelProfileEdits:
             known = baseline or self._registry.get(profile_id)
             sources = self._registry.source_paths(profile_id)
             self._editable_sources(profile_id, saving=True)
-            disk = _read_user_models()
+            disk = _read_models(serializer.user_profiles_dir())
             current = disk.get(profile_id)
             if len(disk.source_paths(profile_id)) > 1 and serializer.profile_path(profile_id) not in disk.sources:
                 raise ValueError("Multiple files define this model profile. Resolve the conflict and retry.")
@@ -198,7 +217,7 @@ class ModelProfileEdits:
             # A client may delete from the live session list or from an older open editor.
             known = baseline or self._registry.get(profile_id)
             if known is not None:
-                disk = _read_user_models()
+                disk = _read_models(serializer.user_profiles_dir())
                 current = disk.get(profile_id)
                 # Missing aliases are harmless. A new source would survive the deletion.
                 new_sources = set(disk.source_paths(profile_id)).difference(self._registry.source_paths(profile_id))
@@ -231,23 +250,63 @@ class ModelProfileEdits:
             raise ConfigValueError(_AMBIGUOUS_DEFAULT.bind())
         return profile.id if profile is not None else selector
 
-    def create(self, profile: ModelProfile) -> Path:
+    def clone_source(self, profile_id: str) -> ModelCloneSource | None:
+        source = self._registry.get(profile_id)
+        if source is None or profile_id in self._registry.managed:
+            return None
+        files = (
+            frozenset(self._registry.source_paths(profile_id)) if self._registry.is_file_backed(profile_id) else None
+        )
+        return ModelCloneSource(replace(source), files)
+
+    def _check_clone(self, disk: ModelProfileRegistry, target_id: str, source: ModelCloneSource | None) -> None:
+        if source is None:
+            return
+        if self._registry.get(target_id) is not None or disk.get(target_id) is not None:
+            raise ConfigValueError(_EDIT_CHANGED.bind())
+        original = source.profile
+        if self.clone_source(original.id) != source:
+            raise ConfigValueError(_EDIT_CHANGED.bind())
+        # Source ownership follows reload, even when the destination is the user directory.
+        # An unbound file-backed registry owns only its explicitly tracked paths.
+        directory = self._registry.user_directory
+        user_dir = serializer.user_profiles_dir()
+        if directory is None and source.files is None:
+            directory = user_dir  # Keep checking for files that supersede a fileless injection.
+        paths = source.files or frozenset()
+        if directory != user_dir or any(path.parent != directory for path in paths):
+            disk = _read_models(directory, tracked_paths=paths, preferred_directory=self._registry.preferred_directory)
+            # A newly added model in a bound directory would shadow this copy on reload.
+            if disk.get(target_id) is not None:
+                raise ConfigValueError(_EDIT_CHANGED.bind())
+        if source.files is None:
+            if disk.get(original.id) is not None:
+                raise ConfigValueError(_EDIT_CHANGED.bind())
+            return
+        if disk.get(original.id) != original or frozenset(disk.source_paths(original.id)) != source.files:
+            raise ConfigValueError(_EDIT_CHANGED.bind())
+
+    def create(self, profile: ModelProfile, *, clone_source: ModelCloneSource | None = None) -> Path:
         """Persist a new editor draft unless another window already claimed its ID or name."""
         with profile_directory_lock(serializer.user_profiles_dir()):
-            disk = _read_user_models()
+            disk = _read_models(serializer.user_profiles_dir())
+            self._check_clone(disk, profile.id, clone_source)
             if disk.get(profile.id) is not None:
                 raise ConfigValueError(_EDIT_CHANGED.bind())
             _check_name(disk, profile.id, normalized_yaml_string(profile.name))
             return self._save(profile)
 
-    def save_edit(self, profile: ModelProfile, default_id: str) -> ModelEditResult:
+    def save_edit(
+        self, profile: ModelProfile, default_id: str, *, clone_source: ModelCloneSource | None = None
+    ) -> ModelEditResult:
         """Preserve a selection by name across a rename. A first save claims a missing default."""
         with profile_directory_lock(serializer.user_profiles_dir()):
             selected = self._selected_default(default_id)
             selector = env_bridge.get_active_profile_id()
             active = resolve_profile_selector(self._registry, selector)
             profile = self._prepare(profile)
-            disk = _read_user_models()
+            disk = _read_models(serializer.user_profiles_dir())
+            self._check_clone(disk, profile.id, clone_source)
             current = disk.get(profile.id)
             file_backed = current is not None or bool(self._registry.source_paths(profile.id))
             if file_backed and current != self._registry.get(profile.id):
@@ -273,18 +332,25 @@ class ModelProfileEdits:
                 and canonical_model_id(self._registry, selector) != profile.id
             ):
                 _set_active(profile.id)
-            if pinned is not None:
-                return pinned
-            # A peer may have added the durable default after this editor opened.
-            # Only reclaim a missing or hollow selection if disk agrees.
-            if is_managed_model_id(default_id) or is_managed_model_route(default_id):
-                return ModelEditResult(default_id)
-            on_disk = resolve_selectable_profile(disk, default_id)
-            if on_disk is not None and on_disk.id != profile.id:
-                return ModelEditResult(default_id)
-            if profile.id == selected or resolve_selectable_profile(self._registry, selected) is None:
-                return _write_default(default_id, profile.id)
+            # Return the committed source under the same lock, even if writing the
+            # default fails. A later registry refresh must not replace the editor's view.
+            saved_source = self.clone_source(profile.id)
+            result = pinned or self._default_after_save(disk, profile.id, default_id, selected)
+            return replace(result, saved_source=saved_source)
+
+    def _default_after_save(
+        self, disk: ModelProfileRegistry, profile_id: str, default_id: str, selected: str
+    ) -> ModelEditResult:
+        # A peer may have added the durable default after this editor opened.
+        # Only reclaim a missing or hollow selection if disk agrees.
+        if is_managed_model_id(default_id) or is_managed_model_route(default_id):
             return ModelEditResult(default_id)
+        on_disk = resolve_selectable_profile(disk, default_id)
+        if on_disk is not None and on_disk.id != profile_id:
+            return ModelEditResult(default_id)
+        if profile_id == selected or resolve_selectable_profile(self._registry, selected) is None:
+            return _write_default(default_id, profile_id)
+        return ModelEditResult(default_id)
 
     def delete_edit(self, profile_id: str, default_id: str, *, seed: ModelProfile | None = None) -> ModelEditResult:
         """Repair each pointer only if it referred to the deleted profile."""
@@ -297,18 +363,25 @@ class ModelProfileEdits:
             latest.scan(read_only=True, bound_only=True)
             latest.check_versions()
             models = cast("ModelProfileRegistry", latest.models)
-            # Keep the editor's deletion target while refreshing fallback choices.
-            target = models.get(profile_id)
-            if target is not None and target != self._registry.get(profile_id):
-                raise ConfigValueError(_EDIT_CHANGED.bind())
+            # An empty unbound registry may load user files on editor construction.
+            # Check the exact view the deletion will use, including those sources.
             edits = ModelProfileEdits(models)
+            target = models.get(profile_id)
+            # A new file is not part of the confirmed deletion, even if its contents match.
+            new_sources = set(models.source_paths(profile_id)).difference(self._registry.source_paths(profile_id))
+            if target is None:
+                # A bound-only scan can miss an untracked canonical file. Never delete it by fallback.
+                if stored_profile(serializer.profile_path(profile_id)) is not None:
+                    raise ConfigValueError(_EDIT_CHANGED.bind())
+            elif target != self._registry.get(profile_id) or new_sources:
+                raise ConfigValueError(_EDIT_CHANGED.bind())
             current = env_bridge.get_global_default_profile_id()
             selected = edits._selected_default(current)
             # If the file itself is already gone, its old name can only be
             # recovered from the open editor, and only if still unclaimed.
             if current == default_id and target is None and resolve_profile_selector(models, current) is None:
                 selected = self._selected_default(default_id)
-            removal = edits._delete(profile_id)
+            removal = edits._delete(profile_id) if target is not None else ModelDeletion(deleted=False, missing=True)
             profiles = edits.editable_profiles()
             if not profiles and seed is not None:
                 edits._save(seed)

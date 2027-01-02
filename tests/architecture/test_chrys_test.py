@@ -1231,6 +1231,8 @@ def test_filesystem_scanning_architecture_guards_watch_their_complete_scope(
         ("src/chrys/foundation/models/session_env.py", "tests/foundation/sandbox/test_shell_startup.py"),
         ("src/chrys/foundation/platform/runtime_paths.py", "tests/foundation/sandbox/test_shell_startup.py"),
         ("src/chrys/service/tools/builtins/shell.py", "tests/foundation/sandbox/test_shell_startup.py"),
+        ("src/chrys/orchestration/engine/rollback.py", "tests/foundation/sandbox/test_workflow_integration.py"),
+        ("src/chrys/orchestration/rollback_picker.py", "tests/foundation/sandbox/test_workflow_integration.py"),
         ("src/chrys/foundation/sandbox/process/bootstrap.py", "tests/foundation/sandbox/test_shell_startup.py"),
     ],
 )

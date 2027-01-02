@@ -20,6 +20,7 @@ from chrys.foundation.events.types import (
     SessionNew,
     SessionRestore,
     SettingsReload,
+    UserInterrupt,
     UserMessage,
     UserRetry,
     UserRollback,
@@ -33,7 +34,7 @@ from chrys.foundation.models.workspace import Workspace
 from tests.orchestration.engine._rollback_helpers import interrupted_restore_warnings
 from tests.support.event_capture import capture_event_sequence
 from tests.support.rollback_spec import ask
-from tests.support.waiting import wait_for
+from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
 from tests.support.workspace_engine import workspace_case as workspace_case
 
 
@@ -936,3 +937,157 @@ async def test_delete_during_prompt_admission_leaves_the_original_archive(worksp
         lease.release_prompt_admission(admission)
     assert engine.session_id == sid and await workspace_case.store.load_session(sid) is not None
     await ask(engine, "still usable")
+
+
+@pytest.mark.parametrize("via_new", [False, True])
+async def test_clear_queued_before_restore_cannot_delete_the_reopened_session(workspace_case, tmp_path, via_new):
+    from chrys.sdk import SessionTransitions
+
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "preserve this turn")
+    sid = engine.session_id
+    generation = engine.session_generation
+    transitions = SessionTransitions(engine.event_bus)
+    clear = SessionClear(session_id=sid)
+    # Exit the gate before joining the contenders, queued in FIFO order.
+    async with (
+        capture_event_sequence(engine.event_bus, SessionDeleted, Error) as notifications,
+        asyncio.TaskGroup() as tasks,
+        engine.permits.gate_lock,
+    ):
+        if via_new:
+            new = tasks.create_task(transitions.apply(SessionNew()), eager_start=True)
+            assert not new.done()
+        restore = tasks.create_task(transitions.apply(SessionRestore(session_id=sid)), eager_start=True)
+        stale = tasks.create_task(transitions.apply(clear), eager_start=True)
+        assert not restore.done() and not stale.done()
+    if via_new:
+        assert new.result().committed and new.result().runtime_session_id != sid
+    assert restore.result().committed and restore.result().error is None
+    assert restore.result().runtime_session_id == sid
+    result = stale.result()
+    assert result is clear.result and result.request_id == clear.event_id
+    assert not result.committed and result.error.code == "session_clear_failed"
+    assert result.error.display_message.definition.key == "controls.workspace_session_changed"
+    assert result.runtime_session_id == engine.session_id == sid
+    assert engine.session_generation == generation + 1 + int(via_new)
+    assert not notifications
+    assert await workspace_case.store.load_session(sid) is not None
+    assert [m.text for m in engine.history_messages if m.role == "user"] == ["preserve this turn"]
+    assert not engine.permits.gate_lock.locked()
+    assert not engine.turns.turn_state.lease.prompt_admission_closed
+
+
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_clear_during_committed_restore_cannot_delete_the_reopened_session(workspace_case, tmp_path):
+    from chrys.sdk import SessionTransitions
+
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "preserve this turn")
+    sid = engine.session_id
+    generation = engine.session_generation
+    transitions = SessionTransitions(engine.event_bus)
+    gate = workspace_case.gate(engine.lifecycle, "close_session_in_place")
+    async with (
+        capture_event_sequence(engine.event_bus, SessionDeleted, Error) as notifications,
+        asyncio.TaskGroup() as tasks,
+    ):
+        restore = tasks.create_task(transitions.apply(SessionRestore(session_id=sid)))
+        try:
+            await wait_for(lambda: gate.entered.is_set() or restore.done(), timeout=ENGINE_TURN_TIMEOUT)
+            if restore.done():
+                await restore
+            assert gate.entered.is_set() and not restore.done()
+            assert engine.session_id == sid and engine.session_generation == generation + 1
+            stale = tasks.create_task(transitions.apply(SessionClear(session_id=sid)), eager_start=True)
+        finally:
+            gate.open()
+    assert restore.result().committed and restore.result().error is None
+    result = stale.result()
+    assert not result.committed and result.error.code == "session_clear_failed"
+    assert not notifications
+    assert engine.session_id == sid and await workspace_case.store.load_session(sid) is not None
+    await ask(engine, "still usable")
+
+
+@pytest.mark.parametrize("operation", [SessionClear, UserInterrupt])
+@pytest.mark.parametrize("during_restore", [True, False])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_delayed_command_preserves_reopened_session_and_new_messages(
+    monkeypatch, tmp_path, during_restore, operation
+):
+    from chrys.foundation.events.bus import EventBus
+    from chrys.foundation.events.types import SessionRestored
+    from chrys.orchestration.session_host import ChrysSessionHost
+    from chrys.sdk import EventSubscription, SessionEvents, TurnInputs
+    from chrys.service.llm.mock import MockChatClient, MockResponse
+    from chrys.service.state.store import JsonFileStateStore
+    from tests.orchestration._session_host_helpers import (
+        _make_agent_registry,
+        _make_profile,
+        _make_settings_and_models,
+        _patch_runtime,
+    )
+    from tests.support.async_tasks import wait_for_started
+
+    bus = EventBus()
+    observer = SessionEvents(bus)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_command(_event: SessionClear | UserInterrupt) -> None:
+        entered.set()
+        await release.wait()
+
+    await observer.observe(EventSubscription(operation, hold_command))
+    store = JsonFileStateStore(tmp_path / "sessions")
+    profile = _make_profile()
+    settings, models = _make_settings_and_models()
+    _patch_runtime(monkeypatch, [MockChatClient(responses=[MockResponse(text="done")]) for _ in range(3)], [])
+    host = ChrysSessionHost(
+        profile_name=profile.name,
+        settings=settings,
+        event_bus=bus,
+        agent_registry=_make_agent_registry(profile),
+        model_registry=models,
+        state_store=store,
+        cwd=str(tmp_path),
+    )
+    try:
+        await host.start()
+        assert (await host.turns.prompt("before")).kind == "end_turn"
+        sid = host.session_id
+        state = host.engine.turns.turn_state
+        revision = state.interrupt_revision
+        async with asyncio.TaskGroup() as tasks:
+            if operation is SessionClear:
+                pending = tasks.create_task(host.transitions.apply(SessionClear(session_id=sid)))
+            else:
+                pending = tasks.create_task(TurnInputs(bus).cancel(sid))
+            try:
+                await wait_for_started(entered, pending, description="command observer")
+                # Restore publishes under the gate. A stale request must settle
+                # without reacquiring that gate when an observer needs its result.
+                if during_restore:
+
+                    async def join_command(_event: SessionRestored) -> None:
+                        release.set()
+                        await pending
+
+                    await observer.observe(EventSubscription(SessionRestored, join_command))
+                restored = await host.transitions.apply(SessionRestore(session_id=sid))
+                if during_restore:
+                    assert release.is_set() and pending.done()
+                assert restored.committed and restored.error is None and host.session_id == sid
+                assert (await host.turns.prompt("after")).kind == "end_turn"
+            finally:
+                release.set()
+        result = pending.result()
+        if operation is SessionClear:
+            assert not result.committed and result.error.code == "session_clear_failed"
+        else:
+            assert result is False and state.interrupt_revision == revision
+        saved = await store.load_session(sid)
+        assert [m.text for m in saved["messages"] if m.role == "user"] == ["before", "after"]
+    finally:
+        await observer.close()
+        await host.shutdown()

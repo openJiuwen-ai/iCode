@@ -45,7 +45,9 @@ from chrys.foundation.models.plugins import (
 )
 from chrys.foundation.text.mentions import iter_mention_tokens
 from chrys.foundation.trajectory.context import trajectory_scope
+from chrys.foundation.util.async_tasks import await_task_quiescence
 from chrys.foundation.util.once_close import finish_close
+from chrys.foundation.util.session_ids import interrupt_targets_session, same_session_id
 from chrys.kernel import Content
 from chrys.orchestration.engine.execution import (
     BARE_RETRY,
@@ -409,8 +411,9 @@ class TurnCoordinator:
         # Track injection-identified submits so a concurrent cancel knows an
         # admission is still in flight to observe its mark (no-op for None).
         turn_state = self._turn_state
-        turn_state.begin_inflight_injection(event.injection_id)
-        preparation_tracker = PreAdmissionPreparationTracker()
+        preparation_tracker = turn_state.begin_inflight_injection(
+            event.injection_id, closing=self._session.shutting_down
+        )
         handed_off = False
         try:
             await self._start_pre_admission_preparation(preparation_tracker)
@@ -418,8 +421,7 @@ class TurnCoordinator:
                 event, interrupt_revision, preparation_tracker=preparation_tracker
             )
             if not handed_off and (
-                turn_state.interrupt_revision != interrupt_revision
-                or turn_state.is_injection_cancelled(event.injection_id)
+                turn_state.interrupt_revision != interrupt_revision or preparation_tracker.withdrawn
             ):
                 event.admission_cancelled = True
         except asyncio.CancelledError:
@@ -443,7 +445,7 @@ class TurnCoordinator:
         finally:
             turn_state.lease.deregister_pre_admission_preparation(preparation_tracker.current)
             if not event.queued:
-                turn_state.finish_inflight_injection(event.injection_id)
+                turn_state.finish_inflight_injection(preparation_tracker)
             preparation = preparation_tracker.preparation
             if (
                 preparation is not None
@@ -467,6 +469,8 @@ class TurnCoordinator:
         while True:
             await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)
             preparation = preparation_tracker.preparation
+            if await self._finish_waiting_withdrawal(event, preparation_tracker):
+                return False
             if self._current.loaded is None or (
                 self._session.session_id is None and self._permits.active_session_deleted
             ):
@@ -515,6 +519,12 @@ class TurnCoordinator:
                 # new run starts from a clean state.
                 await self._wait_for_pre_admission_gate(self._wait_for_existing_run_task, preparation_tracker)
                 preparation = preparation_tracker.preparation
+                if await self._finish_waiting_withdrawal(event, preparation_tracker):
+                    return False
+                # Recheck readiness only if the runtime is unavailable. A fresh
+                # submit must not be rerouted into a replacement turn.
+                if self._current.loaded is None or self._permits.agent_loading or self._session.session_id is None:
+                    continue
 
             if self._turn_state.lease.prompt_admission_closed:
                 await self._wait_for_pre_admission_gate(
@@ -557,7 +567,7 @@ class TurnCoordinator:
             # fresh turn; honor a cancel that landed while it waited so Esc
             # never lets the withdrawn text start a new turn.
             if (
-                await self._abandon_cancelled_injection_submit(event)
+                await self._abandon_cancelled_injection_submit(event, preparation_tracker)
                 or interrupt_revision != self._turn_state.interrupt_revision
             ):
                 if preparation is not None:
@@ -578,7 +588,9 @@ class TurnCoordinator:
                 return False
             operation = self._gate.new_operation(typed_text)
             self._turn_state.input_operations.add(operation, injection_id=event.injection_id)
-            if not await self._check_managed_input(event, admission, shortcut_pin, preparation, operation=operation):
+            if not await self._check_managed_input(
+                event, admission, shortcut_pin, preparation_tracker, operation=operation
+            ):
                 return False
             decision = await self._evaluate_user_prompt_submit(
                 operation,
@@ -652,7 +664,9 @@ class TurnCoordinator:
                 stamp_content_provenance(generated.additional_properties, source="system_generated", transformed=True)
                 contents = [generated, *contents[1:]]
                 event.prepared_contents = contents
-            if not await self._check_managed_input(event, admission, shortcut_pin, preparation, operation=operation):
+            if not await self._check_managed_input(
+                event, admission, shortcut_pin, preparation_tracker, operation=operation
+            ):
                 return False
             if not self._fresh_prompt_fsm_accepts():
                 await self._publish_prompt_admission_conflict()
@@ -752,16 +766,17 @@ class TurnCoordinator:
         event: UserMessage,
         admission: PromptAdmissionScope,
         shortcut_pin: ManagedComponentPin | None,
-        preparation: PreparationTrace | None,
+        preparation_tracker: PreAdmissionPreparationTracker,
         *,
         operation: HookOperation,
     ) -> bool:
+        preparation = preparation_tracker.preparation
         active = await self._skills.verify_managed_pins(shortcut_pin)
         if not self._admission_owner_is_current(admission):
             if preparation is not None:
                 await preparation.finished(outcome=PreparationOutcome.OWNER_CHANGED)
             return False
-        if await self._abandon_cancelled_injection_submit(event) or not operation.pending:
+        if await self._abandon_cancelled_injection_submit(event, preparation_tracker) or not operation.pending:
             if preparation is not None:
                 await preparation.finished(outcome=PreparationOutcome.CANCELLED)
             return False
@@ -799,6 +814,20 @@ class TurnCoordinator:
         An input still being checked has no run task yet: the interrupt ends
         it, and any confirmation its hooks wait on, before anything else.
         """
+        session_id = self._session.session_id
+        if not interrupt_targets_session(event.session_id, session_id):
+            return
+        generation = self._permits.session_generation
+        validity = self._session.execution_validity
+
+        def still_current() -> bool:
+            # An accepted interrupt can outlive even a restore of the same ID.
+            return (
+                self._session.session_id == session_id
+                and self._permits.session_generation == generation
+                and validity.is_valid
+            )
+
         self._turn_state.interrupt_revision += 1
         self._turn_state.input_operations.invalidate_all("interrupted")
         if self._permits.agent_loading:
@@ -829,6 +858,8 @@ class TurnCoordinator:
             executor.backend.invalidate_active(AbortCause.USER_CANCEL.value)
         if self._current.loaded is not None and self._current.loaded.sub_agent_tools is not None:
             await self._current.loaded.sub_agent_tools.cascade_abort_all()
+            if not still_current():
+                return
         if (
             executor is not None
             and interrupt_task is not None
@@ -837,16 +868,19 @@ class TurnCoordinator:
             and (handle := executor.backend.active_handle) is not None
         ):
             await executor.backend.abort(handle, AbortCause.USER_CANCEL)
+            if not still_current():
+                return
         if withdrawn_note is not None:
             await self._bus.publish(
                 Error(
                     code="retry_withdrawn",
                     message="Queued retry cancelled.",
-                    session_id=self._session.session_id,
+                    session_id=session_id,
                     note_message_id=withdrawn_note,
                 )
             )
-        self.schedule_user_interrupt_hook()
+        if still_current():
+            self.schedule_user_interrupt_hook()
 
     async def on_user_retry(self, event: UserRetry) -> None:
         """Handle retry requests and route them to immediate or pending execution."""
@@ -855,13 +889,31 @@ class TurnCoordinator:
     async def on_user_inject(self, event: UserInject) -> None:
         """Handle user injection: delivered before the next model call, or steering (``UserInject.steer``)."""
         event.queued = False
-        self._turn_state.begin_inflight_injection(event.injection_id)
-        preparation_tracker = PreAdmissionPreparationTracker()
+        session_id = self._session.session_id
+        if not session_id or (event.session_id is not None and not same_session_id(session_id, event.session_id)):
+            return
+        generation = self._permits.session_generation
+        # Restore advances the generation before replacing the old session, possibly with the same ID.
+        validity = self._session.execution_validity
+        preparation_tracker = self._turn_state.begin_inflight_injection(
+            event.injection_id, closing=self._session.shutting_down
+        )
         handed_off = False
         try:
-            await self._start_pre_admission_preparation(preparation_tracker)
-            await self._wait_for_pre_admission_gate(self._permits.wait_for_agent_load_idle, preparation_tracker)
+            # A closing session may already have settled all of its pending preparations.
+            if validity.is_valid:
+                await self._start_pre_admission_preparation(preparation_tracker)
             preparation = preparation_tracker.preparation
+            # Direct injections cannot move to the next session, including its preparation trace.
+            await input_admission_wait(self._permits.wait_for_agent_load_idle, preparation, preparation_tracker.current)
+            if (
+                self._session.session_id != session_id
+                or self._permits.session_generation != generation
+                or not validity.is_valid
+            ):
+                if preparation is not None and not preparation.finished_state:
+                    await preparation.finished(outcome=PreparationOutcome.OWNER_CHANGED)
+                return
             if self._current.loaded is None:
                 if preparation is not None:
                     await preparation.finished(outcome=PreparationOutcome.NOT_READY)
@@ -888,7 +940,7 @@ class TurnCoordinator:
         finally:
             self._turn_state.lease.deregister_pre_admission_preparation(preparation_tracker.current)
             if not event.queued:
-                self._turn_state.finish_inflight_injection(event.injection_id)
+                self._turn_state.finish_inflight_injection(preparation_tracker)
             preparation = preparation_tracker.preparation
             if (
                 preparation is not None
@@ -909,45 +961,38 @@ class TurnCoordinator:
         event.accepted = await self._injector.steer_pending(event.injection_id)
 
     async def on_user_inject_cancel(self, event: UserInjectCancel) -> None:
-        """Withdraw a queued mid-run injection before the model sees it.
-
-        Covers both pending phases: an injection already queued on the
-        middleware is removed here directly (including its pre-appended
-        approval judge context), and an injection still in awaited admission
-        aborts via a cancel mark it observes before committing. Everything
-        below is synchronous, so the injection cannot move between phases
-        mid-cancel. A cancel that matches neither phase is a no-op — the
-        injection already resolved (for a consumed one, the ``consumed=True``
-        result tells frontends the text reached the model) and recording a
-        mark would leave it dangling for the rest of the session.
-        """
+        """Withdraw all matching admissions and queue entries before notifying observers."""
         injection_id = event.injection_id
         if not injection_id:
             return
+        if self._turn_state.is_injection_inflight(injection_id):
+            self._turn_state.mark_injection_cancelled(injection_id)
+            event.accepted = True
         executor = self._current.loaded.bindings if self._current.loaded is not None else None
-        removed = executor.cancel_injection(injection_id) if executor is not None else None
-        if executor is None or removed is None:
-            if self._turn_state.is_injection_inflight(injection_id):
-                self._turn_state.mark_injection_cancelled(injection_id)
-                event.accepted = True
-            return
-        event.accepted = True
-        executor.approval.remove_user_message(removed.text)
-        if removed.preparation is not None:
-            removed.preparation.finished_soon(
-                outcome=PreparationOutcome.CANCELLED,
-                target_turn_id=removed.target_turn_id,
+        generation = self._permits.session_generation
+        results = []
+        while executor is not None and (removed := executor.cancel_injection(injection_id)) is not None:
+            event.accepted = True
+            executor.approval.remove_user_message(removed.text)
+            if removed.preparation is not None:
+                removed.preparation.finished_soon(
+                    outcome=PreparationOutcome.CANCELLED,
+                    target_turn_id=removed.target_turn_id,
+                )
+            results.append(
+                UserInjectResult(
+                    text=removed.text,
+                    consumed=False,
+                    created_at=removed.created_at,
+                    injection_id=injection_id,
+                    session_id=self._session.session_id,
+                )
             )
-        await self._bus.publish(
-            UserInjectResult(
-                text=removed.text,
-                consumed=False,
-                created_at=removed.created_at,
-                injection_id=injection_id,
-                session_id=self._session.session_id,
-            ),
-            isolate_handler_cancellation=True,
-        )
+        # Observers can submit another message with this ID or switch sessions.
+        for result in results:
+            if self._permits.session_generation != generation or result.session_id != self._session.session_id:
+                break
+            await self._bus.publish(result, isolate_handler_cancellation=True)
 
     async def _refuse_shortcut_injection(self, event: UserMessage, preparation: PreparationTrace | None) -> bool:
         """Refuse a shortcut that needs its own turn if it would join the running turn.
@@ -970,21 +1015,23 @@ class TurnCoordinator:
             await preparation.finished(outcome=PreparationOutcome.REJECTED)
         return True
 
-    async def _abandon_cancelled_injection_submit(self, event: UserMessage) -> bool:
-        """Publish an abandoned result and return True for a cancelled locked submit."""
-        if not self._turn_state.discard_injection_cancellation(event.injection_id):
+    async def _finish_waiting_withdrawal(self, event: UserMessage, tracker: PreAdmissionPreparationTracker) -> bool:
+        """Return a withdrawn draft to its owner before reporting admission errors."""
+        if not await self._abandon_cancelled_injection_submit(event, tracker):
+            return False
+        preparation = tracker.preparation
+        if preparation is not None and not preparation.finished_state:
+            await preparation.finished(outcome=PreparationOutcome.CANCELLED)
+        return True
+
+    async def _abandon_cancelled_injection_submit(
+        self, event: UserMessage, tracker: PreAdmissionPreparationTracker
+    ) -> bool:
+        """A withdrawn submit gets its own receipt even after a session switch."""
+        if not tracker.withdrawn:
             return False
         event.admission_cancelled = True
-        await self._bus.publish(
-            UserInjectResult(
-                text=event.text,
-                consumed=False,
-                created_at=event.timestamp,
-                injection_id=event.injection_id,
-                session_id=self._session.session_id,
-            ),
-            isolate_handler_cancellation=True,
-        )
+        await self._injector.publish_abandoned(None, event.text, event.timestamp, tracker=tracker)
         return True
 
     def check_pending_retry(self) -> None:
@@ -1025,10 +1072,8 @@ class TurnCoordinator:
         )
 
     async def _wait_for_existing_run_task(self) -> None:
-        """Wait for current run-task cleanup, if any."""
-        task = self._turn_state.lease.run_task
-        if task is not None and not task.done():
-            await task
+        """The submitter observes the previous turn's save but does not own its cancellation."""
+        await await_task_quiescence(self._turn_state.lease.run_task)
 
     def _admission_owner_is_current(self, admission: PromptAdmissionScope) -> bool:
         """Return whether *admission* still belongs to the live session/build owner."""
@@ -1116,6 +1161,9 @@ class TurnCoordinator:
         if preparation is None or not preparation.finished_state:
             return
         self._turn_state.lease.deregister_pre_admission_preparation(entry)
+        if tracker.withdrawn:
+            tracker.current = None
+            return
         await self._start_pre_admission_preparation(tracker)
 
     def _queue_prompt_hook_reminders(

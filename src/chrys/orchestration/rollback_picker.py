@@ -9,8 +9,6 @@ import logging
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
-from chrys.service.mutations.rollback_entries import render_plan_entries
-
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
@@ -105,13 +103,11 @@ class RollbackPicker:
         async def load_preview(target: int) -> tuple[list[DiffFileEntry], RollbackPlan | None]:
             async def read() -> tuple[str, tuple[list[DiffFileEntry], RollbackPlan | None]]:
                 check_version(state.current_turn, state.build_generation, state.workspace_cwd)
-                tracker = engine.mutation_tracker
-                if tracker is None or target not in state.available_turns:
+                if engine.mutation_tracker is None or target not in state.available_turns:
                     raise RollbackChanged()
-                preview, plan = await engine.rollback.project_files(target)
-                result = await asyncio.to_thread(render_plan_entries, tracker, target, state.workspace_cwd, plan)
+                preview, entries, plan = await engine.rollback.project_entries(target)
                 check_version(state.current_turn, state.build_generation, state.workspace_cwd)
-                return preview.preview_id, result
+                return preview.preview_id, (entries, plan)
 
             self.preview_id = None
             # An abandoned read may drain, but it cannot confirm an unseen preview.

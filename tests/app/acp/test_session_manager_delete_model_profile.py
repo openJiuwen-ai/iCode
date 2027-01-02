@@ -340,3 +340,20 @@ async def test_rename_from_model_list_preserves_the_original_target_across_reloa
         assert manager.read_model_profile(profile_id)["name"] == "Independent"
         manager.write_model_profile({"id": profile_id, "name": "Renamed"})
         assert peer.read_model_profile(profile_id)["name"] == "Renamed"
+
+
+def test_model_edit_after_legacy_file_changes_owner_cannot_revive_the_old_id() -> None:
+    path = serializer.save_profile(ModelProfile(id="a", name="Alpha", model_id="one"))
+    legacy = path.rename(path.with_name("legacy.yaml"))
+    manager, registry = _manager_with_model()
+    registry.load_all()
+    assert manager.read_model_profile("a")["model_id"] == "one"
+    legacy.write_text("id: b\nname: Beta\nmodel_id: two\n", encoding="utf-8")
+    before = legacy.read_bytes()
+    assert manager.read_model_profile("b")["model_id"] == "two"
+    for _ in range(2):
+        with pytest.raises(AcpSessionError, match="not found"):
+            manager.read_model_profile("a")
+        with pytest.raises(AcpSessionError, match="changed on disk"):
+            manager.write_model_profile({"id": "a", "name": "Updated"})
+        assert not path.exists() and legacy.read_bytes() == before

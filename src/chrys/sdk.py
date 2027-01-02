@@ -13,6 +13,7 @@ from datetime import datetime
 from types import MethodType
 from typing import TYPE_CHECKING, Any, Literal
 
+from chrys.foundation.events.bus import BindOnPublish
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentProfileSwitch,
@@ -66,7 +67,7 @@ from chrys.service.mutations.diff import SessionDiff
 from chrys.service.mutations.rollback_preview import RollbackPreview
 from chrys.service.profiles.agents.edits import AgentProfileEdits
 from chrys.service.profiles.agents.user_profiles import UserAgentProfileError, UserAgentProfiles
-from chrys.service.profiles.models.edits import ModelProfileEdits, refresh_edited_models
+from chrys.service.profiles.models.edits import ModelCloneSource, ModelProfileEdits, refresh_edited_models
 from chrys.service.state.replay import SessionHistory
 from chrys.service.workflows.artifacts import WorkflowRunFiles
 
@@ -94,6 +95,7 @@ __all__ = [
     "Errored",
     "EventSubscription",
     "InputReceipt",
+    "ModelCloneSource",
     "ModelProfileEdits",
     "Refused",
     "RetryUnavailable",
@@ -140,6 +142,8 @@ class EventSubscription[E: Event]:
 
     event_type: type[E]
     handler: Callable[[E], Awaitable[None]] = field(hash=False)
+    result_owner: Callable[[], object] | None = field(default=None, kw_only=True, hash=False)
+    """Observe a command after handlers settle, provided this owner is unchanged since publication."""
 
 
 type SessionResponse = (
@@ -167,10 +171,12 @@ class SessionEvents:
 
     def __init__(self, bus: EventBus) -> None:
         self._bus = bus
+        self._generation = 0
         self._subscriptions: dict[tuple[type[Event], MethodType | int], Callable[[Event], Awaitable[None]]] = {}
 
     async def observe(self, *subscriptions: EventSubscription[Any]) -> None:
         """Await each handler inline so a result cannot overtake mounting its tool card."""
+        generation = self._generation
         for entry in subscriptions:
             # Re-reading a bound method creates a new object. Other callables can be
             # value-equal while belonging to different consumers.
@@ -180,18 +186,57 @@ class SessionEvents:
                 continue
 
             # Give each registration its own identity for EventBus.unsubscribe.
-            def deliver(event: Event, subscription: EventSubscription[Any] = entry) -> Awaitable[None]:
-                return subscription.handler(event)
+            async def deliver(event: Event, subscription: EventSubscription[Any] = entry) -> None:
+                # An in-progress publish can still hold this callback after close
+                # and even after the same handler has subscribed again.
+                if generation == self._generation:
+                    await subscription.handler(event)
 
-            await self._bus.subscribe(entry.event_type, deliver)
-            self._subscriptions[key] = deliver
+            callback = (
+                self._observe_result(entry.handler, entry.result_owner, generation)
+                if entry.result_owner is not None
+                else deliver
+            )
+            await self._bus.subscribe(entry.event_type, callback)
+            self._subscriptions[key] = callback
+
+    def _observe_result(
+        self, handler: Callable[[Event], Awaitable[None]], owner: Callable[[], object], generation: int
+    ) -> BindOnPublish[Event]:
+        """Snapshot before ordinary handlers, then read the settled command in the same view."""
+
+        def capture() -> Callable[[Event], Awaitable[None]]:
+            expected = owner()
+
+            async def if_current(event: Event) -> None:
+                if generation == self._generation and expected == owner():
+                    await handler(event)
+
+            return if_current
+
+        return BindOnPublish(capture, after_handlers=True)
 
     async def respond(self, response: SessionResponse) -> None:
         """Send a decision or interactive command directly, even while the view is rendering another event."""
-        await self._bus.publish(response)
+        # A cancelled dependency in one listener must not strand a one-shot
+        # reply behind it. Cancellation of the publishing task still propagates.
+        if isinstance(
+            response,
+            (
+                ApprovalResponse,
+                ApprovalAutoFulfillBlocked,
+                AskUserResponse,
+                HookConfirmationResponse,
+                WorkflowNodeAnswer,
+            ),
+        ):
+            await self._bus.publish(response, isolate_handler_cancellation=True)
+        else:
+            await self._bus.publish(response)
 
     async def close(self) -> None:
-        """Detach only this consumer, leaving other views and the session running."""
+        """Skip pending callbacks for this consumer. Let a handler already running finish."""
+        self._generation += 1
         while self._subscriptions:
             (event_type, _), deliver = self._subscriptions.popitem()
             await self._bus.unsubscribe(event_type, deliver)
@@ -400,10 +445,11 @@ class TurnInputs:
         )
 
     async def cancel(self, session_id: str | None = None) -> bool:
-        """Acknowledge the interrupt request. The turn settles independently."""
+        """Interrupt the current turn, or only a matching session when given its full ID. The turn settles separately."""
         return await self._control(UserInterrupt(session_id=session_id))
 
     async def withdraw(self, injection_id: str) -> bool:
+        """Withdraw all pending inputs with this ID. Later submissions may reuse it."""
         return await self._control(UserInjectCancel(injection_id=injection_id))
 
     async def steer(self, injection_id: str) -> bool:

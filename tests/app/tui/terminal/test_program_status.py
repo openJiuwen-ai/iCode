@@ -1007,3 +1007,73 @@ async def test_chrys_app_reports_program_status(monkeypatch: pytest.MonkeyPatch,
         await bus.publish(ExecutionChanged(snapshot=ExecutionSnapshot("idle")))
 
         assert capturing.writes == [_WORKING, _IDLE]
+
+
+async def test_other_sessions_interrupt_preserves_the_current_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
+    bus, writes = await _make_reporter(monkeypatch)
+    await _publish_all(
+        bus,
+        (
+            SessionReady(session_id="s1"),
+            ExecutionChanged(snapshot=ExecutionSnapshot("turn")),
+            UserInterrupt(session_id="s2", accepted=True),
+            InvocationMessage(origin=_turn_origin(), text="finished", is_final=True),
+            ExecutionChanged(snapshot=ExecutionSnapshot("idle")),
+        ),
+    )
+    assert writes == [_IDLE, _WORKING, _seq(f"state=done:app=iCode:{_msg('finished')}")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reporter_first", [False, True])
+@pytest.mark.parametrize("decision", ["accepted", "rejected", "restored", "next_turn", "retry"])
+async def test_targeted_interrupt_only_updates_the_accepted_run(monkeypatch, reporter_first, decision):
+    monkeypatch.delenv("TEXTUAL_DRIVER", raising=False)
+    bus = EventBus()
+    app = _App()
+    reporter = ProgramStatusReporter(SessionEvents(bus), app_provider=lambda: app)
+
+    async def handle(command: UserInterrupt) -> None:
+        command.accepted = decision != "rejected"
+        if decision == "restored":
+            await bus.publish(SessionRestored(session_id="s1"))
+        if decision == "next_turn":
+            await bus.publish(ExecutionChanged(snapshot=ExecutionSnapshot("idle")))
+        if decision in ("next_turn", "retry"):
+            await bus.publish(ExecutionChanged(snapshot=ExecutionSnapshot("turn")))
+
+    if reporter_first:
+        await reporter.subscribe()
+    await bus.subscribe(UserInterrupt, handle)
+    if not reporter_first:
+        await reporter.subscribe()
+    try:
+        await bus.publish(SessionReady(session_id="s1"))
+        await bus.publish(ExecutionChanged(snapshot=ExecutionSnapshot("turn")))
+        await bus.publish(UserInterrupt(session_id="s1"), raise_handler_errors=True)
+        assert app.writes[-1] == (_IDLE if decision == "accepted" else _WORKING)
+        await bus.publish(InvocationMessage(origin=_turn_origin(), text="finished", is_final=True))
+        await bus.publish(ExecutionChanged(snapshot=ExecutionSnapshot("idle")))
+        expected = _IDLE if decision == "accepted" else _seq(f"state=done:app=iCode:{_msg('finished')}")
+        assert app.writes[-1] == expected
+    finally:
+        await reporter.unsubscribe()
+
+
+@pytest.mark.parametrize("target", [None, "s1"])
+async def test_interrupt_withdrawing_a_retry_never_reports_a_failed_turn(monkeypatch, target):
+    from chrys.sdk import TurnInputs
+
+    bus, writes = await _make_reporter(monkeypatch)
+
+    async def withdraw_retry(command: UserInterrupt) -> None:
+        command.accepted = True
+        await bus.publish(
+            Error(code="retry_withdrawn", message="Queued retry cancelled.", session_id="s1", note_message_id="note")
+        )
+
+    await bus.subscribe(UserInterrupt, withdraw_retry)
+    await bus.publish(SessionReady(session_id="s1"))
+    await bus.publish(ExecutionChanged(snapshot=ExecutionSnapshot("turn")))
+    assert await TurnInputs(bus).cancel(target)
+    assert writes == [_IDLE, _WORKING, _IDLE]

@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandle
+from chrys.foundation.events.bus import BindOnPublish
 from chrys.foundation.events.types import (
     AgentProfileSwitch,
     AgentRuntimeDetails,
@@ -576,9 +577,9 @@ class AgentEngine:
         # Paired with the release at shutdown; an engine that never takes events holds nothing.
         self._sandbox_hold.acquire()
         await self._bus.subscribe(UserMessage, self._on_user_message)
-        await self._bus.subscribe(UserInterrupt, self._on_user_interrupt)
+        await self._bus.subscribe(UserInterrupt, BindOnPublish(self._bind_user_interrupt))
         await self._bus.subscribe(UserRetry, self._on_user_retry)
-        await self._bus.subscribe(UserInject, self._on_user_inject)
+        await self._bus.subscribe(UserInject, BindOnPublish(self._bind_user_inject))
         await self._bus.subscribe(UserInjectCancel, self._on_user_inject_cancel)
         await self._bus.subscribe(UserInjectSteer, self._on_user_inject_steer)
         await self._bus.subscribe(RetryWaitSkip, self._on_retry_wait_skip)
@@ -587,7 +588,7 @@ class AgentEngine:
         await self._bus.subscribe(SessionNew, self._on_new_session)
         await self._bus.subscribe(SessionRestore, self.on_session_restore)
         await self._bus.subscribe(SessionDelete, self._on_session_delete)
-        await self._bus.subscribe(SessionClear, self._on_session_clear)
+        await self._bus.subscribe(SessionClear, BindOnPublish(self._bind_session_clear))
         await self._bus.subscribe(SessionFork, self._on_session_fork)
         await self._bus.subscribe(WorkspaceChange, self._on_workspace_change)
         await self._bus.subscribe(SettingsReload, self._on_settings_reload)
@@ -898,19 +899,22 @@ class AgentEngine:
         if not await self._refuse_input_during_delete_callback(event):
             await self._turns.on_user_message(event)
 
-    async def _on_user_interrupt(self, _event: UserInterrupt) -> None:
-        """Handle user interrupt.
+    def _bind_user_interrupt(self) -> Callable[[UserInterrupt], Awaitable[None]]:
+        """An explicit stop must not follow a delayed observer into a reopened session."""
+        session_id = self._session.session_id
+        generation = self._permits.session_generation
+        validity = self._session.execution_validity
 
-        Cascades to every live subagent controller first so paused
-        subagents resolve via the cascade-abort branch (otherwise their
-        ``pending_decision`` future would keep their ``_invoke``
-        coroutine pinned forever and the subsequent task cancel below
-        would leak). The interrupt is bound to the exact run task before that
-        cascade, so no pass starts after it; the active executor's pass is
-        then aborted. ``run_and_save`` detects ``was_interrupted`` and rolls
-        back history.
-        """
-        await self._turns.on_user_interrupt(_event)
+        async def interrupt(event: UserInterrupt) -> None:
+            if event.session_id is not None and (
+                session_id != self._session.session_id
+                or generation != self._permits.session_generation
+                or not validity.is_valid
+            ):
+                return
+            await self._turns.on_user_interrupt(event)
+
+        return interrupt
 
     async def _on_sub_agent_retry(self, event: InvocationRetryRequested) -> None:
         """Route a user's per-card Retry click to the owning controller."""
@@ -960,9 +964,25 @@ class AgentEngine:
         if not await self._refuse_input_during_delete_callback(event):
             await self._turns.on_user_retry(event)
 
-    async def _on_user_inject(self, event: UserInject) -> None:
-        """Handle user injection (prompt inserted before next model call)."""
-        await self._turns.on_user_inject(event)
+    def _bind_user_inject(self) -> Callable[[UserInject], Awaitable[None]]:
+        """Even an untargeted injection belongs to the session present at publication."""
+        session_id = self._session.session_id
+        generation = self._permits.session_generation
+        validity = self._session.execution_validity
+
+        async def inject(event: UserInject) -> None:
+            # A restore can replace the session after advancing its generation.
+            # Keep a closing owner's pending input withdrawable until replacement.
+            if (
+                session_id != self._session.session_id
+                or generation != self._permits.session_generation
+                or validity is not self._session.execution_validity
+            ):
+                event.queued = False
+                return
+            await self._turns.on_user_inject(event)
+
+        return inject
 
     async def _on_user_inject_steer(self, event: UserInjectSteer) -> None:
         """Promote an existing queued message to steering."""
@@ -1094,9 +1114,14 @@ class AgentEngine:
         finally:
             self._deleting_active = False
 
-    async def _on_session_clear(self, event: SessionClear) -> None:
-        """Handle clear: delete the active session and start fresh as one fenced transition."""
-        await self._transition(event, "clear the session", lambda: self._lifecycle.on_session_clear(event))
+    def _bind_session_clear(self) -> Callable[[SessionClear], Awaitable[None]]:
+        """Pin the destructive request before a prior observer can delay delivery."""
+        owner = self._permits.session_clear_owner()
+
+        async def clear(event: SessionClear) -> None:
+            await self._transition(event, "clear the session", lambda: self._lifecycle.on_session_clear(event, owner))
+
+        return clear
 
     async def _on_session_fork(self, event: SessionFork) -> None:
         await self._session_operation("fork the session", lambda: self._lifecycle.on_session_fork(event))

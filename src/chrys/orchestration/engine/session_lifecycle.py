@@ -60,6 +60,7 @@ from chrys.foundation.util.once_close import finish_close
 from chrys.foundation.util.session_ids import session_short_id
 from chrys.orchestration.engine.state import lifecycle_permits
 from chrys.orchestration.engine.state.active_session import ActiveSession, session_pin_overrides
+from chrys.orchestration.engine.state.controls import ACTIVE_SESSION_CHANGED
 from chrys.orchestration.engine.state.machine import Trigger
 from chrys.orchestration.engine.state.profile_switch import pending_origin, profile_changed, record_profile_switch
 from chrys.orchestration.engine.transitions import (
@@ -769,6 +770,7 @@ class SessionLifecycle:
 
                 await commit_workspace.save_async(validate_startup)
                 await self._loader.normalize_candidate_profiles(profiles)
+                profiles.check_versions()
                 profiles.install()
 
             # Build the hook manager once per engine instance when a hook config
@@ -2210,7 +2212,7 @@ class SessionLifecycle:
             await self._publish_restart_warnings(prepared.settings.warnings)
             transition_complete()
 
-    async def on_session_clear(self, event: SessionClear) -> None:
+    async def on_session_clear(self, event: SessionClear, expected_owner: tuple[str | None, int] | None) -> None:
         """Delete the ACTIVE session and start a fresh one as one fenced transition.
 
         Prompt admission is closed before the deletion starts and stays closed
@@ -2222,9 +2224,22 @@ class SessionLifecycle:
         """
         if event.session_id is None:
             raise ValueError("This session event requires a session ID.")
-        transition_owner = await self._permits.prepare_session_transition("clear")
-        if transition_owner is None:  # No owner filter was given, so this cannot happen.
-            raise RuntimeError("Session transition acquisition unexpectedly failed")
+        transition_owner = (
+            await self._permits.prepare_session_transition("clear", expected_owner=expected_owner)
+            if expected_owner is not None and expected_owner == self._permits.session_clear_owner()
+            else None
+        )
+        if transition_owner is None:
+            detail = ACTIVE_SESSION_CHANGED.bind()
+            transition_complete(
+                Error(
+                    code="session_clear_failed",
+                    message=format_message(detail),
+                    display_message=detail,
+                    session_id=event.session_id,
+                )
+            )
+            return
         failure_message: str | None = None
         failure_display: MessageRef | None = None
         failure_hint: MessageRef | None = None

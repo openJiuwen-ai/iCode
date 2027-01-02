@@ -6,12 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import json
 import math
 import re
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, ClassVar
 
@@ -53,7 +53,7 @@ from chrys.foundation.util.header_charset import (
     model_id_charset_error,
 )
 from chrys.kernel import Message
-from chrys.sdk import ModelProfileEdits
+from chrys.sdk import ModelCloneSource, ModelProfileEdits
 from chrys.service.context.compaction.budgets import MIN_DERIVABLE_CONTEXT_TOKENS
 from chrys.service.llm.clients import effective_model_base_url, scoped_client
 from chrys.service.llm.model_list import (
@@ -817,6 +817,7 @@ class ModelConfigScreen(BaseDialog[str]):
         self._default_selector = global_default_profile_id
         self._read_only = read_only
         self._selected_profile_id: str = ""
+        self._clone_source: ModelCloneSource | None = None
         # A successful Save requires a soft restart even when the global
         # default pointer is unchanged because profile fields may affect
         # the runtime-effective model.
@@ -1406,14 +1407,16 @@ class ModelConfigScreen(BaseDialog[str]):
 
     def _load_profile(self, profile_id: str) -> None:
         """Populate the form fields from the given profile."""
-        profile = self._registry.get(profile_id)
-        if profile is None:
+        source = self._edits.clone_source(profile_id)
+        if source is None:
             return
+        profile = source.profile
         self._cancel_model_lookup()
         self._set_model_list([])
         self._model_loading = True
         with self.prevent(Input.Changed, Select.Changed, Checkbox.Changed):
             self._selected_profile_id = profile_id
+            self._clone_source = source
             self._set_form_enabled(True)
 
             self.query_one("#mc-name", Input).value = profile.name
@@ -1941,12 +1944,12 @@ class ModelConfigScreen(BaseDialog[str]):
         profile = ModelProfile(id=profile_id, name=name)
         await self._save_new_profile(profile)
 
-    async def _save_new_profile(self, profile: ModelProfile) -> bool:
+    async def _save_new_profile(self, profile: ModelProfile, *, clone_source: ModelCloneSource | None = None) -> bool:
         if self._editing:
             return False
         with self._edit_in_progress():
             try:
-                await asyncio.to_thread(self._edits.create, profile)
+                await asyncio.to_thread(self._edits.create, profile, clone_source=clone_source)
             except Exception as exc:
                 if not self._selected_profile_id:
                     self._set_form_enabled(False)
@@ -2014,14 +2017,13 @@ class ModelConfigScreen(BaseDialog[str]):
         """Create a saved copy of the selected profile and select it."""
         if self._read_only:
             return
-        source = self._registry.get(self._selected_profile_id)
+        # Duplicate the last loaded or saved profile, never a peer refresh or an unsaved draft.
+        source = self._clone_source
         if source is None:
             return
 
-        duplicate = copy.deepcopy(source)
-        duplicate.id = self._next_profile_id()
-        duplicate.name = self._next_clone_name(source.name)
-        if await self._save_new_profile(duplicate):
+        duplicate = replace(source.profile, id=self._next_profile_id(), name=self._next_clone_name(source.profile.name))
+        if await self._save_new_profile(duplicate, clone_source=source):
             self._notify_unsupported_options(duplicate)
 
     @on(Button.Pressed, "#mc-delete")
@@ -2420,6 +2422,7 @@ class ModelConfigScreen(BaseDialog[str]):
         profile = self._build_profile_from_form()
         with self._edit_in_progress(), self._pause_form_during_save():
             result = await asyncio.to_thread(self._edits.save_edit, profile, self._default_selector)
+            self._clone_source = result.saved_source
             self._saved_anything = True
             self._default_selector = result.default_id
             # Refresh sidebar so a renamed profile's label reflects the new name.

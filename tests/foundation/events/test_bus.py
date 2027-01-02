@@ -10,7 +10,7 @@ import logging
 import pytest
 
 from chrys.foundation.events import bus as bus_module
-from chrys.foundation.events.bus import EventBus
+from chrys.foundation.events.bus import BindOnPublish, EventBus
 from chrys.foundation.events.types import InvocationMessage, UserMessage
 from chrys.foundation.models.invocations import InvocationOrigin
 
@@ -89,6 +89,31 @@ async def test_stream() -> None:
         await task
 
     assert collected == ["msg1", "msg2"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raise_errors", [True, False])
+async def test_binding_failure_respects_delivery_and_error_policy(raise_errors: bool) -> None:
+    bus = EventBus()
+    received = []
+
+    def fail_binding():
+        raise ValueError("binding failed")
+
+    async def record(event: UserMessage) -> None:
+        received.append(event.text)
+
+    await bus.subscribe(UserMessage, BindOnPublish(fail_binding))
+    await bus.subscribe(UserMessage, record)
+    event = UserMessage(text="delivered")
+    async with bus.stream(UserMessage) as stream:
+        if raise_errors:
+            with pytest.raises(ValueError, match="binding failed"):
+                await bus.publish(event, raise_handler_errors=True)
+        else:
+            await bus.publish(event)
+        assert await asyncio.wait_for(anext(stream), timeout=1.0) is event
+    assert received == ["delivered"]
 
 
 @pytest.mark.asyncio

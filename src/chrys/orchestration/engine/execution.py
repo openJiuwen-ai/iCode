@@ -66,10 +66,13 @@ class PreAdmissionPreparationEntry:
     current_wait: WaitTrace | None = field(default=None, repr=False, compare=False)
 
 
-@dataclass
+@dataclass(eq=False)
 class PreAdmissionPreparationTracker:
-    """Mutable worker-local pointer to the current pre-admission preparation."""
+    """One submission owns its withdrawal state even when its preparation is rebound."""
 
+    injection_id: str | None = None
+    withdrawn: bool = False
+    prior_session: bool = False
     current: PreAdmissionPreparationEntry | None = None
     preparation_handed_off: bool = False
     """Whether the current trace moved to a longer-lived owner."""

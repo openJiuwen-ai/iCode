@@ -122,12 +122,10 @@ class ProfileReload:
                         skipped.append(location)
                         continue
                     kept.append(location)
-                if path.parent == directory:
+                # Individually tracked files are only registered under their saved identity.
+                if path.parent == directory or model.id == self._old_models[path].id:
                     sources.append((path, model))
-                elif model.id == self._old_models[path].id:
-                    # Keep only the saved identity. The bound directory takes precedence.
-                    self.models.register(model, source=path)
-            self.models.register_sources(sources)
+            self.models.register_sources(sources, directory=directory)
         if self.agents is not None:
             directory = self.agents.user_directory if bound_only else self.agents.directory
             scan = scan_agents(directory, tracked_paths=self._old_agents)

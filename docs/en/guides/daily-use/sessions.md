@@ -11,6 +11,8 @@ When the agent is idle, run one of these commands depending on whether you want 
 | Start a new session and keep the current one | `/new` | Saved; can be resumed from the session list |
 | Start a new session and discard the current one | `/clear` | Permanently deleted after confirmation |
 
+If the active session changes while a confirmed `/clear` waits to run, iCode stops the request even if you return to the same session. Check the current conversation before running `/clear` again.
+
 Leaving a session—via these commands or by switching sessions—stops its background shell commands. See [Commands that keep running in the background](../configuration/tools.md#commands-that-keep-running-in-the-background).
 
 To try a different approach from the same point in the conversation, enter `/fork`. Both sessions share the same project files, so edits in either session affect both.
@@ -52,13 +54,13 @@ Enter `/rollback` and select the first turn to undo. Once you confirm, iCode rem
 - **Keep your files as they are.** Clear the checkbox at the bottom, if shown, then click **Discard chat only**. You won’t be able to restore files from those turns later.
 - **Restore files too.** Click **Discard & restore** to return the checked files to their state before the selected turn.
 
-If a file changes after you preview it, reopen `/rollback` to review the latest changes. [Learn how to find backups](../../reference/tui-slash-commands.md#before-restoring-files).
+The preview uses the same session permissions as the restore, including access to approved files outside the workspace. If a file changes after you preview it, reopen `/rollback` to review the latest changes. [Learn how to find backups](../../reference/tui-slash-commands.md#before-restoring-files).
 
 ## Add guidance while the agent runs
 
 While the agent is running, type a message and press **Enter** (or click **Send**) to queue it for the next model request. Once queued, the input becomes read-only with **Send Now** and **Cancel** beside it:
 
-- **Cancel** or **Esc**: Unqueues the message and restores editing while the current task continues.
+- **Cancel** or **Esc**: Unqueues the message and restores editing while the current task continues. A confirmed withdrawal still takes effect if the session changes while the message waits to be sent.
 - **Send Now** (or pressing **Enter** again): Interrupts the current generation or running tool and continues with your message.
 - **Ctrl+B**: Interrupts the current task at any time, even with a queued message.
 

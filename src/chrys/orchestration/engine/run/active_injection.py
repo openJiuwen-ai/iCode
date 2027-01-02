@@ -79,13 +79,18 @@ class ActiveTurnInjector:
         """Queue a message for the active turn. The coordinator owns cleanup until the queue takes over."""
         text, injection_id = event.text, event.injection_id
         preparation = tracker.preparation
+        if tracker.withdrawn:
+            await self.publish_abandoned(None, text, event.timestamp, tracker=tracker)
+            if preparation is not None:
+                await preparation.finished(outcome=PreparationOutcome.CANCELLED)
+            return False
         target = self.capture_target(route=route)
         if target is None:
             if isinstance(event, UserMessage) and await self._reject_injected_images(text):
                 if preparation is not None:
                     await preparation.finished(outcome=PreparationOutcome.IMAGE_REJECTED)
                 return False
-            await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)
+            await self.publish_abandoned(target, text, event.timestamp, tracker=tracker)
             if preparation is not None:
                 await preparation.finished(outcome=PreparationOutcome.ABANDONED_NO_TARGET)
             return False
@@ -120,7 +125,7 @@ class ActiveTurnInjector:
         tracker: PreAdmissionPreparationTracker,
     ) -> bool:
         """Check the prompt hooks before committing this input to the running turn."""
-        text, injection_id = event.text, event.injection_id
+        text = event.text
         preparation = tracker.preparation
         decision = await self._gate.evaluate(
             operation,
@@ -128,19 +133,19 @@ class ActiveTurnInjector:
             target_operation_id=preparation.committed_operation_id if preparation is not None else None,
             trajectory_context=preparation.context if preparation is not None else None,
         )
-        if self._is_cancelled(injection_id):
-            await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)
+        if tracker.withdrawn:
+            await self.publish_abandoned(target, text, event.timestamp, tracker=tracker)
             if preparation is not None:
                 await preparation.finished(outcome=PreparationOutcome.CANCELLED)
             return False
-        if await self.abandon_if_target_stale(target, text, event.timestamp, injection_id=injection_id):
+        if await self.abandon_if_target_stale(target, text, event.timestamp, tracker=tracker):
             if preparation is not None:
                 await preparation.finished(outcome=PreparationOutcome.TARGET_STALE)
             return False
         if decision.invalidated:
             # Ended while its hooks checked it for a reason the checks above did not see
             # (the hook manager closed): it goes back like any message that missed its run.
-            await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)
+            await self.publish_abandoned(target, text, event.timestamp, tracker=tracker)
             if preparation is not None:
                 await preparation.finished(outcome=PreparationOutcome.TARGET_STALE)
             return False
@@ -162,7 +167,7 @@ class ActiveTurnInjector:
                 await self._steer(target, result)
             return True
         if preparation is not None:
-            if self._is_cancelled(injection_id):
+            if tracker.withdrawn:
                 await preparation.finished(outcome=PreparationOutcome.CANCELLED)
             else:
                 await preparation.finished(outcome=result)
@@ -209,10 +214,6 @@ class ActiveTurnInjector:
 
         await target.conversation.steer(handle, before_abort=_cascade)
         return True
-
-    def _is_cancelled(self, injection_id: str | None) -> bool:
-        """Return whether the user cancelled this injection during admission."""
-        return self._turn_state.is_injection_cancelled(injection_id)
 
     def capture_target(
         self,
@@ -293,12 +294,12 @@ class ActiveTurnInjector:
         text: str,
         created_at: datetime | str | None,
         *,
-        injection_id: str | None = None,
+        tracker: PreAdmissionPreparationTracker,
     ) -> bool:
         """Publish abandonment and return True when a captured injection owner is stale."""
         if target is not None and self.target_is_current(target):
             return False
-        await self.publish_abandoned(target, text, created_at, injection_id=injection_id)
+        await self.publish_abandoned(target, text, created_at, tracker=tracker)
         return True
 
     async def publish_abandoned(
@@ -307,9 +308,11 @@ class ActiveTurnInjector:
         text: str,
         created_at: datetime | str | None,
         *,
-        injection_id: str | None = None,
+        tracker: PreAdmissionPreparationTracker,
     ) -> None:
         """Publish a same-session abandoned injection result, suppressing stale owners."""
+        if tracker.withdrawn and (tracker.prior_session or self._session.session_id is None):
+            return
         if self._session.shutting_down or self._is_stale_session(target):
             return
         await self._bus.publish(
@@ -317,7 +320,7 @@ class ActiveTurnInjector:
                 text=text,
                 consumed=False,
                 created_at=created_at,
-                injection_id=injection_id,
+                injection_id=tracker.injection_id,
                 session_id=target.session_id if target is not None else self._session.session_id,
             ),
             isolate_handler_cancellation=True,
@@ -336,10 +339,10 @@ class ActiveTurnInjector:
         text, injection_id = event.text, event.injection_id
 
         async def _abandon(outcome: str = PreparationOutcome.TARGET_STALE) -> str:
-            await self.publish_abandoned(target, text, event.timestamp, injection_id=injection_id)
+            await self.publish_abandoned(target, text, event.timestamp, tracker=tracker)
             return outcome
 
-        if not self.target_is_current(target) or self._is_cancelled(injection_id):
+        if not self.target_is_current(target) or tracker.withdrawn:
             return await _abandon()
 
         staged = await self._stage_runtime_skills()
@@ -354,7 +357,7 @@ class ActiveTurnInjector:
         # Re-check after the authorization await; from here to ``executor.inject``
         # everything is synchronous, so a cancel cannot interleave past this
         # point before the text is queued.
-        if not self.target_is_current(target) or self._is_cancelled(injection_id) or not operation.pending:
+        if not self.target_is_current(target) or tracker.withdrawn or not operation.pending:
             return await _abandon()
         if not authorized:
             await self._bus.publish(
@@ -394,7 +397,7 @@ class ActiveTurnInjector:
             # Once queued, only removal from the queue can win a withdrawal.
             # Publish the receipt before any notification can suspend or fail.
             event.queued = True
-            self._turn_state.finish_inflight_injection(injection_id)
+            self._turn_state.finish_inflight_injection(tracker)
             if tracker.preparation is not None:
                 tracker.preparation_handed_off = True
                 self._turn_state.lease.deregister_pre_admission_preparation(tracker.current)

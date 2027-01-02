@@ -367,6 +367,7 @@ asyncio.run(run())
     [
         ("write_file", False),
         ("write_file_preview", False),
+        ("write_file_picker", False),
         ("write_file_fork", False),
         ("edit_file", False),
         ("shell", False),
@@ -479,6 +480,33 @@ async def main():
                     assert view.paths == (str(path),) and not view.exclusions
                     assert client.current_scope.get() is None
                     undo.preview_id = view.preview_id
+                if tool == "write_file_picker":
+                    from chrys.orchestration.rollback_picker import RollbackPicker
+                    from chrys.service.mutations.store import SnapshotStore
+                    engine = host.engine
+                    picker = RollbackPicker(engine)
+                    state = await picker.open(engine.session_id, engine.session_generation, engine.conversation_revision, lambda: None)
+                    original = SnapshotStore.preview_file
+                    probes = []
+                    def read(store, snapshot):
+                        with pytest.raises(OSError):
+                            Path(OTHER, "f.txt").read_bytes()
+                        probes.append(client.current_scope.get())
+                        if len(probes) == 1:
+                            raise OSError("preview failed")
+                        return original(store, snapshot)
+                    with pytest.MonkeyPatch.context() as preview:
+                        preview.setattr(SnapshotStore, "preview_file", read)
+                        with pytest.raises(OSError, match="preview failed"):
+                            await state.load_preview(turn)
+                        assert picker.preview_id is None and client.current_scope.get() is None
+                        entries, _ = await state.load_preview(turn)
+                    assert probes and all(scope is not None and scope.key == engine.session_id for scope in probes), probes
+                    assert [(e.before_text, e.after_text) for e in entries] == (
+                        [("done", "writing")] if turn else [("writing", "original")]
+                    )
+                    assert client.current_scope.get() is None
+                    undo.preview_id = picker.preview_id
                 await host.event_bus.publish(undo, raise_handler_errors=True)
                 results["sizes"].append(path.stat().st_size)
                 assert client.current_scope.get() is None

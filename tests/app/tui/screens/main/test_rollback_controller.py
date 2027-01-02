@@ -53,8 +53,8 @@ class _RollbackProjectionFenceMixin:
     build_generation = 1
     workspace_primary_cwd = "/repo/workspace"
 
-    async def project_files(self, target_turn):
-        return SimpleNamespace(preview_id="preview"), None
+    async def project_entries(self, target_turn):
+        return SimpleNamespace(preview_id="preview"), [], None
 
     @property
     def rollback(self):
@@ -176,9 +176,9 @@ def test_show_rollback_uses_workspace_cwd(monkeypatch) -> None:
         mutation_tracker = object()
         mutation_coordinator = _Coordinator("old")
 
-        async def project_files(self, target_turn):
+        async def project_entries(self, target_turn):
             assert self.mutation_coordinator.marker == "rebuilt"
-            return SimpleNamespace(preview_id="preview"), None
+            return SimpleNamespace(preview_id="preview"), [], None
 
         current_turn_number = 3
         conversation_revision = 7
@@ -1308,10 +1308,10 @@ def test_show_rollback_defers_attribution_refresh_to_modal(monkeypatch) -> None:
         def turn_prompt_previews(self) -> dict[int, str]:
             return {}
 
-        async def project_files(self, target_turn):
+        async def project_entries(self, target_turn):
             order.append("refresh")
             refreshed.append(target_turn)
-            return SimpleNamespace(preview_id="preview"), None
+            return SimpleNamespace(preview_id="preview"), [], None
 
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
     screen = SimpleNamespace(
