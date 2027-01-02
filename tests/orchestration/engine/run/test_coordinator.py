@@ -184,3 +184,40 @@ async def test_prompt_admission_conflict_publishes_semantic_error() -> None:
         "session-1",
     )
     _assert_display_message(errors[0], "coordinator.prompt_admission_conflict")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["abort", "notification", "unchanged"])
+async def test_interrupt_rechecks_owner_after_abort_and_retry_notification(monkeypatch, boundary):
+    from chrys.orchestration.engine.execution import PendingRetry, RetryInput
+
+    bus = EventBus()
+    components = _make_coordinator(bus)
+    components.session.session_id = "old"
+    lease = components.turns.turn_state.lease
+    lease.pending_retry = PendingRetry(retry=RetryInput(note_message_id="note"), owner_admission_id=1)
+    notifications, hooks = [], []
+
+    async def observe(error: Error) -> None:
+        notifications.append((error.code, error.session_id))
+        if boundary == "notification":
+            components.permits.advance_session_generation()
+
+    async def abort(handle, cause):
+        if boundary == "abort":
+            components.session.invalidate_execution()
+
+    await bus.subscribe(Error, observe)
+    monkeypatch.setattr(components.turns, "schedule_user_interrupt_hook", lambda: hooks.append("interrupt"))
+    backend = SimpleNamespace(active_handle=object(), invalidate_active=lambda reason: None, abort=abort)
+    bindings = SimpleNamespace(backend=backend, state=SimpleNamespace(running=True))
+    install_loaded_agent(components, bindings=bindings)
+    event = UserInterrupt(session_id="old")
+    lease.run_task = asyncio.current_task()
+    try:
+        await components.turns.on_user_interrupt(event)
+    finally:
+        lease.run_task = None
+    assert event.accepted
+    assert notifications == ([] if boundary == "abort" else [("retry_withdrawn", "old")])
+    assert hooks == (["interrupt"] if boundary == "unchanged" else [])

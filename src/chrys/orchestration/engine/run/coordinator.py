@@ -814,8 +814,20 @@ class TurnCoordinator:
         An input still being checked has no run task yet: the interrupt ends
         it, and any confirmation its hooks wait on, before anything else.
         """
-        if not interrupt_targets_session(event.session_id, self._session.session_id):
+        session_id = self._session.session_id
+        if not interrupt_targets_session(event.session_id, session_id):
             return
+        generation = self._permits.session_generation
+        validity = self._session.execution_validity
+
+        def still_current() -> bool:
+            # An accepted interrupt can outlive even a restore of the same ID.
+            return (
+                self._session.session_id == session_id
+                and self._permits.session_generation == generation
+                and validity.is_valid
+            )
+
         self._turn_state.interrupt_revision += 1
         self._turn_state.input_operations.invalidate_all("interrupted")
         if self._permits.agent_loading:
@@ -846,6 +858,8 @@ class TurnCoordinator:
             executor.backend.invalidate_active(AbortCause.USER_CANCEL.value)
         if self._current.loaded is not None and self._current.loaded.sub_agent_tools is not None:
             await self._current.loaded.sub_agent_tools.cascade_abort_all()
+            if not still_current():
+                return
         if (
             executor is not None
             and interrupt_task is not None
@@ -854,16 +868,19 @@ class TurnCoordinator:
             and (handle := executor.backend.active_handle) is not None
         ):
             await executor.backend.abort(handle, AbortCause.USER_CANCEL)
+            if not still_current():
+                return
         if withdrawn_note is not None:
             await self._bus.publish(
                 Error(
                     code="retry_withdrawn",
                     message="Queued retry cancelled.",
-                    session_id=self._session.session_id,
+                    session_id=session_id,
                     note_message_id=withdrawn_note,
                 )
             )
-        self.schedule_user_interrupt_hook()
+        if still_current():
+            self.schedule_user_interrupt_hook()
 
     async def on_user_retry(self, event: UserRetry) -> None:
         """Handle retry requests and route them to immediate or pending execution."""

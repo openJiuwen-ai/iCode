@@ -1430,7 +1430,7 @@
         ["awaitable", "await self._bus.publish(Warning(code='agent_loading_interrupt_ignored', message='Interrupt ignored while agent infrastructure is loading.', display_message=_COORDINATOR_INTERRUPT_IGNORED_LOADING.bind(), session_id=self._session.session_id))", "unresolved"],
         ["awaitable", "await self._current.loaded.sub_agent_tools.cascade_abort_all()", "unresolved"],
         ["awaitable", "await executor.backend.abort(handle, AbortCause.USER_CANCEL)", "unresolved"],
-        ["awaitable", "await self._bus.publish(Error(code='retry_withdrawn', message='Queued retry cancelled.', session_id=self._session.session_id, note_message_id=withdrawn_note))", "execution-state-notification"]
+        ["awaitable", "await self._bus.publish(Error(code='retry_withdrawn', message='Queued retry cancelled.', session_id=session_id, note_message_id=withdrawn_note))", "execution-state-notification"]
       ],
       "TurnCoordinator.on_user_message": [
         ["awaitable", "await self._turn_state.lease.refuse_while_workflow_active(self._bus, self._session.session_id)", "unresolved"],

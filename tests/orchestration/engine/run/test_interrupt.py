@@ -481,3 +481,51 @@ async def test_sdk_cancel_only_interrupts_its_target_session(workspace_case, tmp
         assert not any(
             m.additional_properties.get(HistoryMarkerKind.KEY) == HistoryMarkerKind.INTERRUPTED for m in messages
         )
+
+
+@pytest.mark.parametrize("switch", ["stay", "new", "restore"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_interrupt_hook_belongs_to_the_session_before_subagent_exit(workspace_case, tmp_path, switch):
+    from chrys.foundation.events.types import SessionNew, SessionRestore
+    from chrys.orchestration.sub_agents.tools import SubAgentTools
+    from chrys.sdk import SessionTransitions, TurnInputs
+    from chrys.service.hooks.events import HookEvent
+    from tests.support.async_tasks import wait_for_started
+    from tests.support.loaded_agents import install_loaded_agent
+    from tests.support.rollback_spec import ask
+
+    engine = await workspace_case(tmp_path)
+    await ask(engine, "keep this session")
+    sid = engine.session_id
+    bus = engine.event_bus
+    tools = SubAgentTools(event_bus=bus, session_id=sid)
+    install_loaded_agent(engine, sub_agent_tools=tools)
+    gate = workspace_case.gate(tools, "cascade_abort_all")
+    received = []
+
+    class Recorder:
+        def has_hooks_for(self, event):
+            return event == HookEvent.USER_INTERRUPT
+
+        async def fire(self, event, payload, *, scope):
+            received.append((event, payload["session_id"]))
+
+    async with asyncio.TaskGroup() as tasks:
+        cancel = tasks.create_task(TurnInputs(bus).cancel(sid))
+        try:
+            await wait_for_started(gate.entered, cancel, description="interrupt cascade")
+            if switch != "stay":
+                command = SessionNew() if switch == "new" else SessionRestore(session_id=sid)
+                result = await SessionTransitions(bus).apply(command)
+                assert result.committed and result.error is None
+                assert (engine.session_id == sid) == (switch == "restore")
+            manager = engine.session.hook_manager
+            engine.session.hook_manager = Recorder()
+        finally:
+            gate.open()
+        try:
+            assert await cancel
+            await asyncio.gather(*tuple(engine.turns._hooks._pending))
+        finally:
+            engine.session.hook_manager = manager
+    assert received == ([(HookEvent.USER_INTERRUPT, sid)] if switch == "stay" else [])
