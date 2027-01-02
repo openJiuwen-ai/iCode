@@ -65,6 +65,7 @@ class ModelEditResult:
     default_id: str
     default_error: OSError | ValueError | None = None
     missing: bool = False
+    saved_source: ModelCloneSource | None = field(default=None, repr=False, compare=False)
 
 
 def _set_active(profile_id: str | None) -> None:
@@ -275,6 +276,9 @@ class ModelProfileEdits:
         paths = source.files or frozenset()
         if directory != user_dir or any(path.parent != directory for path in paths):
             disk = _read_models(directory, tracked_paths=paths, preferred_directory=self._registry.preferred_directory)
+            # A newly added model in a bound directory would shadow this copy on reload.
+            if disk.get(target_id) is not None:
+                raise ConfigValueError(_EDIT_CHANGED.bind())
         if source.files is None:
             if disk.get(original.id) is not None:
                 raise ConfigValueError(_EDIT_CHANGED.bind())
@@ -328,18 +332,25 @@ class ModelProfileEdits:
                 and canonical_model_id(self._registry, selector) != profile.id
             ):
                 _set_active(profile.id)
-            if pinned is not None:
-                return pinned
-            # A peer may have added the durable default after this editor opened.
-            # Only reclaim a missing or hollow selection if disk agrees.
-            if is_managed_model_id(default_id) or is_managed_model_route(default_id):
-                return ModelEditResult(default_id)
-            on_disk = resolve_selectable_profile(disk, default_id)
-            if on_disk is not None and on_disk.id != profile.id:
-                return ModelEditResult(default_id)
-            if profile.id == selected or resolve_selectable_profile(self._registry, selected) is None:
-                return _write_default(default_id, profile.id)
+            # Return the committed source under the same lock, even if writing the
+            # default fails. A later registry refresh must not replace the editor's view.
+            saved_source = self.clone_source(profile.id)
+            result = pinned or self._default_after_save(disk, profile.id, default_id, selected)
+            return replace(result, saved_source=saved_source)
+
+    def _default_after_save(
+        self, disk: ModelProfileRegistry, profile_id: str, default_id: str, selected: str
+    ) -> ModelEditResult:
+        # A peer may have added the durable default after this editor opened.
+        # Only reclaim a missing or hollow selection if disk agrees.
+        if is_managed_model_id(default_id) or is_managed_model_route(default_id):
             return ModelEditResult(default_id)
+        on_disk = resolve_selectable_profile(disk, default_id)
+        if on_disk is not None and on_disk.id != profile_id:
+            return ModelEditResult(default_id)
+        if profile_id == selected or resolve_selectable_profile(self._registry, selected) is None:
+            return _write_default(default_id, profile_id)
+        return ModelEditResult(default_id)
 
     def delete_edit(self, profile_id: str, default_id: str, *, seed: ModelProfile | None = None) -> ModelEditResult:
         """Repair each pointer only if it referred to the deleted profile."""

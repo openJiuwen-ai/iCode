@@ -940,3 +940,33 @@ async def test_failed_full_reload_does_not_change_clone_precedence(tmp_path: Pat
     source = edits.clone_source("a")
     assert source is not None
     assert edits.create(replace(external, id="copy", name="Copy"), clone_source=source).is_file()
+
+
+@pytest.mark.parametrize("entry", ["create", "save_edit"])
+@pytest.mark.parametrize("injected", [False, True])
+def test_clone_rejects_target_added_to_bound_directory(tmp_path, entry, injected):
+    from chrys.service.profiles.models.serializer import profile_path
+
+    directory = tmp_path / "embedded"
+    directory.mkdir()
+    registry = ModelProfileRegistry()
+    if not injected:
+        (directory / "a.yaml").write_text("id: a\nname: Alpha\nmodel_id: one\n", encoding="utf-8")
+    registry.load_all(directory)
+    if injected:
+        registry.register(ModelProfile(id="a", name="Alpha", model_id="one"))
+    edits = ModelProfileEdits(registry)
+    source = edits.clone_source("a")
+    assert source is not None
+    peer = directory / "peer.yaml"
+    peer.write_text("id: copy\nname: Peer\nmodel_id: two\n", encoding="utf-8")
+    before = peer.read_bytes()
+    draft = ModelProfile(id="copy", name="Copy", model_id="one")
+    with pytest.raises(ValueError, match="changed on disk"):
+        if entry == "create":
+            edits.create(draft, clone_source=source)
+        else:
+            edits.save_edit(draft, "", clone_source=source)
+    assert peer.read_bytes() == before
+    assert registry.get("copy") is None and not profile_path("copy").exists()
+    assert not env_bridge.get_global_default_profile_id()

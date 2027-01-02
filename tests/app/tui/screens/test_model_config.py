@@ -1281,7 +1281,7 @@ async def test_model_config_delete_does_not_warn_on_success(monkeypatch: pytest.
     assert all(severity != "warning" for severity, _message in captured)
 
 
-@pytest.mark.parametrize("source_change", ["deleted", "updated"])
+@pytest.mark.parametrize("source_change", ["deleted", "updated", "deleted-refreshed", "updated-refreshed"])
 async def test_model_config_clone_rejects_stale_file_source(tmp_path: Path, source_change: str) -> None:
     """A second window changes the persisted source after the first one opens."""
     from chrys.service.profiles.models.serializer import save_profile
@@ -1292,10 +1292,18 @@ async def test_model_config_clone_rejects_stale_file_source(tmp_path: Path, sour
     registry.register(original, source=source)
     async with open_model_config(registry, global_default_profile_id=original.id) as (screen, pilot):
         notices = _capture_notifications(screen)
-        if source_change == "deleted":
+        if source_change.startswith("deleted"):
             source.unlink()
         else:
             save_profile(ModelProfile(id=original.id, name=original.name, model_id="second-model"))
+        if source_change.endswith("-refreshed"):
+            await refresh_edited_models(registry)
+            current = registry.get(original.id)
+            assert (current.model_id if current else None) == (
+                None if source_change.startswith("deleted") else "second-model"
+            )
+        assert screen.query_one("#mc-model", Input).value == "first-model"
+        ids = registry.list_ids()
         before = {p.name: p.read_bytes() for p in (tmp_path / "models").glob("*.yaml")}
         screen.query_one("#mc-clone", Button).press()
         await wait_for(
@@ -1305,7 +1313,7 @@ async def test_model_config_clone_rejects_stale_file_source(tmp_path: Path, sour
         )
         assert sorted(p.name for p in (tmp_path / "models").glob("*.yaml")) == sorted(before)
         assert all((tmp_path / "models" / name).read_bytes() == data for name, data in before.items())
-        assert registry.list_ids() == [original.id]
+        assert registry.list_ids() == ids
         assert screen._selected_profile_id == original.id
         assert notices == [("error", "Model profile changed on disk. Run /reload and reopen the editor.")]
 
@@ -1423,3 +1431,32 @@ async def test_model_config_clone_after_manual_reload_keeps_the_visible_source(t
         assert load_profile_from_yaml(path.with_name(f"{selected}.yaml")).model_id == "user"
     await refresh_edited_models(registry)
     assert registry.get("a") == user and registry.user_directory is None
+
+
+@pytest.mark.parametrize("default_fails", [False, True])
+async def test_clone_uses_the_last_saved_form_even_after_default_failure(monkeypatch, default_fails):
+    from chrys.service.profiles.models import env_bridge
+
+    def fail_default(*args, **kwargs):
+        raise PermissionError("read-only settings")
+
+    registry, original = single_profile_registry()
+    async with open_model_config(registry) as (screen, pilot):
+        notices = _capture_notifications(screen)
+        screen.query_one("#mc-model", Input).value = "saved"
+        if default_fails:
+            monkeypatch.setattr(env_bridge, "set_global_default_profile_id", fail_default)
+            with pytest.raises(PermissionError, match="read-only settings"):
+                await screen._save_only()
+        else:
+            assert await screen._save_only()
+        screen.query_one("#mc-model", Input).value = "draft"
+        screen.query_one("#mc-clone", Button).press()
+        await wait_for(
+            lambda: bool(notices) or screen._selected_profile_id != original.id,
+            pilot=pilot,
+            description="clone saved profile",
+        )
+        assert not notices
+        assert screen._selected_profile_id != original.id
+        assert registry.get(screen._selected_profile_id).model_id == "saved"
