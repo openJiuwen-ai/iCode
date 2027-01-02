@@ -190,7 +190,10 @@ async def test_non_reply_command_keeps_handler_cancellation() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reopen", [False, True])
-async def test_close_skips_pending_delivery_even_if_the_same_handler_reconnects(reopen: bool) -> None:
+@pytest.mark.parametrize("after_handlers", [False, True])
+async def test_close_skips_pending_delivery_even_if_the_same_handler_reconnects(
+    reopen: bool, after_handlers: bool
+) -> None:
     bus = EventBus()
     view, peer = SessionEvents(bus), SessionEvents(bus)
     seen = []
@@ -201,7 +204,13 @@ async def test_close_skips_pending_delivery_even_if_the_same_handler_reconnects(
     async def report(event: SessionReady) -> None:
         seen.append(("peer", event.session_id))
 
-    subscription = EventSubscription(SessionReady, render)
+    owner_reads = []
+
+    def current_owner() -> str:
+        owner_reads.append("read")
+        return "view"
+
+    subscription = EventSubscription(SessionReady, render, result_owner=current_owner if after_handlers else None)
 
     async def detach(event: SessionReady) -> None:
         if event.session_id == "old":
@@ -224,3 +233,7 @@ async def test_close_skips_pending_delivery_even_if_the_same_handler_reconnects(
     if reopen:
         expected.append(("view", "new"))
     assert seen == expected
+    if after_handlers:
+        # One read at publication before close. Never consult the detached
+        # view again. A reconnected view captures and checks its own owner.
+        assert len(owner_reads) == (3 if reopen else 1)

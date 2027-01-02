@@ -203,9 +203,10 @@ class ProgramStatusReporter:
         self._outcome: _ProgramStatusRecord | None = None
         self._interrupted = False
         self._session_id = ""
+        self._status_generation = 0
         self._entries = (
             EventSubscription(ExecutionChanged, self.on_execution_changed),
-            EventSubscription(UserInterrupt, self.on_user_interrupt),
+            EventSubscription(UserInterrupt, self.on_user_interrupt, result_owner=lambda: self._status_generation),
             EventSubscription(InvocationMessage, self.on_invocation_message),
             EventSubscription(Error, self.on_error),
             EventSubscription(ApprovalRequest, self.on_approval_request),
@@ -260,6 +261,8 @@ class ProgramStatusReporter:
             kind = "idle"
         self._lease = kind
         if kind != "idle":
+            # A queued retry can replace a turn without an intervening idle event.
+            self._status_generation += 1
             # A new run outranks the previous run's interrupt, and its outcome
             # must not leak into it: a retry starting from a failed turn
             # reports working again until it reaches its own terminal.
@@ -268,6 +271,8 @@ class ProgramStatusReporter:
         self._refresh()
 
     async def on_user_interrupt(self, event: UserInterrupt) -> None:
+        if event.session_id is not None and not event.accepted:
+            return
         if not interrupt_targets_session(event.session_id, self._session_id):
             return
         # The user cut the run short: the spec wants idle, and any outcome
@@ -475,6 +480,7 @@ class ProgramStatusReporter:
 
     def _forget_session_facts(self) -> None:
         """Drop the previous session's waits and outcome on a session switch."""
+        self._status_generation += 1
         self._approvals.clear()
         self._judging.clear()
         self._questions.clear()

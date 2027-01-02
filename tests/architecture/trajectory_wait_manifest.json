@@ -4343,11 +4343,14 @@
       "ApprovalModes.set_mode": [
         ["awaitable", "await self._bus.publish(command, raise_handler_errors=True, isolate_handler_cancellation=True)", "unresolved"]
       ],
+      "SessionEvents._observe_result.capture.if_current": [
+        ["awaitable", "await handler(event)", "unresolved"]
+      ],
       "SessionEvents.close": [
         ["awaitable", "await self._bus.unsubscribe(event_type, deliver)", "unresolved"]
       ],
       "SessionEvents.observe": [
-        ["awaitable", "await self._bus.subscribe(entry.event_type, deliver)", "unresolved"]
+        ["awaitable", "await self._bus.subscribe(entry.event_type, callback)", "unresolved"]
       ],
       "SessionEvents.observe.deliver": [
         ["awaitable", "await subscription.handler(event)", "unresolved"]

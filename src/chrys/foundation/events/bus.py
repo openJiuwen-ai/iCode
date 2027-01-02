@@ -36,10 +36,12 @@ class BindOnPublish[E: Event]:
     """Snapshot a handler's owner before any subscriber can suspend.
 
     The factory must be synchronous and side-effect free. The returned callback
-    runs in normal subscription order and belongs to this publication only.
+    belongs to this publication only. Receipt observers opt into running after
+    regular handlers, in subscription order within each group.
     """
 
     bind: Callable[[], Callable[[E], Awaitable[None]]]
+    after_handlers: bool = False
 
     def capture(self) -> Callable[[E], Awaitable[None]]:
         """Report binding errors at the handler's normal position in the fan-out."""
@@ -86,10 +88,15 @@ class EventBus:
         """
         event_type = type(event)
         failures: list[Exception] = []
-        handlers = [
-            handler.capture() if isinstance(handler, BindOnPublish) else handler
-            for handler in self._handlers.get(event_type, ())
-        ]
+        handlers = []
+        receipts = []
+        for subscription in self._handlers.get(event_type, ()):
+            if isinstance(subscription, BindOnPublish):
+                target = receipts if subscription.after_handlers else handlers
+                target.append(subscription.capture())
+            else:
+                handlers.append(subscription)
+        handlers.extend(receipts)
         for handler in handlers:
             try:
                 await handler(event)

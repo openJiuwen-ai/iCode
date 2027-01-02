@@ -13,6 +13,7 @@ from datetime import datetime
 from types import MethodType
 from typing import TYPE_CHECKING, Any, Literal
 
+from chrys.foundation.events.bus import BindOnPublish
 from chrys.foundation.events.types import (
     AgentLoadFailed,
     AgentProfileSwitch,
@@ -141,6 +142,8 @@ class EventSubscription[E: Event]:
 
     event_type: type[E]
     handler: Callable[[E], Awaitable[None]] = field(hash=False)
+    result_owner: Callable[[], object] | None = field(default=None, kw_only=True, hash=False)
+    """Observe a command after handlers settle, provided this owner is unchanged since publication."""
 
 
 type SessionResponse = (
@@ -189,8 +192,29 @@ class SessionEvents:
                 if generation == self._generation:
                     await subscription.handler(event)
 
-            await self._bus.subscribe(entry.event_type, deliver)
-            self._subscriptions[key] = deliver
+            callback = (
+                self._observe_result(entry.handler, entry.result_owner, generation)
+                if entry.result_owner is not None
+                else deliver
+            )
+            await self._bus.subscribe(entry.event_type, callback)
+            self._subscriptions[key] = callback
+
+    def _observe_result(
+        self, handler: Callable[[Event], Awaitable[None]], owner: Callable[[], object], generation: int
+    ) -> BindOnPublish[Event]:
+        """Snapshot before ordinary handlers, then read the settled command in the same view."""
+
+        def capture() -> Callable[[Event], Awaitable[None]]:
+            expected = owner()
+
+            async def if_current(event: Event) -> None:
+                if generation == self._generation and expected == owner():
+                    await handler(event)
+
+            return if_current
+
+        return BindOnPublish(capture, after_handlers=True)
 
     async def respond(self, response: SessionResponse) -> None:
         """Send a decision or interactive command directly, even while the view is rendering another event."""
