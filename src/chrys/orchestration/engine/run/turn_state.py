@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from chrys.foundation.models.turns import UserMessageKind
-from chrys.orchestration.engine.execution import ExecutionLease, RunTaskDrainOutcome
+from chrys.orchestration.engine.execution import ExecutionLease, PreAdmissionPreparationTracker, RunTaskDrainOutcome
 from chrys.service.approval.auto_learning import AutoBaselineLearner
 from chrys.service.session.history import SessionHistoryManager, shortcut_pin_from_contents
 
@@ -116,10 +116,7 @@ class TurnRuntimeState:
     history_start_index: int = 0
     extension_edit: HistoryEdit | None = None
 
-    cancelled_injection_ids: set[str] = field(default_factory=set)
-
-    inflight_injection_ids: dict[str, int] = field(default_factory=dict)
-    _prior_session_injections: set[str] = field(default_factory=set)
+    _inflight_injections: dict[str, set[PreAdmissionPreparationTracker]] = field(default_factory=dict)
 
     baseline_learner: AutoBaselineLearner = field(default_factory=AutoBaselineLearner)
 
@@ -129,67 +126,36 @@ class TurnRuntimeState:
         """Observe the active run-task chain for a rebuild/session boundary."""
         return await self.lease.observe_run_task_chain(propagate_inner_cancel=False)
 
-    def begin_inflight_injection(self, injection_id: str | None, *, closing: bool = False) -> None:
-        """Track one in-flight admission of a frontend-identified injection.
+    @property
+    def inflight_injection_ids(self) -> dict[str, int]:
+        """Count pending submissions by frontend ID."""
+        return {key: len(group) for key, group in self._inflight_injections.items()}
 
-        While an id is tracked, a user cancel for it is recorded as a mark
-        (:meth:`mark_injection_cancelled`) that the admission observes at its
-        cancellation checkpoints. No-op for id-less submits.
-        """
-        if not injection_id:
-            return
-        self.inflight_injection_ids[injection_id] = self.inflight_injection_ids.get(injection_id, 0) + 1
-        # Restore can await file repairs after resetting the turn but before
-        # adopting its new identity. Drafts arriving then still belong to the old session.
-        if closing:
-            self._prior_session_injections.add(injection_id)
+    def begin_inflight_injection(
+        self, injection_id: str | None, *, closing: bool = False
+    ) -> PreAdmissionPreparationTracker:
+        """Use the frontend ID for lookup only. Each submit owns its receipt."""
+        tracker = PreAdmissionPreparationTracker(injection_id=injection_id, prior_session=closing)
+        if injection_id:
+            self._inflight_injections.setdefault(injection_id, set()).add(tracker)
+        return tracker
 
-    def finish_inflight_injection(self, injection_id: str | None) -> None:
-        """Stop tracking one in-flight admission for *injection_id*.
-
-        When the last admission for the id exits, any cancel mark it did not
-        observe (e.g. the admission aborted for an unrelated reason first) is
-        dropped with it — nothing can observe the mark afterwards.
-        """
-        if not injection_id:
-            return
-        count = self.inflight_injection_ids.get(injection_id, 0)
-        if count > 1:
-            self.inflight_injection_ids[injection_id] = count - 1
-            return
-        self.inflight_injection_ids.pop(injection_id, None)
-        self._prior_session_injections.discard(injection_id)
-        self.cancelled_injection_ids.discard(injection_id)
+    def finish_inflight_injection(self, tracker: PreAdmissionPreparationTracker) -> None:
+        """Retire only this submit when it exits or hands over to the queue."""
+        if (key := tracker.injection_id) and (group := self._inflight_injections.get(key)):
+            group.discard(tracker)
+            if not group:
+                del self._inflight_injections[key]
 
     def is_injection_inflight(self, injection_id: str) -> bool:
-        """Return whether an admission for *injection_id* is currently in flight."""
-        return injection_id in self.inflight_injection_ids
+        """Return whether any admission for this ID is still in flight."""
+        return injection_id in self._inflight_injections
 
     def mark_injection_cancelled(self, injection_id: str) -> None:
-        """Record a user cancel for an injection whose admission is in flight.
-
-        Callers must only mark ids that something can still observe (an
-        in-flight admission — see :meth:`is_injection_inflight`); the mark is
-        consumed at the admission's next cancellation checkpoint and dropped
-        at admission end otherwise, so it can never outlive its injection.
-        """
-        self.cancelled_injection_ids.add(injection_id)
+        """Withdraw every current submit without reserving the ID for future ones."""
+        for tracker in self._inflight_injections.get(injection_id, ()):
+            tracker.withdrawn = True
         self.input_operations.withdraw(injection_id)
-
-    def is_injection_cancelled(self, injection_id: str | None) -> bool:
-        """Return whether *injection_id* carries an unconsumed cancel mark."""
-        return injection_id is not None and injection_id in self.cancelled_injection_ids
-
-    def withdrawn_from_prior_session(self, injection_id: str | None) -> bool:
-        """Only the submitter should receive a withdrawal receipt after a session reset."""
-        return injection_id in self._prior_session_injections and self.is_injection_cancelled(injection_id)
-
-    def discard_injection_cancellation(self, injection_id: str | None) -> bool:
-        """Consume the cancel mark for *injection_id*; returns whether it was set."""
-        if injection_id is None or injection_id not in self.cancelled_injection_ids:
-            return False
-        self.cancelled_injection_ids.discard(injection_id)
-        return True
 
     def retry_shortcut_pin(self, history: SessionHistoryManager) -> object:
         """Before persistence, Stop/Retry must check the opener held by this run."""
@@ -222,6 +188,8 @@ class TurnRuntimeState:
         self.extension_edit = None
         # Submits waiting for the admission gate can outlive this session. Only
         # finish_inflight_injection may retire their IDs and withdrawal marks.
-        self._prior_session_injections.update(self.inflight_injection_ids)
+        for group in self._inflight_injections.values():
+            for tracker in group:
+                tracker.prior_session = True
         self.input_operations.invalidate_all("session_ended")
         return old_scope

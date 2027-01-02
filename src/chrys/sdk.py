@@ -425,6 +425,7 @@ class TurnInputs:
         return await self._control(UserInterrupt(session_id=session_id))
 
     async def withdraw(self, injection_id: str) -> bool:
+        """Withdraw all pending inputs with this ID. Later submissions may reuse it."""
         return await self._control(UserInjectCancel(injection_id=injection_id))
 
     async def steer(self, injection_id: str) -> bool:

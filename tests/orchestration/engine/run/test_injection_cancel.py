@@ -378,8 +378,7 @@ async def test_cancel_removes_queued_injection_and_approval_context() -> None:
     # The reminders leave with the text: none was ever queued for a call.
     assert host.current.loaded.reminder_middleware.queued == []
     assert [(r.consumed, r.injection_id, r.text) for r in results] == [(False, "inj-1", "change of plans")]
-    # The queued-phase removal resolves the cancel mark immediately.
-    assert host._turn_state.cancelled_injection_ids == set()
+    assert host._turn_state.inflight_injection_ids == {}
 
 
 @pytest.mark.parametrize("acp_path", [False, True], ids=("tui", "acp"))
@@ -547,7 +546,7 @@ async def test_cancel_during_admission_aborts_before_commit() -> None:
     assert host.current.loaded.reminder_middleware.queued == []
     assert [(r.consumed, r.injection_id) for r in results] == [(False, "inj-1")]
     # The admission observed and consumed the mark on its way out.
-    assert host._turn_state.cancelled_injection_ids == set()
+    assert host._turn_state.inflight_injection_ids == {}
 
 
 @pytest.mark.asyncio
@@ -615,7 +614,7 @@ async def test_cancel_after_consumption_is_noop() -> None:
     # unmatched cancel must not leave a mark dangling for the session either.
     assert results == []
     assert host.current.loaded.bindings.approval_context == ["too late"]
-    assert host._turn_state.cancelled_injection_ids == set()
+    assert host._turn_state.inflight_injection_ids == {}
 
 
 @pytest.mark.asyncio
@@ -631,7 +630,7 @@ async def test_cancel_for_unknown_id_leaves_no_mark() -> None:
         await _cancel_active_run(host)
 
     assert results == []
-    assert host._turn_state.cancelled_injection_ids == set()
+    assert host._turn_state.inflight_injection_ids == {}
 
 
 @pytest.mark.asyncio
@@ -642,39 +641,123 @@ async def test_cancel_without_executor_leaves_no_mark() -> None:
 
     await on_user_inject_cancel(host, UserInjectCancel(injection_id="inj-1"))
 
-    assert host._turn_state.cancelled_injection_ids == set()
+    assert host._turn_state.inflight_injection_ids == {}
 
 
-def test_inflight_injection_watch_drops_unobserved_mark_on_last_exit() -> None:
-    """The last admission out takes an unobserved cancel mark with it."""
+def test_withdrawal_is_owned_by_each_pending_submission() -> None:
     state = make_turn_state()
-    state.begin_inflight_injection("inj-1")
-    state.begin_inflight_injection("inj-1")
+    first = state.begin_inflight_injection("inj-1")
+    second = state.begin_inflight_injection("inj-1")
     state.mark_injection_cancelled("inj-1")
-
-    state.finish_inflight_injection("inj-1")
-    assert state.is_injection_cancelled("inj-1")
+    state.finish_inflight_injection(first)
+    later = state.begin_inflight_injection("inj-1")
+    assert first.withdrawn and second.withdrawn and not later.withdrawn
+    state.finish_inflight_injection(second)
     assert state.is_injection_inflight("inj-1")
-
-    state.finish_inflight_injection("inj-1")
-    assert not state.is_injection_cancelled("inj-1")
-    assert not state.is_injection_inflight("inj-1")
-    # Id-less submits are ignored by the watch.
-    state.begin_inflight_injection(None)
-    state.finish_inflight_injection(None)
+    state.finish_inflight_injection(later)
+    state.finish_inflight_injection(state.begin_inflight_injection(None))
     assert state.inflight_injection_ids == {}
 
 
 @pytest.mark.asyncio
-async def test_cancelled_locked_submit_does_not_start_fresh_turn() -> None:
+async def test_withdraw_removes_matching_queue_before_notifying_observers() -> None:
+    host = _Host(executor_running=True)
+    _install_active_run(host)
+    results = await _collect_inject_results(host._bus)
+
+    async def reuse(result: UserInjectResult) -> None:
+        if result.text == "first":
+            await on_user_message(host, UserMessage(text="later", injection_id="one"))
+
+    await host._bus.subscribe(UserInjectResult, reuse)
+    try:
+        for text in ("first", "second"):
+            await on_user_message(host, UserMessage(text=text, injection_id="one"))
+        await on_user_inject_cancel(host, UserInjectCancel(injection_id="one"))
+    finally:
+        await _cancel_active_run(host)
+    assert [(item.text, item.consumed) for item in results] == [("first", False), ("second", False)]
+    assert [q.text for q in host.current.loaded.bindings.injection.drain_pending()] == ["later"]
+    assert host.current.loaded.bindings.approval_context == ["later"]
+
+
+@pytest.mark.asyncio
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_withdraw_covers_queue_and_all_waiting_submits(workspace_case, tmp_path, monkeypatch):
+    from chrys.service.llm.mock import MockResponse
+    from tests.support.waiting import await_run_task_chain
+    from tests.support.workspace_engine import HeldFirstCallClient
+
+    client = HeldFirstCallClient(
+        [MockResponse(tool_calls=[("echo", "tool1", {"message": "hello"})]), MockResponse(text="done")]
+    )
+    engine = await workspace_case(tmp_path, client=client)
+    state = engine.turns.turn_state
+    inputs = TurnInputs(engine.event_bus)
+    async with asyncio.TaskGroup() as tasks:
+        try:
+            assert (await inputs.submit(UserMessage(text="run"))).status == "started"
+            await wait_for(client.first_call_entered.is_set, timeout=ENGINE_TURN_TIMEOUT)
+            assert (await inputs.submit(UserMessage(text="draft queued", injection_id="one"))).status == "queued"
+            gate = asyncio.Event()
+            monkeypatch.setattr(engine.permits, "wait_for_agent_load_idle", gate.wait)
+            try:
+                submits = [
+                    tasks.create_task(inputs.submit(UserMessage(text=f"draft {i}", injection_id="one")))
+                    for i in range(2)
+                ]
+                await wait_for(lambda: state.inflight_injection_ids.get("one") == 2, timeout=ENGINE_TURN_TIMEOUT)
+                assert await inputs.withdraw("one")
+            finally:
+                gate.set()
+            assert [(await submit).status for submit in submits] == ["cancelled", "cancelled"]
+        finally:
+            client.release_first_call.set()
+        await await_run_task_chain(engine, turn_state=state)
+    assert client.call_count == 2
+    assert all(
+        "draft" not in (m.text or "") for messages, _ in client.call_history for m in messages if m.role == "user"
+    )
+
+
+@pytest.mark.asyncio
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_reused_id_in_new_session_is_independent_of_withdrawn_submit(workspace_case, tmp_path):
+    from chrys.foundation.events.types import SessionNew
+    from chrys.sdk import SessionTransitions
+    from chrys.service.llm.mock import MockChatClient, MockResponse
+    from tests.support.waiting import await_run_task_chain
+
+    client = MockChatClient(responses=[MockResponse(text="ok")])
+    engine = await workspace_case(tmp_path, client=client)
+    inputs = TurnInputs(engine.event_bus)
+    state = engine.turns.turn_state
+    async with asyncio.TaskGroup() as tasks:
+        gate = workspace_case.gate(engine.permits, "wait_for_agent_load_idle")
+        old = tasks.create_task(inputs.submit(UserMessage(text="old", injection_id="one")))
+        try:
+            await wait_for(gate.entered.is_set, timeout=ENGINE_TURN_TIMEOUT)
+            assert await inputs.withdraw("one")
+            assert (await SessionTransitions(engine.event_bus).apply(SessionNew())).committed
+            receipt = await inputs.submit(UserMessage(text="new", injection_id="one"))
+            assert receipt.status == "started"
+            await await_run_task_chain(engine, turn_state=state)
+        finally:
+            gate.open()
+        assert (await old).status == "cancelled"
+    assert [m.text for m in engine.history_messages if m.role == "user"] == ["new"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_locked_submit_does_not_start_fresh_turn(monkeypatch) -> None:
     """A cancelled injection submit arriving after run end never starts a turn."""
     host = _Host(executor_running=False)
     results = await _collect_inject_results(host._bus)
 
-    # Equivalent to a cancel landing while this submit was parked in the
-    # admission waits (in flight, so the cancel handler recorded a mark) and
-    # the run finishing before the submit resumed on the fresh-turn path.
-    host._turn_state.mark_injection_cancelled("inj-1")
+    async def withdraw() -> None:
+        await on_user_inject_cancel(host, UserInjectCancel(injection_id="inj-1"))
+
+    monkeypatch.setattr(host.permits, "wait_for_agent_load_idle", withdraw)
     event = UserMessage(text="withdrawn", injection_id="inj-1")
     await on_user_message(host, event)
 
@@ -682,7 +765,7 @@ async def test_cancelled_locked_submit_does_not_start_fresh_turn() -> None:
     assert host.run_texts == []
     assert host._fsm.transitions == []
     assert [(r.consumed, r.injection_id, r.text) for r in results] == [(False, "inj-1", "withdrawn")]
-    assert host._turn_state.cancelled_injection_ids == set()
+    assert host._turn_state.inflight_injection_ids == {}
 
 
 @pytest.mark.asyncio
@@ -882,8 +965,7 @@ async def test_pending_withdrawal_survives_session_reset(workspace_case, tmp_pat
     assert receipt.status == ("started" if withdraw == "keep" else "cancelled")
     assert client.call_count == int(withdraw == "keep")
     assert not results
-    assert not state.inflight_injection_ids and not state.cancelled_injection_ids
-    assert not state._prior_session_injections
+    assert not state.inflight_injection_ids
     assert not await inputs.withdraw("pending-1")
     saved = await workspace_case.store.load_session(engine.session_id)
     messages = saved["messages"] if saved is not None else []
@@ -913,7 +995,6 @@ async def test_withdrawn_direct_injection_does_not_broadcast_to_the_next_session
             pending.open()
     assert not event.queued and not results
     assert not engine.turns.turn_state.inflight_injection_ids
-    assert not engine.turns.turn_state.cancelled_injection_ids
 
 
 @pytest.mark.asyncio
@@ -976,7 +1057,7 @@ async def test_new_session_reports_input_errors_only_for_live_submits(
                 moved.rename(work)
     assert receipt.status == ("cancelled" if withdrawn else "refused")
     assert client.call_count == 0
-    assert not state.is_injection_inflight("old-1") and not state.is_injection_cancelled("old-1")
+    assert not state.is_injection_inflight("old-1")
     if withdrawn:
         assert not events
     else:
