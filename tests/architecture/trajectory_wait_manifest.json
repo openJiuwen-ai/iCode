@@ -777,6 +777,9 @@
       "AgentEngine._bind_session_clear.clear": [
         ["wrapper", "await self._transition(event, 'clear the session', lambda: self._lifecycle.on_session_clear(event, owner))", "unresolved", "chrys.orchestration.engine.engine.AgentEngine._transition"]
       ],
+      "AgentEngine._bind_user_interrupt.interrupt": [
+        ["awaitable", "await self._turns.on_user_interrupt(event)", "unresolved"]
+      ],
       "AgentEngine._on_new_session": [
         ["wrapper", "await self._transition(_event, 'start a new session', lambda: self._lifecycle.on_new_session(_event))", "unresolved", "chrys.orchestration.engine.engine.AgentEngine._transition"]
       ],
@@ -824,9 +827,6 @@
       "AgentEngine._on_user_inject_steer": [
         ["awaitable", "await self._turns.on_user_inject_steer(event)", "unresolved"]
       ],
-      "AgentEngine._on_user_interrupt": [
-        ["awaitable", "await self._turns.on_user_interrupt(_event)", "unresolved"]
-      ],
       "AgentEngine._on_user_message": [
         ["wrapper", "await self._refuse_input_during_delete_callback(event)", "unresolved", "chrys.orchestration.engine.engine.AgentEngine._refuse_input_during_delete_callback"],
         ["awaitable", "await self._turns.on_user_message(event)", "unresolved"]
@@ -860,7 +860,7 @@
       ],
       "AgentEngine._subscribe_event_handlers": [
         ["awaitable", "await self._bus.subscribe(UserMessage, self._on_user_message)", "unresolved"],
-        ["awaitable", "await self._bus.subscribe(UserInterrupt, self._on_user_interrupt)", "unresolved"],
+        ["awaitable", "await self._bus.subscribe(UserInterrupt, BindOnPublish(self._bind_user_interrupt))", "unresolved"],
         ["awaitable", "await self._bus.subscribe(UserRetry, self._on_user_retry)", "unresolved"],
         ["awaitable", "await self._bus.subscribe(UserInject, self._on_user_inject)", "unresolved"],
         ["awaitable", "await self._bus.subscribe(UserInjectCancel, self._on_user_inject_cancel)", "unresolved"],

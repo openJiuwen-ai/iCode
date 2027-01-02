@@ -20,6 +20,7 @@ from chrys.foundation.events.types import (
     SessionNew,
     SessionRestore,
     SettingsReload,
+    UserInterrupt,
     UserMessage,
     UserRetry,
     UserRollback,
@@ -1009,13 +1010,16 @@ async def test_clear_during_committed_restore_cannot_delete_the_reopened_session
     await ask(engine, "still usable")
 
 
+@pytest.mark.parametrize("operation", [SessionClear, UserInterrupt])
 @pytest.mark.parametrize("during_restore", [True, False])
 @with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
-async def test_delayed_clear_preserves_reopened_session_and_new_messages(monkeypatch, tmp_path, during_restore):
+async def test_delayed_command_preserves_reopened_session_and_new_messages(
+    monkeypatch, tmp_path, during_restore, operation
+):
     from chrys.foundation.events.bus import EventBus
     from chrys.foundation.events.types import SessionRestored
     from chrys.orchestration.session_host import ChrysSessionHost
-    from chrys.sdk import EventSubscription, SessionEvents
+    from chrys.sdk import EventSubscription, SessionEvents, TurnInputs
     from chrys.service.llm.mock import MockChatClient, MockResponse
     from chrys.service.state.store import JsonFileStateStore
     from tests.orchestration._session_host_helpers import (
@@ -1030,11 +1034,11 @@ async def test_delayed_clear_preserves_reopened_session_and_new_messages(monkeyp
     observer = SessionEvents(bus)
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def hold_clear(_event: SessionClear) -> None:
+    async def hold_command(_event: SessionClear | UserInterrupt) -> None:
         entered.set()
         await release.wait()
 
-    await observer.observe(EventSubscription(SessionClear, hold_clear))
+    await observer.observe(EventSubscription(operation, hold_command))
     store = JsonFileStateStore(tmp_path / "sessions")
     profile = _make_profile()
     settings, models = _make_settings_and_models()
@@ -1052,19 +1056,24 @@ async def test_delayed_clear_preserves_reopened_session_and_new_messages(monkeyp
         await host.start()
         assert (await host.turns.prompt("before")).kind == "end_turn"
         sid = host.session_id
+        state = host.engine.turns.turn_state
+        revision = state.interrupt_revision
         async with asyncio.TaskGroup() as tasks:
-            pending = tasks.create_task(host.transitions.apply(SessionClear(session_id=sid)))
+            if operation is SessionClear:
+                pending = tasks.create_task(host.transitions.apply(SessionClear(session_id=sid)))
+            else:
+                pending = tasks.create_task(TurnInputs(bus).cancel(sid))
             try:
-                await wait_for_started(entered, pending, description="clear observer")
+                await wait_for_started(entered, pending, description="command observer")
                 # Restore publishes under the gate. A stale request must settle
                 # without reacquiring that gate when an observer needs its result.
                 if during_restore:
 
-                    async def join_clear(_event: SessionRestored) -> None:
+                    async def join_command(_event: SessionRestored) -> None:
                         release.set()
                         await pending
 
-                    await observer.observe(EventSubscription(SessionRestored, join_clear))
+                    await observer.observe(EventSubscription(SessionRestored, join_command))
                 restored = await host.transitions.apply(SessionRestore(session_id=sid))
                 if during_restore:
                     assert release.is_set() and pending.done()
@@ -1073,7 +1082,10 @@ async def test_delayed_clear_preserves_reopened_session_and_new_messages(monkeyp
             finally:
                 release.set()
         result = pending.result()
-        assert not result.committed and result.error.code == "session_clear_failed"
+        if operation is SessionClear:
+            assert not result.committed and result.error.code == "session_clear_failed"
+        else:
+            assert result is False and state.interrupt_revision == revision
         saved = await store.load_session(sid)
         assert [m.text for m in saved["messages"] if m.role == "user"] == ["before", "after"]
     finally:

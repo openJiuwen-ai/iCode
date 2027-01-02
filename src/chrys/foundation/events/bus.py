@@ -10,7 +10,8 @@ from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeVar
+from functools import partial
+from typing import TYPE_CHECKING, Never, TypeVar
 
 from chrys.foundation.events.types import Event
 
@@ -26,6 +27,10 @@ logger = logging.getLogger(__name__)
 _STREAM_QUEUE_HIGH_WATER = 10_000
 
 
+def _raise_binding_failure(error: BaseException, _event: Event) -> Never:
+    raise error
+
+
 @dataclass(frozen=True)
 class BindOnPublish[E: Event]:
     """Snapshot a handler's owner before any subscriber can suspend.
@@ -35,6 +40,13 @@ class BindOnPublish[E: Event]:
     """
 
     bind: Callable[[], Callable[[E], Awaitable[None]]]
+
+    def capture(self) -> Callable[[E], Awaitable[None]]:
+        """Report binding errors at the handler's normal position in the fan-out."""
+        try:
+            return self.bind()
+        except (Exception, asyncio.CancelledError) as exc:
+            return partial(_raise_binding_failure, exc)
 
     def __call__(self, event: E) -> Awaitable[None]:
         return self.bind()(event)
@@ -75,7 +87,7 @@ class EventBus:
         event_type = type(event)
         failures: list[Exception] = []
         handlers = [
-            handler.bind() if isinstance(handler, BindOnPublish) else handler
+            handler.capture() if isinstance(handler, BindOnPublish) else handler
             for handler in self._handlers.get(event_type, ())
         ]
         for handler in handlers:

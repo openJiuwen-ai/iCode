@@ -577,7 +577,7 @@ class AgentEngine:
         # Paired with the release at shutdown; an engine that never takes events holds nothing.
         self._sandbox_hold.acquire()
         await self._bus.subscribe(UserMessage, self._on_user_message)
-        await self._bus.subscribe(UserInterrupt, self._on_user_interrupt)
+        await self._bus.subscribe(UserInterrupt, BindOnPublish(self._bind_user_interrupt))
         await self._bus.subscribe(UserRetry, self._on_user_retry)
         await self._bus.subscribe(UserInject, self._on_user_inject)
         await self._bus.subscribe(UserInjectCancel, self._on_user_inject_cancel)
@@ -899,19 +899,22 @@ class AgentEngine:
         if not await self._refuse_input_during_delete_callback(event):
             await self._turns.on_user_message(event)
 
-    async def _on_user_interrupt(self, _event: UserInterrupt) -> None:
-        """Handle user interrupt.
+    def _bind_user_interrupt(self) -> Callable[[UserInterrupt], Awaitable[None]]:
+        """An explicit stop must not follow a delayed observer into a reopened session."""
+        session_id = self._session.session_id
+        generation = self._permits.session_generation
+        validity = self._session.execution_validity
 
-        Cascades to every live subagent controller first so paused
-        subagents resolve via the cascade-abort branch (otherwise their
-        ``pending_decision`` future would keep their ``_invoke``
-        coroutine pinned forever and the subsequent task cancel below
-        would leak). The interrupt is bound to the exact run task before that
-        cascade, so no pass starts after it; the active executor's pass is
-        then aborted. ``run_and_save`` detects ``was_interrupted`` and rolls
-        back history.
-        """
-        await self._turns.on_user_interrupt(_event)
+        async def interrupt(event: UserInterrupt) -> None:
+            if event.session_id is not None and (
+                session_id != self._session.session_id
+                or generation != self._permits.session_generation
+                or not validity.is_valid
+            ):
+                return
+            await self._turns.on_user_interrupt(event)
+
+        return interrupt
 
     async def _on_sub_agent_retry(self, event: InvocationRetryRequested) -> None:
         """Route a user's per-card Retry click to the owning controller."""
