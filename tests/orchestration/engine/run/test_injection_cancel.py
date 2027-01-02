@@ -1314,3 +1314,87 @@ async def test_direct_injection_after_delete_has_no_owner(workspace_case, tmp_pa
         await engine.event_bus.publish(event, raise_handler_errors=True)
     assert not event.queued and not results
     assert not engine.turns.turn_state.is_injection_inflight("pending")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("transition", ["restore", "new", "during_restore", "unchanged"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_injection_waiting_on_first_observer_keeps_its_owner(
+    workspace_case, tmp_path, monkeypatch, transition, explicit
+):
+    from chrys.foundation.events.types import SessionNew, SessionRestore
+    from chrys.foundation.models.workspace import Workspace
+    from chrys.orchestration.engine.build import builder
+    from chrys.sdk import SessionTransitions
+    from chrys.service.llm.mock import MockChatClient, MockResponse
+    from tests.support.async_tasks import wait_for_started
+    from tests.support.event_capture import capture_event_sequence
+    from tests.support.rollback_spec import PROFILE, ask
+    from tests.support.waiting import await_run_task_chain
+    from tests.support.workspace_engine import HeldFirstCallClient, WorkspaceBoundary, mock_workspace_runtime
+
+    bus = EventBus()
+    observer = WorkspaceBoundary()
+
+    async def hold(_event: UserInject) -> None:
+        await observer.wait()
+
+    await bus.subscribe(UserInject, hold)
+    loaded, agents, models = mock_workspace_runtime(monkeypatch, MockChatClient(responses=[MockResponse(text="ok")]))
+    engine = workspace_case.factory(
+        bus,
+        loaded_settings=loaded,
+        agent_registry=agents,
+        model_registry=models,
+        state_store=workspace_case.store,
+        initial_workspace=Workspace(primary_cwd=str(tmp_path)),
+    )
+    await engine.start(PROFILE)
+    workspace_case.attach(engine)
+    await ask(engine, "saved")
+    sid = engine.session_id
+    client = HeldFirstCallClient(
+        [MockResponse(tool_calls=[("echo", "tool1", {"message": "continue"})]), MockResponse(text="done")]
+    )
+    builder.create_client.return_value = client
+    transitions = SessionTransitions(bus)
+    event = UserInject(text="draft marker", injection_id="draft", session_id=sid if explicit else None)
+    restore = SessionRestore(session_id=sid)
+    closing = workspace_case.gate(engine.lifecycle, "close_session_in_place")
+    async with capture_event_sequence(bus, UserInjectResult) as results, asyncio.TaskGroup() as tasks:
+        try:
+            if transition == "during_restore":
+                switching = tasks.create_task(transitions.apply(restore))
+                await wait_for_started(closing.entered, switching, description="committed restore")
+            else:
+                closing.open()
+                if transition == "unchanged":
+                    assert (await transitions.apply(restore)).committed
+            generation = engine.session_generation
+            pending = tasks.create_task(bus.publish(event, raise_handler_errors=True))
+            await wait_for_started(observer.entered, pending, description="first injection observer")
+            if transition == "during_restore":
+                closing.open()
+                assert (await switching).committed
+                assert engine.session_id == sid and engine.session_generation == generation
+            elif transition != "unchanged":
+                command = restore if transition == "restore" else SessionNew()
+                result = await transitions.apply(command)
+                assert result.committed and result.error is None
+            assert (await TurnInputs(bus).submit(UserMessage(text="run"))).status == "started"
+            await wait_for(client.first_call_entered.is_set, timeout=ENGINE_TURN_TIMEOUT)
+            observer.open()
+            await pending
+        finally:
+            closing.open()
+            observer.open()
+            client.release_first_call.set()
+        await await_run_task_chain(engine, turn_state=engine.turns.turn_state)
+    accepted = transition == "unchanged"
+    assert event.queued is accepted
+    assert [result.consumed for result in results] == ([True] if accepted else [])
+    assert [any(event.text in (m.text or "") for m in messages) for messages, _ in client.call_history] == [
+        False,
+        accepted,
+    ]

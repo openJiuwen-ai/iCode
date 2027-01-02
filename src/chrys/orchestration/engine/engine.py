@@ -579,7 +579,7 @@ class AgentEngine:
         await self._bus.subscribe(UserMessage, self._on_user_message)
         await self._bus.subscribe(UserInterrupt, BindOnPublish(self._bind_user_interrupt))
         await self._bus.subscribe(UserRetry, self._on_user_retry)
-        await self._bus.subscribe(UserInject, self._on_user_inject)
+        await self._bus.subscribe(UserInject, BindOnPublish(self._bind_user_inject))
         await self._bus.subscribe(UserInjectCancel, self._on_user_inject_cancel)
         await self._bus.subscribe(UserInjectSteer, self._on_user_inject_steer)
         await self._bus.subscribe(RetryWaitSkip, self._on_retry_wait_skip)
@@ -964,9 +964,25 @@ class AgentEngine:
         if not await self._refuse_input_during_delete_callback(event):
             await self._turns.on_user_retry(event)
 
-    async def _on_user_inject(self, event: UserInject) -> None:
-        """Handle user injection (prompt inserted before next model call)."""
-        await self._turns.on_user_inject(event)
+    def _bind_user_inject(self) -> Callable[[UserInject], Awaitable[None]]:
+        """Even an untargeted injection belongs to the session present at publication."""
+        session_id = self._session.session_id
+        generation = self._permits.session_generation
+        validity = self._session.execution_validity
+
+        async def inject(event: UserInject) -> None:
+            # A restore can replace the session after advancing its generation.
+            # Keep a closing owner's pending input withdrawable until replacement.
+            if (
+                session_id != self._session.session_id
+                or generation != self._permits.session_generation
+                or validity is not self._session.execution_validity
+            ):
+                event.queued = False
+                return
+            await self._turns.on_user_inject(event)
+
+        return inject
 
     async def _on_user_inject_steer(self, event: UserInjectSteer) -> None:
         """Promote an existing queued message to steering."""
