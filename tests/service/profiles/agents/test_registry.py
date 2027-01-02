@@ -1088,3 +1088,15 @@ def test_load_user_profiles_skips_source_that_cannot_be_moved(tmp_path: Path, mo
     assert sorted(p.name for p in tmp_path.iterdir() if not p.name.startswith(".")) == ["my-custom.yaml"]
     assert source.read_bytes() == source_bytes
     assert "could not be moved to Custom.yaml" in caplog.text
+
+
+def test_directory_binding_invalidates_reload_even_without_registered_profiles(tmp_path):
+    registry = AgentProfileRegistry()
+    initial = registry.revision
+    assert registry.load_user_profiles(tmp_path) == 0
+    assert registry.revision > initial
+    bound = registry.revision
+    assert registry.load_user_profiles(tmp_path) == 0
+    assert registry.revision == bound
+    assert registry.load_user_profiles(tmp_path / "other") == 0
+    assert registry.revision > bound

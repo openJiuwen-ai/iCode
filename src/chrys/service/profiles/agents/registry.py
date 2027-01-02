@@ -530,6 +530,13 @@ class AgentProfileRegistry:
         view._load_user_files(self.directory, previous=self)
         self.install_reload(view)
 
+    def _bind_user_directory(self, target: Path) -> None:
+        # A checked reload of the previous directory is stale even if this scan
+        # finds no valid profiles to register.
+        if self._user_dir != target:
+            self._user_dir = target
+            self.revision += 1
+
     def load_user_profiles(self, directory: Path | None = None) -> int:
         """Load user-defined agent profiles from a directory.
 
@@ -543,7 +550,7 @@ class AgentProfileRegistry:
         to that canonical path so later saves and deletes address them.
         """
         target = directory or _default_user_dir()
-        self._user_dir = target
+        self._bind_user_directory(target)
         try:
             return self._load_user_files(target)
         except OSError as exc:
@@ -1065,7 +1072,7 @@ class AgentProfileRegistry:
     def load_all(self, user_dir: Path | None = None) -> int:
         """Load builtins + user profiles. Returns total loaded."""
         target = user_dir or _default_user_dir()
-        self._user_dir = target
+        self._bind_user_directory(target)
         with contextlib.suppress(OSError):
             (target / ".hidden.yaml").unlink(missing_ok=True)
         count = self.load_builtins()
