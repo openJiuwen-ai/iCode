@@ -82,6 +82,7 @@ _REJECTED_OPERATION_ERROR_CODES = frozenset(
         "not_ready",
         "prompt_admission_conflict",
         "retry_missing_user_anchor",
+        "retry_withdrawn",
         "vision_unsupported",
         "working_dir_missing",
     }

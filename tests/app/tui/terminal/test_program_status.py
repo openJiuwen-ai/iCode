@@ -1058,3 +1058,22 @@ async def test_targeted_interrupt_only_updates_the_accepted_run(monkeypatch, rep
         assert app.writes[-1] == expected
     finally:
         await reporter.unsubscribe()
+
+
+@pytest.mark.parametrize("target", [None, "s1"])
+async def test_interrupt_withdrawing_a_retry_never_reports_a_failed_turn(monkeypatch, target):
+    from chrys.sdk import TurnInputs
+
+    bus, writes = await _make_reporter(monkeypatch)
+
+    async def withdraw_retry(command: UserInterrupt) -> None:
+        command.accepted = True
+        await bus.publish(
+            Error(code="retry_withdrawn", message="Queued retry cancelled.", session_id="s1", note_message_id="note")
+        )
+
+    await bus.subscribe(UserInterrupt, withdraw_retry)
+    await bus.publish(SessionReady(session_id="s1"))
+    await bus.publish(ExecutionChanged(snapshot=ExecutionSnapshot("turn")))
+    assert await TurnInputs(bus).cancel(target)
+    assert writes == [_IDLE, _WORKING, _IDLE]
